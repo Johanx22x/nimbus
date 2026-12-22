@@ -947,3 +947,404 @@ fn the_page_notes_the_trackers_cover_it_read(cx: &mut TestAppContext) {
     let services = rig.view.read_with(rig.cx, |v, _| v.services.clone());
     assert_eq!(services.read_with(rig.cx, |s, _| s.work_cover(key)), read);
 }
+
+/// A library in a store on disk, for the pages that read their chapters
+/// from it, and the tracker key its links are under.
+struct Disk {
+    dir: tempfile::TempDir,
+    store: storage::Store,
+    key: domain::tracker::TrackerKey,
+}
+
+impl Disk {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = storage::Store::open(dir.path().join("db.sqlite3")).unwrap();
+        Self {
+            dir,
+            store,
+            key: domain::tracker::TrackerKey::new("example-tracker").unwrap(),
+        }
+    }
+
+    /// Scans the library again with `title` holding `chapters`, each a
+    /// volume (if any) and a chapter number, as a placement's rescan
+    /// does; returns the work's id.
+    fn place(&self, title: &str, chapters: &[(Option<u32>, u32)]) -> WorkId {
+        use domain::library::{
+            ChapterFile, ContentHash, MediaKind as Kind, Number, ScannedChapter, ScannedLibrary,
+            ScannedWork,
+        };
+        use domain::time::Timestamp;
+        let chapters = chapters
+            .iter()
+            .map(|&(volume, n)| {
+                let mut hash = [0u8; 32];
+                hash[0] = u8::try_from(n).unwrap();
+                ScannedChapter {
+                    volume: volume.and_then(Number::whole),
+                    number: Number::whole(n),
+                    title: None,
+                    file: ChapterFile {
+                        path: std::path::PathBuf::from(format!("{title}/c{n:03}.cbz")),
+                        size: 10,
+                        modified: Timestamp::from_millis(1),
+                        hash: ContentHash::from_bytes(hash),
+                    },
+                }
+            })
+            .collect();
+        self.store
+            .upsert_library(
+                ScannedLibrary {
+                    folder: self.dir.path().join("library"),
+                    works: vec![ScannedWork {
+                        path: std::path::PathBuf::from(title),
+                        title: title.into(),
+                        kind: Kind::Manga,
+                        chapters,
+                    }],
+                },
+                Timestamp::from_millis(1),
+            )
+            .unwrap();
+        self.store
+            .works(None)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.title == title)
+            .unwrap()
+            .id
+    }
+
+    /// Links `work` to the tracker's entry `id`, as matching a placed
+    /// download does.
+    fn link(&self, work: WorkId, id: u64) {
+        self.store
+            .set_link(domain::tracker::TrackerLink {
+                work,
+                tracker: self.key.clone(),
+                remote_id: crate::services::convert::to_domain_remote(tracker::RemoteId(id)),
+                status: None,
+                score: None,
+                remote_progress: None,
+                synced_at: None,
+            })
+            .unwrap();
+    }
+
+    /// The library as read from the store.
+    fn local(&self) -> Event {
+        Event::Local(Arc::new(
+            crate::services::model::load_local(&self.store, Some(&self.key)).unwrap(),
+        ))
+    }
+}
+
+/// The page over `disk` and the tracker's `lists`, read from `fake`, in
+/// a window 1600 × 900, with `open` open. Its chapters are read at once:
+/// a read lands before the next frame, as it may in the app.
+fn rig_on_disk<'a>(
+    cx: &'a mut TestAppContext,
+    fake: &Arc<CatalogFake>,
+    disk: &Disk,
+    lists: RemoteSnapshot,
+    open: WorkKey,
+) -> Rig<'a> {
+    let (w, h) = (1600.0, 900.0);
+    crate::ui::library::tests::init(cx);
+    let config = crate::services::Config {
+        store: Some(disk.store.clone()),
+        tracker: None,
+        tokens: Box::new(crate::services::session::Fixed(None)),
+        folders: Vec::new(),
+        backup_dir: disk.dir.path().join("backups"),
+        debounce: std::time::Duration::ZERO,
+    };
+    let services = cx.new(|cx| Services::start_inline(config, cx).0);
+    let shared = SharedSession::default();
+    shared.set(Some(session(None)));
+    let c = Arc::new(Catalog::new(
+        fake.clone(),
+        shared,
+        inline_runner(),
+        Arc::new(|| {}),
+    ));
+    // The services' own first read of the library, done before the
+    // test's, which has the links.
+    cx.run_until_parked();
+    services.update(cx, |s, cx| {
+        s.set_catalog(c);
+        s.apply(Event::Remote(Arc::new(lists)), cx);
+        s.apply(disk.local(), cx);
+    });
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    let view = cx.new(|cx| {
+        let mut v = WorkView::new(services, images, cx);
+        v.tracked_part().set_now(NOW);
+        v.inline_reads = true;
+        v
+    });
+    let theme = Theme::shelf_dark("sans-serif".into());
+    let left = crate::ui::sidebar::width_at(px(w), &theme);
+    let screen: AnyView = view.clone().into();
+    let (_, cx) = cx.add_window_view(move |_, _| Host { left, screen });
+    cx.simulate_resize(gpui::size(px(w), px(h)));
+    view.update(cx, |v, cx| v.open(open, "Library · Reading".into(), cx));
+    let mut rig = Rig {
+        view,
+        left,
+        right: px(w),
+        cx,
+    };
+    rig.draw();
+    rig.draw();
+    rig
+}
+
+impl Rig<'_> {
+    /// The library was read again, as after a placement's rescan: the
+    /// services say so, and the window draws what follows. Then checks
+    /// the first frame drawn after it, which is all the app may draw.
+    fn library_changed(&mut self, disk: &Disk) {
+        let services = self.view.read_with(self.cx, |v, _| v.services.clone());
+        let before = self
+            .view
+            .read_with(self.cx, |v, _| v.tracked.nav().frames().len());
+        services.update(self.cx, |s, cx| s.apply(disk.local(), cx));
+        self.cx.run_until_parked();
+        self.assert_frame_drew_the_rows_in_view(before);
+    }
+
+    /// The frame logged at `ix`, the first after something changed, drew
+    /// every row of the list in the page's viewport: nothing but a later
+    /// frame, which nothing may ask for, would fill a gap it left.
+    fn assert_frame_drew_the_rows_in_view(&mut self, ix: usize) {
+        let frames = self
+            .view
+            .read_with(self.cx, |v, _| v.tracked.nav().frames());
+        let &(top, from, to) = frames.get(ix).expect("a frame drew the list");
+        let len = self
+            .view
+            .read_with(self.cx, |v, _| v.tracked.nav().items().len());
+        let view = self.bounds("work-page").expect("the page is drawn");
+        let row = |y: f32| (y - top) / episode_list::ROW_H;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
+            reason = "clamped to the list's rows, a few hundred"
+        )]
+        let seen = |r: f32| r.clamp(0.0, len as f32) as usize;
+        let first = seen(row(view.top().as_f32()).floor());
+        let last = seen(row(view.bottom().as_f32()).ceil());
+        assert!(first < last, "the list is in view: rows {first}..{last}");
+        assert!(
+            from <= first && to >= last,
+            "the frame drew rows {from}..{to} of {len}, with {first}..{last} in view"
+        );
+        // Near the viewport only: a viewport's worth each way, and the
+        // end's two when past it.
+        let per_view = (view.size.height.as_f32() / episode_list::ROW_H).ceil();
+        #[expect(clippy::cast_precision_loss, reason = "a few hundred rows")]
+        let drawn = (to - from) as f32;
+        assert!(
+            drawn <= 3.0 * per_view + 2.0,
+            "the frame drew {drawn} rows, {per_view} to a viewport"
+        );
+    }
+
+    /// The numbers of the chapters on disk whose rows the window shows.
+    fn chapters_shown(&mut self) -> Vec<u32> {
+        let rows: Vec<_> = self.view.read_with(self.cx, |v, _| {
+            v.chapters
+                .iter()
+                .map(|r| (r.chapter.id, r.chapter.number))
+                .collect()
+        });
+        let view = self.bounds("work-page").expect("the page is drawn");
+        let mut shown = Vec::new();
+        for (id, number) in rows {
+            let selector: &'static str =
+                Box::leak(format!("work-chapter-{}", id.raw()).into_boxed_str());
+            if self
+                .bounds(selector)
+                .is_some_and(|b| b.bottom() > view.top() && b.top() < view.bottom())
+            {
+                shown.push(number.map_or(0, domain::library::Number::floor));
+            }
+        }
+        shown
+    }
+
+    fn tab(&mut self) -> Tab {
+        self.view.read_with(self.cx, |v, _| v.tracked.tab())
+    }
+}
+
+/// The tracker's lists with the manga "Ember Library" (entry 2) read to
+/// `progress` of `chapters`, its page saying the same.
+fn manga_read_to(fake: &CatalogFake, progress: u32, chapters: Option<u32>) -> RemoteSnapshot {
+    fake.edit_work(2, |d| d.card.media.chapters = chapters);
+    let mut manga = entries::entry(
+        RKind::Manga,
+        2,
+        "Ember Library",
+        ListStatus::Current,
+        progress,
+    );
+    manga.media.chapters = chapters;
+    RemoteSnapshot {
+        entries: vec![manga],
+        ..RemoteSnapshot::default()
+    }
+}
+
+/// The owner's case: a page open on a tracker entry with nothing on
+/// disk, its Chapters tab showing the tracker's rows scrolled down to the
+/// next one, when a download for it is placed. The frame that follows
+/// shows the chapters placed, under their volumes, with no switch of tab.
+#[gpui::test]
+fn chapters_placed_for_an_entry_show_on_its_open_chapters_tab(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    let lists = manga_read_to(&fake, 120, Some(200));
+    let disk = Disk::new();
+    let mut rig = rig_on_disk(cx, &fake, &disk, lists, listed(RKind::Manga, 2));
+    rig.click("work-tab-episodes");
+    assert!(rig.has("work-row-121"), "the tracker's rows, at the next");
+    // The rescan finds the work, then matching links it to the entry.
+    let work = disk.place(
+        "Ember Library",
+        &[(Some(1), 1), (Some(1), 2), (Some(2), 3), (Some(2), 4)],
+    );
+    rig.library_changed(&disk);
+    disk.link(work, 2);
+    rig.library_changed(&disk);
+    assert_eq!(rig.tab(), Tab::Episodes);
+    assert_eq!(rig.chapters_shown(), vec![1, 2, 3, 4]);
+    assert!(rig.has("work-list-heading-0") && rig.has("work-list-heading-3"));
+
+    // A second placement adds volumes while the tab is open.
+    disk.place(
+        "Ember Library",
+        &(1..=8u32)
+            .map(|n| (Some(n.div_ceil(2)), n))
+            .collect::<Vec<_>>(),
+    );
+    rig.library_changed(&disk);
+    assert_eq!(rig.chapters_shown(), (1..=8).collect::<Vec<_>>());
+    assert!(
+        rig.has("work-list-heading-9"),
+        "the fourth volume's heading"
+    );
+}
+
+/// An entry the tracker counts no chapters of says it has nothing on
+/// disk; once a download for it is placed, the open tab lists it.
+#[gpui::test]
+fn the_empty_chapters_tab_turns_into_the_list_placed(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    let lists = manga_read_to(&fake, 0, None);
+    let disk = Disk::new();
+    let mut rig = rig_on_disk(cx, &fake, &disk, lists, listed(RKind::Manga, 2));
+    rig.click("work-tab-episodes");
+    assert!(!rig.has("work-list"), "nothing to list yet");
+    let work = disk.place("Ember Library", &[(None, 1), (None, 2)]);
+    disk.link(work, 2);
+    rig.library_changed(&disk);
+    assert_eq!(rig.tab(), Tab::Episodes);
+    assert!(rig.has("work-list"));
+    assert_eq!(rig.chapters_shown(), vec![1, 2]);
+}
+
+/// A page opened on a work on disk of 150 chapters, linked to an entry,
+/// its Chapters tab open and scrolled to the end of the list, when a
+/// rescan finds `after` instead: the frame that follows shows the end of
+/// the shorter list: the chapters it shows.
+fn shorten_a_list_scrolled_to_its_end(cx: &mut TestAppContext, after: &[u32]) -> Vec<u32> {
+    let fake = fixtures::fake();
+    let lists = manga_read_to(&fake, 0, Some(200));
+    let disk = Disk::new();
+    let all: Vec<_> = (1..=150).map(|n| (None, n)).collect();
+    let work = disk.place("Ember Library", &all);
+    disk.link(work, 2);
+    let mut rig = rig_on_disk(cx, &fake, &disk, lists, WorkKey::Local(work));
+    assert_eq!(
+        rig.tab(),
+        Tab::Episodes,
+        "a work on disk opens on its chapters"
+    );
+    let scroll = rig.view.read_with(rig.cx, |v, _| v.scroll.clone());
+    let max = scroll.handle().max_offset().y;
+    scroll.handle().set_offset(gpui::point(px(0.0), -max));
+    rig.view.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+    assert!(rig.chapters_shown().contains(&150));
+    let after: Vec<_> = after.iter().map(|&n| (None, n)).collect();
+    disk.place("Ember Library", &after);
+    rig.library_changed(&disk);
+    rig.chapters_shown()
+}
+
+/// A rescan leaves three of the chapters: the whole list is in view.
+#[gpui::test]
+fn a_rescan_down_to_a_few_chapters_shows_them_all(cx: &mut TestAppContext) {
+    let shown = shorten_a_list_scrolled_to_its_end(cx, &[1, 2, 151]);
+    assert_eq!(shown, vec![1, 2, 151]);
+}
+
+/// A rescan leaves sixty, still more than two viewports: the page is
+/// still past their end, and shows the last of them.
+#[gpui::test]
+fn a_rescan_down_to_a_shorter_long_list_shows_its_end(cx: &mut TestAppContext) {
+    let after: Vec<u32> = (1..=60).collect();
+    let shown = shorten_a_list_scrolled_to_its_end(cx, &after);
+    assert_eq!(shown.last(), Some(&60), "the end: {shown:?}");
+    assert!(shown.len() > 10, "a viewport of them: {shown:?}");
+    assert!(shown.windows(2).all(|w| w[1] == w[0] + 1), "{shown:?}");
+}
+
+/// The page's offset moved after the rows were picked, as an eased
+/// scroll or the page's clamping of a list that shrank moves it: the
+/// frame shows rows it did not draw. It asks for the next frame, which
+/// draws them: nothing else may.
+#[gpui::test]
+fn a_frame_that_shows_rows_it_did_not_draw_asks_for_the_next(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    let lists = manga_read_to(&fake, 0, Some(200));
+    let disk = Disk::new();
+    let all: Vec<_> = (1..=150).map(|n| (None, n)).collect();
+    let work = disk.place("Ember Library", &all);
+    disk.link(work, 2);
+    let mut rig = rig_on_disk(cx, &fake, &disk, lists, WorkKey::Local(work));
+    let scroll = rig.view.read_with(rig.cx, |v, _| v.scroll.clone());
+    let y = -scroll.handle().max_offset().y;
+    scroll.before_prepaint(move |handle, _, _| handle.set_offset(gpui::point(px(0.0), y)));
+    let before = rig
+        .view
+        .read_with(rig.cx, |v, _| v.tracked.nav().frames().len());
+    // One frame, and the frames it asked for, with nothing between.
+    let view = rig.view.clone();
+    let asked = rig.cx.update(|window, cx| {
+        view.update(cx, |_, cx| cx.notify());
+        let _ = window.draw(cx);
+        window.simulate_next_frame(cx)
+    });
+    let frames = rig.view.read_with(rig.cx, |v, _| v.tracked.nav().frames());
+    assert!(
+        asked > 0,
+        "the frame asked for the next: {:?}",
+        &frames[before..]
+    );
+    let len = rig
+        .view
+        .read_with(rig.cx, |v, _| v.tracked.nav().items().len());
+    let (_, _, to) = frames[before];
+    assert!(
+        to < len,
+        "the frame drew the top rows, not the end: {frames:?}"
+    );
+    rig.cx.run_until_parked();
+    rig.assert_frame_drew_the_rows_in_view(before + 1);
+    assert!(rig.chapters_shown().contains(&150));
+}
