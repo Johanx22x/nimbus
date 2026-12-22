@@ -1744,6 +1744,48 @@ fn a_metadata_wait_ends_when_cancelled_and_without_a_way_to_peers() {
 }
 
 #[test]
+fn the_engine_runs_until_the_last_metadata_wait_ends() {
+    let fx = Fixture::new();
+    fx.service
+        .set_network(NetworkSettings {
+            dht: true,
+            ..NetworkSettings::default()
+        })
+        .unwrap();
+    // Never published: each wait lasts until it is cancelled.
+    let wait = |m: Metainfo| {
+        let cancel = Cancel::new();
+        let (service, waiting) = (Arc::clone(&fx.service), cancel.clone());
+        let thread =
+            std::thread::spawn(move || service.inspect(Source::Magnet(magnet_of(&m)), &waiting));
+        (cancel, thread)
+    };
+    let (stop_a, wait_a) = wait(metainfo(34));
+    let (stop_b, wait_b) = wait(metainfo(35));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fx.service.lock().inspecting < 2 {
+        assert!(Instant::now() < deadline, "the waits never began");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Any other action stops an idle engine: not one a wait needs.
+    let missing = DownloadId::from_raw(999);
+    assert!(fx.service.pause(missing).is_err());
+    assert!(fx.service.engine_running(), "kept for the waits");
+    stop_a.cancel();
+    assert!(matches!(
+        wait_a.join().unwrap(),
+        Err(DownloadError::Engine(EngineError::Cancelled))
+    ));
+    assert!(fx.service.engine_running(), "kept for the other wait");
+    assert!(fx.service.pause(missing).is_err());
+    assert!(fx.service.engine_running());
+    stop_b.cancel();
+    assert!(wait_b.join().unwrap().is_err());
+    assert!(!fx.service.engine_running(), "stopped after the last one");
+    assert_eq!(fx.launches(), 1, "one engine for both");
+}
+
+#[test]
 fn a_v2_only_torrent_is_refused_before_the_file_list() {
     let fx = Fixture::new();
     let mut m = metainfo(33);
