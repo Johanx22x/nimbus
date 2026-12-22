@@ -29,7 +29,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | zip | MIT | CBZ and EPUB archives; writing the generated test CBZ | in use (`reader`; app and `torrent` tests, and the `reader-view` example) |
 | rbook | Apache-2.0 | EPUB package parsing | in use (`reader`) |
 | quick-xml | MIT | Scanning EPUB page markup for images; reading RSS, Atom and Torznab feeds (ADR 0017) | in use (`reader`, `sources`) |
-| thiserror | MIT OR Apache-2.0 | Error types | in use (`reader`, `fetch`, `sources`) |
+| thiserror | MIT OR Apache-2.0 | Error types | in use (`reader`, `fetch`, `sources`, `player`) |
 | libc | MIT OR Apache-2.0 | Opening folder pages without following links or blocking | in use (`reader`) |
 | oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak), ADR 0006; feed API keys, ADR 0018, which the app keeps through `tracker::secret` | in use (`tracker`) |
 | futures-lite | Apache-2.0 OR MIT | Runs oo7's async calls to completion | in use (`tracker`) |
@@ -42,7 +42,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | rustls-platform-verifier | MIT OR Apache-2.0 | Certificate checks against the system CA store | in use (`tracker`, `fetch`, `sources`) |
 | sha2 | MIT OR Apache-2.0 | Image cache file names and content checks (`fetch`); content hashes of scanned chapter files, so a moved file keeps its progress (app); v2 info hashes (`torrent`). Already in the tree through oo7 | in use (`fetch`, app, `torrent`) |
 | sha1 | MIT OR Apache-2.0 | v1 info hashes of .torrent files and fetched metadata. sha2's RustCrypto sibling, on the same `digest` crate, so it adds one package | in use (`torrent`) |
-| serde_json | MIT OR Apache-2.0 | GraphQL request and response bodies; the list-edit dry run shown before confirming | in use (`tracker`, app) |
+| serde_json | MIT OR Apache-2.0 | GraphQL request and response bodies; the list-edit dry run shown before confirming; mpv's JSON IPC lines | in use (`tracker`, app, `player`) |
 | form_urlencoded | MIT OR Apache-2.0 | Login redirect parsing, authorize URL | in use (`tracker`) |
 | base64 | MIT OR Apache-2.0 | Login state, token expiry (JWT payload) | in use (`tracker`) |
 | getrandom | MIT OR Apache-2.0 | Login state, feed ids and stream route tokens from the OS random source | in use (`tracker`, `torrent`, app) |
@@ -120,8 +120,8 @@ the About section's licence list leaves them out
 
 | Component | Licence | Use | Status |
 |---|---|---|---|
-| proptest | MIT OR Apache-2.0 | Property tests | in use (`domain`, `parser`, `reader`, `sources`, `torrent` tests) |
-| tempfile | MIT OR Apache-2.0 | Temporary folders and files | in use (app, `fetch`, `reader`, `storage`, `torrent` tests) |
+| proptest | MIT OR Apache-2.0 | Property tests | in use (`domain`, `parser`, `player`, `reader`, `sources`, `torrent` tests) |
+| tempfile | MIT OR Apache-2.0 | Temporary folders and files | in use (app, `fetch`, `player`, `reader`, `storage`, `torrent` tests) |
 | fluent-syntax | Apache-2.0 OR MIT | Reads the Fluent files, to check that every locale has the same message ids | in use (app tests) |
 | libfuzzer-sys | (MIT OR Apache-2.0) AND NCSA | Runs the fuzz targets; bundles LLVM's libFuzzer, which is NCSA | in use (`fuzz/`, its own workspace, never built into the app) |
 | arbitrary | MIT OR Apache-2.0 | Pulled in by libfuzzer-sys | in use (`fuzz/`) |
