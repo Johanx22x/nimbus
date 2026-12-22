@@ -562,7 +562,7 @@ fn folders_are_checked_before_use() {
 
 #[gpui::test]
 fn one_apply_runs_at_a_time_and_the_last_change_wins(cx: &mut TestAppContext) {
-    let mut s = open(cx);
+    let s = open(cx);
     s.network.update(s.cx, |n, cx| {
         n.flip(cx, |p| p.dht = true);
         n.flip(cx, |p| p.trackers = false);
