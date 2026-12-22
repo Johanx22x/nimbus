@@ -169,6 +169,71 @@ mod tests {
         }
     }
 
+    /// Whether the blocklist holds `ip`.
+    fn blocked(ip: IpAddr) -> bool {
+        let v4 = V4.iter().map(|&(a, b)| (IpAddr::V4(a), IpAddr::V4(b)));
+        let v6 = V6.iter().map(|&(a, b)| (IpAddr::V6(a), IpAddr::V6(b)));
+        let embedded = V4.iter().flat_map(|&(a, b)| {
+            embedded(a, false)
+                .into_iter()
+                .zip(embedded(b, true))
+                .map(|(a, b)| (IpAddr::V6(a), IpAddr::V6(b)))
+        });
+        v4.chain(v6)
+            .chain(embedded)
+            .any(|(first, last)| (first..=last).contains(&ip))
+    }
+
+    /// Every range `is_local_ip` documents, first and last address, is
+    /// blocked whole: a range added there and not here fails this list.
+    #[test]
+    fn every_local_range_is_blocked() {
+        let v4: [(&str, &str); 13] = [
+            ("0.0.0.0", "0.255.255.255"),
+            ("10.0.0.0", "10.255.255.255"),
+            ("100.64.0.0", "100.127.255.255"),
+            ("127.0.0.0", "127.255.255.255"),
+            ("169.254.0.0", "169.254.255.255"),
+            ("172.16.0.0", "172.31.255.255"),
+            ("192.0.0.0", "192.0.0.255"),
+            ("192.168.0.0", "192.168.255.255"),
+            ("198.18.0.0", "198.19.255.255"),
+            ("224.0.0.0", "239.255.255.255"),
+            ("240.0.0.0", "255.255.255.254"),
+            ("255.255.255.255", "255.255.255.255"),
+            ("127.0.0.1", "127.0.0.1"),
+        ];
+        let v6 = [
+            ("::", "::ffff:ffff"),
+            ("::ffff:0:0:0", "::ffff:0:ffff:ffff"),
+            ("fc00::", "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+            ("fe80::", "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+            ("fec0::", "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+            ("ff00::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+        ];
+        let mut ranges: Vec<(IpAddr, IpAddr)> = Vec::new();
+        for (first, last) in v4 {
+            let (first, last): (Ipv4Addr, Ipv4Addr) =
+                (first.parse().expect("ip"), last.parse().expect("ip"));
+            ranges.push((first.into(), last.into()));
+            // Mapped, NAT64 and 6to4 forms of it.
+            for (f, l) in embedded(first, false).into_iter().zip(embedded(last, true)) {
+                ranges.push((f.into(), l.into()));
+            }
+        }
+        for (first, last) in v6 {
+            ranges.push((first.parse().expect("ip"), last.parse().expect("ip")));
+        }
+        for (first, last) in ranges {
+            for ip in [first, last] {
+                assert!(is_local_ip(ip), "{ip} is local in domain");
+                assert!(blocked(ip), "{ip} is not blocked");
+            }
+        }
+        // 6to4 of a public address is not.
+        assert!(!blocked("2002:c000:201::1".parse().expect("ip")));
+    }
+
     #[test]
     fn file_urls_escape_the_path() {
         assert_eq!(
