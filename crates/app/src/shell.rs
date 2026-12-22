@@ -313,7 +313,6 @@ pub fn run() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Sets the theme for the fonts installed on this machine.
 /// Starts the download service on the folders the settings name.
 fn start_downloads(services: &gpui::Entity<Services>, cx: &mut App) {
     let settings = Prefs::settings(cx);
@@ -332,6 +331,7 @@ fn start_downloads(services: &gpui::Entity<Services>, cx: &mut App) {
     services.update(cx, |s, cx| s.start_downloads(folders, network, cx));
 }
 
+/// Sets the theme for the fonts installed on this machine.
 fn install_theme(cx: &mut App) {
     let theme = Theme::for_installed(&cx.text_system().all_font_names());
     tracing::info!(
