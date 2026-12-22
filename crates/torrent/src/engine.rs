@@ -156,6 +156,10 @@ impl Roots {
     }
 }
 
+/// What [`EngineError::UnsafeRoot`] says when the stream cache is in a
+/// library folder, or holds one ([`Roots`]).
+pub const CACHE_IN_LIBRARY: &str = "the stream cache is inside a library folder";
+
 /// A torrent to look at before adding it.
 #[derive(Debug, Clone)]
 pub enum Source {

@@ -130,6 +130,23 @@ fn write_progress(
     })
 }
 
+/// Where the download engine keeps its torrents
+/// ([`Services::start_downloads`]).
+#[derive(Debug, Clone)]
+pub struct DownloadFolders {
+    /// The managed manga downloads folder (ADR 0020).
+    pub downloads_folder: PathBuf,
+    /// The engine's manga root, `.engine` inside it.
+    pub engine_root: PathBuf,
+    /// The engine's anime root, `.engine` inside the anime downloads
+    /// folder.
+    pub anime_engine_root: Option<PathBuf>,
+    /// The stream cache's root (ADR 0026).
+    pub cache_root: Option<PathBuf>,
+    /// The most the stream cache holds, bytes.
+    pub cache_cap: u64,
+}
+
 /// The services entity: the latest snapshots and the sync state, and the
 /// handles to the workers.
 pub struct Services {
@@ -739,8 +756,7 @@ impl Services {
     /// Does nothing without a library database, or when it already ran.
     pub fn start_downloads(
         &mut self,
-        downloads_folder: PathBuf,
-        engine_root: PathBuf,
+        folders: DownloadFolders,
         network: torrent::NetworkSettings,
         cx: &mut Context<Self>,
     ) {
@@ -769,6 +785,13 @@ impl Services {
                 }
             })
         };
+        let DownloadFolders {
+            downloads_folder,
+            engine_root,
+            anime_engine_root,
+            cache_root,
+            cache_cap,
+        } = folders;
         let placement = placement::Placement::new(placement::PlacementSetup {
             store: store.clone(),
             downloads_folder,
@@ -777,6 +800,9 @@ impl Services {
             scanned,
         });
         let mut setup = downloads::Setup::new(store.clone(), engine_root, notify);
+        setup.anime_engine_root = anime_engine_root;
+        setup.cache_root = cache_root;
+        setup.cache_cap = cache_cap;
         setup.network = network;
         setup.tracker.clone_from(&self.tracker_key);
         setup.hooks = Arc::clone(&placement) as Arc<dyn downloads::Hooks>;

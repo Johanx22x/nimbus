@@ -267,11 +267,7 @@ pub fn run() -> ExitCode {
         let locked = cx.global::<InstanceGuard>().1.is_some();
         let config = services_config(Prefs::settings(cx), locked);
         let services = cx.new(|cx| Services::start(config, cx));
-        let library = &Prefs::settings(cx).library;
-        if let (Some(folder), Some(root)) = (library.downloads_folder(), library.engine_root()) {
-            let network = Prefs::settings(cx).network.engine_settings();
-            services.update(cx, |s, cx| s.start_downloads(folder, root, network, cx));
-        }
+        start_downloads(&services, cx);
         let options = window_options(Prefs::settings(cx), cx);
         let opening = cx.open_window(options, |window, cx| {
             window.on_window_should_close(cx, |window, cx| {
@@ -315,6 +311,24 @@ pub fn run() -> ExitCode {
 }
 
 /// Sets the theme for the fonts installed on this machine.
+/// Starts the download service on the folders the settings name.
+fn start_downloads(services: &gpui::Entity<Services>, cx: &mut App) {
+    let settings = Prefs::settings(cx);
+    let library = &settings.library;
+    let (Some(folder), Some(root)) = (library.downloads_folder(), library.engine_root()) else {
+        return;
+    };
+    let folders = crate::services::DownloadFolders {
+        downloads_folder: folder,
+        engine_root: root,
+        anime_engine_root: library.anime_engine_root(),
+        cache_root: crate::settings::stream_cache_root(),
+        cache_cap: settings.stream_cache.cap_bytes(),
+    };
+    let network = settings.network.engine_settings();
+    services.update(cx, |s, cx| s.start_downloads(folders, network, cx));
+}
+
 fn install_theme(cx: &mut App) {
     let theme = Theme::for_installed(&cx.text_system().all_font_names());
     tracing::info!(

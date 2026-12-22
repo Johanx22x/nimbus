@@ -1,0 +1,452 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The stream cache (ADR 0026) on the in-memory engine with manga, anime
+//! and cache roots, and a temporary database. Fictional names only.
+
+use domain::download::{AnimeFile, CacheEntry, FileRole};
+use domain::episode::Watched;
+use domain::playback::EpisodeProgress;
+
+use super::*;
+
+/// Makes an engine root as the service does: 0700.
+fn private_dir(path: &Path) {
+    use std::os::unix::fs::DirBuilderExt as _;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap();
+}
+
+/// A cap no test reaches by itself.
+const ROOMY: u64 = 1 << 40;
+
+impl Fixture {
+    /// A service with anime and cache roots, the cache capped at `cap`.
+    fn with_cache(cap: u64) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
+        Self::build(dir, store, Arc::new(NoLibrary), Some(cap))
+    }
+
+    fn cache_root(&self) -> PathBuf {
+        self.dir.path().join("cache").join("stream")
+    }
+
+    fn anime_root(&self) -> PathBuf {
+        self.dir.path().join("Anime").join(".engine")
+    }
+
+    /// A cached episode: an anime torrent of one video and its
+    /// subtitles, recorded and handed to the engine as a start does.
+    fn cache(&self, seed: u8) -> DownloadId {
+        let bytes = torrent_bytes(
+            "Example Anime",
+            &[
+                ("Example Anime - 01.mkv", 4 * PIECE),
+                ("Example Anime - 01.ass", 100),
+                ("Example Anime - 02.mkv", 4 * PIECE),
+            ],
+            seed,
+        );
+        let meta = Metainfo::from_torrent(&bytes).unwrap();
+        let role = |role, companion_of| {
+            Some(AnimeFile {
+                role,
+                companion_of,
+                season: None,
+                episodes: None,
+            })
+        };
+        let files = vec![
+            NewFile {
+                index: 0,
+                rel_path: "Example Anime - 01.mkv".into(),
+                size: 4 * PIECE as u64,
+                selected: true,
+                volumes: None,
+                anime: role(FileRole::Video, None),
+            },
+            NewFile {
+                index: 1,
+                rel_path: "Example Anime - 01.ass".into(),
+                size: 100,
+                selected: true,
+                volumes: None,
+                anime: role(FileRole::Subtitle, Some(0)),
+            },
+            NewFile {
+                index: 2,
+                rel_path: "Example Anime - 02.mkv".into(),
+                size: 4 * PIECE as u64,
+                selected: false,
+                volumes: None,
+                anime: role(FileRole::Video, None),
+            },
+        ];
+        let new = NewDownload {
+            info_hash: meta.info_hashes.primary(),
+            kind: MediaKind::Anime,
+            name: "Example Anime".into(),
+            release_title: "Example Anime - 01".into(),
+            source: DownloadSource::Torrent(meta.to_torrent()),
+            feed: None,
+            target: None,
+            work: None,
+            work_title: None,
+            added_at: self.clock.wall(),
+            purpose: DownloadPurpose::Cache,
+        };
+        let id = self.store.download_add(&new, files).unwrap().id;
+        if self.service.engine_running() {
+            // Handed to the engine, as a start does (PR 20).
+            self.launcher
+                .engine()
+                .add(AddRequest {
+                    metainfo: meta,
+                    selected: vec![0, 1],
+                    paused: false,
+                    peers: Vec::new(),
+                    seeding: None,
+                    root: RootKind::Cache,
+                })
+                .unwrap();
+            self.store
+                .download_set_state(id, DownloadState::Downloading, None, self.clock.wall())
+                .unwrap();
+        }
+        // Read again; with no engine yet, a start cut short before the
+        // engine, which the reconcile finishes.
+        self.service.reconcile().unwrap();
+        id
+    }
+
+    /// Completes a cached episode in the engine, as its last piece does.
+    fn complete(&self, id: DownloadId) {
+        let folder = self.cache_root().join(self.hash(id).to_string());
+        for file in self.store.download_files(id).unwrap() {
+            if file.selected {
+                fs::File::create(folder.join(&file.rel_path))
+                    .unwrap()
+                    .set_len(file.size)
+                    .unwrap();
+            }
+        }
+        self.launcher.engine().complete(self.hash(id)).unwrap();
+        self.service.pump_now();
+    }
+
+    /// Records that the video of `id` was played `at` ms in, watched or
+    /// not.
+    fn played(&self, id: DownloadId, at: i64, watched: bool) {
+        let at = Timestamp::from_millis(1_800_000_000_000 + at);
+        self.store
+            .download_record_playback(
+                id,
+                0,
+                EpisodeProgress {
+                    position: None,
+                    watched: watched.then_some(Watched { at }),
+                    updated_at: at,
+                },
+            )
+            .unwrap();
+    }
+
+    fn root_in_engine(&self, id: DownloadId) -> Option<RootKind> {
+        let hash = self.hash(id);
+        self.launcher
+            .engine()
+            .stats()
+            .into_iter()
+            .find(|s| s.info_hash == hash)
+            .map(|s| s.root)
+    }
+
+    fn gone(&self, id: DownloadId) -> bool {
+        self.store.download(id).unwrap().is_none()
+    }
+}
+
+/// A played episode goes to the cache root, never placed: complete, it
+/// seeds from there, and placement is never asked.
+#[test]
+fn a_cached_episode_seeds_from_the_cache_and_is_never_placed() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx.cache(1);
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Cache));
+    let hash = fx.hash(id).to_string();
+    assert!(fx.cache_root().join(&hash).is_dir());
+    assert!(!fx.root().join(&hash).exists());
+    assert!(!fx.anime_root().join(&hash).exists());
+    fx.complete(id);
+    let d = fx.stored(id);
+    assert_eq!(d.state, DownloadState::Seeding);
+    assert_eq!(d.downloaded, d.selected_bytes);
+    assert_eq!(*fx.recorder.complete.lock().unwrap(), Vec::<DownloadId>::new());
+    // Done seeding, the episode stays to be played again.
+    fx.launcher.engine().stop_seeding(fx.hash(id)).unwrap();
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).state, DownloadState::Done);
+    assert!(fx.cache_root().join(&hash).is_dir());
+    let fx = fx.restart();
+    assert_eq!(fx.stored(id).state, DownloadState::Done);
+    assert!(fx.cache_root().join(&hash).is_dir());
+}
+
+/// Over the cap, watched episodes go first, then the ones played
+/// longest ago; the one playing never does, and each goes with its
+/// engine copy.
+#[test]
+fn eviction_takes_watched_then_oldest_and_never_the_one_playing() {
+    let fx = Fixture::with_cache(ROOMY);
+    let ids: Vec<DownloadId> = (1..=4).map(|seed| fx.cache(seed * 10)).collect();
+    for &id in &ids {
+        fx.complete(id);
+    }
+    let [newest, watched, oldest, playing] = ids[..] else {
+        unreachable!()
+    };
+    fx.played(newest, 4_000, false);
+    fx.played(watched, 3_000, true);
+    fx.played(oldest, 1_000, false);
+    fx.played(playing, 500, false);
+    fx.service.set_playing(playing, true);
+    let each = fx.stored(newest).selected_bytes;
+    assert_eq!(fx.service.cache_size().unwrap(), 4 * each);
+    // Room for two: the watched one, then the oldest not playing.
+    let evicted = fx.service.set_cache_cap(2 * each).unwrap();
+    assert_eq!(evicted.downloads, vec![watched, oldest]);
+    assert_eq!(evicted.bytes, 2 * each);
+    for id in [watched, oldest] {
+        assert!(fx.gone(id));
+    }
+    assert_eq!(fx.service.cache_size().unwrap(), 2 * each);
+    let in_engine: Vec<InfoHash> = fx
+        .launcher
+        .engine()
+        .stats()
+        .iter()
+        .map(|s| s.info_hash)
+        .collect();
+    assert_eq!(in_engine.len(), 2);
+    let folders = fs::read_dir(fx.cache_root())
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name() != ".state")
+        .count();
+    assert_eq!(folders, 2);
+    // Below what the one playing holds, it alone is left.
+    let evicted = fx.service.set_cache_cap(1).unwrap();
+    assert_eq!(evicted.downloads, vec![newest]);
+    assert!(!fx.gone(playing));
+    // Once it stops, the next check takes it.
+    fx.service.set_playing(playing, false);
+    assert_eq!(fx.service.enforce_cache().unwrap().downloads, vec![playing]);
+    assert_eq!(fx.service.cache_size().unwrap(), 0);
+}
+
+/// A cached episode that completes over the cap makes room at once, and
+/// so does every start.
+#[test]
+fn completing_and_starting_keep_the_cache_to_its_cap() {
+    let fx = Fixture::with_cache(ROOMY);
+    let first = fx.cache(1);
+    fx.complete(first);
+    let each = fx.stored(first).selected_bytes;
+    fx.service.shutdown();
+    let Fixture { dir, store, .. } = fx;
+    // Restarted with a smaller cap: the start evicts.
+    let fx = Fixture::build(dir, store, Arc::new(NoLibrary), Some(each));
+    fx.service.reconcile().unwrap();
+    assert!(!fx.gone(first), "it fits");
+    let second = fx.cache(2);
+    fx.played(first, 10, false);
+    fx.played(second, 20, false);
+    fx.complete(second);
+    // The older one went when the newer one completed.
+    assert!(fx.gone(first));
+    assert!(!fx.gone(second));
+    let Fixture { dir, store, .. } = fx;
+    let fx = Fixture::build(dir, store, Arc::new(NoLibrary), Some(1));
+    fx.service.reconcile().unwrap();
+    assert!(fx.gone(second));
+}
+
+/// "Clear cache" empties it but for the one playing.
+#[test]
+fn clear_cache_keeps_only_the_one_playing() {
+    let fx = Fixture::with_cache(ROOMY);
+    let ids: Vec<DownloadId> = (1..=3).map(|seed| fx.cache(seed)).collect();
+    // One complete, one still coming, one playing.
+    fx.complete(ids[0]);
+    fx.service.set_playing(ids[2], true);
+    let evicted = fx.service.clear_cache().unwrap();
+    assert_eq!(evicted.downloads.len(), 2);
+    assert!(fx.gone(ids[0]) && fx.gone(ids[1]));
+    assert!(!fx.gone(ids[2]));
+    assert_eq!(fx.root_in_engine(ids[2]), Some(RootKind::Cache));
+}
+
+/// "Keep": the cached episode moves to the anime root, renamed or
+/// copied, nothing fetched again, becomes a download and goes to
+/// placement; a download is left as it is.
+#[test]
+fn keep_moves_a_cached_episode_to_the_library_without_fetching_it() {
+    for copy in [false, true] {
+        let fx = Fixture::with_cache(ROOMY);
+        fx.launcher.copy_moves.store(copy, Ordering::SeqCst);
+        fx.service.reconcile().unwrap();
+        let id = fx.cache(7);
+        fx.complete(id);
+        fx.played(id, 100, true);
+        let hash = fx.hash(id).to_string();
+        assert!(
+            !fx.anime_root().exists(),
+            "made by the first anime download"
+        );
+        fx.service.promote(id).unwrap();
+        let d = fx.stored(id);
+        assert_eq!(d.purpose, DownloadPurpose::Download);
+        assert_eq!(d.state, DownloadState::Placing);
+        assert_eq!(fx.root_in_engine(id), Some(RootKind::Anime));
+        assert!(
+            fx.anime_root()
+                .join(&hash)
+                .join("Example Anime - 01.mkv")
+                .is_file()
+        );
+        assert!(!fx.cache_root().join(&hash).exists());
+        let stats = fx.launcher.engine().stats();
+        let s = stats.iter().find(|s| s.info_hash == fx.hash(id)).unwrap();
+        assert!(s.is_finished(), "nothing to fetch again");
+        assert_eq!(*fx.recorder.complete.lock().unwrap(), vec![id]);
+        // Its playback stays with it.
+        let files = fx.store.download_files(id).unwrap();
+        assert!(files[0].playback.is_some_and(|p| p.watched.is_some()));
+        // No longer the cache's: eviction never touches it.
+        assert_eq!(fx.service.cache_size().unwrap(), 0);
+        assert_eq!(fx.service.clear_cache().unwrap(), Evicted::default());
+        // Keeping a download again does nothing.
+        fx.service.promote(id).unwrap();
+        assert_eq!(*fx.recorder.complete.lock().unwrap(), vec![id]);
+        let fx = fx.restart();
+        assert_eq!(fx.root_in_engine(id), Some(RootKind::Anime));
+        assert_eq!(fx.stored(id).purpose, DownloadPurpose::Download);
+    }
+}
+
+/// A Keep cut short after the engine moved the torrent, before the
+/// database heard: the next start finishes it, and eviction never
+/// deletes a torrent the engine has in a library root.
+#[test]
+fn a_keep_cut_short_is_finished_and_never_evicted() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx.cache(3);
+    fx.complete(id);
+    private_dir(&fx.anime_root());
+    // The engine (restarted with the anime root) moves it; the database
+    // does not hear.
+    let fx = fx.restart();
+    fx.launcher
+        .engine()
+        .move_to(fx.hash(id), RootKind::Anime)
+        .unwrap();
+    assert_eq!(fx.stored(id).purpose, DownloadPurpose::Cache);
+    // Evicting it now would delete a library copy: it is promoted instead.
+    let evicted = fx.service.clear_cache().unwrap();
+    assert_eq!(evicted, Evicted::default());
+    assert_eq!(fx.stored(id).purpose, DownloadPurpose::Download);
+    assert_eq!(fx.stored(id).state, DownloadState::Placing);
+    assert!(fx.anime_root().join(fx.hash(id).to_string()).is_dir());
+
+    // The same, found by a start.
+    let other = fx.cache(4);
+    fx.complete(other);
+    fx.launcher
+        .engine()
+        .move_to(fx.hash(other), RootKind::Anime)
+        .unwrap();
+    let fx = fx.restart();
+    let d = fx.stored(other);
+    assert_eq!(d.purpose, DownloadPurpose::Download);
+    assert_eq!(d.state, DownloadState::Placing);
+    assert!(fx.recorder.complete.lock().unwrap().contains(&other));
+}
+
+/// On start, a cached torrent no download names is deleted with its
+/// files; one in a library root is kept, paused, and shown.
+#[test]
+fn a_cached_stray_is_deleted_and_a_library_one_kept() {
+    let fx = Fixture::with_cache(ROOMY);
+    let kept = fx.cache(1);
+    private_dir(&fx.root());
+    let fx = fx.restart();
+    let engine = fx.launcher.engine();
+    let add = |seed, root| {
+        let meta = metainfo(seed);
+        engine
+            .add(AddRequest {
+                metainfo: meta,
+                selected: vec![0],
+                paused: false,
+                peers: Vec::new(),
+                seeding: None,
+                root,
+            })
+            .unwrap()
+    };
+    let cached = add(60, RootKind::Cache);
+    let library = add(61, RootKind::Manga);
+    let fx = fx.restart();
+    assert!(!fx.cache_root().join(cached.to_string()).exists());
+    assert!(fx.root().join(library.to_string()).is_dir());
+    assert_eq!(fx.service.strays(), vec![library]);
+    assert_eq!(fx.root_in_engine(kept), Some(RootKind::Cache));
+}
+
+/// A download whose library root is away waits rather than failing,
+/// while the cache goes on.
+#[test]
+fn a_library_root_that_is_away_holds_its_downloads_only() {
+    let fx = Fixture::with_cache(ROOMY);
+    let cached = fx.cache(1);
+    let manga = fx.start(2);
+    fx.service.shutdown();
+    fx.unmount();
+    let Fixture { dir, store, .. } = fx;
+    let fx = Fixture::build(dir, store, Arc::new(NoLibrary), Some(ROOMY));
+    fx.service.reconcile().unwrap();
+    let rows = fx.service.rows();
+    let row = |id| rows.iter().find(|r| r.download.id == id).unwrap();
+    assert_eq!(row(manga).held, Some(FailureReason::FolderUnavailable));
+    assert_eq!(row(manga).download.state, DownloadState::Downloading);
+    assert_eq!(row(cached).held, None);
+    assert_eq!(fx.root_in_engine(cached), Some(RootKind::Cache));
+    assert!(fx.service.folder_unavailable());
+    // Back, the next start picks it up.
+    fx.remount();
+    let fx = fx.restart();
+    assert_eq!(fx.root_in_engine(manga), Some(RootKind::Manga));
+    assert_eq!(fx.stored(manga).state, DownloadState::Downloading);
+}
+
+/// The store's order is what eviction follows.
+#[test]
+fn the_eviction_order_is_the_stores() {
+    let fx = Fixture::with_cache(ROOMY);
+    let a = fx.cache(1);
+    let b = fx.cache(2);
+    fx.played(a, 50, false);
+    fx.played(b, 40, true);
+    let order: Vec<DownloadId> = fx
+        .store
+        .cache_eviction_order(&[])
+        .unwrap()
+        .iter()
+        .map(|e: &CacheEntry| e.id)
+        .collect();
+    assert_eq!(order, vec![b, a]);
+}

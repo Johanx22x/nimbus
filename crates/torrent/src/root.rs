@@ -46,7 +46,7 @@ use std::time::Duration;
 use domain::download::InfoHash;
 use sha2::{Digest as _, Sha256};
 
-use crate::engine::{EngineError, FREE_SPACE_MARGIN, RootKind, Roots};
+use crate::engine::{CACHE_IN_LIBRARY, EngineError, FREE_SPACE_MARGIN, RootKind, Roots};
 use crate::metainfo::Metainfo;
 use crate::seeding::{Ratio, SeedEnd, SeedLimits};
 
@@ -649,9 +649,7 @@ fn check_overlap(roots: &[(RootKind, PathBuf)]) -> Result<(), EngineError> {
         for (_, root) in roots.iter().filter(|(kind, _)| kind.is_library()) {
             let library = root.parent().unwrap_or(root);
             if cache.starts_with(library) || library.starts_with(cache) {
-                return Err(EngineError::UnsafeRoot(
-                    "the stream cache is inside a library folder",
-                ));
+                return Err(EngineError::UnsafeRoot(CACHE_IN_LIBRARY));
             }
         }
     }
@@ -1248,7 +1246,7 @@ mod tests {
     fn overlapping_roots_are_refused_before_anything_is_made() {
         let temp = tempfile::tempdir().expect("temp dir");
         let base = temp.path();
-        let inside = "the stream cache is inside a library folder";
+        let inside = CACHE_IN_LIBRARY;
         let overlap = "two download folders overlap";
         for (roots, why) in [
             // The cache in a library folder, or holding one.
