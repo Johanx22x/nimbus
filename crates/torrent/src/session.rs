@@ -25,11 +25,12 @@
 //!   9.1.0 applies that list to incoming connections and to the peers of
 //!   a torrent being downloaded or seeded, but **not** while it fetches a
 //!   magnet link's metadata (`dht_utils::read_metainfo_from_peer_receiver`
-//!   has no check), and it has no other peer filter or hook. Tracker
-//!   host names are resolved by librqbit itself (reqwest for HTTP,
-//!   `lookup_host` for UDP), with no hook either: a name that resolves
-//!   to a LAN address, or an HTTP tracker that redirects to one, is not
-//!   caught here. Only the tracker URLs themselves are checked
+//!   has no check), and it has no other peer filter or hook. Trackers
+//!   follow the same rule through our patched copy of librqbit's tracker
+//!   crate ([`crate::trackers`], ADR 0029): HTTP announces go through
+//!   our own client, which follows no redirect and connects only to
+//!   checked addresses, and a UDP tracker name's addresses are checked
+//!   before they are used. The tracker URLs themselves are checked first
 //!   ([`domain::magnet::check_tracker`]).
 //!
 //! **The UDP socket.** librqbit 9.1.0 creates its UDP tracker client
@@ -854,7 +855,10 @@ async fn build_session_with(
                 ..
             }
         );
+        // Ours, so the tracker hooks know which session asks.
+        let peer_id = crate::trackers::new_peer_id();
         let options = SessionOptions {
+            peer_id: Some(peer_id),
             dht: network.dht.then_some(DhtSessionConfig {
                 bootstrap_addrs: None,
                 port: None,
@@ -875,7 +879,14 @@ async fn build_session_with(
         };
         let session = librqbit::Session::new_with_opts(root.to_owned(), options);
         match tokio::spawn(session).await {
-            Ok(Ok(session)) => return Ok(session),
+            Ok(Ok(session)) => {
+                // No torrent is added before this: none has announced.
+                if let Err(e) = crate::trackers::register(peer_id, &session, network.allow_lan) {
+                    session.stop().await;
+                    return Err(engine_error(e));
+                }
+                return Ok(session);
+            }
             Ok(Err(e)) => last = engine_error(e),
             Err(_) => last = EngineError::Panicked,
         }
