@@ -484,6 +484,80 @@ fn unknown_words_are_bounded() {
     assert_eq!(r.tags.unknown, vec!["Short".to_owned()]);
 }
 
+/// Boundaries a mutation pass of `parser::anime` left open.
+#[test]
+fn boundaries() {
+    let eps = |name: &str| episodes(&parse(name));
+    let one = |n: &str| Some((n.to_owned(), n.to_owned()));
+    // A CRC32 is eight hex digits, not nine with a leading zero.
+    assert_eq!(parse("Example Anime - 03 [0ABCD1234]").crc32, None);
+    // One dot is not a dotted name.
+    assert_eq!(
+        parse("Example.Anime").title.as_deref(),
+        Some("Example.Anime")
+    );
+    // An extension alone is not dropped.
+    assert_eq!(parse(".mkv").title.as_deref(), Some("mkv"));
+    // Dots in brackets stay: only the text outside is dotted.
+    assert_eq!(
+        parse("Example.Anime.03.[Some.Word]").tags.unknown,
+        vec!["Some.Word".to_owned()]
+    );
+    // A glued marker with a dot.
+    assert_eq!(eps("Example Anime Ep.4"), one("4"));
+    // A separator comes before a kind's own number.
+    assert_eq!(eps("Example Anime OVA 2 - 03"), one("3"));
+    // A bracket number of five digits, or a decimal beside other words,
+    // is not an episode.
+    assert_eq!(eps("Example Anime [12345]"), None);
+    assert_eq!(eps("Example Anime [1080p 2.0]"), None);
+    // `#` is trimmed from the title's end.
+    assert_eq!(
+        parse("Example Anime # 03").title.as_deref(),
+        Some("Example Anime")
+    );
+    // The first part counts.
+    assert_eq!(parse("Example Anime Part 2 - 03 (Part 3)").part, Some(2));
+    // Each audio codec once.
+    assert_eq!(
+        parse("Example Anime - 03 [AAC AAC]").tags.audio,
+        vec![AudioCodec::Aac]
+    );
+    // `Hi10` without the P.
+    let t = parse("Example Anime - 03 [Hi10]").tags;
+    assert_eq!(
+        (t.bit_depth, t.video),
+        (Some(BitDepth::Ten), Some(VideoCodec::H264))
+    );
+    // A wave dash is a separator.
+    assert_eq!(
+        parse("Example Anime \u{301c} 03")
+            .episodes
+            .map(|p| p.confidence),
+        Some(Confidence::High)
+    );
+    // A full episode word glued to an unpadded number is sure.
+    assert_eq!(
+        parse("Example Anime Episode5")
+            .episodes
+            .map(|p| p.confidence),
+        Some(Confidence::High)
+    );
+    // An unknown word of exactly the longest length is kept.
+    let word = "w".repeat(MAX_UNKNOWN_LEN);
+    assert_eq!(
+        parse(&format!("Example Anime - 03 [{word}]")).tags.unknown,
+        vec![word]
+    );
+    // A season outside brackets wins over one inside.
+    assert_eq!(
+        parse("Example Anime [S1 Box] Season 2")
+            .season
+            .map(|s| s.start),
+        Some(2)
+    );
+}
+
 #[test]
 fn input_is_cut() {
     let padding = "x".repeat(MAX_INPUT);

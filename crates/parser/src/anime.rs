@@ -1595,6 +1595,40 @@ mod tests {
         assert_eq!(kind_of("movie2024"), None);
     }
 
+    /// Boundaries a mutation pass left open.
+    #[test]
+    fn reader_boundaries() {
+        // Versions have one or two digits.
+        assert!(spec("03v123", false).is_none());
+        // A range may start and end on the same number.
+        let s = spec("05-05", false).unwrap();
+        assert_eq!((s.range.start, s.range.end), (n(5), n(5)));
+        assert_eq!(season_range("2-2"), Some((2, 2)));
+        assert_eq!(ordinal("100th"), None);
+        assert_eq!(season_prefix("s1000e01"), None);
+        assert_eq!(season_prefix("s100e01"), Some((100, "01")));
+        assert_eq!(resolution_of("99x480"), None);
+        assert_eq!(Resolution::from_height(143), None);
+        assert_eq!(Resolution::from_height(144), Some(Resolution::Other(144)));
+        for r in [
+            Resolution::P480,
+            Resolution::P576,
+            Resolution::P720,
+            Resolution::P1080,
+            Resolution::P1440,
+            Resolution::P2160,
+        ] {
+            assert_eq!(Resolution::from_height(r.height()), Some(r));
+        }
+        let season = |start, end| Season {
+            start,
+            end,
+            confidence: Confidence::High,
+        };
+        assert!(!season(2, 2).is_range());
+        assert!(season(1, 3).is_range());
+    }
+
     #[test]
     fn dotted_names_keep_decimals() {
         let chars: Vec<char> = "a.12.5.b".chars().collect();
@@ -1602,5 +1636,10 @@ mod tests {
         assert!(keeps_dot(&chars, 4));
         let chars: Vec<char> = "s01e01.1080p".chars().collect();
         assert!(!keeps_dot(&chars, 6));
+        // Up to two digits after the dot, then a dash may follow.
+        let chars: Vec<char> = "a.1.234.b".chars().collect();
+        assert!(!keeps_dot(&chars, 3));
+        let chars: Vec<char> = "a.12.5-x".chars().collect();
+        assert!(keeps_dot(&chars, 4));
     }
 }
