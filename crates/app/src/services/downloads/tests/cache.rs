@@ -1083,3 +1083,51 @@ fn the_engine_runs_until_a_keep_is_over() {
     assert_eq!(d.state, DownloadState::Placing);
     assert_eq!(fx.root_in_engine(id), Some(RootKind::Anime));
 }
+
+impl Fixture {
+    /// The app started again, before its reconcile has run.
+    fn reopen_unreconciled(self) -> Self {
+        self.service.shutdown();
+        let Self {
+            dir, store, cache, ..
+        } = self;
+        Self::build(dir, store, Arc::new(NoLibrary), cache)
+    }
+}
+
+/// Numbers the engine took before another episode was added reach the
+/// service after: they say the batch is complete, which it no longer
+/// is. They are not taken for a finish, and the batch, fetching again,
+/// never fails as files missing.
+#[test]
+fn numbers_from_before_another_episode_finish_nothing() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx.cache(17);
+    fx.complete(id);
+    assert_eq!(fx.stored(id).state, DownloadState::Seeding);
+    let stale = fx.launcher.engine().stats();
+    fx.service.play_more(id, &[2]).unwrap();
+    let generation = fx.service.lock().generation;
+    fx.service.ingest(generation, &stale);
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    fx.complete(id);
+    assert_eq!(fx.stored(id).state, DownloadState::Seeding);
+}
+
+/// Play and stop on a cached episode before the start's reconcile has
+/// run find it all the same.
+#[test]
+fn play_hooks_before_the_reconcile_find_the_episode() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx.start_anime(18, DownloadPurpose::Cache);
+    let fx = fx.restart();
+    assert_eq!(fx.stored(id).state, DownloadState::Paused);
+    let fx = fx.reopen_unreconciled();
+    fx.service.play_cached(id).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    let fx = fx.reopen_unreconciled();
+    fx.service.stop_playing(id).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Paused);
+}

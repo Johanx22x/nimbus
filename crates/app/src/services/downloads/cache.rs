@@ -69,19 +69,20 @@ impl DownloadService {
     ///
     /// [`DownloadError::NotFound`], or what resuming failed with.
     pub fn play_cached(&self, id: DownloadId) -> Result<(), DownloadError> {
-        let state = {
-            let inner = self.lock();
+        // One step under the lock, so a stop of the same episode on
+        // another thread comes wholly before or after it.
+        self.act(|this, inner, after| {
             let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
             if tracked.row.download.purpose != DownloadPurpose::Cache {
                 return Ok(());
             }
-            tracked.state()
-        };
-        self.set_playing(id, true);
-        if state == DownloadState::Paused {
-            self.resume(id)?;
-        }
-        Ok(())
+            let state = tracked.state();
+            inner.playing.insert(id);
+            if state == DownloadState::Paused {
+                this.resume_locked(inner, after, id)?;
+            }
+            Ok(())
+        })
     }
 
     /// A cached episode stops playing: one still coming is paused, so
@@ -92,21 +93,22 @@ impl DownloadService {
     /// What pausing or the eviction failed with. A download no longer
     /// there is not an error: eviction or a removal came first.
     pub fn stop_playing(&self, id: DownloadId) -> Result<Evicted, DownloadError> {
-        self.set_playing(id, false);
-        let coming = {
-            let inner = self.lock();
+        // One step under the lock, as play_cached.
+        self.act(|this, inner, _| {
+            inner.playing.remove(&id);
             // One being kept is out of the swarm until it is in place.
-            !inner.moving.contains(&id)
+            let coming = !inner.moving.contains(&id)
                 && inner.rows.get(&id).is_some_and(|t| {
                     t.row.download.purpose == DownloadPurpose::Cache && coming(t.state())
-                })
-        };
-        if coming {
-            match self.pause(id) {
-                Ok(()) | Err(DownloadError::NotFound | DownloadError::NotPausable) => {}
-                Err(e) => return Err(e),
+                });
+            if coming {
+                match this.pause_locked(inner, id) {
+                    Ok(()) | Err(DownloadError::NotFound | DownloadError::NotPausable) => {}
+                    Err(e) => return Err(e),
+                }
             }
-        }
+            Ok(())
+        })?;
         self.enforce_cache()
     }
 

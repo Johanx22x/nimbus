@@ -1609,31 +1609,34 @@ impl DownloadService {
     /// [`DownloadError::NotFound`], [`DownloadError::NotPausable`], or
     /// what the engine or the database failed with.
     pub fn pause(&self, id: DownloadId) -> Result<(), DownloadError> {
-        self.act(|this, inner, _| {
-            let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
-            let state = tracked.state();
-            if !matches!(
-                state,
-                DownloadState::Metadata
-                    | DownloadState::Queued
-                    | DownloadState::Downloading
-                    | DownloadState::Verifying
-            ) {
-                return Err(DownloadError::NotPausable);
-            }
-            let hash = tracked.hash();
-            if let Some(engine) = inner.engine() {
-                match engine.pause(hash) {
-                    Ok(()) => {}
-                    Err(EngineError::NotFound) => {
-                        this.fail(inner, id, &FailureReason::Lost);
-                        return Ok(());
-                    }
-                    Err(e) => return Err(e.into()),
+        self.act(|this, inner, _| this.pause_locked(inner, id))
+    }
+
+    /// [`DownloadService::pause`], under the lock.
+    fn pause_locked(&self, inner: &mut Inner, id: DownloadId) -> Result<(), DownloadError> {
+        let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
+        let state = tracked.state();
+        if !matches!(
+            state,
+            DownloadState::Metadata
+                | DownloadState::Queued
+                | DownloadState::Downloading
+                | DownloadState::Verifying
+        ) {
+            return Err(DownloadError::NotPausable);
+        }
+        let hash = tracked.hash();
+        if let Some(engine) = inner.engine() {
+            match engine.pause(hash) {
+                Ok(()) => {}
+                Err(EngineError::NotFound) => {
+                    self.fail(inner, id, &FailureReason::Lost);
+                    return Ok(());
                 }
+                Err(e) => return Err(e.into()),
             }
-            this.set_state(inner, id, DownloadState::Paused, None)
-        })
+        }
+        self.set_state(inner, id, DownloadState::Paused, None)
     }
 
     /// Resumes a paused download, starting the engine if needed.
@@ -1644,26 +1647,34 @@ impl DownloadService {
     /// when the engine reports it failed on start, as with its folder
     /// gone), or what the engine or the database failed with.
     pub fn resume(&self, id: DownloadId) -> Result<(), DownloadError> {
-        self.act(|this, inner, after| {
-            let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
-            if tracked.state() != DownloadState::Paused {
-                return Err(DownloadError::NotResumable);
+        self.act(|this, inner, after| this.resume_locked(inner, after, id))
+    }
+
+    /// [`DownloadService::resume`], under the lock.
+    fn resume_locked(
+        &self,
+        inner: &mut Inner,
+        after: &mut After,
+        id: DownloadId,
+    ) -> Result<(), DownloadError> {
+        let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
+        if tracked.state() != DownloadState::Paused {
+            return Err(DownloadError::NotResumable);
+        }
+        let hash = tracked.hash();
+        let engine = self.ensure_engine(inner, after)?;
+        // Starting the engine may have found it failed.
+        if inner.rows.get(&id).map(Tracked::state) != Some(DownloadState::Paused) {
+            return Err(DownloadError::NotResumable);
+        }
+        match engine.resume(hash) {
+            Ok(()) => self.set_state(inner, id, DownloadState::Downloading, None),
+            Err(EngineError::NotFound) => {
+                self.fail(inner, id, &FailureReason::Lost);
+                Err(DownloadError::NotResumable)
             }
-            let hash = tracked.hash();
-            let engine = this.ensure_engine(inner, after)?;
-            // Starting the engine may have found it failed.
-            if inner.rows.get(&id).map(Tracked::state) != Some(DownloadState::Paused) {
-                return Err(DownloadError::NotResumable);
-            }
-            match engine.resume(hash) {
-                Ok(()) => this.set_state(inner, id, DownloadState::Downloading, None),
-                Err(EngineError::NotFound) => {
-                    this.fail(inner, id, &FailureReason::Lost);
-                    Err(DownloadError::NotResumable)
-                }
-                Err(e) => Err(e.into()),
-            }
-        })
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Stops a seeding download's seeding now (ADR 0019: the user may
@@ -2327,7 +2338,18 @@ impl DownloadService {
             s.uploaded_bytes.max(tracked.row.download.uploaded),
         );
         let state = tracked.state();
-        if let Some((next, reason)) = next_state(state, &s.state) {
+        // Numbers taken before files were added to it (another episode
+        // of a cached batch) say it is complete, for the smaller
+        // selection: not a finish.
+        let outdated = s.selected_bytes < tracked.row.download.selected_bytes;
+        let next = next_state(state, &s.state).filter(|(next, _)| {
+            !(outdated
+                && matches!(
+                    next,
+                    DownloadState::Placing | DownloadState::Seeding | DownloadState::Done
+                ))
+        });
+        if let Some((next, reason)) = next {
             if let Some(reason) = reason {
                 // Saved paused, so a later start does not resume it.
                 if let Err(e) = engine.pause(s.info_hash) {
