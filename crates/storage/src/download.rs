@@ -25,12 +25,11 @@
 //!   folder, and the placed files if the user asked, are deleted; then
 //!   [`Store::download_purge`] drops it.
 //! - Placement records its intent first: the path it is about to
-//!   create ([`Store::download_intend_placement`]), then links or copies
-//!   the file, then confirms ([`Store::download_mark_file`]). A crash in
-//!   between leaves the intent, which the next start reconciles: a file at
-//!   that path that is the engine's copy (same device and inode for a
-//!   link, same size and content hash for a copy) is confirmed, otherwise
-//!   the intent is dropped and the file left alone.
+//!   create ([`Store::download_intend_placement`]), then copies the file,
+//!   then confirms ([`Store::download_mark_file`]). A crash in between
+//!   leaves the intent, which the next start reconciles: a file at that
+//!   path that is the engine's copy (same size and content hash) is
+//!   confirmed, otherwise the intent is dropped and the file left alone.
 //! - A file that was placed keeps its record, unchanged, until its
 //!   download is removed: its status cannot change and the file list can
 //!   no longer be replaced. The schema enforces it as well.
@@ -60,8 +59,8 @@ use domain::tracker::{RemoteId, TrackerKey};
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use crate::codec::{
-    blob_to_path, hash_from_blob, normalize_relative, path_to_blob, size_from_sql, size_to_sql,
-    to_u32,
+    blob_to_path, hash_from_blob, normalize_folder, normalize_relative, path_to_blob,
+    size_from_sql, size_to_sql, to_u32,
 };
 use crate::error::{Error, Result};
 use crate::store::Store;
@@ -79,7 +78,7 @@ pub struct Added {
 const COLUMNS: &str =
     "id, info_hash, kind, name, magnet, torrent IS NOT NULL, feed_id, release_title,
      tracker, remote_id, work_id, state, error, selected_bytes, downloaded, uploaded, added_at,
-     completed_at, seed_until, delete_library_copy";
+     completed_at, seed_until, delete_library_copy, work_title, library_root";
 
 impl Store {
     /// Adds a download in [`DownloadState::Metadata`] when it came from a
@@ -105,8 +104,12 @@ impl Store {
         let mut new = new.clone();
         new.name = cut_text(&new.name);
         new.release_title = cut_text(&new.release_title);
+        new.work_title = new.work_title.as_deref().map(cut_text);
         check_text("name", &new.name)?;
         check_text("release title", &new.release_title)?;
+        if let Some(title) = &new.work_title {
+            check_text("work title", title)?;
+        }
         if let Some(feed) = &new.feed
             && (feed.is_empty() || feed.len() > MAX_FEED_ID_LEN)
         {
@@ -152,8 +155,8 @@ impl Store {
             };
             let id: i64 = tx.query_row(
                 "INSERT INTO downloads (info_hash, kind, name, torrent, magnet, feed_id, release_title,
-                                        tracker, remote_id, work_id, state, added_at)
-                     VALUES (?1, ?12, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) RETURNING id",
+                                        tracker, remote_id, work_id, state, added_at, work_title)
+                     VALUES (?1, ?12, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13) RETURNING id",
                 params![
                     new.info_hash.as_bytes(),
                     new.name,
@@ -167,6 +170,7 @@ impl Store {
                     state.as_str(),
                     new.added_at.as_millis(),
                     new.kind.as_str(),
+                    new.work_title,
                 ],
                 |r| r.get(0),
             )?;
@@ -557,62 +561,101 @@ impl Store {
         })
     }
 
-    /// Records that Teno created the work folder `path`, relative to the
-    /// managed folder of `kind`. Call it right after creating the folder,
-    /// and never for one that was already there: a crash in between then
-    /// leaves at worst an empty folder Teno will not remove, never a
-    /// folder of the user's that Teno would. Recording it again keeps the
-    /// first time.
+    /// Records the managed folder download `id` places into, `root`
+    /// (absolute), unless one is recorded: once set, it never changes,
+    /// since every placed path is read against it. Returns the recorded
+    /// root. Call it before the first file is placed.
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] if the path is not relative or holds `..`.
+    /// [`Error::Invalid`] if `root` is not absolute or holds `..`, or the
+    /// download was removed; [`Error::NotFound`] if it does not exist.
+    pub fn download_set_library_root(&self, id: DownloadId, root: &Path) -> Result<PathBuf> {
+        let root = path_to_blob(&normalize_folder(root)?);
+        self.write(move |tx| {
+            live_state(tx, id)?;
+            tx.execute(
+                "UPDATE downloads SET library_root = ?2 WHERE id = ?1 AND library_root IS NULL",
+                params![id.raw(), root],
+            )?;
+            let stored: Vec<u8> = tx.query_row(
+                "SELECT library_root FROM downloads WHERE id = ?1",
+                [id.raw()],
+                |r| r.get(0),
+            )?;
+            Ok(blob_to_path(stored))
+        })
+    }
+
+    /// Records that Teno created the work folder `path`, relative to the
+    /// managed folder `root` of `kind`. Call it right after creating the
+    /// folder, and never for one that was already there: a crash in
+    /// between then leaves at worst an empty folder Teno will not remove,
+    /// never a folder of the user's that Teno would. Recording it again
+    /// keeps the first time.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if `root` is not absolute, or the path is not
+    /// relative, or either holds `..`.
     pub fn download_folder_created(
         &self,
         kind: MediaKind,
+        root: &Path,
         path: &Path,
         at: Timestamp,
     ) -> Result<()> {
+        let root = path_to_blob(&normalize_folder(root)?);
         let path = path_to_blob(&normalize_relative(path)?);
         self.write(move |tx| {
             tx.execute(
-                "INSERT INTO download_folders (kind, path, created_at) VALUES (?1, ?2, ?3)
+                "INSERT INTO download_folders (kind, root, path, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT DO NOTHING",
-                params![kind.as_str(), path, at.as_millis()],
+                params![kind.as_str(), root, path, at.as_millis()],
             )?;
             Ok(())
         })
     }
 
-    /// The work folders Teno created in the managed folder of `kind`, in
-    /// byte order.
+    /// The work folders Teno created in the managed folder `root` of
+    /// `kind`, in byte order.
     ///
     /// # Errors
     ///
-    /// Database errors.
-    pub fn download_folders_created(&self, kind: MediaKind) -> Result<Vec<PathBuf>> {
+    /// [`Error::Invalid`] if `root` is not absolute or holds `..`.
+    pub fn download_folders_created(&self, kind: MediaKind, root: &Path) -> Result<Vec<PathBuf>> {
+        let root = path_to_blob(&normalize_folder(root)?);
         self.read(move |tx| {
-            let mut stmt =
-                tx.prepare("SELECT path FROM download_folders WHERE kind = ?1 ORDER BY path")?;
+            let mut stmt = tx.prepare(
+                "SELECT path FROM download_folders WHERE kind = ?1 AND root = ?2 ORDER BY path",
+            )?;
             let paths = stmt
-                .query_map([kind.as_str()], |r| r.get::<_, Vec<u8>>(0))?
+                .query_map(params![kind.as_str(), root], |r| r.get::<_, Vec<u8>>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(paths.into_iter().map(blob_to_path).collect())
         })
     }
 
-    /// Forgets a work folder Teno created, once it was removed (or the
-    /// user took it over). Returns whether it was recorded.
+    /// Forgets a work folder Teno created in `root`, once it was removed
+    /// (or the user took it over). Returns whether it was recorded.
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] if the path is not relative or holds `..`.
-    pub fn download_folder_forget(&self, kind: MediaKind, path: &Path) -> Result<bool> {
+    /// [`Error::Invalid`] if `root` is not absolute, or the path is not
+    /// relative, or either holds `..`.
+    pub fn download_folder_forget(
+        &self,
+        kind: MediaKind,
+        root: &Path,
+        path: &Path,
+    ) -> Result<bool> {
+        let root = path_to_blob(&normalize_folder(root)?);
         let path = path_to_blob(&normalize_relative(path)?);
         self.write(move |tx| {
             let gone = tx.execute(
-                "DELETE FROM download_folders WHERE kind = ?1 AND path = ?2",
-                params![kind.as_str(), path],
+                "DELETE FROM download_folders WHERE kind = ?1 AND root = ?2 AND path = ?3",
+                params![kind.as_str(), root, path],
             )?;
             Ok(gone > 0)
         })
@@ -953,6 +996,8 @@ struct RawDownload {
     completed_at: Option<i64>,
     seed_until: Option<i64>,
     delete_library_copy: bool,
+    work_title: Option<String>,
+    library_root: Option<Vec<u8>>,
 }
 
 fn raw_download(r: &Row<'_>) -> rusqlite::Result<RawDownload> {
@@ -977,6 +1022,8 @@ fn raw_download(r: &Row<'_>) -> rusqlite::Result<RawDownload> {
         completed_at: r.get(17)?,
         seed_until: r.get(18)?,
         delete_library_copy: r.get(19)?,
+        work_title: r.get(20)?,
+        library_root: r.get(21)?,
     })
 }
 
@@ -1002,6 +1049,8 @@ impl RawDownload {
             release_title: self.release_title,
             target,
             work: self.work.map(WorkId::from_raw),
+            work_title: self.work_title,
+            library_root: self.library_root.map(blob_to_path),
             state: self.state.parse().map_err(invalid)?,
             error: self.error,
             selected_bytes: size_from_sql(self.selected_bytes)?,

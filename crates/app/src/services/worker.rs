@@ -417,6 +417,40 @@ fn next_pass(retry_in: Option<Duration>, entries_due_in: Option<Duration>) -> Op
 /// stepper are one write.
 pub const ENTRY_QUIET: Duration = Duration::from_millis(1_500);
 
+/// Held while one library folder is read and merged, so the scan thread
+/// and placement (`super::placement`), which scans the downloads folder
+/// once it put files there, never merge one folder's listing over a newer
+/// one.
+static SCAN_LOCK: Mutex<()> = Mutex::new(());
+
+fn scan_lock() -> MutexGuard<'static, ()> {
+    SCAN_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Scans the one library folder `root` and merges it, on the calling
+/// thread, as the scan thread does for each folder; the caller tells the
+/// UI and sync. Unchanged files are not read again.
+///
+/// # Errors
+///
+/// The folder cannot be read, or the merge failed; the text is for the
+/// log.
+pub(crate) fn scan_folder(store: &Store, root: &Path) -> Result<storage::ScanReport, String> {
+    let _one = scan_lock();
+    let stored = stored_as(store, root);
+    let known = known_files(store, &stored);
+    let (mut library, _) = scan::scan_counted(root, &known).map_err(|e| e.to_string())?;
+    library.folder = stored;
+    store
+        .upsert_library(library, Timestamp::from_system_time(SystemTime::now()))
+        .map_err(|e| e.to_string())
+}
+
+/// The path the library folder `folder` is stored under ([`stored_as`]).
+pub(crate) fn stored_folder(store: &Store, folder: &Path) -> PathBuf {
+    stored_as(store, folder)
+}
+
 /// Stored digests of the files in `root`, so a scan does not read them
 /// again.
 fn known_files(store: &Store, root: &std::path::Path) -> scan::KnownFiles {
@@ -671,6 +705,7 @@ pub(crate) fn run_scan_with(
     }
     let mut skipped = 0;
     for root in folders.iter().filter(|p| p.is_absolute()) {
+        let _one = scan_lock();
         let stored = stored_as(store, root);
         let known = known_files(store, &stored);
         let scanned = scan::scan_counted(root, &known).map(|(mut lib, n)| {

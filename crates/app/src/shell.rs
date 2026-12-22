@@ -267,9 +267,10 @@ pub fn run() -> ExitCode {
         let locked = cx.global::<InstanceGuard>().1.is_some();
         let config = services_config(Prefs::settings(cx), locked);
         let services = cx.new(|cx| Services::start(config, cx));
-        if let Some(root) = Prefs::settings(cx).library.engine_root() {
+        let library = &Prefs::settings(cx).library;
+        if let (Some(folder), Some(root)) = (library.downloads_folder(), library.engine_root()) {
             let network = Prefs::settings(cx).network.engine_settings();
-            services.update(cx, |s, cx| s.start_downloads(root, network, cx));
+            services.update(cx, |s, cx| s.start_downloads(folder, root, network, cx));
         }
         let options = window_options(Prefs::settings(cx), cx);
         let opening = cx.open_window(options, |window, cx| {
