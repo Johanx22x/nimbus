@@ -186,7 +186,10 @@ fn a_seek_is_saved_at_once() {
 fn the_next_play_resumes_where_it_stopped() {
     let fx = Fixture::new();
     let one = fx.episodes()[0];
+    // Each write newer than the one before, and than any save of a play.
+    let stamp = Cell::new(1_900_000_000_000_i64);
     let resume = |position: u64| {
+        stamp.set(stamp.get() + 1);
         fx.store
             .record_playback(
                 one,
@@ -194,9 +197,7 @@ fn the_next_play_resumes_where_it_stopped() {
                     position: Some(PlaybackPosition::from_millis(position, 1_440_000).unwrap()),
                     played_ms: None,
                     watched: None,
-                    updated_at: Timestamp::from_millis(
-                        1_900_000_000_000 + i64::try_from(position).unwrap(),
-                    ),
+                    updated_at: Timestamp::from_millis(stamp.get()),
                 },
                 None,
             )
@@ -209,6 +210,10 @@ fn the_next_play_resumes_where_it_stopped() {
     };
     assert_eq!(resume(600_000), Some(600.0));
     assert_eq!(resume(1_430_000), None, "in the credits");
+    assert_eq!(resume(5_000), None, "the first seconds");
+    assert_eq!(resume(5_001), Some(5.001));
+    assert_eq!(resume(1_410_000), None, "30 s before the end");
+    assert_eq!(resume(1_409_999), Some(1409.999));
 }
 
 /// Played to the threshold, the episode is watched, once.
@@ -234,8 +239,50 @@ fn stopping_saves_the_last_position() {
     fx.pump(Duration::from_secs(13));
     fx.player.stop().unwrap();
     fx.pump(Duration::ZERO);
-    assert!(secs(&fx.saved(one).unwrap()) >= 13);
+    let saved = fx.saved(one).unwrap();
+    assert!(secs(&saved) >= 13);
+    assert_eq!(saved.watched, None, "stopped early");
     assert_eq!(fx.playback.playing(), None);
+}
+
+/// Pausing saves at once.
+#[test]
+fn pausing_saves_at_once() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    fx.play(one);
+    fx.pump(Duration::from_secs(5));
+    fx.player.control(player::Control::Pause).unwrap();
+    // The state that says it paused, and no other.
+    fx.pump(Duration::ZERO);
+    assert!(secs(&fx.saved(one).unwrap()) >= 4);
+}
+
+/// mpv going away mid-episode keeps where it was.
+#[test]
+fn mpv_going_away_saves_the_position() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    fx.play(one);
+    fx.pump(Duration::from_secs(6));
+    fx.player.exit(false, None);
+    fx.pump(Duration::ZERO);
+    assert!(secs(&fx.saved(one).unwrap()) >= 5);
+    assert_eq!(fx.playback.playing(), None);
+}
+
+/// Another episode saves the one before first.
+#[test]
+fn another_episode_saves_the_one_before() {
+    let fx = Fixture::new();
+    let [one, two] = fx.episodes()[..] else {
+        panic!("two episodes");
+    };
+    fx.play(one);
+    fx.pump(Duration::from_secs(7));
+    fx.play(two);
+    assert!(secs(&fx.saved(one).unwrap()) >= 6);
+    assert_eq!(fx.playback.playing(), Some(Episode::Chapter(two)));
 }
 
 /// Only a video of the library plays: a file that is not one, or a

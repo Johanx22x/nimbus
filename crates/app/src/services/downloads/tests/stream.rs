@@ -7,7 +7,9 @@
 use std::os::unix::fs::DirBuilderExt as _;
 
 use domain::download::{AnimeFile, FileRole};
+use domain::episode::PlaybackPosition;
 use domain::library::CompanionRole;
+use domain::playback::EpisodeProgress;
 use domain::time::Timestamp;
 use player::{Call, FakeMedia, FakePlayer, LoadId, Player as _};
 use sha1::{Digest as _, Sha1};
@@ -44,14 +46,56 @@ fn real_torrent(name: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
-/// Four pieces that start as Matroska.
-fn episode() -> Vec<u8> {
+/// Four pieces that start as Matroska, told apart by `seed`.
+fn episode(seed: u8) -> Vec<u8> {
     let mut out = crate::services::scan::video::tests::mkv();
-    out.extend((0..4 * PIECE - out.len()).map(|i| u8::try_from(i % 251).unwrap()));
+    out.extend((0..4 * PIECE - out.len()).map(|i| u8::try_from(i % 251).unwrap() ^ seed));
     out
 }
 
 const SUBS: &[u8] = b"[Script Info]\nTitle: Example\n";
+
+/// A cached download of one episode and its subtitles, started as Play
+/// does; its bytes, none in yet.
+fn start_cached(fx: &Fixture, seed: u8) -> (DownloadId, Vec<u8>) {
+    let video = episode(seed);
+    let bytes = real_torrent(
+        "Example Anime",
+        &[
+            ("Example Anime - 01.mkv", &video),
+            ("Example Anime - 01.ass", SUBS),
+        ],
+    );
+    let m = Metainfo::from_torrent(&bytes).unwrap();
+    let file = |role, companion_of| AnimeFile {
+        role,
+        companion_of,
+        season: None,
+        episodes: None,
+    };
+    let id = fx
+        .service
+        .start(StartRequest {
+            source: Source::Torrent(m.clone()),
+            metainfo: m,
+            selected: vec![0, 1],
+            work: Some(WorkKey {
+                kind: RemoteKind::Anime,
+                id: RemoteId(777),
+            }),
+            local_work: None,
+            work_title: Some("Example Anime".into()),
+            feed: None,
+            release_title: "Example Anime - 01".into(),
+            purpose: DownloadPurpose::Cache,
+            anime: BTreeMap::from([
+                (0, file(FileRole::Video, None)),
+                (1, file(FileRole::Subtitle, Some(0))),
+            ]),
+        })
+        .unwrap();
+    (id, [video.as_slice(), SUBS].concat())
+}
 
 struct Streamed {
     fx: Fixture,
@@ -78,42 +122,7 @@ impl Streamed {
             Arc::new(NoLibrary),
             Some((1 << 40, "cache/stream")),
         );
-        let video = episode();
-        let bytes = real_torrent(
-            "Example Anime",
-            &[
-                ("Example Anime - 01.mkv", &video),
-                ("Example Anime - 01.ass", SUBS),
-            ],
-        );
-        let m = Metainfo::from_torrent(&bytes).unwrap();
-        let file = |role, companion_of| AnimeFile {
-            role,
-            companion_of,
-            season: None,
-            episodes: None,
-        };
-        let id = fx
-            .service
-            .start(StartRequest {
-                source: Source::Torrent(m.clone()),
-                metainfo: m,
-                selected: vec![0, 1],
-                work: Some(WorkKey {
-                    kind: RemoteKind::Anime,
-                    id: RemoteId(777),
-                }),
-                local_work: None,
-                work_title: Some("Example Anime".into()),
-                feed: None,
-                release_title: "Example Anime - 01".into(),
-                purpose: DownloadPurpose::Cache,
-                anime: BTreeMap::from([
-                    (0, file(FileRole::Video, None)),
-                    (1, file(FileRole::Subtitle, Some(0))),
-                ]),
-            })
-            .unwrap();
+        let (id, data) = start_cached(&fx, 0);
         let player = Arc::new(FakePlayer::new());
         let playback = Playback::new(
             player.clone(),
@@ -122,7 +131,6 @@ impl Streamed {
             Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
         )
         .with_streams(fx.service.clone());
-        let data = [video.as_slice(), SUBS].concat();
         Self {
             fx,
             id,
@@ -276,4 +284,46 @@ fn playing_the_same_download_again_keeps_it_playing() {
     s.play(0).expect("plays again");
     s.pump(Duration::ZERO);
     assert!(s.playing());
+}
+
+/// Its progress is the file's own: the stream resumes there.
+#[test]
+fn a_stream_resumes_from_its_files_position() {
+    let s = Streamed::new();
+    s.first_piece_in();
+    s.fx.store
+        .download_record_playback(
+            s.id,
+            0,
+            EpisodeProgress {
+                position: Some(PlaybackPosition::from_millis(300_000, 1_440_000).unwrap()),
+                played_ms: None,
+                watched: None,
+                updated_at: Timestamp::from_millis(1_900_000_000_000),
+            },
+        )
+        .unwrap();
+    s.play(0).expect("plays");
+    let Some(Call::Open { start, .. }) = s.player.calls().first().cloned() else {
+        panic!()
+    };
+    assert_eq!(start.map(player::ipc::MediaTime::as_secs), Some(300.0));
+}
+
+/// Another download played lets the one before go.
+#[test]
+fn another_download_lets_the_one_before_go() {
+    let s = Streamed::new();
+    s.first_piece_in();
+    s.play(0).expect("plays");
+    let (other, data) = start_cached(&s.fx, 7);
+    let hash = s.fx.hash(other);
+    s.engine().set_data(hash, data).unwrap();
+    s.engine().complete(hash).unwrap();
+    s.player.script(FakeMedia::lasting(1440.0));
+    s.playback
+        .play_stream(other, 0, &[], "Example Anime - 2", &Cancel::new())
+        .expect("plays");
+    assert!(!s.playing());
+    assert!(s.fx.service.lock().playing.contains(&other));
 }
