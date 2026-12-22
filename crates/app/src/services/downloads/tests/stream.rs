@@ -327,3 +327,65 @@ fn another_download_lets_the_one_before_go() {
     assert!(!s.playing());
     assert!(s.fx.service.lock().playing.contains(&other));
 }
+
+/// While the first bytes are on their way, what plays says so: the
+/// title, then where the stream stands; once mpv has the file it says
+/// no more.
+#[test]
+fn a_stream_says_it_loads_until_it_plays() {
+    let s = Streamed::new();
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let heard = Arc::clone(&reports);
+    s.playback
+        .set_report(Arc::new(move |now| heard.lock().unwrap().push(now)));
+    std::thread::scope(|scope| {
+        let played = scope.spawn(|| s.play(0));
+        let seen = |f: &dyn Fn(&crate::services::playback::NowPlaying) -> bool| {
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < until {
+                if reports.lock().unwrap().iter().any(f) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
+        assert!(seen(&|n| n.loading.as_ref().is_some_and(|l| l.title
+            == "Example Anime - 1"
+            && l.download == s.id)));
+        assert!(seen(&|n| n
+            .loading
+            .as_ref()
+            .is_some_and(|l| l.status.is_some())));
+        assert!(s.playback.loading().is_some());
+        s.first_piece_in();
+        played.join().unwrap().expect("plays");
+    });
+    assert!(s.playback.loading().is_none());
+}
+
+/// Cancel ends the wait for the first bytes: nothing plays, the
+/// download goes, and nothing says it loads.
+#[test]
+fn cancel_gives_up_a_stream_still_loading() {
+    let s = Streamed::new();
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let heard = Arc::clone(&reports);
+    s.playback
+        .set_report(Arc::new(move |now| heard.lock().unwrap().push(now)));
+    std::thread::scope(|scope| {
+        let played = scope.spawn(|| s.play(0));
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while s.playback.loading().is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.playback.cancel_loading();
+        let err = played.join().unwrap().expect_err("cancelled");
+        assert!(matches!(err, PlaybackError::Stream(_)), "{err}");
+    });
+    assert!(s.playback.loading().is_none());
+    assert!(s.player.calls().is_empty(), "mpv never opened");
+    assert!(!s.playing());
+    let last = reports.lock().unwrap().last().cloned().expect("told");
+    assert!(last.loading.is_none());
+}

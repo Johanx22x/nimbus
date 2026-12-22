@@ -1308,3 +1308,13 @@ now-playing-audio = Audio
 now-playing-subtitles = Subtítulos
 now-playing-subtitles-off = Desactivados
 now-playing-track = Pista { $number }
+now-playing-cancel = Cancelar
+now-playing-phase-starting = Iniciando
+now-playing-phase-metadata = Obteniendo metadatos
+now-playing-phase-checking = Comprobando las piezas del disco
+now-playing-phase-paused = En pausa
+now-playing-phase-connecting = Conectando con pares
+now-playing-phase-buffering = Cargando { $buffered } de { $needed } MiB · { $peers ->
+    [one] 1 par
+   *[other] { $peers } pares
+}

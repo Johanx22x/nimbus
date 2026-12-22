@@ -111,6 +111,8 @@ fn playing(next: bool) -> Event {
         episode: Some(Episode::Chapter(domain::ids::ChapterId::from_raw(4))),
         next: next.then(|| domain::ids::ChapterId::from_raw(5)),
         snapshot,
+        loading: None,
+        stream: None,
     }))
 }
 
@@ -145,6 +147,8 @@ fn the_bar_shows_while_a_file_plays(cx: &mut TestAppContext) {
         episode: None,
         next: None,
         snapshot: Snapshot::default(),
+        loading: None,
+        stream: None,
     }));
     report(&services, ended, cx);
     assert!(cx.debug_bounds("now-playing").is_none());
@@ -235,4 +239,102 @@ fn the_track_menus_list_the_tracks(cx: &mut TestAppContext) {
             .calls()
             .contains(&Call::Control(Control::SubtitleTrack(TrackSelection::Off)))
     );
+}
+
+fn status(phase: StreamPhase, downloaded: Vec<std::ops::Range<u64>>) -> StreamStatus {
+    StreamStatus {
+        phase,
+        len: 1_000_000,
+        downloaded,
+        position: 0,
+        ahead: 2 * 1024 * 1024 + 300 * 1024,
+        peers: 3,
+        download_rate: 0,
+    }
+}
+
+/// Spans close together are drawn as one; ranges past the file's end
+/// are cut, and empty ones left out.
+#[test]
+fn downloaded_ranges_become_spans() {
+    let s = status(
+        StreamPhase::Buffering,
+        vec![
+            0..100_000,
+            100_500..200_000,
+            500_000..600_000,
+            900_000..2_000_000,
+            5..5,
+        ],
+    );
+    assert_eq!(
+        downloaded_spans(&s),
+        vec![(0, 200_000), (500_000, 100_000), (900_000, 100_000)]
+    );
+    let many = status(
+        StreamPhase::Buffering,
+        (0..1000u64).map(|i| i * 1000 + 1..i * 1000 + 2).collect(),
+    );
+    assert!(downloaded_spans(&many).len() <= MAX_SPANS);
+}
+
+/// Each wait reads as its own line.
+#[gpui::test]
+fn each_wait_has_its_words(cx: &mut TestAppContext) {
+    init(cx);
+    cx.update(|cx| {
+        let w = |p| phase_words(Some(&status(p, Vec::new())), cx).to_string();
+        assert_eq!(phase_words(None, cx).as_ref(), "Starting");
+        assert_eq!(w(StreamPhase::Metadata), "Fetching metadata");
+        assert_eq!(w(StreamPhase::Connecting), "Connecting to peers");
+        assert_eq!(w(StreamPhase::Paused), "Paused");
+        assert_eq!(
+            w(StreamPhase::Buffering).replace(['\u{2068}', '\u{2069}'], ""),
+            "Buffering 2.3 of 4 MiB · 3 peers"
+        );
+    });
+}
+
+/// A stream on its way shows its title, where it stands and Cancel,
+/// and none of the transport.
+#[gpui::test]
+fn a_loading_stream_shows_its_wait(cx: &mut TestAppContext) {
+    let (services, _player, _dir, cx) = shell(1280.0, cx);
+    let loading = Event::NowPlaying(Arc::new(NowPlaying {
+        episode: None,
+        next: None,
+        snapshot: Snapshot::default(),
+        loading: Some(Loading {
+            download: domain::ids::DownloadId::from_raw(1),
+            title: "Example Anime – 4".into(),
+            status: Some(status(StreamPhase::Connecting, Vec::new())),
+        }),
+        stream: None,
+    }));
+    report(&services, loading, cx);
+    assert!(cx.debug_bounds("now-playing").is_some());
+    assert!(cx.debug_bounds("now-playing-phase").is_some());
+    assert!(cx.debug_bounds("now-playing-cancel").is_some());
+    assert!(cx.debug_bounds("now-playing-play").is_none());
+    click(cx, "now-playing-cancel");
+}
+
+/// While a stream is incomplete the seek bar shows what is in; a whole
+/// file shows no strip.
+#[gpui::test]
+fn the_seek_bar_shows_what_is_downloaded(cx: &mut TestAppContext) {
+    let (services, _player, _dir, cx) = shell(1280.0, cx);
+    let with = |phase| {
+        let Event::NowPlaying(now) = playing(false) else {
+            unreachable!()
+        };
+        let mut now = (*now).clone();
+        now.stream = Some(status(phase, std::iter::once(0..400_000).collect()));
+        Event::NowPlaying(Arc::new(now))
+    };
+    report(&services, with(StreamPhase::Buffering), cx);
+    let strip = bounds(cx, "now-playing-downloaded");
+    assert!(strip.size.width > px(100.0), "{strip:?}");
+    report(&services, with(StreamPhase::Complete), cx);
+    assert!(cx.debug_bounds("now-playing-downloaded").is_none());
 }

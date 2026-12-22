@@ -1183,6 +1183,13 @@ impl Services {
         }
     }
 
+    /// Gives up a stream still on its way to the player.
+    pub fn cancel_loading(&self) {
+        if let Some(playback) = &self.playback {
+            playback.cancel_loading();
+        }
+    }
+
     /// Stops what plays.
     pub fn stop_playing(&self) {
         if let Some(playback) = &self.playback {
@@ -2557,6 +2564,8 @@ mod playback_tests {
                     episode: Some(playback::Episode::Chapter(ChapterId::from_raw(3))),
                     next: None,
                     snapshot: player::Snapshot::default(),
+                    loading: None,
+                    stream: None,
                 })),
                 cx,
             );

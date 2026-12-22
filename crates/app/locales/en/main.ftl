@@ -1300,3 +1300,13 @@ now-playing-audio = Audio
 now-playing-subtitles = Subtitles
 now-playing-subtitles-off = Off
 now-playing-track = Track { $number }
+now-playing-cancel = Cancel
+now-playing-phase-starting = Starting
+now-playing-phase-metadata = Fetching metadata
+now-playing-phase-checking = Checking pieces on disk
+now-playing-phase-paused = Paused
+now-playing-phase-connecting = Connecting to peers
+now-playing-phase-buffering = Buffering { $buffered } of { $needed } MiB · { $peers ->
+    [one] 1 peer
+   *[other] { $peers } peers
+}

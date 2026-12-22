@@ -39,7 +39,7 @@ use player::{
     Control, EndReason, ExternalTrack, LoadId, Location, Media, Player, PlayerEvent, Snapshot,
 };
 use storage::Store;
-use torrent::{Cancel, StreamHandle, StreamPhase};
+use torrent::{Cancel, StreamHandle, StreamPhase, StreamStatus};
 
 use std::sync::mpsc;
 
@@ -372,6 +372,10 @@ pub struct Playback {
     /// download they serve.
     open: Mutex<Option<(DownloadId, Vec<StreamHandle>)>>,
     streams: Mutex<Option<Arc<dyn Streams>>>,
+    /// Where what plays is reported, once [`Playback::follow`] runs.
+    report: Mutex<Option<Report>>,
+    /// The stream on its way, and the flag that cancels its wait.
+    loading: Mutex<Option<(Loading, Cancel)>>,
 }
 
 impl std::fmt::Debug for Playback {
@@ -391,7 +395,29 @@ pub struct NowPlaying {
     pub next: Option<ChapterId>,
     /// The player's state.
     pub snapshot: Snapshot,
+    /// A stream waiting for its first bytes, before mpv has it.
+    pub loading: Option<Loading>,
+    /// The stream playing, as the engine has it: the seek bar's
+    /// downloaded ranges.
+    pub stream: Option<StreamStatus>,
 }
+
+/// A stream on its way to the player.
+#[derive(Debug, Clone)]
+pub struct Loading {
+    /// The download it comes from.
+    pub download: DownloadId,
+    /// What it will be titled.
+    pub title: String,
+    /// The stream, once it is open.
+    pub status: Option<StreamStatus>,
+}
+
+/// What hears what plays: [`Playback::follow`]'s report.
+pub(crate) type Report = Arc<dyn Fn(NowPlaying) + Send + Sync>;
+
+/// How often a stream waiting for its first bytes is looked at.
+const LOADING_EVERY: Duration = Duration::from_millis(250);
 
 impl Playback {
     /// Playback through `player`, reading `store` and writing to `sink`;
@@ -410,6 +436,72 @@ impl Playback {
             playing: Mutex::new(None),
             open: Mutex::new(None),
             streams: Mutex::new(None),
+            report: Mutex::new(None),
+            loading: Mutex::new(None),
+        }
+    }
+
+    /// What plays now, with the player's state `snapshot`.
+    fn now_playing(&self, snapshot: Snapshot) -> NowPlaying {
+        let (episode, next) = self
+            .lock()
+            .as_ref()
+            .map_or((None, None), |p| (Some(p.episode), p.next));
+        let loading = self.loading();
+        let stream = self
+            .open_lock()
+            .as_ref()
+            .and_then(|(_, handles)| handles.first().map(StreamHandle::status));
+        NowPlaying {
+            episode,
+            next,
+            snapshot,
+            loading,
+            stream,
+        }
+    }
+
+    /// Tells the report what plays, if one listens.
+    fn tell(&self) {
+        let report = self
+            .report
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(report) = report {
+            report(self.now_playing(self.player.snapshot()));
+        }
+    }
+
+    fn set_loading(&self, loading: Option<(Loading, Cancel)>) {
+        *self.loading.lock().unwrap_or_else(PoisonError::into_inner) = loading;
+        self.tell();
+    }
+
+    /// Where what plays is told outside the following thread: the
+    /// loading state of a stream. [`Playback::follow`] sets it.
+    pub(crate) fn set_report(&self, report: Report) {
+        *self.report.lock().unwrap_or_else(PoisonError::into_inner) = Some(report);
+    }
+
+    /// The stream on its way to the player, if one is.
+    pub fn loading(&self) -> Option<Loading> {
+        self.loading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|(l, _)| l.clone())
+    }
+
+    /// Gives up the wait of a stream on its way to the player.
+    pub fn cancel_loading(&self) {
+        if let Some((_, cancel)) = self
+            .loading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            cancel.cancel();
         }
     }
 
@@ -443,8 +535,10 @@ impl Playback {
     /// When the thread cannot be started.
     pub fn follow(
         self: &Arc<Self>,
-        report: impl Fn(NowPlaying) + Send + 'static,
+        report: impl Fn(NowPlaying) + Send + Sync + 'static,
     ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        let report: Report = Arc::new(report);
+        self.set_report(Arc::clone(&report));
         let this = Arc::clone(self);
         let events = self.player.events();
         std::thread::Builder::new()
@@ -460,15 +554,7 @@ impl Playback {
                         _ => None,
                     };
                     if let Some(snapshot) = snapshot {
-                        let (episode, next) = this
-                            .lock()
-                            .as_ref()
-                            .map_or((None, None), |p| (Some(p.episode), p.next));
-                        report(NowPlaying {
-                            episode,
-                            next,
-                            snapshot,
-                        });
+                        report(this.now_playing(snapshot));
                     }
                     if matches!(
                         event,
@@ -596,12 +682,18 @@ impl Playback {
             .ok_or(PlaybackError::NotFound)?
             .playback;
         streams.start(download).map_err(PlaybackError::Stream)?;
+        let loading = Loading {
+            download,
+            title: title.to_owned(),
+            status: None,
+        };
+        self.set_loading(Some((loading.clone(), cancel.clone())));
         let opened = (|| {
             let video = streams
                 .open(download, file)
                 .map_err(PlaybackError::Stream)?;
-            let container = video
-                .check_container(FIRST_BYTES_TIMEOUT, cancel)
+            let container = self
+                .wait_for_first_bytes(&video, &loading, cancel)
                 .map_err(|e| PlaybackError::Stream(e.into()))?;
             let complete = video.status().phase == StreamPhase::Complete;
             let location = Location::loopback(video.url().for_player())
@@ -637,10 +729,13 @@ impl Playback {
             Ok(opened) => opened,
             Err(e) => {
                 streams.stop(download);
+                self.set_loading(None);
                 return Err(e);
             }
         };
         let media = resumed(media, before);
+        // The load replaces the loading state once mpv has it.
+        *self.loading.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.start(
             Episode::Streamed {
                 download,
@@ -650,6 +745,38 @@ impl Playback {
             before,
             Some((download, handles)),
         )
+    }
+
+    /// [`StreamHandle::check_container`] for `video`, telling the report
+    /// how the stream stands every [`LOADING_EVERY`] meanwhile.
+    fn wait_for_first_bytes(
+        &self,
+        video: &StreamHandle,
+        loading: &Loading,
+        cancel: &Cancel,
+    ) -> Result<domain::media::Container, torrent::EngineError> {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let status = Some(video.status());
+                    if let Some((l, _)) = self
+                        .loading
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_mut()
+                        .filter(|(l, _)| l.download == loading.download)
+                    {
+                        l.status = status;
+                    }
+                    self.tell();
+                    std::thread::sleep(LOADING_EVERY);
+                }
+            });
+            let checked = video.check_container(FIRST_BYTES_TIMEOUT, cancel);
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            checked
+        })
     }
 
     fn start(

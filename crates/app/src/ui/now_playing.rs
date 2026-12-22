@@ -18,12 +18,13 @@
 //! It shows while mpv has a file loaded, and goes when the file ends.
 
 use gpui::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement,
-    Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window,
-    div, prelude::FluentBuilder as _, px, relative,
+    AnimationExt as _, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Window, div, prelude::FluentBuilder as _, px, relative,
 };
 use player::ipc::{MediaTime, SeekPrecision, TrackKind, TrackList, TrackSelection};
 use player::{Control, SeekTo, Snapshot};
+use torrent::{StreamPhase, StreamStatus, streaming::READY_AHEAD};
 
 use super::{
     icons::{Icon, icon_button},
@@ -32,7 +33,10 @@ use super::{
 };
 use crate::{
     i18n::Translate,
-    services::{Services, playback::Episode},
+    services::{
+        Services,
+        playback::{Episode, Loading},
+    },
     theme::Theme,
 };
 
@@ -119,13 +123,64 @@ impl NowPlayingBar {
         self.column = width;
     }
 
-    /// Whether the bar shows: mpv has a file loaded.
+    /// Whether the bar shows: mpv has a file loaded, or a stream is on
+    /// its way to it.
     #[must_use]
     pub fn shown(&self, cx: &App) -> bool {
         self.services
             .read(cx)
             .now_playing()
-            .is_some_and(|n| n.episode.is_some() && n.snapshot.loaded)
+            .is_some_and(|n| (n.episode.is_some() && n.snapshot.loaded) || n.loading.is_some())
+    }
+
+    /// A stream on its way to mpv: its title, where the wait stands, and
+    /// Cancel.
+    fn loading(loading: &Loading, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let cancel = super::ghost_button(
+            "now-playing-cancel",
+            cx.t("now-playing-cancel"),
+            cx,
+            cx.listener(|this, _, _, cx| this.services.read(cx).cancel_loading()),
+        );
+        div()
+            .debug_selector(|| "now-playing".into())
+            .w_full()
+            .max_w(px(MAX_WIDTH))
+            .p(theme.spacing.md)
+            .rounded(theme.radii.xl)
+            .bg(c.surface_raised)
+            .shadow(theme.shadows.hero.clone())
+            .flex()
+            .items_center()
+            .gap(theme.spacing.md)
+            .child(spinner(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .debug_selector(|| "now-playing-title".into())
+                            .text_size(theme.text.body)
+                            .font_weight(theme.weights.semibold)
+                            .text_color(c.text)
+                            .truncate()
+                            .child(SharedString::from(loading.title.clone())),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "now-playing-phase".into())
+                            .text_size(theme.text.small)
+                            .text_color(c.text_sub)
+                            .truncate()
+                            .child(phase_words(loading.status.as_ref(), cx)),
+                    ),
+            )
+            .child(cancel)
     }
 
     fn send(&self, control: Control, cx: &App) {
@@ -165,6 +220,7 @@ impl NowPlayingBar {
     fn bar(
         &self,
         snapshot: &Snapshot,
+        stream: Option<&StreamStatus>,
         next: bool,
         width: Pixels,
         cx: &mut Context<Self>,
@@ -250,7 +306,7 @@ impl NowPlayingBar {
             })
             .child(small_window)
             .child(stop);
-        let seek = self.seek_row(snapshot, cx);
+        let seek = self.seek_row(snapshot, stream, cx);
         let body = div().flex().flex_col().gap(theme.spacing.sm);
         let body = if narrow {
             body.child(
@@ -287,7 +343,12 @@ impl NowPlayingBar {
     }
 
     /// The times either side of the seek bar.
-    fn seek_row(&self, snapshot: &Snapshot, cx: &mut Context<Self>) -> gpui::Div {
+    fn seek_row(
+        &self,
+        snapshot: &Snapshot,
+        stream: Option<&StreamStatus>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let duration = snapshot.duration.map(secs_of);
@@ -331,7 +392,19 @@ impl NowPlayingBar {
             .items_center()
             .gap(theme.spacing.md)
             .child(time(clock(shown), "now-playing-at"))
-            .child(div().flex_1().min_w_0().child(slider.render(cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(slider.render(cx))
+                    .when_some(
+                        stream.filter(|s| s.phase != StreamPhase::Complete),
+                        |d, s| d.child(downloaded_strip(s, cx)),
+                    ),
+            )
             .child(time(
                 duration.map_or_else(|| "--:--".to_owned(), clock),
                 "now-playing-duration",
@@ -346,20 +419,124 @@ impl NowPlayingBar {
 impl Render for NowPlayingBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = self.services.read(cx).now_playing().cloned();
-        let Some(now) = now.filter(|n| n.episode.is_some() && n.snapshot.loaded) else {
-            return div().into_any_element();
-        };
         let theme = Theme::get(cx).clone();
-        let next = matches!(now.episode, Some(Episode::Chapter(_))) && now.next.is_some();
         let width = (self.column - theme.spacing.lg * 2.0).min(px(MAX_WIDTH));
+        let bar = match now {
+            Some(now) if now.episode.is_some() && now.snapshot.loaded => {
+                let next = matches!(now.episode, Some(Episode::Chapter(_))) && now.next.is_some();
+                self.bar(&now.snapshot, now.stream.as_ref(), next, width, cx)
+            }
+            Some(now) => match &now.loading {
+                Some(loading) => Self::loading(loading, cx),
+                None => return div().into_any_element(),
+            },
+            None => return div().into_any_element(),
+        };
         div()
             .w_full()
             .flex()
             .justify_center()
             .px(theme.spacing.lg)
             .pb(theme.spacing.lg)
-            .child(self.bar(&now.snapshot, next, width, cx))
+            .child(bar)
             .into_any_element()
+    }
+}
+
+/// The file's downloaded ranges, as a strip under the seek bar: what
+/// can be played without waiting.
+fn downloaded_strip(stream: &StreamStatus, cx: &App) -> gpui::Div {
+    let c = Theme::get(cx).colors;
+    #[allow(clippy::cast_precision_loss)] // A fraction to draw.
+    let fraction = |at: u64| (at as f32 / stream.len.max(1) as f32).clamp(0.0, 1.0);
+    div()
+        .debug_selector(|| "now-playing-downloaded".into())
+        .relative()
+        .w_full()
+        .h(px(3.0))
+        .rounded_full()
+        .bg(c.surface_low)
+        .children(downloaded_spans(stream).into_iter().map(|(left, width)| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(relative(fraction(left)))
+                .w(relative(fraction(width)))
+                .rounded_full()
+                .bg(c.download)
+        }))
+}
+
+/// The most downloaded spans drawn.
+const MAX_SPANS: usize = 200;
+
+/// The downloaded ranges as (start, length), at most [`MAX_SPANS`]:
+/// ranges closer than a thousandth of the file are drawn joined.
+fn downloaded_spans(stream: &StreamStatus) -> Vec<(u64, u64)> {
+    let gap = stream.len / 1000;
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for r in &stream.downloaded {
+        let end = r.end.min(stream.len);
+        if r.start >= end {
+            continue;
+        }
+        match out.last_mut() {
+            Some((start, len)) if r.start <= *start + *len + gap => {
+                *len = (end - *start).max(*len);
+            }
+            _ => {
+                if out.len() == MAX_SPANS {
+                    break;
+                }
+                out.push((r.start, end - r.start));
+            }
+        }
+    }
+    out
+}
+
+/// Where a stream's wait stands, as the loading line says it.
+fn phase_words(status: Option<&StreamStatus>, cx: &App) -> SharedString {
+    let Some(status) = status else {
+        return cx.t("now-playing-phase-starting");
+    };
+    match status.phase {
+        StreamPhase::Metadata => cx.t("now-playing-phase-metadata"),
+        StreamPhase::Checking => cx.t("now-playing-phase-checking"),
+        StreamPhase::Paused => cx.t("now-playing-phase-paused"),
+        StreamPhase::Connecting => cx.t("now-playing-phase-connecting"),
+        // The wait ends on these: the failure shows as the play's.
+        StreamPhase::Failed(_) | StreamPhase::Closed => cx.t("now-playing-phase-starting"),
+        StreamPhase::Buffering | StreamPhase::Ready | StreamPhase::Complete => {
+            let mut args = fluent_bundle::FluentArgs::new();
+            args.set("peers", status.peers);
+            args.set("buffered", mib(status.ahead.min(READY_AHEAD), 1));
+            args.set("needed", mib(READY_AHEAD, 0));
+            cx.t_args("now-playing-phase-buffering", &args)
+        }
+    }
+}
+
+/// `bytes` in MiB with `places` decimals.
+fn mib(bytes: u64, places: usize) -> String {
+    #[allow(clippy::cast_precision_loss)] // A size to read.
+    let mib = bytes as f64 / 1_048_576.0;
+    format!("{mib:.places$}")
+}
+
+/// A turning ring while a stream loads; still under reduced motion.
+fn spinner(cx: &App) -> gpui::AnyElement {
+    let ring = super::icons::icon(Icon::Loading, 22.0, Theme::get(cx).colors.accent);
+    if cx.reduce_motion() {
+        ring.into_any_element()
+    } else {
+        ring.with_animation(
+            "now-playing-spinner",
+            gpui::Animation::new(std::time::Duration::from_millis(1000)).repeat(),
+            |svg, t| svg.with_transformation(gpui::Transformation::rotate(gpui::percentage(t))),
+        )
+        .into_any_element()
     }
 }
 
