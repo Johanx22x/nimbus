@@ -1734,9 +1734,6 @@ impl DiscoverView {
         {
             parts.push(cx.t("discover-caption-studio-loading"));
         }
-        if parts.len() == 1 {
-            parts.push(cx.t("discover-caption-source"));
-        }
         parts.join(" · ").into()
     }
 
@@ -2043,7 +2040,7 @@ impl DiscoverView {
             actions.push(Self::clear_button(cx));
         }
         let (glyph, hint) = match f {
-            Failure::Offline => (Icon::Offline, Some(cx.t("discover-offline-hint"))),
+            Failure::Offline => (Icon::Offline, None),
             Failure::Unavailable => (Icon::Discover, None),
             Failure::Other => (Icon::Alert, None),
         };
@@ -2742,7 +2739,7 @@ mod tests {
         );
         assert_eq!(ids(&view, cx), [4]);
         view.read_with(cx, |v, cx| {
-            assert_eq!(v.caption(cx), "Best matches for “kite” · from the tracker");
+            assert_eq!(v.caption(cx), "Best matches for “kite”");
             assert_eq!(v.sorts()[0], DiscoverSort::Relevance);
         });
         // The same search holds on the other tab.
@@ -2972,7 +2969,7 @@ mod tests {
         view.read_with(cx, |v, cx| {
             assert_eq!((v.filters().year, v.filters().season), (None, None));
             assert_eq!(drawn(&v.controls.season, cx), "Any");
-            assert_eq!(v.caption(cx), "Trending now · from the tracker");
+            assert_eq!(v.caption(cx), "Trending now");
         });
         // Manga keeps its own filters and has no season.
         pick(cx, "discover-season", "option-4");
@@ -4092,7 +4089,7 @@ mod tests {
         view.read_with(cx, |v, cx| {
             assert_eq!(v.filters().tags, ["Time Skip"], "kept as picked");
             assert!(v.key().filters.tags.is_empty(), "not sent");
-            assert_eq!(v.caption(cx), "Trending now · from the tracker");
+            assert_eq!(v.caption(cx), "Trending now");
         });
         show(&view, cx);
         settle(cx);
@@ -4175,7 +4172,7 @@ mod tests {
         view.read_with(cx, |v, cx| {
             assert_eq!(v.filters(), Filters::default());
             assert_eq!(v.controls.search.read(cx).text(), "");
-            assert_eq!(v.caption(cx), "Trending now · from the tracker");
+            assert_eq!(v.caption(cx), "Trending now");
         });
         assert_eq!(ids(&view, cx), [1, 2, 3, 4]);
         view.update(cx, |v, cx| v.set_tab(MediaKind::Manga, cx));

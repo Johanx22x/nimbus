@@ -319,7 +319,6 @@ impl ListDialog {
                 .flex()
                 .flex_col()
                 .gap(theme.spacing.md)
-                .child(note(cx.t("list-name-note")))
                 .when_some(self.field.clone(), gpui::ParentElement::child)
                 .when_some(self.hint.clone(), |d, h| {
                     d.child(
@@ -350,7 +349,6 @@ impl ListDialog {
                 .flex()
                 .flex_col()
                 .gap(theme.spacing.md)
-                .child(note(cx.t("list-review-note")))
                 .children(planned.iter().map(|m| {
                     let vars = escape_hidden(
                         &serde_json::to_string_pretty(&m.variables).unwrap_or_default(),
@@ -379,7 +377,6 @@ impl ListDialog {
                                 .child(vars),
                         )
                 }))
-                .child(note(cx.t("list-review-backup")))
                 .into_any_element(),
             Step::Failed(msg) => div()
                 .debug_selector(|| "list-failed".into())
