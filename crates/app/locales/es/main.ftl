@@ -393,6 +393,7 @@ reader-open-failed = No se puede abrir este capítulo. Puede que el archivo se h
 
 reader-close = Cerrar
 reader-dock = Acoplar junto a la app
+reader-dock-resize = Ancho del panel
 reader-mini = Encoger a una esquina
 reader-next = Siguiente
 reader-previous = Anterior

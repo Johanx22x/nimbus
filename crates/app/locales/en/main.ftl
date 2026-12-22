@@ -390,6 +390,7 @@ reader-open-failed = This chapter cannot be opened. The file may have moved or b
 
 reader-close = Close
 reader-dock = Dock beside the app
+reader-dock-resize = Panel width
 reader-mini = Shrink to a corner
 reader-next = Next
 reader-previous = Previous
