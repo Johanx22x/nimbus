@@ -90,7 +90,20 @@ use crate::engine::{
 use crate::metainfo::{Limits, Metainfo};
 use crate::root::{Root, RootSet, Saved, Transfer, relocate, settle_now};
 use crate::seeding::{Clock, Meter, SeedEnd, SeedLimits, SystemClock, seeding_done};
+use crate::stream::MAX_STREAMS;
+use crate::streaming::{
+    Backend, Bytes, Cursor, DiskBytes, ENGINE_WINDOW, Layout, PREFETCH_SPAN, Ready, StreamHandle,
+    Streams, View, ViewState, wait_on,
+};
 use crate::subscribers::Subscribers;
+
+/// librqbit's blocking permits (`runtime_worker_threads`). Each of its open
+/// file streams holds one for its whole life, and its disk writes need
+/// one each: with 8, its default, 8 waiting streams stopped every write
+/// (S3 finding 5). Ours at most: [`MAX_STREAMS`] responses, the head and
+/// tail prefetch of one stream, and a container check; the 8 by default
+/// are left to the writes.
+const BLOCKING_PERMITS: usize = 8 + MAX_STREAMS + 2 + 1;
 
 /// How a [`Session`] starts.
 #[derive(Debug, Clone)]
@@ -143,6 +156,8 @@ struct Shared {
     clock: Arc<dyn Clock>,
     inner: tokio::sync::Mutex<Inner>,
     subscribers: Mutex<Subscribers>,
+    /// The loopback stream server and its routes.
+    streams: Streams,
     /// Ticks of the tick loop left to panic in, for the test that it
     /// survives one.
     #[cfg(test)]
@@ -243,6 +258,7 @@ impl Session {
                 stopped: false,
             }),
             subscribers: Mutex::new(Subscribers::default()),
+            streams: Streams::default(),
             #[cfg(test)]
             panic_ticks: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
@@ -622,6 +638,9 @@ impl Engine for Session {
                 removed |= root.forget(torrent)?;
                 root.clear_move(torrent)?;
             }
+            // Its streams go first: no response reads from what is
+            // deleted below.
+            shared.streams.close(torrent);
             let session = inner.session.clone();
             if let Some(entry) = inner.torrents.get(&torrent) {
                 if let (Some(handle), Some(session)) = (&entry.handle, &session) {
@@ -698,6 +717,7 @@ impl Engine for Session {
                     if saved.finished.is_none() {
                         restart(entry, &session, &network, saved).await;
                     }
+                    shared.streams.cut(torrent);
                     return Err(m.error);
                 }
             };
@@ -706,6 +726,9 @@ impl Engine for Session {
             if saved.finished.is_none() {
                 restart(entry, &session, &network, saved).await;
             }
+            // Readers waiting on the old handle look again, in the new
+            // folder.
+            shared.streams.cut(torrent);
             result
         })
     }
@@ -774,6 +797,7 @@ impl Engine for Session {
                         Ok(session) => {
                             restore_all(&session, &mut inner).await;
                             inner.session = Some(session);
+                            shared.streams.cut_all();
                         }
                         Err(_) => {
                             // No session at all: every torrent says so,
@@ -791,8 +815,41 @@ impl Engine for Session {
             };
             restore_all(&session, &mut inner).await;
             inner.session = Some(session);
+            shared.streams.cut_all();
             Ok(())
         })
+    }
+
+    fn stream(&self, torrent: InfoHash, file: usize) -> Result<StreamHandle, EngineError> {
+        let (layout, folder) = self.with_session(move |shared| async move {
+            let inner = shared.inner.lock().await;
+            inner.live_session()?;
+            let entry = inner.torrents.get(&torrent).ok_or(EngineError::NotFound)?;
+            if entry.failure.is_some() {
+                return Err(EngineError::Engine(
+                    "a failed download cannot be streamed".to_owned(),
+                ));
+            }
+            let saved = entry.saved.as_ref().ok_or(EngineError::NotFound)?;
+            if !saved.selected.contains(&file) {
+                return Err(EngineError::InvalidSelection);
+            }
+            let layout = Layout::new(&saved.metainfo, file).ok_or(EngineError::InvalidSelection)?;
+            Ok((layout, entry.root.folder(torrent)))
+        })?;
+        let folder = Arc::new(Mutex::new(folder));
+        let backend = Arc::new(SessionStream {
+            shared: Arc::downgrade(&self.shared),
+            runtime: self.handle.clone(),
+            torrent,
+            file,
+            bytes: Arc::new(DiskBytes::new(folder.clone(), &layout)),
+            layout: layout.clone(),
+            folder,
+        });
+        self.shared
+            .streams
+            .open(&self.handle, torrent, file, layout, backend)
     }
 
     fn shutdown(&self) {
@@ -804,6 +861,8 @@ impl Engine for Session {
         else {
             return;
         };
+        // Streams first: their responses end before librqbit does.
+        self.shared.streams.shutdown();
         let shared = self.shared.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         runtime.spawn(async move {
@@ -1012,6 +1071,7 @@ async fn build_session_with(
             disable_trackers: !network.trackers,
             fastresume: false,
             persistence: None,
+            runtime_worker_threads: Some(BLOCKING_PERMITS),
             listen,
             disable_local_service_discovery: true,
             ipv4_only,
@@ -1434,6 +1494,8 @@ async fn finish(
         // uploading.
         let _ = session.pause(&handle).await;
     }
+    // Its streams read the files from now on.
+    shared.streams.cut(saved.metainfo.info_hashes.primary());
     saved_ok
 }
 
@@ -1507,6 +1569,286 @@ async fn tick_loop(shared: Arc<Shared>, every: Duration) {
             .unwrap_or_else(PoisonError::into_inner)
             .publish(&stats);
     }
+}
+
+/// A stream of one of the session's torrents ([`Engine::stream`]).
+struct SessionStream {
+    shared: Weak<Shared>,
+    runtime: Handle,
+    torrent: InfoHash,
+    file: usize,
+    layout: Layout,
+    /// The torrent's folder, as the cursors last found it.
+    folder: Arc<Mutex<PathBuf>>,
+    bytes: Arc<DiskBytes>,
+}
+
+/// How many times a read looks for the torrent's handle again, after a
+/// move, a restart or a finish replaced it under the read, before it
+/// gives up.
+const RESOLVE_TRIES: usize = 4;
+
+impl Backend for SessionStream {
+    fn cursor(&self) -> Box<dyn Cursor> {
+        Box::new(EngineCursor {
+            cut: self
+                .shared
+                .upgrade()
+                .map(|shared| shared.streams.cuts(self.torrent)),
+            shared: self.shared.clone(),
+            torrent: self.torrent,
+            file: self.file,
+            folder: self.folder.clone(),
+            mode: None,
+        })
+    }
+
+    fn bytes(&self) -> Arc<dyn Bytes> {
+        self.bytes.clone()
+    }
+
+    fn view(&self) -> View {
+        let (shared, torrent, layout) = (self.shared.clone(), self.torrent, self.layout.clone());
+        let view = async move {
+            let Some(shared) = shared.upgrade() else {
+                return View::gone();
+            };
+            let inner = shared.inner.lock().await;
+            let Some(entry) = inner.torrents.get(&torrent).filter(|_| !inner.stopped) else {
+                return View::gone();
+            };
+            let numbers = entry_stats(torrent, entry, inner.network.seeding);
+            let resolving = entry
+                .handle
+                .as_ref()
+                .is_some_and(|h| h.metadata.load().is_none());
+            let state = match numbers.state {
+                TorrentState::Finished(_) => ViewState::Finished,
+                TorrentState::Failed(f) => ViewState::Failed(f),
+                _ if resolving => ViewState::Metadata,
+                TorrentState::Checking => ViewState::Checking,
+                TorrentState::Paused => ViewState::Paused,
+                TorrentState::Downloading | TorrentState::Seeding => ViewState::Live,
+            };
+            let have = match (&entry.handle, &inner.session) {
+                (Some(handle), Some(session)) => {
+                    have_pieces(session, handle, &layout).unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            View {
+                state,
+                have,
+                peers: numbers.peers,
+                download_rate: numbers.download_rate,
+            }
+        };
+        wait_on(&self.runtime, view, |_| None).unwrap_or_else(|_| View::gone())
+    }
+
+    fn prefetch(
+        &self,
+        permits: Arc<tokio::sync::Semaphore>,
+    ) -> Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> {
+        if self.layout.len == 0 {
+            return None;
+        }
+        let permit = permits.try_acquire_owned().ok()?;
+        let (shared, torrent, file, layout) = (
+            self.shared.clone(),
+            self.torrent,
+            self.file,
+            self.layout.clone(),
+        );
+        Some(Box::pin(async move {
+            let _permit = permit;
+            prefetch(shared, torrent, file, layout).await;
+        }))
+    }
+}
+
+/// Holds librqbit file streams on the head and the tail of a file until
+/// both [`PREFETCH_SPAN`]s are in: librqbit fetches each stream's window
+/// first (S3 finding 1). Ends early when the torrent goes or its handle
+/// changes; the reads go on fetching their own windows.
+async fn prefetch(shared: Weak<Shared>, torrent: InfoHash, file: usize, layout: Layout) {
+    use tokio::io::AsyncSeekExt as _;
+    let (handle, session) = {
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        let inner = shared.inner.lock().await;
+        let Some(handle) = inner.torrents.get(&torrent).and_then(|e| e.handle.clone()) else {
+            return;
+        };
+        let Some(session) = inner.session.clone() else {
+            return;
+        };
+        (handle, session)
+    };
+    let len = layout.len;
+    let head_end = layout.piece_at(PREFETCH_SPAN.min(len) - 1);
+    let tail_start = layout.piece_at(len.saturating_sub(PREFETCH_SPAN));
+    let Ok(head) = handle.clone().stream(file).await else {
+        return;
+    };
+    // A short file is all in the head's window.
+    let tail = if len > ENGINE_WINDOW {
+        let Ok(mut tail) = handle.clone().stream(file).await else {
+            return;
+        };
+        if tail
+            .seek(std::io::SeekFrom::Start(len - PREFETCH_SPAN))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        Some(tail)
+    } else {
+        None
+    };
+    loop {
+        tokio::time::sleep(crate::streaming::PREFETCH_POLL).await;
+        let Some(have) = have_pieces(&session, &handle, &layout) else {
+            return;
+        };
+        let pieces = have.len();
+        let head_in = have.iter().take(head_end + 1).all(|&h| h);
+        let tail_in = have.iter().skip(tail_start.min(pieces)).all(|&h| h);
+        if head_in && tail_in {
+            break;
+        }
+    }
+    drop((head, tail));
+}
+
+/// The pieces of `layout`'s file `handle` holds, from the file's first;
+/// `None` while it has no piece list (still checking).
+fn have_pieces(
+    session: &Arc<librqbit::Session>,
+    handle: &ManagedTorrent,
+    layout: &Layout,
+) -> Option<Vec<bool>> {
+    let api = librqbit::Api::new(session.clone(), None);
+    let (bits, _) = api.api_dump_haves(TorrentIdOrHash::Id(handle.id())).ok()?;
+    let first = usize::try_from(layout.first_piece()).ok()?;
+    Some(
+        (0..layout.pieces())
+            .map(|rel| bits.get(first + rel).is_some_and(|b| *b))
+            .collect(),
+    )
+}
+
+/// What a response waits on.
+enum Mode {
+    /// Done seeding: every piece is on disk, and librqbit has let go.
+    Present,
+    /// librqbit's own stream of the file: it waits for the piece under
+    /// its position, and its window gives the pieces ahead priority.
+    Live(std::pin::Pin<Box<dyn LiveStream>>),
+}
+
+/// librqbit's file stream, whose type it does not export.
+trait LiveStream: tokio::io::AsyncRead + tokio::io::AsyncSeek + Send {}
+
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncSeek + Send> LiveStream for T {}
+
+/// The session's [`Cursor`]: librqbit's file stream of the torrent's
+/// current handle, found again whenever the handle is replaced.
+struct EngineCursor {
+    shared: Weak<Shared>,
+    torrent: InfoHash,
+    file: usize,
+    folder: Arc<Mutex<PathBuf>>,
+    mode: Option<Mode>,
+    cut: Option<tokio::sync::watch::Receiver<u64>>,
+}
+
+/// The torrent's handle now, and what a read waits on with it; notes
+/// the torrent's folder for the reads, which follow it.
+async fn resolve(
+    shared: Weak<Shared>,
+    torrent: InfoHash,
+    file: usize,
+    folder: Arc<Mutex<PathBuf>>,
+) -> std::io::Result<Mode> {
+    let gone = || std::io::Error::other("the download is not running");
+    let shared = shared.upgrade().ok_or_else(gone)?;
+    let handle = {
+        let inner = shared.inner.lock().await;
+        let entry = inner
+            .torrents
+            .get(&torrent)
+            .filter(|_| !inner.stopped)
+            .ok_or_else(gone)?;
+        *folder.lock().unwrap_or_else(PoisonError::into_inner) = entry.root.folder(torrent);
+        if entry.is_finished() && entry.failure.is_none() {
+            return Ok(Mode::Present);
+        }
+        entry.handle.clone().ok_or_else(gone)?
+    };
+    drop(shared);
+    let stream = handle
+        .stream(file)
+        .await
+        .map_err(|_| std::io::Error::other("the engine refused the stream"))?;
+    Ok(Mode::Live(Box::pin(stream)))
+}
+
+impl Cursor for EngineCursor {
+    fn ready(&mut self, pos: u64) -> Ready<'_> {
+        Box::pin(async move {
+            for _ in 0..RESOLVE_TRIES {
+                if self.mode.is_none() {
+                    if let Some(cut) = &mut self.cut {
+                        cut.borrow_and_update();
+                    }
+                    let found = resolve(
+                        self.shared.clone(),
+                        self.torrent,
+                        self.file,
+                        self.folder.clone(),
+                    );
+                    self.mode = Some(found.await?);
+                }
+                let Self { mode, cut, .. } = &mut *self;
+                let Some(Mode::Live(stream)) = mode.as_mut() else {
+                    return Ok(());
+                };
+                let piece = wait_piece(stream.as_mut(), pos);
+                let waited = match cut {
+                    Some(cut) => tokio::select! {
+                        waited = piece => waited.is_ok(),
+                        _ = cut.changed() => false,
+                    },
+                    None => piece.await.is_ok(),
+                };
+                if waited {
+                    return Ok(());
+                }
+                *mode = None;
+            }
+            Err(std::io::Error::other(
+                "the download changed under the stream",
+            ))
+        })
+    }
+}
+
+/// Moves librqbit's stream to `pos` and waits until it holds the piece
+/// there: it reads one byte, which it only does once the piece is in.
+async fn wait_piece(
+    mut stream: std::pin::Pin<&mut (dyn LiveStream + 'static)>,
+    pos: u64,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+    stream.seek(std::io::SeekFrom::Start(pos)).await?;
+    let mut one = [0u8; 1];
+    if stream.read(&mut one).await? == 0 {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

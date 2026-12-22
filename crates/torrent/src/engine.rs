@@ -52,6 +52,8 @@ use domain::magnet::Magnet;
 
 use crate::metainfo::{Metainfo, MetainfoError};
 use crate::seeding::{SeedEnd, SeedLimits};
+use crate::stream::RouteError;
+use crate::streaming::StreamHandle;
 
 /// Which engine root a torrent lives in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -601,6 +603,15 @@ pub enum EngineError {
     Panicked,
     /// The engine was shut down.
     Stopped,
+    /// A stream route could not be added to the loopback server.
+    Route(RouteError),
+    /// The file's first bytes are not a container the player is given
+    /// ([`domain::media::sniff`]; ADR 0026, Q14).
+    NotPlayable,
+    /// The stream's bytes did not arrive in time.
+    StreamTimeout,
+    /// The stream was closed: its handle dropped, or its torrent removed.
+    StreamClosed,
 }
 
 impl fmt::Display for EngineError {
@@ -632,6 +643,10 @@ impl fmt::Display for EngineError {
             Self::Engine(e) => write!(f, "engine error: {e}"),
             Self::Panicked => f.write_str("the engine failed unexpectedly"),
             Self::Stopped => f.write_str("the engine is stopped"),
+            Self::Route(e) => e.fmt(f),
+            Self::NotPlayable => f.write_str("the file is not a video the player is given"),
+            Self::StreamTimeout => f.write_str("the stream's bytes did not arrive in time"),
+            Self::StreamClosed => f.write_str("the stream is closed"),
         }
     }
 }
@@ -784,6 +799,29 @@ pub trait Engine: Send + Sync {
     ///
     /// [`EngineError::Settings`], or what restarting failed with.
     fn set_network(&self, settings: NetworkSettings) -> Result<(), EngineError>;
+
+    /// Opens a stream of one selected file of a torrent: a route on the
+    /// engine's loopback stream server, under a fresh 128-bit token
+    /// ([`crate::stream`]), which the player reads by HTTP ranges. Works
+    /// for a torrent in any root: the stream cache, or a library root
+    /// for a batch still downloading. It does not resume a paused
+    /// torrent: the caller does, when it means to fetch. A torrent done
+    /// seeding ([`TorrentState::Finished`]) streams from its files.
+    ///
+    /// The engine fetches the file's head and tail first, for the
+    /// container's index, then the pieces ahead of each read; a read
+    /// waits for its piece, and every piece is checked against its hash
+    /// before a byte of it is served. Dropping the handle removes the
+    /// route, cuts off its responses in flight and drops their priority;
+    /// so does [`Engine::remove`] on the torrent. See [`crate::streaming`].
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotFound`]; [`EngineError::InvalidSelection`] when
+    /// `file` is not a selected file; [`EngineError::Engine`] for a failed
+    /// torrent; [`EngineError::Route`]; [`EngineError::Io`] when the
+    /// server cannot start; [`EngineError::Stopped`].
+    fn stream(&self, torrent: InfoHash, file: usize) -> Result<StreamHandle, EngineError>;
 
     /// Stops the engine: connections closed, sockets released, state
     /// saved. Every later call fails with [`EngineError::Stopped`].
