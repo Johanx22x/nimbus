@@ -39,8 +39,8 @@ layout into the second, and whether seeding can continue meanwhile.
   info hash folder becomes a "series" named by a hash, and torrent names
   decide the layout (fails 2 and 4).
 - **Move the file after completion, stop seeding.** Simple and one copy,
-  but no seeding (fails the seeding default planned for ADR 0019, which
-  is not written yet).
+  but no seeding (fails the seeding default of
+  [ADR 0019](0019-seeding-stops-at-a-ratio-or-a-time.md)).
 - **Hard link into the library, seed from the engine folder; copy when
   the two are on different file systems.** One copy on the same file
   system; the engine's folder stays intact.

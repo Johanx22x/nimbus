@@ -13,7 +13,8 @@
 //! The engine itself sits behind the [`Engine`] trait: [`Session`] on
 //! librqbit, and, with the `test-support` feature, `fake::FakeEngine`
 //! in memory. Both keep each torrent in its own folder under one root
-//! (ADR 0020), as below.
+//! (ADR 0020), as below. [`seeding`] decides when a finished download
+//! stops seeding (ADR 0019).
 //!
 //! # The engine root
 //!
@@ -29,12 +30,14 @@ mod lan;
 pub mod metainfo;
 pub mod names;
 mod root;
+pub mod seeding;
 pub mod session;
 mod subscribers;
 
 pub use bencode::DecodeError;
 pub use engine::{
     AddRequest, Cancel, Engine, EngineError, FREE_SPACE_MARGIN, Failure, InspectOptions, Listen,
-    NetworkSettings, RateLimits, RemoveData, Source, Stats, TorrentState,
+    MIN_RATE_LIMIT, NetworkSettings, RateLimits, RemoveData, Source, Stats, TorrentState,
 };
+pub use seeding::{Clock, Ratio, SeedEnd, SeedLimits, SystemClock, seeding_done};
 pub use session::{Session, SessionConfig};

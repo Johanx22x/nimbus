@@ -9,11 +9,12 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use domain::download::InfoHash;
 use sha1::{Digest as _, Sha1};
-use torrent::{Engine, NetworkSettings, Session, SessionConfig, Stats};
+use torrent::{Clock, Engine, NetworkSettings, Session, SessionConfig, Stats};
 
 /// A bencode value.
 #[derive(Clone)]
@@ -194,10 +195,15 @@ pub fn offline() -> NetworkSettings {
 }
 
 pub fn session(root: &Path, network: NetworkSettings) -> Session {
+    session_with_clock(root, network, Arc::new(torrent::SystemClock::new()))
+}
+
+pub fn session_with_clock(root: &Path, network: NetworkSettings, clock: Arc<dyn Clock>) -> Session {
     Session::start(SessionConfig {
         root: root.to_owned(),
         network,
         stats_interval: Duration::from_millis(50),
+        clock,
     })
     .expect("engine starts")
 }
