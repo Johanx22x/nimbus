@@ -1197,6 +1197,10 @@ downloads-remove-facts-done-delete = The files it added to the library are delet
 downloads-cancel = Cancel
 downloads-remove-confirm = Remove
 downloads-engine-failed = The download engine did not start, so downloads are not moving.
+downloads-strays = { $count ->
+    [one] A torrent in the downloads folder belongs to no download. It is paused and kept, with its files; nothing was deleted.
+   *[other] { $count } torrents in the downloads folder belong to no download. They are paused and kept, with their files; nothing was deleted.
+}
 
 ## Choosing a torrent's files (flow F3) and the first download (flow F5)
 

@@ -614,26 +614,65 @@ fn a_removal_cut_short_finishes_on_the_next_start() {
     assert!(!fx.service.engine_running());
 }
 
+/// A database that lost a download, or could not read it, must not cost
+/// the user its files: the engine's torrent is kept, paused, and shown.
 #[test]
-fn a_torrent_no_download_names_is_removed_from_the_engine() {
+fn a_torrent_no_download_names_is_kept_paused_and_shown() {
     let fx = Fixture::new();
     let kept = fx.start(14);
     let stray = fx.start(15);
     let stray_hash = fx.hash(stray);
+    fx.launcher
+        .engine()
+        .set_have(stray_hash, PIECE as u64)
+        .unwrap();
     fx.service.shutdown();
     // The database lost it, the engine did not.
     fx.store.download_remove(stray, false).unwrap();
     fx.store.download_purge(stray).unwrap();
     let fx = fx.restart();
-    let hashes: Vec<InfoHash> = fx
-        .launcher
-        .engine()
-        .stats()
-        .iter()
-        .map(|s| s.info_hash)
-        .collect();
-    assert_eq!(hashes, vec![fx.hash(kept)]);
-    assert!(!fx.root().join(stray_hash.to_string()).exists());
+    let stats = fx.launcher.engine().stats();
+    let engine_state = |hash: InfoHash| {
+        stats
+            .iter()
+            .find(|s| s.info_hash == hash)
+            .map(|s| s.state.clone())
+    };
+    assert_eq!(
+        engine_state(stray_hash),
+        Some(TorrentState::Paused),
+        "kept, paused"
+    );
+    assert_eq!(engine_state(fx.hash(kept)), Some(TorrentState::Downloading));
+    assert!(
+        fx.root().join(stray_hash.to_string()).is_dir(),
+        "its files stay"
+    );
+    assert_eq!(fx.service.strays(), vec![stray_hash], "and it is shown");
+    // Still there, and still shown, on the start after.
+    let fx = fx.restart();
+    assert!(fx.root().join(stray_hash.to_string()).is_dir());
+    assert_eq!(fx.service.strays(), vec![stray_hash]);
+}
+
+/// The owner's test run: a download paused, so with the engine stopped,
+/// then removed. The removal starts the engine, which finds the torrent
+/// of a download already dropped from the rows: it is the removal's to
+/// delete, not a stray to keep.
+#[test]
+fn removing_a_paused_download_deletes_it_and_leaves_no_stray() {
+    let fx = Fixture::new();
+    fx.service.reconcile().unwrap();
+    let id = fx.start(18);
+    let hash = fx.hash(id);
+    fx.service.pause(id).unwrap();
+    assert!(!fx.service.engine_running(), "nothing needs the engine");
+    fx.service.remove(id, false).unwrap();
+    assert!(fx.store.download(id).unwrap().is_none(), "purged");
+    assert!(!fx.root().join(hash.to_string()).exists(), "its files went");
+    assert_eq!(fx.service.strays(), Vec::<InfoHash>::new());
+    let fx = fx.restart();
+    assert_eq!(fx.service.strays(), Vec::<InfoHash>::new());
 }
 
 #[test]
@@ -1429,13 +1468,19 @@ fn a_download_removed_while_the_folder_is_missing_is_cleaned_up_later() {
     fx.unmount();
     let fx = fx.restart();
     fx.service.remove(id, false).unwrap();
-    assert!(fx.store.download(id).unwrap().is_none(), "purged");
+    assert_eq!(
+        fx.stored(id).state,
+        DownloadState::Removed,
+        "kept until its engine copy can go"
+    );
+    assert!(fx.service.rows().is_empty(), "and no longer shown");
     assert_eq!(fx.launches(), 0);
     assert!(!fx.manga().exists());
     fx.remount();
     let fx = fx.restart();
-    fx.service.start(request(47)).unwrap();
-    assert!(!fx.root().join(hash.to_string()).exists(), "the stray went");
+    assert!(fx.store.download(id).unwrap().is_none(), "purged");
+    assert!(!fx.root().join(hash.to_string()).exists(), "its files went");
+    assert_eq!(fx.service.strays(), Vec::<InfoHash>::new());
 }
 
 /// A complete download, as the engine leaves it on disk, and placing.
@@ -1556,7 +1601,7 @@ fn the_engines_own_words_never_reach_the_log() {
     fx.store.download_remove(id, false).unwrap();
     *fx.launcher.fail_next_call.lock().unwrap() = Some(EngineError::Engine(words.into()));
     let log = log + &logged(|| fx.service.reconcile().unwrap());
-    assert!(log.contains("cannot remove"), "{log}");
+    assert!(log.contains("cannot finish removing"), "{log}");
     assert!(!log.contains("FICTIONAL"), "{log}");
 }
 
