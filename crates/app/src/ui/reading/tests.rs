@@ -668,10 +668,17 @@ fn the_reader_layout_is_kept_for_the_next_session(cx: &mut TestAppContext) {
     app.keys("h");
     let view = app.view().unwrap();
     assert!(view.read_with(app.cx, |v, _| v.immersive()));
+    view.update(app.cx, |v, cx| v.pick_fit(Fit::Width, cx));
+    app.draw();
     let stored = app
         .cx
         .update(|_, cx| Prefs::settings(cx).reader_layout.clone());
     assert!(stored.immersive, "not saved: {stored:?}");
+    assert_eq!(
+        stored.fits.get("single").map(String::as_str),
+        Some("width"),
+        "{stored:?}"
+    );
     app.keys("escape");
     assert!(app.view().is_none(), "the reader stayed open");
     app.continue_reading();
@@ -679,6 +686,33 @@ fn the_reader_layout_is_kept_for_the_next_session(cx: &mut TestAppContext) {
     assert!(
         view.read_with(app.cx, |v, _| v.immersive()),
         "the next session forgot"
+    );
+    assert_eq!(view.read_with(app.cx, |v, _| v.fit()), Fit::Width);
+}
+
+#[test]
+fn a_stored_layout_reads_back_and_unknown_fits_fall_back() {
+    let mut stored = ReaderLayout::default();
+    let mut layout = layout_of(&stored, Fit::Page);
+    assert_eq!(layout.fits, [Fit::Page, Fit::Page, Fit::Width]);
+    layout.fits[1] = Fit::Height;
+    layout.fits[2] = Fit::Original;
+    store_layout(layout, Fit::Page, &mut stored);
+    // Only what differs from the default is written.
+    assert_eq!(stored.fits.len(), 2, "{stored:?}");
+    assert_eq!(layout_of(&stored, Fit::Page), layout);
+    // A name from a newer version reads as the default.
+    stored.fits.insert("single".into(), "zoomed-to-fill".into());
+    assert_eq!(layout_of(&stored, Fit::Width).fits[0], Fit::Width);
+    let text = "[reader_layout]\nimmersive = 3\nfits = { spread = \"height\" }\n";
+    let parsed: crate::settings::Settings = toml::from_str(text).unwrap();
+    assert!(
+        !parsed.reader_layout.immersive,
+        "a broken value reads as off"
+    );
+    assert_eq!(
+        layout_of(&parsed.reader_layout, Fit::Page).fits[1],
+        Fit::Height
     );
 }
 

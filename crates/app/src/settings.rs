@@ -424,6 +424,12 @@ impl ReadingMemory {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReaderLayout {
+    /// The fit last picked for each layout mode, by mode name
+    /// ([`ReadingMode::key`]): `page`, `width`, `height` or `original`.
+    /// Both are strings, so that a name from a newer version reads as the
+    /// default rather than breaking the file. Modes not listed use
+    /// [`ReaderSettings::fit`]; changing that default clears the list.
+    pub fits: std::collections::BTreeMap<String, String>,
     /// The full reader hides its bars.
     #[serde(deserialize_with = "lenient_off")]
     pub immersive: bool,

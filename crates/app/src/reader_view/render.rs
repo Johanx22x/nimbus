@@ -7,15 +7,15 @@ use fluent_bundle::FluentArgs;
 use gpui::{
     AnimationExt as _, AnyElement, App, ClickEvent, Context, ElementId, Entity, ImageSource,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Render, Rgba, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
-    Window, canvas, div, img, prelude::FluentBuilder as _, px,
+    ParentElement, PinchEvent, Render, Rgba, ScrollEvent, SharedString, StatefulInteractiveElement,
+    Styled, Window, canvas, div, img, prelude::FluentBuilder as _, px,
 };
 
 use super::{
     CloseReader, Edge, Extent, FirstPage, Fit, KEY_CONTEXT, LastPage, Mode, NextPage, PageError,
-    PageImage, PageState, Presentation, PreviousPage, ReaderView, TURN_SLIDE, ToggleImmersive,
-    TurnLeft, TurnRight, bars_animation, clamp_dock, page_box, scrub_segments, snap_animation,
-    turn_animation,
+    PageImage, PageState, PanDown, PanUp, Presentation, PreviousPage, ReaderView, TURN_SLIDE,
+    ToggleImmersive, TurnLeft, TurnRight, ZoomIn, ZoomOut, ZoomReset, bars_animation, clamp_dock,
+    scrub_segments, snap_animation, turn_animation,
 };
 use crate::{
     i18n::Translate,
@@ -51,6 +51,9 @@ const LABELLED_TURNS: f32 = 560.0;
 
 /// How far the full reader's bars slide as they fade.
 const BAR_SLIDE: f32 = 16.0;
+
+/// The narrowest docked reader whose header holds the zoom in its row.
+const DOCK_ONE_ROW: f32 = 480.0;
 
 /// Height of the docked reader's footer.
 const DOCK_FOOTER: f32 = 56.0;
@@ -317,6 +320,24 @@ impl ReaderView {
         }
     }
 
+    /// The current view on its stage: centred where it fits, panned and
+    /// scrolled where it is larger.
+    fn paged_stage(&mut self, compact: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let tall = self.page_overflow() > 0.0;
+        let wide = self.overflow_x() > 0.0;
+        let boxes = self.view_boxes();
+        let content = self.paged_content(&boxes, compact, cx);
+        div()
+            .size_full()
+            .overflow_hidden()
+            .flex()
+            .when(wide, gpui::Styled::justify_start)
+            .when(!wide, gpui::Styled::justify_center)
+            .when(tall, gpui::Styled::items_start)
+            .when(!tall, gpui::Styled::items_center)
+            .child(content)
+    }
+
     /// The pages of the current view in `boxes` (reading order), wrapped
     /// in the page-turn animation.
     fn paged_content(
@@ -379,14 +400,13 @@ impl ReaderView {
             self.stats.1 = visible.len();
         }
         self.release_unheld(cx);
-        let fit = self.strip_fit();
         let stage = self.stage;
         let pan = self.pan_left();
         let device = self.device_scale;
         let mut pages = Vec::with_capacity(visible.len());
         for i in visible {
             let page = self.drawn(i, cx);
-            let size = page_box(fit, stage, 1, self.size_of(i));
+            let size = self.strip_box(i);
             let left = if size.w > stage.w {
                 -pan
             } else {
@@ -413,8 +433,13 @@ impl ReaderView {
         element
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &TurnLeft, _, cx| this.turn_towards(true, cx)))
-            .on_action(cx.listener(|this, _: &TurnRight, _, cx| this.turn_towards(false, cx)))
+            .on_action(cx.listener(|this, _: &TurnLeft, _, cx| this.arrow(true, cx)))
+            .on_action(cx.listener(|this, _: &TurnRight, _, cx| this.arrow(false, cx)))
+            .on_action(cx.listener(|this, _: &PanUp, _, cx| this.arrow_vertical(false, cx)))
+            .on_action(cx.listener(|this, _: &PanDown, _, cx| this.arrow_vertical(true, cx)))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom_in(cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom_out(cx)))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.reset_zoom(cx)))
             .on_action(cx.listener(|this, _: &NextPage, _, cx| this.page_key(true, cx)))
             .on_action(cx.listener(|this, _: &PreviousPage, _, cx| this.page_key(false, cx)))
             .on_action(cx.listener(|this, _: &FirstPage, _, cx| this.go_to(0, cx)))
@@ -436,16 +461,39 @@ impl ReaderView {
     }
 
     /// Wheel input on the stage.
+    /// Wheel and pinch input on the stage: Ctrl with the wheel, or a
+    /// pinch, zooms around the pointer.
     fn wheeled(element: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
-        element.on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
-            let delta = event.delta.pixel_delta(window.line_height());
-            this.wheel(
-                delta.x.as_f32(),
-                delta.y.as_f32(),
-                !event.delta.precise(),
-                cx,
-            );
-        }))
+        element
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                let delta = event.delta.pixel_delta(window.line_height());
+                let notch = !event.delta.precise();
+                if event.modifiers.control {
+                    let at = (event.position.x.as_f32(), event.position.y.as_f32());
+                    this.wheel_zoom(delta.y.as_f32(), notch, at, cx);
+                } else {
+                    this.wheel(delta.x.as_f32(), delta.y.as_f32(), notch, cx);
+                }
+            }))
+            .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| {
+                let at = (event.position.x.as_f32(), event.position.y.as_f32());
+                this.zoom_by((1.0 + event.delta).max(0.1), Some(at), cx);
+            }))
+    }
+
+    /// A press on the page: a double click toggles the zoom, a single one
+    /// starts panning a page larger than the stage. Returns whether the
+    /// page took the press.
+    fn page_pressed(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) -> bool {
+        let (x, y) = (event.position.x.as_f32(), event.position.y.as_f32());
+        if event.click_count == 2 {
+            self.pan = None;
+            self.toggle_zoom((x, y), cx);
+            return true;
+        }
+        self.start_pan(x, y);
+        cx.notify();
+        self.pan.is_some()
     }
 
     fn render_full(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -463,20 +511,7 @@ impl ReaderView {
         } else if self.mode == Mode::Webtoon {
             self.strip(window, cx)
         } else {
-            let tall = self.page_overflow() > 0.0;
-            let wide = self.overflow_x() > 0.0;
-            let boxes = self.view_boxes();
-            let content = self.paged_content(&boxes, false, cx);
-            div()
-                .size_full()
-                .overflow_hidden()
-                .flex()
-                .when(wide, gpui::Styled::justify_start)
-                .when(!wide, gpui::Styled::justify_center)
-                .when(tall, gpui::Styled::items_start)
-                .when(!tall, gpui::Styled::items_center)
-                .child(content)
-                .into_any_element()
+            self.paged_stage(false, cx).into_any_element()
         };
         // The page area: between the bars, or the whole reader while
         // immersive. Nothing is drawn under a bar laid out beside it.
@@ -491,8 +526,7 @@ impl ReaderView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    this.start_pan(event.position.x.as_f32(), event.position.y.as_f32());
-                    cx.notify();
+                    this.page_pressed(event, cx);
                 }),
             )
             .child(measure_stage(view))
@@ -658,7 +692,7 @@ impl ReaderView {
             .items_center()
             .gap(px(10.0))
             .child(segmented(&options, selected, cx, pick))
-            .child(self.fit_button(cx));
+            .child(self.zoom_controls(cx));
         let window_controls = self.window_controls(cx);
         let row = || {
             div()
@@ -750,24 +784,81 @@ impl ReaderView {
             ))
     }
 
-    /// The button that opens the page-fit menu; where it was drawn is
-    /// kept for the menu to hang from.
-    fn fit_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Theme::get(cx).colors;
-        Self::bar_button(
-            "fit",
-            Icon::Settings,
-            cx.t("reader-fit"),
-            cx,
-            cx.listener(|this, _, _, cx| this.toggle_fit_menu(cx)),
-        )
-        .when(self.fit_menu, move |d| d.bg(colors.surface_raised))
-        .child({
-            let at = std::rc::Rc::clone(&self.fit_button);
-            canvas(move |bounds, _, _| at.set(Some(bounds)), |_, (), _, _| {})
-                .absolute()
-                .inset_0()
-        })
+    /// Zoom out, the zoom in percent (a button that opens the page-fit
+    /// menu, where its bounds are kept for the menu to hang from), and
+    /// zoom in.
+    fn zoom_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let mut args = FluentArgs::new();
+        #[expect(clippy::cast_possible_truncation, reason = "within 1 and 100,000")]
+        let percent = self.zoom_percent().round().clamp(1.0, 100_000.0) as i64;
+        args.set("percent", percent);
+        let (low, high) = self.zoom_range();
+        let fit = div()
+            .id("fit")
+            .debug_selector(|| "fit".into())
+            .h(theme.layout.control)
+            .min_w(px(64.0))
+            .px(theme.spacing.sm)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(theme.radii.lg)
+            .text_size(theme.text.body)
+            .font_weight(theme.weights.semibold)
+            .text_color(c.text)
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .hover(move |s| s.bg(c.surface_raised))
+            .when(self.fit_menu, move |d| d.bg(c.surface_raised))
+            .tooltip(crate::ui::activity::tooltip(cx.t("reader-fit")))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_fit_menu(cx)))
+            .child(cx.t_args("reader-zoom-percent", &args))
+            .child({
+                let at = std::rc::Rc::clone(&self.fit_button);
+                canvas(move |bounds, _, _| at.set(Some(bounds)), |_, (), _, _| {})
+                    .absolute()
+                    .inset_0()
+            });
+        let step = |id: &'static str, glyph, label, enabled: bool, cx: &mut Context<Self>| {
+            let zoom_in = id == "zoom-in";
+            Self::bar_button(
+                id,
+                glyph,
+                label,
+                cx,
+                cx.listener(move |this, _, _, cx| {
+                    if zoom_in {
+                        this.zoom_in(cx);
+                    } else {
+                        this.zoom_out(cx);
+                    }
+                }),
+            )
+            .when(!enabled, |d| d.opacity(0.4))
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.0))
+            .child(step(
+                "zoom-out",
+                Icon::Minus,
+                cx.t("reader-zoom-out"),
+                self.zoom > low + 1e-4,
+                cx,
+            ))
+            .child(crate::ui::focusable(fit, &theme))
+            .child(step(
+                "zoom-in",
+                Icon::Plus,
+                cx.t("reader-zoom-in"),
+                self.zoom < high - 1e-4,
+                cx,
+            ))
     }
 
     /// The page-fit menu under its button.
@@ -783,10 +874,10 @@ impl ReaderView {
         let rows = fits
             .into_iter()
             .filter(|(fit, _)| {
-                self.mode != Mode::Webtoon || matches!(fit, Fit::Width | Fit::Original)
+                self.paging() != Mode::Webtoon || matches!(fit, Fit::Width | Fit::Original)
             })
             .map(|(fit, label)| {
-                let on = self.fit == fit;
+                let on = self.fit() == fit && (self.zoom - 1.0).abs() < 0.01;
                 let el = div()
                     .id(("fit", fit as usize))
                     .debug_selector(move || format!("reader-fit-{}", fit as usize))
@@ -800,7 +891,7 @@ impl ReaderView {
                     .cursor_pointer()
                     .hover(move |s| s.bg(c.surface_raised))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_fit(fit, cx);
+                        this.pick_fit(fit, cx);
                         this.toggle_fit_menu(cx);
                     }))
                     .child(div().flex_1().child(label))
@@ -1030,6 +1121,8 @@ impl ReaderView {
     fn docked_panel(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = Theme::get(cx).clone();
         let colors = theme.colors;
+        let one_row = clamp_dock(self.dock_width, self.window_width) >= DOCK_ONE_ROW;
+        let zoom = self.zoom_controls(cx);
         let header = div()
             .h(px(TOP_BAR))
             .flex_none()
@@ -1037,9 +1130,9 @@ impl ReaderView {
             .flex()
             .items_center()
             .gap(theme.spacing.xs)
-            .border_b_1()
-            .border_color(colors.border)
+            .when(!one_row, |d| d.border_b_1().border_color(colors.border))
             .child(self.title_block(cx).mr(theme.spacing.sm))
+            .map(|d| if one_row { d.child(zoom) } else { d })
             .child(Self::bar_button(
                 "expand",
                 Icon::Maximize,
@@ -1061,7 +1154,26 @@ impl ReaderView {
                 cx,
                 cx.listener(|this, _, _, cx| this.close(cx)),
             ));
+        // Narrow, the zoom gets a row of its own under the title.
+        let zoom_row = (!one_row).then(|| {
+            div()
+                .flex_none()
+                .pb(theme.spacing.sm)
+                .flex()
+                .justify_center()
+                .border_b_1()
+                .border_color(colors.border)
+                .child(self.zoom_controls(cx))
+        });
+        let header = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .when(one_row, |d| d.border_b_1().border_color(colors.border))
+            .child(header)
+            .children(zoom_row);
         let stage = self.compact_stage(px(16.0), false, cx);
+        let menu = self.fit_menu.then(|| self.fit_menu(cx));
         let footer = div()
             .h(px(DOCK_FOOTER))
             .flex_none()
@@ -1080,7 +1192,11 @@ impl ReaderView {
                     .child(self.page_label(cx)),
             )
             .child(self.turn_icon(false, cx));
-        self.panel(cx).child(header).child(stage).child(footer)
+        self.panel(cx)
+            .child(header)
+            .child(stage)
+            .child(footer)
+            .children(menu)
     }
 
     /// The stage of the docked and mini readers: the whole current page,
@@ -1090,28 +1206,36 @@ impl ReaderView {
         pad: gpui::Pixels,
         mini: bool,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> gpui::Stateful<gpui::Div> {
         let view = cx.entity();
-        let boxes = self.view_boxes();
-        let content = self.paged_content(&boxes, mini, cx);
-        div().flex_1().min_h_0().relative().overflow_hidden().child(
-            div()
-                .absolute()
-                .top(pad)
-                .bottom(pad)
-                .left(pad)
-                .right(pad)
-                .child(measure_stage(view))
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(content),
-                ),
-        )
+        let content = self.paged_stage(mini, cx);
+        div()
+            .id("reader-compact-stage")
+            .debug_selector(|| "reader-stage".into())
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    // A zoomed page pans rather than moving the mini card.
+                    if this.page_pressed(event, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(pad)
+                    .bottom(pad)
+                    .left(pad)
+                    .right(pad)
+                    .child(measure_stage(view))
+                    .child(div().absolute().inset_0().child(content)),
+            )
     }
 
     /// The column the docked and mini readers draw in, with their keys,

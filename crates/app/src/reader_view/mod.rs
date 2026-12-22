@@ -106,6 +106,25 @@ pub const STRIP_PAGE: f32 = 0.9;
 const KEEP_BEHIND: usize = 3;
 const KEEP_AHEAD: usize = 5;
 
+/// The least a page is zoomed to, as a share of its own pixels.
+pub const MIN_ZOOM: f32 = 0.25;
+
+/// The most a page is zoomed to, as a share of its own pixels.
+pub const MAX_ZOOM: f32 = 8.0;
+
+/// The zoom levels the zoom buttons and keys step through, in percent of
+/// a page's own pixels.
+pub const ZOOM_STEPS: [f32; 18] = [
+    25.0, 33.0, 50.0, 67.0, 75.0, 90.0, 100.0, 110.0, 125.0, 150.0, 175.0, 200.0, 250.0, 300.0,
+    400.0, 500.0, 600.0, 800.0,
+];
+
+/// The zoom a double click goes to from the fit, in percent.
+pub const DOUBLE_CLICK_ZOOM: f32 = 200.0;
+
+/// How far an arrow key pans a zoomed page, as a share of the stage.
+pub const ARROW_PAN: f32 = 0.2;
+
 /// Pointer travel before a press on the mini card counts as a drag.
 const DRAG_SLOP: f32 = 4.0;
 
@@ -128,6 +147,16 @@ actions!(
         CloseReader,
         /// Hide the full reader's bars, or show them again.
         ToggleImmersive,
+        /// Zoom in a step.
+        ZoomIn,
+        /// Zoom out a step.
+        ZoomOut,
+        /// Back to the fit.
+        ZoomReset,
+        /// Pan a zoomed page up, or scroll the strip up.
+        PanUp,
+        /// Pan a zoomed page down, or scroll the strip down.
+        PanDown,
     ]
 );
 
@@ -145,6 +174,13 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("end", LastPage, context),
         KeyBinding::new("escape", CloseReader, context),
         KeyBinding::new("h", ToggleImmersive, context),
+        KeyBinding::new("ctrl-=", ZoomIn, context),
+        KeyBinding::new("ctrl-+", ZoomIn, context),
+        KeyBinding::new("ctrl-shift-=", ZoomIn, context),
+        KeyBinding::new("ctrl--", ZoomOut, context),
+        KeyBinding::new("ctrl-0", ZoomReset, context),
+        KeyBinding::new("up", PanUp, context),
+        KeyBinding::new("down", PanDown, context),
     ]
 }
 
@@ -209,8 +245,20 @@ pub enum Edge {
 /// reader with [`ReaderView::set_layout`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Layout {
+    /// The fit picked for each layout mode, by [`mode_index`].
+    pub fits: [Fit; 3],
     /// The full reader hides its bars.
     pub immersive: bool,
+}
+
+/// Where `mode`'s entry is in [`Layout::fits`].
+#[must_use]
+pub const fn mode_index(mode: Mode) -> usize {
+    match mode {
+        Mode::Single => 0,
+        Mode::Spread => 1,
+        Mode::Webtoon => 2,
+    }
 }
 
 /// A press on the mini card, and how far it has moved.
@@ -243,7 +291,10 @@ pub struct ReaderView {
 
     page: usize,
     mode: Mode,
-    fit: Fit,
+    /// The fit of each layout mode, by [`mode_index`].
+    fits: [Fit; 3],
+    /// The zoom on top of the fit: 1 draws the fit.
+    zoom: f32,
     presentation: Presentation,
 
     slots: HashMap<usize, Slot>,
@@ -377,7 +428,8 @@ impl ReaderView {
             direction,
             page,
             mode,
-            fit: Fit::default(),
+            fits: [Fit::default(); 3],
+            zoom: 1.0,
             presentation: Presentation::Full,
             slots: HashMap::new(),
             decoded: HashMap::new(),
@@ -467,10 +519,183 @@ impl ReaderView {
         self.mode
     }
 
-    /// How pages are scaled.
+    /// How pages are scaled in the mode they are stepped through now.
     #[must_use]
     pub fn fit(&self) -> Fit {
-        self.fit
+        self.fits[mode_index(self.paging())]
+    }
+
+    /// The zoom on top of the fit: 1 draws the fit, 2 twice as large.
+    #[must_use]
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// The scale the fit draws the current page at: logical pixels per
+    /// pixel of the page.
+    fn fit_scale(&self) -> f32 {
+        let (size, fitted) = if self.paging() == Mode::Webtoon {
+            let size = self.size_of(self.page);
+            (size, page_box(self.strip_fit(), self.stage, 1, size))
+        } else {
+            let sizes: Vec<Extent> = self.visible().map(|i| self.size_of(i)).collect();
+            let boxes = spread_boxes(self.paged_fit(), self.stage, &sizes);
+            match (sizes.first(), boxes.first()) {
+                (Some(s), Some(b)) => (*s, *b),
+                _ => return 1.0,
+            }
+        };
+        let size = if size.h > 0.0 { size } else { UNKNOWN_PAGE };
+        if fitted.h > 0.0 {
+            fitted.h / size.h
+        } else {
+            1.0
+        }
+    }
+
+    /// The current zoom in percent of the page's own pixels, as the top
+    /// bar shows it.
+    #[must_use]
+    pub fn zoom_percent(&self) -> f32 {
+        self.zoom * self.fit_scale() * 100.0
+    }
+
+    /// The zoom range on top of the fit: [`MIN_ZOOM`] to [`MAX_ZOOM`] of
+    /// the page's own pixels, and the fit itself whatever its scale.
+    fn zoom_range(&self) -> (f32, f32) {
+        let scale = self.fit_scale().max(f32::EPSILON);
+        ((MIN_ZOOM / scale).min(1.0), (MAX_ZOOM / scale).max(1.0))
+    }
+
+    /// Zooms to `zoom` (1 is the fit) around the window point `at`, or
+    /// the stage's middle: what is under it stays under it.
+    pub fn zoom_to(&mut self, zoom: f32, at: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        let (low, high) = self.zoom_range();
+        let zoom = zoom.clamp(low, high);
+        #[allow(clippy::float_cmp)]
+        if zoom == self.zoom || !zoom.is_finite() {
+            return;
+        }
+        let stage = self.stage;
+        let (px_, py) = at.map_or((stage.w / 2.0, stage.h / 2.0), |(x, y)| {
+            (x - self.stage_origin.0, y - self.stage_origin.1)
+        });
+        let ratio = zoom / self.zoom;
+        // Where the point is in the content, before.
+        let content = self.content_size();
+        let x0 = if content.w <= stage.w {
+            (stage.w - content.w) / 2.0
+        } else {
+            -self.pan_left()
+        };
+        let u = px_ - x0;
+        let strip = self.paging() == Mode::Webtoon;
+        let (y0, offset) = if strip {
+            let layout = self.strip_layout();
+            (0.0, layout.offset_of(self.anchor, stage.h))
+        } else if content.h <= stage.h {
+            ((stage.h - content.h) / 2.0, 0.0)
+        } else {
+            (-self.page_scroll, 0.0)
+        };
+        let v = py - y0 + offset;
+        self.zoom = zoom;
+        self.lag = None;
+        let content = self.content_size();
+        if content.w > stage.w {
+            self.set_pan_left(u * ratio - px_);
+        }
+        if strip {
+            let layout = self.strip_layout();
+            let offset = (v * ratio - py).clamp(0.0, layout.max_offset(stage.h));
+            self.anchor = layout.anchor_at(offset);
+        } else if content.h > stage.h {
+            self.page_scroll = v * ratio - py;
+        }
+        self.clamp_scroll();
+        if strip {
+            self.strip_moved(cx);
+        }
+        self.prefetch(cx);
+        cx.notify();
+    }
+
+    /// Zooms by `factor` around the window point `at`.
+    fn zoom_by(&mut self, factor: f32, at: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        self.zoom_to(self.zoom * factor, at, cx);
+    }
+
+    /// The zoom steps in percent, the fit's among them so that stepping
+    /// across it stops there.
+    fn zoom_steps(&self) -> Vec<f32> {
+        let fit = self.fit_scale() * 100.0;
+        let mut steps: Vec<f32> = ZOOM_STEPS
+            .iter()
+            .copied()
+            .filter(|p| (p - fit).abs() > 0.5)
+            .chain([fit])
+            .collect();
+        steps.sort_by(f32::total_cmp);
+        steps
+    }
+
+    /// The next zoom step up ([`ZOOM_STEPS`]), around the stage's middle.
+    pub fn zoom_in(&mut self, cx: &mut Context<Self>) {
+        let now = self.zoom_percent();
+        let next = self
+            .zoom_steps()
+            .into_iter()
+            .find(|p| *p > now + 0.5)
+            .unwrap_or(MAX_ZOOM * 100.0);
+        self.zoom_to(self.zoom * next / now.max(f32::EPSILON), None, cx);
+    }
+
+    /// The next zoom step down, around the stage's middle.
+    pub fn zoom_out(&mut self, cx: &mut Context<Self>) {
+        let now = self.zoom_percent();
+        let next = self
+            .zoom_steps()
+            .into_iter()
+            .rev()
+            .find(|p| *p < now - 0.5)
+            .unwrap_or(MIN_ZOOM * 100.0);
+        self.zoom_to(self.zoom * next / now.max(f32::EPSILON), None, cx);
+    }
+
+    /// Back to the fit, the view at its start.
+    pub fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.zoom = 1.0;
+        self.page_scroll = 0.0;
+        self.pan_x = 0.0;
+        self.lag = None;
+        self.clamp_scroll();
+        self.prefetch(cx);
+        cx.notify();
+    }
+
+    /// A double click at the window point `at`: from the fit to
+    /// [`DOUBLE_CLICK_ZOOM`] there, and from any other zoom back to the fit.
+    pub fn toggle_zoom(&mut self, at: (f32, f32), cx: &mut Context<Self>) {
+        if (self.zoom - 1.0).abs() < 0.01 {
+            let target = DOUBLE_CLICK_ZOOM / 100.0 / self.fit_scale().max(f32::EPSILON);
+            self.zoom_to(target, Some(at), cx);
+        } else {
+            self.zoom_to(1.0, Some(at), cx);
+        }
+    }
+
+    /// The size of what the stage shows, zoomed: the view's pages side by
+    /// side, or the strip's widest page drawn and the stage's height.
+    fn content_size(&self) -> Extent {
+        if self.paging() == Mode::Webtoon {
+            Extent::new(self.overflow_x().max(0.0) + self.stage.w, self.stage.h)
+        } else {
+            let boxes = self.view_boxes();
+            Extent::new(
+                boxes.iter().map(|b| b.w).sum(),
+                boxes.iter().map(|b| b.h).fold(0.0, f32::max),
+            )
+        }
     }
 
     /// Where the reader is drawn.
@@ -532,12 +757,15 @@ impl ReaderView {
     #[must_use]
     pub fn layout(&self) -> Layout {
         Layout {
+            fits: self.fits,
             immersive: self.immersive,
         }
     }
 
     /// Takes the layout a previous session left, without reporting it.
     pub fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        self.fits = layout.fits;
+        self.zoom = 1.0;
         self.immersive = layout.immersive;
         self.controls = false;
         cx.notify();
@@ -625,6 +853,7 @@ impl ReaderView {
             return;
         }
         self.mode = mode;
+        self.zoom = 1.0;
         self.page = self.view_of(self.page).start;
         self.page_scroll = 0.0;
         self.pan_x = 0.0;
@@ -634,12 +863,23 @@ impl ReaderView {
         cx.notify();
     }
 
-    /// Changes how pages are scaled.
+    /// Changes how pages are scaled in the mode they are stepped through
+    /// now, back at the fit.
     pub fn set_fit(&mut self, fit: Fit, cx: &mut Context<Self>) {
-        self.fit = fit;
+        self.fits[mode_index(self.paging())] = fit;
+        self.zoom = 1.0;
         self.page_scroll = 0.0;
         self.pan_x = 0.0;
+        self.lag = None;
+        self.clamp_scroll();
+        self.prefetch(cx);
         cx.notify();
+    }
+
+    /// A fit picked from the menu: applied, and kept for the mode.
+    pub fn pick_fit(&mut self, fit: Fit, cx: &mut Context<Self>) {
+        self.set_fit(fit, cx);
+        cx.emit(ReaderEvent::LayoutChanged);
     }
 
     /// Moves the reader to another presentation and tells the host with
@@ -690,6 +930,11 @@ impl ReaderView {
         let forward = page > self.page;
         self.turn = (if forward { 1 } else { -1 }, self.turn.1 + 1);
         self.page = page;
+        // A new page opens at its fit and its start; the strip keeps its
+        // zoom, being one long page.
+        if self.paging() != Mode::Webtoon {
+            self.zoom = 1.0;
+        }
         self.page_scroll = 0.0;
         self.pan_x = 0.0;
         self.page_changed(cx);
@@ -721,6 +966,40 @@ impl ReaderView {
             self.next(cx);
         } else {
             self.previous(cx);
+        }
+    }
+
+    /// The left or right arrow: pans a view wider than the stage until its
+    /// edge, then turns.
+    fn arrow(&mut self, left: bool, cx: &mut Context<Self>) {
+        let overflow = self.overflow_x();
+        if overflow > 0.5 {
+            let at = self.pan_left();
+            let room = if left { at > 0.5 } else { at < overflow - 0.5 };
+            if room {
+                let step = (self.stage.w * ARROW_PAN).max(1.0);
+                self.set_pan_left(if left { at - step } else { at + step });
+                cx.notify();
+                return;
+            }
+        }
+        self.turn_towards(left, cx);
+    }
+
+    /// The up or down arrow: pans a page taller than the stage, or scrolls
+    /// the strip.
+    fn arrow_vertical(&mut self, down: bool, cx: &mut Context<Self>) {
+        let step = (self.stage.h * ARROW_PAN).max(1.0);
+        if self.paging() == Mode::Webtoon {
+            self.scroll_strip(if down { step } else { -step }, false, cx);
+            return;
+        }
+        let overflow = self.page_overflow().max(0.0);
+        let to = (self.page_scroll + if down { step } else { -step }).clamp(0.0, overflow);
+        #[allow(clippy::float_cmp)]
+        if to != self.page_scroll {
+            self.page_scroll = to;
+            cx.notify();
         }
     }
 
@@ -1251,6 +1530,20 @@ impl ReaderView {
 
     /// Wheel input. `dx` and `dy` are in GPUI's sign: negative moves right
     /// and down the book.
+    /// Wheel input with Ctrl held, at the window point `at`: zooms. `dy`
+    /// is in GPUI's sign: positive is up, zooming in.
+    fn wheel_zoom(&mut self, dy: f32, notch: bool, at: (f32, f32), cx: &mut Context<Self>) {
+        if dy == 0.0 {
+            return;
+        }
+        let factor = if notch {
+            if dy > 0.0 { 1.25 } else { 0.8 }
+        } else {
+            (dy / 300.0).exp()
+        };
+        self.zoom_by(factor, Some(at), cx);
+    }
+
     fn wheel(&mut self, dx: f32, dy: f32, notch: bool, cx: &mut Context<Self>) {
         if dx != 0.0 && self.overflow_x() > 0.0 {
             self.set_pan_left(self.pan_left() - dx);
@@ -1291,15 +1584,18 @@ impl ReaderView {
     fn view_boxes(&self) -> Vec<Extent> {
         let sizes: Vec<Extent> = self.visible().map(|i| self.size_of(i)).collect();
         spread_boxes(self.paged_fit(), self.stage, &sizes)
+            .into_iter()
+            .map(|b| Extent::new(b.w * self.zoom, b.h * self.zoom))
+            .collect()
     }
 
     /// How the paged view is scaled: the docked and mini readers show the
     /// whole page.
     fn paged_fit(&self) -> Fit {
-        if self.presentation == Presentation::Full {
-            self.fit
-        } else {
+        if self.presentation == Presentation::Mini {
             Fit::Page
+        } else {
+            self.fit()
         }
     }
 
@@ -1326,22 +1622,18 @@ impl ReaderView {
 
     /// How much taller than the stage the current view is.
     fn page_overflow(&self) -> f32 {
-        if self.presentation != Presentation::Full || self.paging() == Mode::Webtoon {
+        if self.paging() == Mode::Webtoon {
             return 0.0;
         }
         self.view_boxes().iter().map(|b| b.h).fold(0.0, f32::max) - self.stage.h
     }
 
     /// How much wider than the stage the widest thing on it is.
-    fn overflow_x(&self) -> f32 {
-        if self.presentation != Presentation::Full {
-            return 0.0;
-        }
+    pub(crate) fn overflow_x(&self) -> f32 {
         let width = if self.paging() == Mode::Webtoon {
-            let fit = self.strip_fit();
             self.strip_visible
                 .clone()
-                .map(|i| page_box(fit, self.stage, 1, self.size_of(i)).w)
+                .map(|i| self.strip_box(i).w)
                 .fold(0.0, f32::max)
         } else {
             self.view_boxes().iter().map(|b| b.w).sum()
@@ -1357,7 +1649,7 @@ impl ReaderView {
 
     /// How the strip scales pages: as wide as the stage, or at their size.
     fn strip_fit(&self) -> Fit {
-        if self.fit == Fit::Original {
+        if self.fits[mode_index(Mode::Webtoon)] == Fit::Original {
             Fit::Original
         } else {
             Fit::Width
@@ -1370,8 +1662,13 @@ impl ReaderView {
         if self.stage.w <= 0.0 || self.stage.h <= 0.0 {
             return Strip::default();
         }
-        let fit = self.strip_fit();
-        Strip::new((0..self.count()).map(|i| page_box(fit, self.stage, 1, self.size_of(i)).h))
+        Strip::new((0..self.count()).map(|i| self.strip_box(i).h))
+    }
+
+    /// The box page `index` is drawn in on the strip, zoomed.
+    fn strip_box(&self, index: usize) -> Extent {
+        let fitted = page_box(self.strip_fit(), self.stage, 1, self.size_of(index));
+        Extent::new(fitted.w * self.zoom, fitted.h * self.zoom)
     }
 
     /// How far the shown strip trails the real offset at `now`.
@@ -1418,6 +1715,22 @@ impl ReaderView {
             self.prefetch(cx);
             cx.notify();
         } else {
+            self.page = page;
+            self.page_changed(cx);
+        }
+    }
+
+    /// Bookkeeping after the strip's anchor moved other than by a scroll.
+    fn strip_moved(&mut self, cx: &mut Context<Self>) {
+        let strip = self.strip_layout();
+        let view = self.stage.h;
+        let offset = strip.offset_of(self.anchor, view);
+        let page = if !strip.is_empty() && strip.at_end(offset, view) {
+            self.count().saturating_sub(1)
+        } else {
+            self.anchor.page
+        };
+        if page != self.page && page < self.count() {
             self.page = page;
             self.page_changed(cx);
         }
