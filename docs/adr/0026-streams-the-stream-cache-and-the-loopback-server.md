@@ -150,3 +150,21 @@ and downloading to watch later should go straight to the library.
   torrent in a library root that no download names stays a stray,
   paused and shown (ADR 0020). Eviction deletes a torrent only while the
   engine has it in the cache root.
+- 2026-12-22, `Engine::stream` (M3 PR 9, `crates/torrent/src/streaming.rs`):
+  a `StreamHandle` owns one route, named `stream.<ext>` from a fixed
+  list (never the torrent's name). Every piece is read back from disk
+  and its SHA-1 compared before any byte of it is served, once per
+  handle; a piece that fails cuts the response short. Each response
+  holds a librqbit file stream at its read position, so librqbit's
+  32 MiB window follows the player and goes with the response; until
+  the file's first and last 4 MiB are in, two more file streams hold
+  windows there (one stream at a time gets that prefetch). librqbit's
+  blocking permits are raised to 15, so 4 responses, the prefetch and a
+  container check leave its 8 default ones to disk writes (S3 finding
+  5). Dropping the handle, `Engine::remove` and shutdown remove the
+  route; a move or an engine restart wakes waiting reads so they find
+  the torrent again. A torrent done seeding streams from its files.
+  `StreamHandle::check_container` is the check before the player sees a
+  video URL; the playback service must call it (it is not enforced by
+  the route, since companions do not pass it). `Engine::stream` does
+  not resume a paused torrent.
