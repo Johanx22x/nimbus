@@ -46,7 +46,7 @@ use domain::{
         ScannedVideo,
     },
     media,
-    playback::{MAX_LABEL_LEN, MAX_LANGUAGE_LEN},
+    playback::MAX_LABEL_LEN,
 };
 use parser::anime::{self, Kind};
 use sha2::{Digest, Sha256};
@@ -303,11 +303,9 @@ const NOT_LANGUAGES: &[&str] = &[
 
 /// A language tag as file names spell it: two or three letters, then
 /// optionally `-` and a region or script of two to four letters or
-/// digits (`en`, `jpn`, `pt-BR`, `es-419`, `zh-Hans`).
+/// digits (`en`, `jpn`, `pt-BR`, `es-419`, `zh-Hans`). Such a tag is at
+/// most 8 bytes, well inside the store's 16.
 fn looks_like_language(word: &str) -> bool {
-    if word.len() > MAX_LANGUAGE_LEN {
-        return false;
-    }
     let (primary, region) = word
         .split_once('-')
         .map_or((word, None), |(p, r)| (p, Some(r)));
@@ -448,18 +446,11 @@ fn companion_numbers(name: &str) -> (Option<Number>, Option<Season>) {
         .map_or(found, |(head, _)| numbers(head))
 }
 
-/// Reads up to `buf.len()` bytes, fewer only at the end of the file.
-fn read_up_to(file: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match file.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(filled)
+/// The first `len` bytes of `file`, fewer only at its end.
+fn head(file: &mut fs::File, len: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(len);
+    file.take(len as u64).read_to_end(&mut out)?;
+    Ok(out)
 }
 
 /// Opens `path`, which must still be the regular file `listed` says, of
@@ -522,9 +513,7 @@ fn probe_video(
     stored: Option<ContentHash>,
 ) -> io::Result<Option<ContentHash>> {
     let mut file = open_listed(path, listed)?;
-    let mut head = vec![0; media::SNIFF_LEN];
-    let n = read_up_to(&mut file, &mut head)?;
-    if media::sniff(&head[..n]).is_none() {
+    if media::sniff(&head(&mut file, media::SNIFF_LEN)?).is_none() {
         return Ok(None);
     }
     if let Some(hash) = stored {
@@ -589,15 +578,14 @@ fn companion_ok(found: &Found, role: CompanionRole) -> io::Result<bool> {
         return Ok(false);
     }
     let mut file = open_listed(&found.path, &found.meta)?;
-    let mut head = vec![0; SUBTITLE_HEAD.max(media::SNIFF_LEN)];
-    let n = read_up_to(&mut file, &mut head)?;
-    let head = &head[..n];
     Ok(match role {
         CompanionRole::Subtitle => {
             let ext = extension(&found.path).unwrap_or_default();
-            looks_like_subtitle(&head[..n.min(SUBTITLE_HEAD)], &ext)
+            looks_like_subtitle(&head(&mut file, SUBTITLE_HEAD)?, &ext)
         }
-        CompanionRole::Audio => media::sniff(head) == Some(media::Container::Matroska),
+        CompanionRole::Audio => {
+            media::sniff(&head(&mut file, media::SNIFF_LEN)?) == Some(media::Container::Matroska)
+        }
     })
 }
 
@@ -609,13 +597,12 @@ pub(crate) struct Scanned {
 }
 
 /// Scans the videos of `files` into episodes, with their companions.
-/// `series` is the series folder relative to `root` (empty for loose
-/// files), whose name, and the names of the folders between it and a
-/// video, may give the season. `budget` is how many more videos may be
-/// taken; every video, companion or file left out adds to `skipped`.
+/// The series folder sits directly in the library folder, so its name
+/// and the names of the folders between it and a video may give the
+/// season. `budget` is how many more videos may be taken; every video,
+/// companion or file left out adds to `skipped`.
 pub(crate) fn episodes(
     files: Files,
-    series: &Path,
     known: &KnownFiles,
     budget: &mut usize,
     skipped: &mut usize,
@@ -657,7 +644,7 @@ pub(crate) fn episodes(
         let (number, own_season) = numbers(&stem);
         let season = own_season.or_else(|| {
             dir.ancestors()
-                .take_while(|d| d.starts_with(series) && !d.as_os_str().is_empty())
+                .take_while(|d| !d.as_os_str().is_empty())
                 .find_map(|d| d.file_name()?.to_str().and_then(folder_season))
         });
         titles.push(anime::parse(&stem).title.filter(|t| !t.is_empty()));
@@ -946,6 +933,37 @@ pub(crate) mod tests {
         assert!(hash(b"abc", 8).is_err());
         assert!(hash(long, 25).is_err());
         assert_eq!(hash(b"", 0).unwrap(), sha(&[&0u64.to_le_bytes()]));
+    }
+
+    #[test]
+    fn a_file_outside_the_library_folder_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let path = other.path().join("Kite - 01.mkv");
+        std::fs::write(&path, mkv()).unwrap();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        let mut files = Files::default();
+        files.push(dir.path(), "Kite - 01.mkv".into(), path, meta);
+        assert_eq!((files.videos.len(), files.skipped), (0, 1));
+    }
+
+    #[test]
+    fn a_file_is_opened_only_as_it_was_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mkv");
+        let b = dir.path().join("b.mkv");
+        std::fs::write(&a, b"aaaa").unwrap();
+        std::fs::write(&b, b"bbbb").unwrap();
+        let listed = std::fs::symlink_metadata(&a).unwrap();
+        assert!(open_listed(&a, &listed).is_ok());
+        // Grown since it was listed.
+        std::fs::write(&a, b"aaaaa").unwrap();
+        assert!(open_listed(&a, &listed).is_err());
+        // Another file of the same length in its place.
+        std::fs::write(&a, b"aaaa").unwrap();
+        let listed = std::fs::symlink_metadata(&a).unwrap();
+        std::fs::rename(&b, &a).unwrap();
+        assert!(open_listed(&a, &listed).is_err());
     }
 
     fn target<'a>(dir: &'a str, stem: &'a str, number: Option<u32>) -> Target<'a> {

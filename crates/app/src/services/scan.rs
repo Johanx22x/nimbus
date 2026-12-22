@@ -487,7 +487,7 @@ fn add_anime(
     skipped: &mut usize,
 ) {
     for (path, files) in anime {
-        let episodes = video::episodes(files, Path::new(&path), known, budget, skipped);
+        let episodes = video::episodes(files, known, budget, skipped);
         if !episodes.is_empty() {
             works.insert(
                 path.clone(),
@@ -501,7 +501,7 @@ fn add_anime(
         }
     }
     let mut by_title: BTreeMap<String, String> = BTreeMap::new();
-    for episode in video::episodes(loose_videos, Path::new(""), known, budget, skipped) {
+    for episode in video::episodes(loose_videos, known, budget, skipped) {
         let title = episode
             .title
             .clone()
@@ -1199,14 +1199,115 @@ mod tests {
         write(&kite.join("other.txt"), b"x");
         let files = video::walk(dir.path(), &kite);
         assert_eq!((files.videos.len(), files.skipped), (1, 1));
+        video(&kite.join("Kite - 02.mkv"), &mkv(), 1);
         let mut capped = video::Files::default();
-        let mut left = 1;
+        let mut left = 2;
         video::walk_into(dir.path(), &kite, 0, &mut capped, &mut left);
-        assert_eq!((capped.videos.len(), capped.skipped), (1, 1));
+        assert_eq!((capped.videos.len(), capped.skipped), (2, 1));
         let mut none = video::Files::default();
         let mut left = 0;
         video::walk_into(dir.path(), &kite, 0, &mut none, &mut left);
-        assert_eq!((none.videos.len(), none.skipped), (0, 2));
+        assert_eq!((none.videos.len(), none.skipped), (0, 3));
+        // The cap holds across the folders of one series.
+        let season = kite.join("Season 2");
+        video(&season.join("Kite - 03.mkv"), &mkv(), 1);
+        video(&season.join("Kite - 04.mkv"), &mkv(), 1);
+        let mut two = video::Files::default();
+        let mut left = 3;
+        video::walk_into(dir.path(), &kite, 0, &mut two, &mut left);
+        assert_eq!((two.videos.len(), two.skipped), (2, 2), "{left}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_folders_and_files_are_counted_as_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        video(&root.join("Kite/Kite - 01.mkv"), &mkv(), 1);
+        video(&root.join("Kite/Kite - 02.mkv"), &mkv(), 1);
+        write(&root.join("Kite/Kite - 01.en.ass"), ASS);
+        let locked_dir = root.join("Kite/Season 2");
+        fs::create_dir_all(&locked_dir).unwrap();
+        let locked = [
+            root.join("Kite/Kite - 02.mkv"),
+            root.join("Kite/Kite - 01.en.ass"),
+            locked_dir,
+        ];
+        let set = |mode| {
+            for path in &locked {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        set(0o000);
+        let scanned = scan_counted(root, &KnownFiles::new());
+        set(0o755);
+        let (scan, skipped) = scanned.unwrap();
+        let work = work(&scan, "Kite");
+        assert_eq!(work.chapters.len(), 1);
+        assert_eq!(work.chapters[0].video.as_ref().unwrap().companions, []);
+        assert_eq!(skipped, 3);
+    }
+
+    #[test]
+    fn companions_with_no_video_are_counted_as_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        video(&root.join("Kite/Kite - 01.mkv"), &mkv(), 1);
+        video(&root.join("Kite/Kite - 02.mkv"), &mkv(), 1);
+        write(&root.join("Kite/English.ass"), ASS);
+        write(&root.join("Kite/Kite - 02.en.ass"), ASS);
+        let (scan, skipped) = scan_counted(root, &KnownFiles::new()).unwrap();
+        let two = episode(work(&scan, "Kite"), "Kite/Kite - 02.mkv");
+        assert_eq!(two.video.as_ref().unwrap().companions.len(), 1);
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn a_stored_hash_needs_the_same_size_time_and_scheme() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("Atlas/Atlas c01.cbz"), b"content");
+        video(&dir.path().join("Kite/Kite - 01.mkv"), &mkv(), 1);
+        let first = scan(dir.path(), &KnownFiles::new()).unwrap();
+        let stored = ContentHash::from_bytes([9; 32]);
+        for work in &first.works {
+            let file = &work.chapters[0].file;
+            let scheme = if work.kind == MediaKind::Anime {
+                HashScheme::Partial
+            } else {
+                HashScheme::Whole
+            };
+            let with = |size, modified, scheme| {
+                let known = KnownFiles::from([(
+                    file.path.clone(),
+                    Known {
+                        size,
+                        modified,
+                        hash: stored,
+                        scheme,
+                    },
+                )]);
+                let again = scan(dir.path(), &known).unwrap();
+                again
+                    .works
+                    .iter()
+                    .flat_map(|w| &w.chapters)
+                    .find(|c| c.file.path == file.path)
+                    .unwrap()
+                    .file
+                    .hash
+            };
+            let other = if scheme == HashScheme::Whole {
+                HashScheme::Partial
+            } else {
+                HashScheme::Whole
+            };
+            let (size, modified) = (file.size, file.modified);
+            assert_eq!(with(size, modified, scheme), stored, "{work:?}");
+            assert_eq!(with(size + 1, modified, scheme), file.hash);
+            assert_eq!(with(size, Timestamp::from_millis(1), scheme), file.hash);
+            assert_eq!(with(size, modified, other), file.hash);
+        }
     }
 
     #[test]
@@ -1216,13 +1317,7 @@ mod tests {
         video(&dir.path().join("Kite/Kite - 02.mkv"), &mkv(), 2);
         let files = video::walk(dir.path(), &dir.path().join("Kite"));
         let (mut budget, mut skipped) = (1, 0);
-        let episodes = video::episodes(
-            files,
-            Path::new("Kite"),
-            &KnownFiles::new(),
-            &mut budget,
-            &mut skipped,
-        );
+        let episodes = video::episodes(files, &KnownFiles::new(), &mut budget, &mut skipped);
         assert_eq!((episodes.len(), budget, skipped), (1, 0, 1));
     }
 }
