@@ -9,7 +9,7 @@
 //! first page of its first chapter, scaled down off the UI thread and
 //! kept in the image cache. A work with neither, or with images that do
 //! not load, gets generated art: a gradient picked from its title, with
-//! the title on it. The order is one rule, [`sources`], for every screen.
+//! the title on it. The order is one rule, [`sources()`], for every screen.
 
 use std::{path::Path, sync::Arc};
 
@@ -59,14 +59,14 @@ pub fn sources<'a>(file: Option<&'a Path>, url: Option<&'a ImageUrl>) -> Vec<Art
         .collect()
 }
 
-/// The cover sources of `item` ([`sources`]): the cover the tracker sent
+/// The cover sources of `item` ([`sources()`]): the cover the tracker sent
 /// with its list entry, then its first page on disk, then generated art.
 ///
 /// The list entry is the only tracker source here: a work linked to the
 /// tracker whose entry is not in the lists the app holds (they have not
 /// loaded yet, or the work was taken off them) shows its file or
 /// generated art, unless the screen has the tracker's cover from
-/// elsewhere and passes it to [`sources`] itself, as the work page does
+/// elsewhere and passes it to [`sources()`] itself, as the work page does
 /// with the page it read.
 #[must_use]
 pub fn cover_sources(item: &Item) -> Vec<Art<'_>> {
