@@ -2156,3 +2156,40 @@ fn a_larger_window_keeps_the_zoom_within_its_limit(cx: &mut TestAppContext) {
     rig.keys("ctrl--");
     assert!(percent(&mut rig) < fit);
 }
+
+#[gpui::test]
+fn the_strip_zooms_around_the_pointer_from_narrower_than_the_stage(cx: &mut TestAppContext) {
+    no_wheel_easing(cx);
+    let mut rig = open(cx, zoomable(20), 6, Mode::Webtoon);
+    rig.cx.simulate_resize(gpui::size(px(1000.0), px(800.0)));
+    rig.draw();
+    // Under the fit: the pages are narrower than the stage, centred.
+    rig.keys("ctrl--");
+    assert!(zoom(&mut rig) < 1.0);
+    assert!(rig.reader.read_with(rig.cx, |r, _| r.overflow_x()) < 0.0);
+    let stage = rig.cx.debug_bounds("reader-stage").expect("the stage");
+    let (x, y) = (
+        stage.left().as_f32() + stage.size.width.as_f32() / 3.0,
+        stage.top().as_f32() + stage.size.height.as_f32() / 2.0,
+    );
+    let page = (0..20)
+        .filter_map(|i| page_bounds(&mut rig, i).map(|b| (i, b)))
+        .find(|(_, b)| b.top().as_f32() <= y && y < b.bottom().as_f32())
+        .expect("a page under the point");
+    let fraction = (x - page.1.left().as_f32()) / page.1.size.width.as_f32();
+    // One pinch from narrower than the stage to wider than it.
+    hover(&mut rig, x, y);
+    rig.cx.simulate_event(gpui::PinchEvent {
+        position: point(px(x), px(y)),
+        delta: 1.0,
+        ..Default::default()
+    });
+    rig.draw();
+    let wide = rig
+        .reader
+        .read_with(rig.cx, |r, _| (r.zoom(), r.overflow_x()));
+    assert!(wide.1 > 0.0, "{wide:?}");
+    let after = page_bounds(&mut rig, page.0).expect("the page");
+    let at = after.left().as_f32() + after.size.width.as_f32() * fraction;
+    assert!((at - x).abs() < 1.0, "{at} vs {x}");
+}

@@ -739,7 +739,14 @@ impl ReaderView {
     /// side, or the strip's widest page drawn and the stage's height.
     fn content_size(&self) -> Extent {
         if self.paging() == Mode::Webtoon {
-            Extent::new(self.overflow_x().max(0.0) + self.stage.w, self.stage.h)
+            // The widest page drawn: narrower ones are centred too.
+            let widest = self
+                .strip_visible
+                .clone()
+                .map(|i| self.strip_box(i).w)
+                .fold(0.0, f32::max);
+            let width = if widest > 0.0 { widest } else { self.stage.w };
+            Extent::new(width, self.stage.h)
         } else {
             let boxes = self.view_boxes();
             Extent::new(
