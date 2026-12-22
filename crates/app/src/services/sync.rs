@@ -1415,6 +1415,22 @@ impl Engine {
             }
         }
         store.set_device_bases(key, device_now)?;
+        // The tracker's cover of each linked entry, kept with the link so
+        // the work keeps it once the entry leaves the lists.
+        let covers = by_work
+            .iter()
+            .filter_map(|(work, wk)| {
+                let entry = entries.get(wk)?;
+                Some((
+                    *work,
+                    convert::to_domain_remote(entry.media.id),
+                    entry.cover.as_ref().map(|u| u.as_str().to_owned()),
+                ))
+            })
+            .collect();
+        if store.set_link_covers(key, covers)? > 0 {
+            links_changed = true;
+        }
         // A rewatch ends once the tracker is back where this device was.
         let caught_up: Vec<WorkId> = rewatches
             .iter()

@@ -15,6 +15,14 @@ use domain::{
 use storage::Store;
 use tracker::{ListEntry, MediaKind};
 
+/// The hosts a cover kept with a link may be on when it is read back:
+/// the default tracker's, which the cover fetcher allows (`shell.rs`);
+/// in tests, the fake tracker's.
+#[cfg(not(test))]
+const LINK_COVER_HOSTS: &[&str] = tracker::DEFAULT_IMAGE_HOSTS;
+#[cfg(test)]
+const LINK_COVER_HOSTS: &[&str] = &[tracker::fake::IMAGE_HOST];
+
 /// One local work with what the library screen shows of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalWork {
@@ -26,6 +34,10 @@ pub struct LocalWork {
     pub link: Option<TrackerLink>,
     /// The first chapter on disk, absolute: its first page is the cover.
     pub cover: Option<PathBuf>,
+    /// The tracker's cover of the entry it is linked to, as kept with the
+    /// link ([`storage::Store::link_covers`]): shown when the entry is
+    /// not in the lists the app holds.
+    pub link_cover: Option<tracker::ImageUrl>,
     /// When its newest file on disk was last modified: when it was added
     /// to the folders, as far as the files tell.
     pub added: Option<domain::time::Timestamp>,
@@ -76,6 +88,17 @@ pub fn load_local(store: &Store, tracker: Option<&TrackerKey>) -> storage::Resul
         .into_iter()
         .map(|f| (f.id, f.path))
         .collect();
+    // Checked again as read, against the hosts the cover fetcher allows.
+    let mut link_covers: BTreeMap<_, _> = match tracker {
+        Some(key) => store
+            .link_covers(key)?
+            .into_iter()
+            .filter_map(|(work, raw)| {
+                Some((work, tracker::ImageUrl::parse(&raw, LINK_COVER_HOSTS)?))
+            })
+            .collect(),
+        None => BTreeMap::new(),
+    };
     let mut works = Vec::new();
     for work in store.works(None)? {
         let progress = store.work_progress(work.id)?;
@@ -90,11 +113,13 @@ pub fn load_local(store: &Store, tracker: Option<&TrackerKey>) -> storage::Resul
                 .map(|root| root.join(&c.file.path))
         });
         let added = chapters.iter().map(|c| c.file.modified).max();
+        let link_cover = link.as_ref().and_then(|_| link_covers.remove(&work.id));
         works.push(LocalWork {
             work,
             progress,
             link,
             cover,
+            link_cover,
             added,
         });
     }

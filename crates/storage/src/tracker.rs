@@ -300,6 +300,8 @@ impl Store {
                      (work_id, tracker, remote_id, status, score, remote_progress, synced_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT (work_id, tracker) DO UPDATE SET
+                     cover_url = CASE WHEN remote_id = excluded.remote_id
+                                 THEN cover_url END,
                      remote_id = excluded.remote_id,
                      status = excluded.status,
                      score = excluded.score,
@@ -316,6 +318,58 @@ impl Store {
                 ],
             )?;
             Ok(())
+        })
+    }
+
+    /// Stores the cover image address the tracker gave for each linked
+    /// entry: `(work, entry, url)`, each written only while `work` is
+    /// still linked to `entry` on `tracker` and only when it changes.
+    /// `None` clears it. Returns how many links changed.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn set_link_covers(
+        &self,
+        tracker: &TrackerKey,
+        covers: Vec<(WorkId, RemoteId, Option<String>)>,
+    ) -> Result<usize> {
+        let tracker = tracker.clone();
+        self.write(move |tx| {
+            let mut stmt = tx.prepare(
+                "UPDATE tracker_links SET cover_url = ?4
+                 WHERE work_id = ?1 AND tracker = ?2 AND remote_id = ?3
+                   AND cover_url IS NOT ?4",
+            )?;
+            let mut changed = 0;
+            for (work, remote, url) in &covers {
+                let url = url.as_deref().filter(|u| (1..=2048).contains(&u.len()));
+                changed +=
+                    stmt.execute(params![work.raw(), tracker.as_str(), remote.as_str(), url])?;
+            }
+            Ok(changed)
+        })
+    }
+
+    /// The cover image address stored for every link to `tracker`, by
+    /// work: only links that have one.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn link_covers(&self, tracker: &TrackerKey) -> Result<Vec<(WorkId, String)>> {
+        let tracker = tracker.clone();
+        self.read(move |tx| {
+            let mut stmt = tx.prepare(
+                "SELECT work_id, cover_url FROM tracker_links
+                 WHERE tracker = ?1 AND cover_url IS NOT NULL ORDER BY work_id",
+            )?;
+            let rows = stmt
+                .query_map([tracker.as_str()], |row| {
+                    Ok((WorkId::from_raw(row.get(0)?), row.get(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
         })
     }
 

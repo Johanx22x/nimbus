@@ -1946,6 +1946,49 @@ mod tests {
         });
     }
 
+    /// A cover a page read is kept with the link of the local work linked
+    /// to that entry, and the library reads it back with the work, so it
+    /// shows with the entry off the lists.
+    #[gpui::test]
+    fn a_cover_a_page_read_is_kept_with_the_works_link(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        fixtures::engine(&f, true).cycle(std::time::SystemTime::now());
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        cx.run_until_parked();
+        let host = tracker::fake::IMAGE_HOST;
+        let read = tracker::ImageUrl::parse(&format!("https://{host}/page/10.jpg"), &[host]);
+        let key = WorkKey {
+            kind: tracker::MediaKind::Manga,
+            id: tracker::RemoteId(10),
+        };
+        services.update(cx, |s, cx| s.note_cover(key, read.clone(), cx));
+        cx.run_until_parked();
+        let tracker_key = services.read_with(cx, |s, _| s.tracker_key().cloned().unwrap());
+        let lantern = f
+            .store
+            .works(None)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.title == "Lantern Atlas")
+            .unwrap()
+            .id;
+        assert_eq!(
+            f.store.link_covers(&tracker_key).unwrap(),
+            [(lantern, read.as_ref().unwrap().as_str().to_owned())]
+        );
+        let local = model::load_local(&f.store, Some(&tracker_key)).unwrap();
+        let work = local.works.iter().find(|w| w.work.id == lantern).unwrap();
+        assert_eq!(work.link_cover, read);
+    }
+
     #[gpui::test]
     fn the_title_language_follows_the_session_not_the_list_read(cx: &mut TestAppContext) {
         use tracker::TitleLanguage::{Native, Romaji};

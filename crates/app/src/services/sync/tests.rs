@@ -2384,3 +2384,41 @@ fn keeping_this_device_adds_a_removed_entry_back() {
             .any(|x| x.media.id == RemoteId(10) && x.progress.count == 3)
     );
 }
+
+/// A pass keeps the tracker's cover of each linked entry with its link,
+/// so it stays once the entry leaves the lists, and follows a new cover.
+#[test]
+fn a_pass_keeps_the_entrys_cover_with_the_link() {
+    let f = fixture();
+    let host = "img.example.test";
+    let url = |path: &str| tracker::ImageUrl::parse(&format!("https://{host}/{path}"), &[host]);
+    let mut lantern = fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Current,
+        1,
+    );
+    lantern.cover = url("cover/10.png");
+    f.fake.put_entry(lantern.clone());
+    let mut e = engine(&f, true);
+    assert!(e.cycle(now()).links_changed);
+    let work = f.store.works(None).unwrap()[0].id;
+    let key = e.key().clone();
+    let kept = |f: &Fixture| f.store.link_covers(&key).unwrap();
+    assert_eq!(kept(&f), [(work, format!("https://{host}/cover/10.png"))]);
+    assert!(!e.cycle(now()).links_changed, "the same cover: no change");
+
+    lantern.cover = url("cover/10b.png");
+    f.fake.put_entry(lantern);
+    assert!(e.cycle(now()).links_changed, "a new cover");
+    assert_eq!(kept(&f), [(work, format!("https://{host}/cover/10b.png"))]);
+
+    f.fake.remove_entry(MediaKind::Manga, RemoteId(10));
+    e.cycle(now());
+    assert_eq!(
+        kept(&f),
+        [(work, format!("https://{host}/cover/10b.png"))],
+        "kept once the entry leaves the lists"
+    );
+}

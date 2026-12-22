@@ -282,7 +282,8 @@ impl TrackedHost for WorkView {
                 id: d.card.media.id,
             };
             let cover = crate::services::covers::best(&d.card.cover);
-            self.services.update(cx, |s, _| s.note_cover(key, cover));
+            self.services
+                .update(cx, |s, cx| s.note_cover(key, cover, cx));
         }
     }
 }

@@ -881,3 +881,42 @@ fn a_present_work_whose_files_all_changed_keeps_its_id() {
     assert_eq!(now, ids);
     assert_eq!(remote_of(&f, series).as_deref(), Some("101"));
 }
+
+/// A link keeps the tracker's cover address while it points at the same
+/// entry, a stale entry or an oversized address writes nothing, and
+/// moving the link to another entry forgets the old cover.
+#[test]
+fn a_link_keeps_its_cover_until_it_moves_to_another_entry() {
+    let f = Fixture::new();
+    f.store.upsert_library(sample(folder()), at(10)).unwrap();
+    let series = f.store.works(None).unwrap()[0].id;
+    let tracker = TrackerKey::new("example").unwrap();
+    let cover = "https://img.example.test/cover/101.jpg".to_owned();
+    link_and_queue(&f, series, "101");
+    assert_eq!(f.store.link_covers(&tracker).unwrap(), []);
+    let id = |s: &str| RemoteId::new(s).unwrap();
+    let set = |remote: &str, url: Option<String>| {
+        f.store
+            .set_link_covers(&tracker, vec![(series, id(remote), url)])
+            .unwrap()
+    };
+    assert_eq!(set("101", Some(cover.clone())), 1);
+    assert_eq!(set("101", Some(cover.clone())), 0, "unchanged: no write");
+    assert_eq!(set("202", Some("https://img.example.test/x".into())), 0);
+    assert_eq!(set("101", Some("x".repeat(2049))), 1, "too long: cleared");
+    assert_eq!(f.store.link_covers(&tracker).unwrap(), []);
+    set("101", Some(cover.clone()));
+    assert_eq!(
+        f.store.link_covers(&tracker).unwrap(),
+        [(series, cover.clone())]
+    );
+
+    // Linked again to the same entry, as sync does: the cover stays.
+    link_and_queue(&f, series, "101");
+    assert_eq!(f.store.link_covers(&tracker).unwrap(), [(series, cover)]);
+    // To another entry: it goes.
+    link_and_queue(&f, series, "202");
+    assert_eq!(f.store.link_covers(&tracker).unwrap(), []);
+    let other = TrackerKey::new("example-2").unwrap();
+    assert_eq!(f.store.link_covers(&other).unwrap(), []);
+}

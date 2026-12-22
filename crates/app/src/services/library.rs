@@ -64,6 +64,15 @@ impl Item {
         self.entry.as_ref().and_then(|e| e.cover.as_ref())
     }
 
+    /// The tracker's cover: the one sent with its list entry, else the
+    /// one kept with its local work's link, so a linked work whose entry
+    /// left the lists keeps it with no request for the entry.
+    #[must_use]
+    pub fn tracker_cover(&self) -> Option<&tracker::ImageUrl> {
+        self.list_cover()
+            .or_else(|| self.local.as_ref().and_then(|l| l.link_cover.as_ref()))
+    }
+
     /// The cover's dominant colour the tracker sent with its list entry,
     /// if any: the cover's placeholder before it was ever downloaded.
     #[must_use]
@@ -390,6 +399,7 @@ pub(crate) mod tests {
                 synced_at: None,
             }),
             cover: None,
+            link_cover: None,
             added: None,
         }
     }
