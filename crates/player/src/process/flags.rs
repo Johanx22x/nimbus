@@ -121,6 +121,16 @@ pub(crate) fn security_flags(plan: &Plan<'_>) -> Vec<Flag> {
         // The console runs any command typed into it (the plan's
         // `--load-osd-console` is a deprecated alias of this in 0.42).
         off(OptionName::new("options/load-console")),
+        // The built-in menu script reads `audio-device-list`, which
+        // connects to the sound server (`PipeWire`, then `PulseAudio`)
+        // even with no audio output, and the `PulseAudio` client then
+        // writes a cookie under `~/.config/pulse` (found by the hostile
+        // media tests on mpv 0.42). Its two front ends go with it: the
+        // context menu and the command palette (which needs the console,
+        // off above). Teno has its own menus.
+        off(OptionName::new("options/load-select")),
+        off(OptionName::new("options/load-context-menu")),
+        off(OptionName::new("options/load-commands")),
         // No files opened beside the one asked for.
         off(OptionName::new("options/sub-auto")),
         off(OptionName::new("options/audio-file-auto")),
