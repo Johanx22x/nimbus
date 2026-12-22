@@ -209,7 +209,7 @@ impl FeedEditor {
         ];
         for (f, which) in fields {
             cx.subscribe(f, move |this, _, event, cx| match event {
-                FieldEvent::Cancel => cx.emit(EditorEvent::Close),
+                FieldEvent::Cancel => this.close(cx),
                 FieldEvent::Submit if which == Field::Query => this.run_test(cx),
                 FieldEvent::Submit => this.save(cx),
                 FieldEvent::Changed => this.changed(which, cx),
@@ -284,6 +284,15 @@ impl FeedEditor {
                 cx.notify();
             });
         }));
+    }
+
+    /// Closes without a change. While a save or removal runs it waits
+    /// for the answer: a success closes the editor and the list shows it,
+    /// a failure is shown here rather than lost.
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        if !self.busy {
+            cx.emit(EditorEvent::Close);
+        }
     }
 
     /// The feed being edited, `None` for a new one.
@@ -1046,7 +1055,7 @@ impl FeedEditor {
                 cx.t("dialog-cancel"),
                 cx,
                 move |_, _, cx| {
-                    let _ = cancel.update(cx, |_, cx| cx.emit(EditorEvent::Close));
+                    let _ = cancel.update(cx, Self::close);
                 },
             ))
             .child(primary_button(
@@ -1147,9 +1156,9 @@ impl Render for FeedEditor {
         let body = scrollbar::scrollbar("feed-editor-body", self.scroll.handle(), body);
         crate::ui::focus_trap(div().id("feed-editor"), &self.trap)
             .debug_selector(|| "feed-editor".into())
-            .on_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
-                    cx.emit(EditorEvent::Close);
+                    this.close(cx);
                     cx.stop_propagation();
                 }
             }))
@@ -1189,8 +1198,9 @@ impl Render for FeedEditor {
                             ButtonKind::Ghost,
                             cx,
                         )
+                        .debug_selector(|| "feed-close".into())
                         .on_click(move |_, _, cx| {
-                            let _ = close.update(cx, |_, cx| cx.emit(EditorEvent::Close));
+                            let _ = close.update(cx, Self::close);
                         }),
                     ),
             )

@@ -110,9 +110,9 @@ impl SettingsView {
         }
     }
 
-    /// The feeds, for tests.
-    #[cfg(test)]
-    pub(crate) fn feeds(&self) -> &Entity<FeedsView> {
+    /// The feeds list.
+    #[must_use]
+    pub fn feeds(&self) -> &Entity<FeedsView> {
         &self.feeds
     }
 

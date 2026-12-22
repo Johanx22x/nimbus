@@ -18,8 +18,8 @@ use std::collections::HashMap;
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AppContext as _, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement as _, Styled, Task, Window, div,
+    AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, StatefulInteractiveElement as _, Styled, Task, Window, div,
     prelude::FluentBuilder as _, px, relative,
 };
 use sources::{SearchError, feed::FeedError as ParseError, search::TestReport};
@@ -227,6 +227,10 @@ pub struct FeedsView {
     service: FeedsService,
     snapshot: Option<Snapshot>,
     editor: Option<Entity<FeedEditor>>,
+    /// The control that opened the editor: focus goes back to it.
+    opener: Option<FocusHandle>,
+    /// The list's own focus, for when the opener is gone.
+    focus: FocusHandle,
     tests: HashMap<FeedId, RowTest>,
     /// Running tests: dropping one forgets its answer.
     running: HashMap<FeedId, Task<()>>,
@@ -243,6 +247,8 @@ impl FeedsView {
             service,
             snapshot: None,
             editor: None,
+            opener: None,
+            focus: cx.focus_handle(),
             tests: HashMap::new(),
             running: HashMap::new(),
             load: None,
@@ -297,22 +303,47 @@ impl FeedsView {
                 .as_ref()
                 .and_then(|s| s.feeds.iter().find(|f| *f.id() == id).cloned())
         });
+        let adding = feed.is_none();
+        self.opener = window.focused(cx);
         let service = self.service.clone();
         let editor = cx.new(|cx| FeedEditor::new(service, feed, window, cx));
-        cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| {
-            this.editor = None;
-            if matches!(event, EditorEvent::Saved(_) | EditorEvent::Removed(_)) {
+        cx.subscribe_in(
+            &editor,
+            window,
+            move |this, _, event: &EditorEvent, window, cx| {
+                this.editor = None;
                 if let EditorEvent::Saved(id) | EditorEvent::Removed(id) = event {
                     this.tests.remove(id);
                     this.running.remove(id);
+                    this.reload(cx);
                 }
-                this.reload(cx);
-            }
-            cx.notify();
-        })
+                // Back to the control that opened the editor, unless the
+                // list changed under it: a feed added (the empty state's
+                // button is gone) or removed (its row is).
+                let opener = this.opener.take();
+                let moved = match event {
+                    EditorEvent::Close => false,
+                    EditorEvent::Saved(_) => adding,
+                    EditorEvent::Removed(_) => true,
+                };
+                let back = opener
+                    .filter(|_| !moved)
+                    .unwrap_or_else(|| this.focus.clone());
+                window.focus(&back, cx);
+                cx.notify();
+            },
+        )
         .detach();
         self.editor = Some(editor);
         cx.notify();
+    }
+
+    /// Closes the editor without a change, as Cancel does: for a screen
+    /// that is left with it open.
+    pub fn close_editor(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor.clone() {
+            editor.update(cx, FeedEditor::close);
+        }
     }
 
     /// Runs the saved feed `id`'s test with an empty query.
@@ -514,7 +545,9 @@ impl Render for FeedsView {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let Some(snapshot) = self.snapshot.clone() else {
-            return div().debug_selector(|| "feeds-loading".into());
+            return div()
+                .id("feeds-loading")
+                .debug_selector(|| "feeds-loading".into());
         };
         let writable = snapshot.state.writable();
         let problem = Self::file_problem(&snapshot.state, cx);
@@ -566,6 +599,8 @@ impl Render for FeedsView {
                 .into_any_element()
         };
         div()
+            .id("feeds")
+            .track_focus(&self.focus)
             .debug_selector(|| "feeds".into())
             .flex()
             .flex_col()

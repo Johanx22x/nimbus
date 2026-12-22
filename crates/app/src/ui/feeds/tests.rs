@@ -446,3 +446,156 @@ fn a_locked_keyring_is_said_and_does_not_block_a_save(cx: &mut TestAppContext) {
     rig.keyring.go_down(None);
     assert_eq!(rig.keyring.stored(), [KEY], "the key was kept");
 }
+
+#[gpui::test]
+fn closing_the_editor_gives_focus_back_to_the_control_that_opened_it(cx: &mut TestAppContext) {
+    let rig = fake_service();
+    let mut s = open(&rig, cx);
+    s.cx.update(|window, _| window.activate_window());
+    add(&mut s, "My feed", PLAIN, None);
+    add(&mut s, "Other feed", PLAIN, None);
+    let focused = |s: &mut Screen<'_>| s.cx.update(|window, cx| window.focused(cx));
+
+    // Escape, the close button and Cancel all give it back.
+    for close in ["escape", "feed-close", "feed-cancel"] {
+        s.click("feed-edit-1");
+        let in_editor = s.cx.update(|window, cx| {
+            let editor = s.feeds.read(cx).editor().unwrap().clone();
+            let name = editor.read(cx).name_field().clone();
+            gpui::Focusable::focus_handle(name.read(cx), cx).is_focused(window)
+        });
+        assert!(in_editor, "the editor takes focus");
+        if close == "escape" {
+            s.cx.simulate_keystrokes("escape");
+        } else {
+            s.click(close);
+        }
+        assert!(!s.editor_open(), "{close}");
+        let back = focused(&mut s).unwrap_or_else(|| panic!("{close}: focus was dropped"));
+        // The same control each time: the row's Edit, not another one.
+        s.click("feed-test-0");
+        let other = focused(&mut s);
+        assert_ne!(other.as_ref(), Some(&back), "{close}");
+        s.click("feed-edit-1");
+        s.cx.simulate_keystrokes("escape");
+        assert_eq!(focused(&mut s), Some(back), "{close}");
+    }
+}
+
+#[gpui::test]
+fn closing_while_a_save_runs_still_shows_what_was_saved(cx: &mut TestAppContext) {
+    let rig = fake_service();
+    let mut s = open(&rig, cx);
+    s.cx.update(|window, _| window.activate_window());
+    s.click("feeds-add");
+    add_fields(&mut s, "My feed", PLAIN, None);
+    // Enter in the name field saves; Escape comes before the answer.
+    s.cx.simulate_keystrokes("enter escape");
+    s.cx.run_until_parked();
+    assert!(!s.editor_open());
+    assert_eq!(s.feeds().len(), 1, "the list shows the feed that was saved");
+
+    // The same for a removal.
+    s.click("feed-edit-0");
+    s.click("feed-remove");
+    let editor = s.editor();
+    editor.update(s.cx, FeedEditor::remove);
+    s.cx.simulate_keystrokes("escape");
+    s.cx.run_until_parked();
+    assert!(!s.editor_open());
+    assert_eq!(s.feeds(), [], "the list shows the feed is gone");
+    assert!(s.drawn("feeds-empty"));
+}
+
+#[gpui::test]
+fn the_editor_and_the_list_fit_a_narrow_window_and_do_not_stretch_a_wide_one(
+    cx: &mut TestAppContext,
+) {
+    let rig = fake_service();
+    rig.feed.put([release("any", "Example Manga v01", 1)]);
+    rig.feed.set_caps(Some(Ok(caps())));
+    let mut s = open(&rig, cx);
+    s.click("feeds-add");
+    s.click("feed-kind-torznab");
+    add_fields(&mut s, "My indexer", KEYED, Some(KEY));
+    s.click("feed-save");
+    s.click("feed-edit-0");
+    s.click("feed-key-replace");
+    s.click("feed-run-test");
+    let inside = [
+        "feed-editor-title",
+        "feed-close",
+        "feed-name",
+        "feed-kind",
+        "feed-url",
+        "feed-key",
+        "feed-key-keep",
+        "feed-categories",
+        "feed-test",
+        "feed-test-report",
+        "feed-remove",
+        "feed-cancel",
+        "feed-save",
+    ];
+    for width in [360.0, 1280.0, 2560.0] {
+        s.cx.simulate_resize(size(px(width), px(900.0)));
+        s.cx.run_until_parked();
+        let dialog = s.cx.debug_bounds("feed-editor").expect("the editor");
+        assert!(
+            dialog.size.width <= editor::DIALOG_MAX,
+            "{width}: {dialog:?}"
+        );
+        assert!(
+            (dialog.center().x - px(width / 2.0)).abs() <= px(1.0),
+            "{width}: centred, {dialog:?}"
+        );
+        assert!(
+            dialog.left() >= px(0.0) && dialog.right() <= px(width),
+            "{width}"
+        );
+        if width >= 1280.0 {
+            assert_eq!(
+                dialog.size.width,
+                editor::DIALOG_MAX,
+                "{width}: as wide as it gets"
+            );
+        }
+        for selector in inside {
+            let b =
+                s.cx.debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("{width}: {selector} is not drawn"));
+            assert!(
+                b.left() >= dialog.left() - px(0.5) && b.right() <= dialog.right() + px(0.5),
+                "{width}: {selector} {b:?} leaves the dialog {dialog:?}"
+            );
+            assert!(
+                b.size.width > px(0.0),
+                "{width}: {selector} is squeezed away"
+            );
+        }
+    }
+
+    s.cx.simulate_keystrokes("escape");
+    for width in [360.0, 2560.0] {
+        s.cx.simulate_resize(size(px(width), px(900.0)));
+        s.cx.run_until_parked();
+        let list = s.cx.debug_bounds("feeds-list").expect("the list");
+        assert!(
+            list.left() >= px(0.0) && list.right() <= px(width),
+            "{width}"
+        );
+        for selector in ["feed-name-0", "feed-test-0", "feed-edit-0"] {
+            let b = s.cx.debug_bounds(selector).unwrap();
+            assert!(
+                b.left() >= list.left() && b.right() <= list.right(),
+                "{width}: {selector} {b:?} leaves the list {list:?}"
+            );
+        }
+        if width > 2000.0 {
+            assert!(
+                list.size.width < px(width / 2.0),
+                "the list does not stretch across a wide window: {list:?}"
+            );
+        }
+    }
+}
