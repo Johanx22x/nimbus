@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, size as gsize};
 use player::ipc::{Track, TrackId};
-use player::{Call, FakePlayer};
+use player::{Call, FakeMedia, FakePlayer};
 
 use crate::{
     i18n::I18n,
@@ -55,6 +55,25 @@ fn shell(
     init(cx);
     let dir = tempfile::tempdir().unwrap();
     let store = storage::Store::open(dir.path().join("library.sqlite3")).unwrap();
+    let work = dir.path().join("Anime/Example Anime");
+    std::fs::create_dir_all(&work).unwrap();
+    for n in ["01", "02"] {
+        std::fs::write(
+            work.join(format!("Example Anime - {n}.mkv")),
+            crate::services::scan::video::tests::mkv(),
+        )
+        .unwrap();
+    }
+    store
+        .upsert_library(
+            crate::services::scan::scan(
+                &dir.path().join("Anime"),
+                &crate::services::scan::KnownFiles::new(),
+            )
+            .unwrap(),
+            domain::time::Timestamp::from_millis(1_800_000_000_000),
+        )
+        .unwrap();
     let player = Arc::new(FakePlayer::new());
     let playback = Arc::new(Playback::new(
         player.clone(),
@@ -110,6 +129,9 @@ fn playing(next: bool) -> Event {
     Event::NowPlaying(Arc::new(NowPlaying {
         episode: Some(Episode::Chapter(domain::ids::ChapterId::from_raw(4))),
         next: next.then(|| domain::ids::ChapterId::from_raw(5)),
+        next_number: None,
+        resumed: false,
+        cached: false,
         snapshot,
         loading: None,
         stream: None,
@@ -146,6 +168,9 @@ fn the_bar_shows_while_a_file_plays(cx: &mut TestAppContext) {
     let ended = Event::NowPlaying(Arc::new(NowPlaying {
         episode: None,
         next: None,
+        next_number: None,
+        resumed: false,
+        cached: false,
         snapshot: Snapshot::default(),
         loading: None,
         stream: None,
@@ -303,6 +328,9 @@ fn a_loading_stream_shows_its_wait(cx: &mut TestAppContext) {
     let loading = Event::NowPlaying(Arc::new(NowPlaying {
         episode: None,
         next: None,
+        next_number: None,
+        resumed: false,
+        cached: false,
         snapshot: Snapshot::default(),
         loading: Some(Loading {
             download: domain::ids::DownloadId::from_raw(1),
@@ -337,4 +365,244 @@ fn the_seek_bar_shows_what_is_downloaded(cx: &mut TestAppContext) {
     assert!(strip.size.width > px(100.0), "{strip:?}");
     report(&services, with(StreamPhase::Complete), cx);
     assert!(cx.debug_bounds("now-playing-downloaded").is_none());
+}
+
+/// The services' playback, to play a library episode through.
+fn playback(services: &Entity<Services>, cx: &mut VisualTestContext) -> Arc<Playback> {
+    services.read_with(cx, |s, _| match s.player_state() {
+        PlayerState::Ready { playback, .. } => Arc::clone(playback),
+        other => panic!("{other:?}"),
+    })
+}
+
+/// The library's episodes, in number order.
+fn episodes(dir: &tempfile::TempDir) -> Vec<domain::ids::ChapterId> {
+    let store = storage::Store::open(dir.path().join("library.sqlite3")).unwrap();
+    let work = store.works(None).unwrap()[0].id;
+    let mut chapters = store.chapters(work).unwrap();
+    chapters.sort_by_key(|c| c.number);
+    chapters.into_iter().map(|c| c.id).collect()
+}
+
+fn with(f: impl FnOnce(&mut NowPlaying)) -> Event {
+    let Event::NowPlaying(now) = playing(true) else {
+        unreachable!()
+    };
+    let mut now = (*now).clone();
+    f(&mut now);
+    Event::NowPlaying(Arc::new(now))
+}
+
+/// A real load of the first episode, for reports to name.
+fn load(
+    services: &Entity<Services>,
+    player: &FakePlayer,
+    dir: &tempfile::TempDir,
+    cx: &mut VisualTestContext,
+) -> LoadId {
+    let first = episodes(dir)[0];
+    player.script(FakeMedia::lasting(60.0));
+    playback(services, cx)
+        .play_chapter(first, "Example Anime – 1")
+        .unwrap()
+}
+
+fn bar(services: &Entity<Services>, cx: &mut VisualTestContext) -> Entity<NowPlayingBar> {
+    let _ = services;
+    cx.update(|window, cx| {
+        let root = window.root::<AppRoot>().flatten().expect("the root");
+        root.read(cx).now_playing().clone()
+    })
+}
+
+fn next_in(services: &Entity<Services>, cx: &mut VisualTestContext) -> Option<u64> {
+    let bar = bar(services, cx);
+    cx.update(|_, cx| bar.read(cx).next_in(cx))
+}
+
+fn opens(player: &FakePlayer) -> usize {
+    player
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, Call::Open { .. }))
+        .count()
+}
+
+/// After an automatic resume, Start over counts down its 10 s and goes;
+/// pressing it seeks to the beginning.
+#[gpui::test]
+fn start_over_counts_down_after_a_resume(cx: &mut TestAppContext) {
+    let (services, player, dir, cx) = shell(1440.0, cx);
+    let first = load(&services, &player, &dir, cx);
+    report(
+        &services,
+        with(|n| {
+            n.resumed = true;
+            n.snapshot.load = Some(first);
+        }),
+        cx,
+    );
+    assert!(cx.debug_bounds("now-playing-start-over").is_some());
+    let bar = bar(&services, cx);
+    assert_eq!(cx.update(|_, cx| bar.read(cx).start_over_in(cx)), Some(10));
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| bar.read(cx).start_over_in(cx)), Some(6));
+    assert!(cx.debug_bounds("now-playing-start-over").is_some());
+    click(cx, "now-playing-start-over");
+    assert!(
+        player.calls().contains(&Call::Control(Control::Seek {
+            to: SeekTo::Absolute(MediaTime::ZERO),
+            precision: SeekPrecision::Default,
+        })),
+        "{:?}",
+        player.calls()
+    );
+    assert!(
+        cx.debug_bounds("now-playing-start-over").is_none(),
+        "pressed"
+    );
+
+    let second = load(&services, &player, &dir, cx);
+    report(
+        &services,
+        with(|n| {
+            n.resumed = true;
+            n.snapshot.load = Some(second);
+        }),
+        cx,
+    );
+    assert!(
+        cx.debug_bounds("now-playing-start-over").is_some(),
+        "a new load"
+    );
+    cx.executor().advance_clock(Duration::from_secs(11));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("now-playing-start-over").is_none(),
+        "timed out"
+    );
+
+    let third = load(&services, &player, &dir, cx);
+    report(&services, with(|n| n.snapshot.load = Some(third)), cx);
+    assert!(
+        cx.debug_bounds("now-playing-start-over").is_none(),
+        "not resumed"
+    );
+}
+
+/// Keep shows only while the episode is in the cache.
+#[gpui::test]
+fn keep_shows_for_a_cached_episode(cx: &mut TestAppContext) {
+    let (services, _player, _dir, cx) = shell(1440.0, cx);
+    report(&services, playing(true), cx);
+    assert!(cx.debug_bounds("now-playing-keep").is_none());
+    report(&services, with(|n| n.cached = true), cx);
+    assert!(cx.debug_bounds("now-playing-keep").is_some());
+}
+
+/// At the end of an episode with one after it, a 5 s countdown names
+/// it, then plays it.
+#[gpui::test]
+fn the_next_episode_follows_a_countdown(cx: &mut TestAppContext) {
+    let (services, player, dir, cx) = shell(1440.0, cx);
+    let playback = playback(&services, cx);
+    let [one, two] = episodes(&dir)[..] else {
+        panic!("two episodes")
+    };
+    player.script(FakeMedia::lasting(60.0));
+    playback.play_chapter(one, "Example Anime – 1").unwrap();
+    player.advance(Duration::from_secs(61));
+    let now = playback.current();
+    assert!(now.snapshot.eof, "at the end");
+    assert_eq!(now.next, Some(two));
+    report(&services, Event::NowPlaying(Arc::new(now)), cx);
+    assert_eq!(now_number(&services, cx), Some("2".to_owned()));
+    assert!(cx.debug_bounds("now-playing-next-title").is_some());
+    assert_eq!(next_in(&services, cx), Some(5));
+    assert!(cx.debug_bounds("now-playing-play").is_none());
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(next_in(&services, cx), Some(3));
+    assert_eq!(opens(&player), 1, "not yet");
+    player.script(FakeMedia::lasting(60.0));
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    assert_eq!(opens(&player), 2, "the next one opened");
+    assert_eq!(playback.playing(), Some(Episode::Chapter(two)));
+}
+
+/// Cancel ends the countdown and the bar comes back; nothing more opens.
+#[gpui::test]
+fn the_countdown_can_be_cancelled(cx: &mut TestAppContext) {
+    let (services, player, dir, cx) = shell(1440.0, cx);
+    let first = load(&services, &player, &dir, cx);
+    let at_end = with(|n| {
+        n.snapshot.eof = true;
+        n.snapshot.load = Some(first);
+    });
+    report(&services, at_end.clone(), cx);
+    assert!(cx.debug_bounds("now-playing-next-left").is_some());
+    click(cx, "now-playing-next-cancel");
+    assert!(cx.debug_bounds("now-playing-next-left").is_none());
+    assert!(cx.debug_bounds("now-playing-play").is_some());
+    cx.executor().advance_clock(Duration::from_secs(10));
+    report(&services, at_end, cx);
+    assert!(
+        cx.debug_bounds("now-playing-next-left").is_none(),
+        "stays cancelled"
+    );
+    assert_eq!(opens(&player), 1, "nothing more opened");
+}
+
+/// Play now does not wait for the count; seeking back from the end
+/// ends the countdown.
+#[gpui::test]
+fn play_now_and_seeking_back(cx: &mut TestAppContext) {
+    let (services, player, dir, cx) = shell(1440.0, cx);
+    let first = load(&services, &player, &dir, cx);
+    let at_end = |eof| {
+        with(move |n| {
+            n.snapshot.eof = eof;
+            n.snapshot.load = Some(first);
+        })
+    };
+    report(&services, at_end(true), cx);
+    assert!(cx.debug_bounds("now-playing-next-now").is_some());
+    report(&services, at_end(false), cx);
+    assert!(
+        cx.debug_bounds("now-playing-next-left").is_none(),
+        "seeked back"
+    );
+    report(&services, at_end(true), cx);
+    assert_eq!(
+        next_in(&services, cx),
+        Some(5),
+        "a later end starts it again"
+    );
+    player.script(FakeMedia::lasting(60.0));
+    click(cx, "now-playing-next-now");
+    assert!(cx.debug_bounds("now-playing-next-left").is_none());
+    assert_eq!(opens(&player), 2, "the next one opened at once");
+}
+
+fn now_number(services: &Entity<Services>, cx: &mut VisualTestContext) -> Option<String> {
+    services.read_with(cx, |s, _| {
+        s.now_playing()
+            .and_then(|n| n.next_number)
+            .map(|n| n.to_string())
+    })
+}
+
+#[gpui::test]
+fn the_next_episode_is_named(cx: &mut TestAppContext) {
+    init(cx);
+    cx.update(|cx| {
+        assert_eq!(next_label(None, cx).as_ref(), "Next episode");
+        let n = domain::library::Number::whole(5).unwrap();
+        assert_eq!(
+            next_label(Some(n), cx).replace(['\u{2068}', '\u{2069}'], ""),
+            "Next: Episode 5"
+        );
+    });
 }

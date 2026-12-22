@@ -389,3 +389,16 @@ fn cancel_gives_up_a_stream_still_loading() {
     let last = reports.lock().unwrap().last().cloned().expect("told");
     assert!(last.loading.is_none());
 }
+
+/// A stream of a download in the cache says so until it is kept.
+#[test]
+fn a_cached_stream_says_so_until_kept() {
+    let s = Streamed::new();
+    s.first_piece_in();
+    s.play(0).expect("plays");
+    assert!(s.playback.current().cached);
+    s.playback.kept(DownloadId::from_raw(s.id.raw() + 1));
+    assert!(s.playback.current().cached, "another download");
+    s.playback.kept(s.id);
+    assert!(!s.playback.current().cached);
+}

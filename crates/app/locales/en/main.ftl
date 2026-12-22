@@ -1310,3 +1310,7 @@ now-playing-phase-buffering = Buffering { $buffered } of { $needed } MiB · { $p
     [one] 1 peer
    *[other] { $peers } peers
 }
+now-playing-start-over = Start over · { $seconds }
+now-playing-keep = Keep
+now-playing-next-episode = Next: Episode { $number }
+now-playing-play-now = Play now

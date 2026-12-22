@@ -536,6 +536,12 @@ impl AppRoot {
         self.palette.as_ref()
     }
 
+    /// The Now playing bar.
+    #[must_use]
+    pub fn now_playing(&self) -> &Entity<super::now_playing::NowPlayingBar> {
+        &self.now_playing
+    }
+
     /// The activity indicator.
     #[must_use]
     pub fn activity(&self) -> &Entity<ActivityIndicator> {

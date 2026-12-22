@@ -292,8 +292,12 @@ struct Playing {
     saved_at: Option<Instant>,
     /// Whose track choices this episode uses and keeps.
     owner: Option<TrackPrefsOwner>,
-    /// The episode of the library after it.
-    next: Option<ChapterId>,
+    /// The episode of the library after it, and its number.
+    next: Option<(ChapterId, Option<domain::library::Number>)>,
+    /// It started where it was left.
+    resumed: bool,
+    /// A stream of a download in the cache.
+    cached: bool,
     tracks: TrackState,
 }
 
@@ -393,6 +397,14 @@ pub struct NowPlaying {
     pub episode: Option<Episode>,
     /// The episode of the library after it, if one is.
     pub next: Option<ChapterId>,
+    /// That episode's number.
+    pub next_number: Option<domain::library::Number>,
+    /// The load started where the episode was left: Start over offers
+    /// the beginning.
+    pub resumed: bool,
+    /// The episode is a stream kept in the cache: Keep moves it to the
+    /// library.
+    pub cached: bool,
     /// The player's state.
     pub snapshot: Snapshot,
     /// A stream waiting for its first bytes, before mpv has it.
@@ -443,10 +455,12 @@ impl Playback {
 
     /// What plays now, with the player's state `snapshot`.
     fn now_playing(&self, snapshot: Snapshot) -> NowPlaying {
-        let (episode, next) = self
+        let (episode, next, resumed, cached) = self
             .lock()
             .as_ref()
-            .map_or((None, None), |p| (Some(p.episode), p.next));
+            .map_or((None, None, false, false), |p| {
+                (Some(p.episode), p.next, p.resumed, p.cached)
+            });
         let loading = self.loading();
         let stream = self
             .open_lock()
@@ -454,11 +468,20 @@ impl Playback {
             .and_then(|(_, handles)| handles.first().map(StreamHandle::status));
         NowPlaying {
             episode,
-            next,
+            next: next.map(|(c, _)| c),
+            next_number: next.and_then(|(_, n)| n),
+            resumed,
+            cached,
             snapshot,
             loading,
             stream,
         }
+    }
+
+    /// What plays now, as the bar is told it.
+    #[must_use]
+    pub fn current(&self) -> NowPlaying {
+        self.now_playing(self.player.snapshot())
     }
 
     /// Tells the report what plays, if one listens.
@@ -469,7 +492,7 @@ impl Playback {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if let Some(report) = report {
-            report(self.now_playing(self.player.snapshot()));
+            report(self.current());
         }
     }
 
@@ -482,6 +505,17 @@ impl Playback {
     /// loading state of a stream. [`Playback::follow`] sets it.
     pub(crate) fn set_report(&self, report: Report) {
         *self.report.lock().unwrap_or_else(PoisonError::into_inner) = Some(report);
+    }
+
+    /// The stream playing from `download` is no longer in the cache: it
+    /// was kept.
+    pub fn kept(&self, download: DownloadId) {
+        if let Some(p) = self.lock().as_mut()
+            && matches!(p.episode, Episode::Streamed { download: d, .. } if d == download)
+        {
+            p.cached = false;
+        }
+        self.tell();
     }
 
     /// The stream on its way to the player, if one is.
@@ -788,8 +822,24 @@ impl Playback {
     ) -> Result<LoadId, PlaybackError> {
         let owner = self.owner(episode);
         let next = match episode {
-            Episode::Chapter(chapter) => self.next_episode(chapter).ok().flatten(),
+            Episode::Chapter(chapter) => self.next_episode(chapter).ok().flatten().map(|c| {
+                let number = self.store.episode(c).ok().flatten().and_then(|e| e.number);
+                (c, number)
+            }),
             Episode::Streamed { .. } => None,
+        };
+        let resumed = before
+            .and_then(|p| p.position)
+            .and_then(resume_at)
+            .is_some();
+        let cached = match episode {
+            Episode::Streamed { download, .. } => self
+                .store
+                .download(download)
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.purpose == domain::download::DownloadPurpose::Cache),
+            Episode::Chapter(_) => false,
         };
         // What plays now is saved before it is replaced.
         self.save_now();
@@ -814,6 +864,8 @@ impl Playback {
             saved_at: None,
             owner,
             next,
+            resumed,
+            cached,
             tracks: TrackState::Unknown,
         });
         // The streams of what played before close after the new load; a
@@ -991,7 +1043,7 @@ impl Playback {
     ///
     /// As [`Playback::play_chapter`].
     pub fn play_next(&self) -> Result<Option<LoadId>, PlaybackError> {
-        let next = self.lock().as_ref().and_then(|p| p.next);
+        let next = self.lock().as_ref().and_then(|p| p.next).map(|(c, _)| c);
         let Some(next) = next else {
             return Ok(None);
         };

@@ -207,7 +207,9 @@ fn the_next_play_resumes_where_it_stopped() {
         let Call::Open { start, .. } = fx.last_open() else {
             unreachable!()
         };
-        start.map(MediaTime::as_secs)
+        let start = start.map(MediaTime::as_secs);
+        assert_eq!(fx.playback.current().resumed, start.is_some(), "{position}");
+        start
     };
     assert_eq!(resume(600_000), Some(600.0));
     assert_eq!(resume(1_430_000), None, "in the credits");
@@ -692,4 +694,23 @@ fn next_plays_the_following_episode() {
     };
     assert_eq!(title, "Example Anime – 2");
     assert_eq!(fx.playback.play_next().unwrap(), None, "the last one");
+}
+
+/// What plays names the next episode's number; a first play resumed
+/// nothing.
+#[test]
+fn what_plays_names_the_next_number() {
+    let fx = Fixture::new();
+    let [one, two] = fx.episodes()[..] else {
+        panic!("two episodes");
+    };
+    fx.play(one);
+    let now = fx.playback.current();
+    assert_eq!(now.next, Some(two));
+    assert_eq!(now.next_number.map(|n| n.to_string()), Some("2".into()));
+    assert!(!now.resumed);
+    assert!(!now.cached, "a library file");
+    fx.play(two);
+    let now = fx.playback.current();
+    assert_eq!((now.next, now.next_number), (None, None));
 }

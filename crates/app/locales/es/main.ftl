@@ -1318,3 +1318,7 @@ now-playing-phase-buffering = Cargando { $buffered } de { $needed } MiB · { $pe
     [one] 1 par
    *[other] { $peers } pares
 }
+now-playing-start-over = Empezar de nuevo · { $seconds }
+now-playing-keep = Conservar
+now-playing-next-episode = Siguiente: episodio { $number }
+now-playing-play-now = Reproducir ya
