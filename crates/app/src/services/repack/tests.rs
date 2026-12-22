@@ -882,13 +882,11 @@ fn two_streams(dir: &Path, first: &[u8], second: &[u8]) -> Option<Tool> {
             b = b.display()
         ),
     );
-    match Tool::unsandboxed(&program) {
-        Ok(tool) => Some(tool),
-        Err(_) => {
-            eprintln!("skipped: the temporary folder is not safe for a stub");
-            None
-        }
+    let tool = Tool::unsandboxed(&program).ok();
+    if tool.is_none() {
+        eprintln!("skipped: the temporary folder is not safe for a stub");
     }
+    tool
 }
 
 #[test]
