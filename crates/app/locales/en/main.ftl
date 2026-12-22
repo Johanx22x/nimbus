@@ -1100,6 +1100,37 @@ find-no-number = No volume or chapter
 find-new = New
 find-partly-new = { $owned } of { $total } on disk
 find-owned = On disk
+find-age-today = today
+find-age-days = { $count ->
+    [one] 1 day ago
+   *[other] { $count } days ago
+}
+find-age-months = { $count ->
+    [one] 1 month ago
+   *[other] { $count } months ago
+}
+find-age-years = { $count ->
+    [one] 1 year ago
+   *[other] { $count } years ago
+}
+find-seeders = { $count ->
+    [one] 1 seeder
+   *[other] { $count } seeders
+}
+find-leechers = { $count ->
+    [one] 1 leecher
+   *[other] { $count } leechers
+}
+find-lang-english = EN
+find-lang-japanese = JP
+find-lang-raw = Raw
+find-lang-spanish = ES
+find-lang-french = FR
+find-lang-german = DE
+find-lang-italian = IT
+find-lang-portuguese = PT
+find-lang-chinese = ZH
+find-lang-korean = KO
 
 download-error-root-in-use = Downloads still use the current folder. Finish or remove them first.
 

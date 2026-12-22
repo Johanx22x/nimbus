@@ -101,7 +101,11 @@ items it found, or why it failed.
 Results are scored against all of the work's titles (synonyms
 included), and grouped by the volumes or chapters they cover. Each
 group says whether it is **New**, partly on disk, or **On disk**
-already. Weak matches stay hidden until you choose **Show weak
+already, and shows the name of its best release as the feed gave it
+(hover it for the whole name), with its size, seeders, leechers and age.
+When the name says a language, such as `[EN]`, `English` or `Raw`, a
+small chip shows it; when it says none, there is no chip, as Teno does
+not guess. Weak matches stay hidden until you choose **Show weak
 matches**. Teno never downloads anything on its own. You always pick.
 
 An item is kept only if it has a magnet link, a torrent link on the

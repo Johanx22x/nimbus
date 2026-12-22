@@ -7,7 +7,8 @@
 //! at either end, generic tags such as `(Digital)` or `Complete`, and
 //! volume or chapter ranges. [`parse`] reads all of it. Numbers, the
 //! title and the kind come from [`crate::manga`]; this module adds the
-//! group, the tags and the release-level cleanup around them.
+//! group, the tags, the languages and the release-level cleanup around
+//! them.
 //!
 //! Names come from feeds the user added and are untrusted: input is cut
 //! to [`MAX_INPUT`] bytes, control and invisible characters are dropped
@@ -67,6 +68,87 @@ const TAG_WORDS: &[(&str, Tag)] = &[
     ("omake", Tag::Extras),
 ];
 
+/// The language a release says it is in, from a word in its name. Data
+/// only: shown to the user as a hint, never used to pick a release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Language {
+    /// English.
+    English,
+    /// Japanese, said as a language.
+    Japanese,
+    /// Untranslated: the original release, usually Japanese.
+    Raw,
+    /// Spanish.
+    Spanish,
+    /// French.
+    French,
+    /// German.
+    German,
+    /// Italian.
+    Italian,
+    /// Portuguese.
+    Portuguese,
+    /// Chinese.
+    Chinese,
+    /// Korean.
+    Korean,
+}
+
+/// Language names, in lowercase, matched as whole words: in any bracket,
+/// or after the title outside brackets.
+const LANGUAGE_WORDS: &[(&str, Language)] = &[
+    ("english", Language::English),
+    ("japanese", Language::Japanese),
+    ("raw", Language::Raw),
+    ("raws", Language::Raw),
+    ("spanish", Language::Spanish),
+    ("español", Language::Spanish),
+    ("espanol", Language::Spanish),
+    ("castellano", Language::Spanish),
+    ("french", Language::French),
+    ("français", Language::French),
+    ("francais", Language::French),
+    ("german", Language::German),
+    ("deutsch", Language::German),
+    ("italian", Language::Italian),
+    ("italiano", Language::Italian),
+    ("portuguese", Language::Portuguese),
+    ("português", Language::Portuguese),
+    ("portugues", Language::Portuguese),
+    ("chinese", Language::Chinese),
+    ("korean", Language::Korean),
+];
+
+/// Short language codes, in lowercase. Two or three letters are common
+/// words too (`de`, `it`, `es`), so a code counts only inside a bracket
+/// that holds nothing but generic words: `[EN]`, `(Digital, JP)`.
+const LANGUAGE_CODES: &[(&str, Language)] = &[
+    ("en", Language::English),
+    ("eng", Language::English),
+    ("jp", Language::Japanese),
+    ("jpn", Language::Japanese),
+    ("ja", Language::Japanese),
+    ("es", Language::Spanish),
+    ("esp", Language::Spanish),
+    ("spa", Language::Spanish),
+    ("fr", Language::French),
+    ("fre", Language::French),
+    ("fra", Language::French),
+    ("de", Language::German),
+    ("ger", Language::German),
+    ("deu", Language::German),
+    ("it", Language::Italian),
+    ("ita", Language::Italian),
+    ("pt", Language::Portuguese),
+    ("por", Language::Portuguese),
+    ("zh", Language::Chinese),
+    ("chi", Language::Chinese),
+    ("zho", Language::Chinese),
+    ("ko", Language::Korean),
+    ("kr", Language::Korean),
+    ("kor", Language::Korean),
+];
+
 /// Other generic words that may fill a bracket of tags, so that such a
 /// bracket is not taken for a group: formats, quality, units, markers.
 const FILLER_WORDS: &[&str] = &[
@@ -105,6 +187,10 @@ pub struct ReleaseName {
     /// The bracketed text taken for the releasing group, cleaned. Opaque:
     /// shown to the user as plain text, never matched in code.
     pub group: Option<String>,
+    /// The languages the name says, sorted, each once; empty when it says
+    /// none. Never guessed: only a language word or code in the name
+    /// counts, and nothing in the group.
+    pub languages: Vec<Language>,
 }
 
 impl ReleaseName {
@@ -143,8 +229,15 @@ pub fn parse(name: &str) -> ReleaseName {
     });
 
     let mut bracketed = vec![false; chars.len()];
+    // Inside a bracket of generic words only, where a short language
+    // code counts. The group's bracket is blank by now.
+    let mut generic = vec![false; chars.len()];
     for span in &spans {
         bracketed[span.open..=span.close].fill(true);
+        let inner: String = chars[span.inner()].iter().collect();
+        if is_generic(&inner) {
+            generic[span.open..=span.close].fill(true);
+        }
     }
     let core = rewrite_plurals(&chars);
     let (mut parsed, title_end) = manga::parse_with_end(&core);
@@ -183,6 +276,19 @@ pub fn parse(name: &str) -> ReleaseName {
     tags.sort_unstable();
     tags.dedup();
 
+    let mut languages: Vec<Language> = words
+        .iter()
+        .filter_map(|word| {
+            if let Some(language) = language_of(&word.text) {
+                (bracketed[word.start] || word.start >= tags_from).then_some(language)
+            } else {
+                code_of(&word.text).filter(|_| generic[word.start])
+            }
+        })
+        .collect();
+    languages.sort_unstable();
+    languages.dedup();
+
     let covers_range = [parsed.volume, parsed.chapter, parsed.unmarked]
         .into_iter()
         .flatten()
@@ -210,6 +316,7 @@ pub fn parse(name: &str) -> ReleaseName {
         kind,
         tags,
         group,
+        languages,
     }
 }
 
@@ -357,6 +464,8 @@ fn is_generic(text: &str) -> bool {
         .all(|word| {
             let lower = word.to_lowercase();
             tag_of(&lower).is_some()
+                || language_of(&lower).is_some()
+                || code_of(&lower).is_some()
                 || FILLER_WORDS.contains(&lower.as_str())
                 || lower.starts_with(|c: char| c.is_ascii_digit())
                 || ["v", "c", "vol", "ch"].iter().any(|m| {
@@ -372,6 +481,20 @@ fn tag_of(lower: &str) -> Option<Tag> {
         .iter()
         .find(|(word, _)| *word == lower)
         .map(|(_, tag)| *tag)
+}
+
+fn language_of(lower: &str) -> Option<Language> {
+    LANGUAGE_WORDS
+        .iter()
+        .find(|(word, _)| *word == lower)
+        .map(|(_, language)| *language)
+}
+
+fn code_of(lower: &str) -> Option<Language> {
+    LANGUAGE_CODES
+        .iter()
+        .find(|(code, _)| *code == lower)
+        .map(|(_, language)| *language)
 }
 
 /// Whitespace collapsed and trimmed; None when nothing is left.
