@@ -1182,6 +1182,7 @@ fn entry_stats(info_hash: InfoHash, entry: &Entry, default: SeedLimits) -> Stats
         seeding_time: saved.map_or(Duration::ZERO, |s| s.seeding),
         seed_limits: saved.map_or(default, |s| s.limits_or(default)),
         private: saved.is_some_and(|s| s.metainfo.private),
+        ratio_waived: saved.is_some_and(|s| s.ratio_waived(default)),
     };
     if let Some(end) = saved.and_then(|s| s.finished)
         && entry.failure.is_none()

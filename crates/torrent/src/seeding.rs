@@ -116,6 +116,14 @@ impl SeedLimits {
             },
         }
     }
+
+    /// Whether a torrent following this default has no ratio limit only
+    /// because it is `private`: the default has one, and
+    /// [`SeedLimits::default_for`] took it away.
+    #[must_use]
+    pub const fn waives_ratio(self, private: bool) -> bool {
+        self.ratio.is_some() && self.default_for(private).ratio.is_none()
+    }
 }
 
 impl Default for SeedLimits {
@@ -341,6 +349,12 @@ mod tests {
             SeedLimits::UNLIMITED.default_for(true),
             SeedLimits::UNLIMITED
         );
+        // Only the first takes a ratio away.
+        assert!(SeedLimits::DEFAULT.waives_ratio(true));
+        assert!(!SeedLimits::DEFAULT.waives_ratio(false));
+        assert!(!SeedLimits::NONE.waives_ratio(true));
+        assert!(!ratio_only.waives_ratio(true));
+        assert!(!SeedLimits::UNLIMITED.waives_ratio(true));
     }
 
     #[test]

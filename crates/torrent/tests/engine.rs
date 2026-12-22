@@ -855,14 +855,30 @@ fn private_torrents_have_no_ratio_limit_by_default(kind: Kind) {
     let p = stats(hashes[2]);
     assert!(p.private);
     assert_eq!(p.seed_limits, own, "its own limits win");
+    assert!(!p.ratio_waived);
     let q = stats(hashes[1]);
     assert!(!q.private);
     assert_eq!(q.seed_limits, SeedLimits::DEFAULT);
+    assert!(!q.ratio_waived);
     engine.set_seeding(hashes[2], None).expect("default");
     let p = wait_for(&*engine, hashes[2], SHORT, "private default", |s| {
         s.seed_limits.ratio.is_none()
     });
     assert_eq!(p.seed_limits.time, SeedLimits::DEFAULT.time);
+    assert!(p.ratio_waived, "the private default took the ratio away");
+    // Its own limits with no ratio are not the private default's doing.
+    let no_ratio = SeedLimits {
+        ratio: None,
+        time: Some(HOUR),
+    };
+    engine
+        .set_seeding(hashes[2], Some(no_ratio))
+        .expect("own limits");
+    let p = wait_for(&*engine, hashes[2], SHORT, "own limits", |s| {
+        s.seed_limits == no_ratio
+    });
+    assert!(!p.ratio_waived);
+    engine.set_seeding(hashes[2], None).expect("default again");
 
     // A default of no seeding is not overridden.
     engine

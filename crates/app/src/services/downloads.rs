@@ -850,6 +850,9 @@ pub struct Live {
     /// Whether the torrent is private (BEP 27), which by default has no
     /// ratio limit ([`SeedLimits::default_for`]).
     pub private: bool,
+    /// It has no ratio limit only because it is private
+    /// ([`torrent::Stats::ratio_waived`]).
+    pub ratio_waived: bool,
 }
 
 impl From<&Stats> for Live {
@@ -863,6 +866,7 @@ impl From<&Stats> for Live {
             seeding_time: s.seeding_time,
             seed_limits: s.seed_limits,
             private: s.private,
+            ratio_waived: s.ratio_waived,
         }
     }
 }

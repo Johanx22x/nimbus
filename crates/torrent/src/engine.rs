@@ -234,6 +234,10 @@ pub struct Stats {
     /// Whether it is private (BEP 27): peers come from its trackers only,
     /// and by default it has no ratio limit.
     pub private: bool,
+    /// It has no ratio limit only because it is private: it follows the
+    /// engine's default, whose ratio limit a private torrent does without
+    /// ([`SeedLimits::waives_ratio`]). Never set for its own limits.
+    pub ratio_waived: bool,
 }
 
 impl Stats {
