@@ -37,6 +37,8 @@ use crate::metainfo::{Limits, Metainfo};
 /// The hidden folder holding the saved state. Hex names never start with
 /// a dot, so it cannot clash with a torrent's folder.
 const STATE_DIR: &str = ".state";
+/// The peer blocklist, there only while a session starts.
+const BLOCKLIST: &str = "blocked-networks";
 /// First line of a state file.
 const STATE_HEADER: &str = "teno-engine-state 1";
 /// Largest state file read back: the selection of 10,000 files fits.
@@ -184,6 +186,20 @@ impl Root {
             return Err(EngineError::NoSpace { needed, available });
         }
         Ok(())
+    }
+
+    /// Writes the peer blocklist librqbit reads at start, returning its
+    /// path. Its name has no `.state` suffix, so [`Root::load`] skips it.
+    pub fn write_blocklist(&self, text: &str) -> Result<PathBuf, EngineError> {
+        let dir = self.state_dir();
+        let path = dir.join(BLOCKLIST);
+        write_atomic(&dir, &path, text.as_bytes())?;
+        Ok(path)
+    }
+
+    /// Deletes the blocklist once the session has read it.
+    pub fn remove_blocklist(&self) {
+        let _ = fs::remove_file(self.state_dir().join(BLOCKLIST));
     }
 
     /// Saves a torrent's state: the metainfo once, the state file each

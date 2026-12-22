@@ -17,7 +17,20 @@
 //!   nothing is written outside the root, which keeps our own saved state
 //!   ([the engine root](crate#the-engine-root));
 //! - local service discovery off; `UPnP` only with a listener and the
-//!   setting on; no listener unless [`Listen::On`].
+//!   setting on; no listener unless [`Listen::On`];
+//! - unless [`NetworkSettings::allow_lan`], a blocklist of every local
+//!   and private network ([`domain::net::is_local_ip`]), so peers there
+//!   are neither called nor let in, wherever their address came from:
+//!   trackers, DHT, peer exchange, or [`AddRequest::peers`]. librqbit
+//!   9.1.0 applies that list to incoming connections and to the peers of
+//!   a torrent being downloaded or seeded, but **not** while it fetches a
+//!   magnet link's metadata (`dht_utils::read_metainfo_from_peer_receiver`
+//!   has no check), and it has no other peer filter or hook. Tracker
+//!   host names are resolved by librqbit itself (reqwest for HTTP,
+//!   `lookup_host` for UDP), with no hook either: a name that resolves
+//!   to a LAN address, or an HTTP tracker that redirects to one, is not
+//!   caught here. Only the tracker URLs themselves are checked
+//!   ([`domain::magnet::check_tracker`]).
 //!
 //! **The UDP socket.** librqbit 9.1.0 creates its UDP tracker client
 //! (`[::]:0`, every interface) whenever a session starts, with trackers
@@ -151,7 +164,7 @@ impl Session {
         let shared = this.shared.clone();
         this.block(async move {
             let mut inner = shared.inner.lock().await;
-            let session = build_session(shared.root.path(), &inner.network).await?;
+            let session = build_session(&shared.root, &inner.network).await?;
             inner.session = Some(session.clone());
             for loaded in shared.root.load()? {
                 let entry = match loaded.saved {
@@ -487,12 +500,12 @@ impl Engine for Session {
                 old.stop().await;
             }
             let previous = std::mem::replace(&mut inner.network, settings);
-            let session = match build_session(shared.root.path(), &inner.network).await {
+            let session = match build_session(&shared.root, &inner.network).await {
                 Ok(session) => session,
                 Err(e) => {
                     // Back to the settings that worked.
                     inner.network = previous;
-                    match build_session(shared.root.path(), &inner.network).await {
+                    match build_session(&shared.root, &inner.network).await {
                         Ok(session) => {
                             restore_all(&shared.root, &session, &mut inner).await;
                             inner.session = Some(session);
@@ -645,8 +658,27 @@ async fn resume_saved(
 }
 
 async fn build_session(
+    root: &Root,
+    network: &NetworkSettings,
+) -> Result<Arc<librqbit::Session>, EngineError> {
+    // librqbit reads its blocklist from a URL once, while the session
+    // starts; the file is ours, in the state folder, and goes with it.
+    let blocklist = if network.allow_lan {
+        None
+    } else {
+        Some(root.write_blocklist(&crate::lan::blocklist())?)
+    };
+    let built = build_session_with(root.path(), network, blocklist.as_deref()).await;
+    if blocklist.is_some() {
+        root.remove_blocklist();
+    }
+    built
+}
+
+async fn build_session_with(
     root: &Path,
     network: &NetworkSettings,
+    blocklist: Option<&Path>,
 ) -> Result<Arc<librqbit::Session>, EngineError> {
     let mut last = EngineError::Settings("listen ports");
     // A port found free can be taken before librqbit binds it: try again.
@@ -680,6 +712,7 @@ async fn build_session(
             listen,
             disable_local_service_discovery: true,
             ipv4_only,
+            blocklist_url: blocklist.map(crate::lan::file_url),
             ..SessionOptions::default()
         };
         let session = librqbit::Session::new_with_opts(root.to_owned(), options);

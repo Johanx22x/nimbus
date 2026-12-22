@@ -637,3 +637,55 @@ fn hostile_paths_never_reach_an_engine() {
     let beside = v2("x.cbz", d(vec![("x.cbz", B::D(escape))]));
     assert!(Source::from_torrent(&beside).is_err());
 }
+
+/// Whether the engine calls `peer`, a listener on 127.0.0.1 standing in
+/// for a host on the user's network, within `within`.
+fn calls_peer(allow_lan: bool, within: Duration) -> bool {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("engine");
+    let peer = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    peer.set_nonblocking(true).expect("nonblocking");
+    let engine = common::session(
+        &root,
+        NetworkSettings {
+            allow_lan,
+            ..offline()
+        },
+    );
+    let meta = inspect(&engine, &fixture(11).torrent);
+    engine
+        .add(AddRequest {
+            peers: vec![peer.local_addr().expect("addr")],
+            ..request(meta, &[0], false)
+        })
+        .expect("add");
+    // The blocklist file is read at start and gone afterwards.
+    assert_eq!(
+        fs::read_dir(root.join(".state"))
+            .expect("read")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name() == "blocked-networks")
+            .count(),
+        0
+    );
+    let end = Instant::now() + within;
+    while Instant::now() < end {
+        if peer.accept().is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+/// Peers on local or private addresses are never called unless the user
+/// allows the LAN, wherever the address came from; the same peer is
+/// called once allowed, so the refusal is the blocklist's doing.
+#[test]
+fn lan_peers_are_refused_unless_allowed() {
+    assert!(calls_peer(true, SHORT), "allowed: the peer is called");
+    assert!(
+        !calls_peer(false, Duration::from_secs(3)),
+        "refused: the peer is never called"
+    );
+}

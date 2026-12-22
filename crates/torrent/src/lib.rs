@@ -25,6 +25,7 @@ mod bencode;
 pub mod engine;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
+mod lan;
 pub mod metainfo;
 pub mod names;
 mod root;

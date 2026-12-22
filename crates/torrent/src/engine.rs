@@ -263,6 +263,10 @@ pub struct RateLimits {
 /// holds one UDP socket on every interface while it runs: see
 /// [`crate::session`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent switches, each a setting the user sees"
+)]
 pub struct NetworkSettings {
     /// Incoming connections.
     pub listen: Listen,
@@ -275,6 +279,12 @@ pub struct NetworkSettings {
     /// Ask the torrents' trackers for peers. On by default. Tests turn it
     /// off.
     pub trackers: bool,
+    /// Connect to peers on this machine or the local network, and let
+    /// them connect. Off by default: a torrent from a public feed must not
+    /// make the engine probe the user's LAN through the peer addresses a
+    /// tracker, the DHT or another peer hands out. See [`crate::session`]
+    /// for what librqbit lets this cover.
+    pub allow_lan: bool,
     /// Stored, not applied yet.
     pub rate_limits: RateLimits,
 }
@@ -286,6 +296,7 @@ impl Default for NetworkSettings {
             upnp: false,
             dht: false,
             trackers: true,
+            allow_lan: false,
             rate_limits: RateLimits::default(),
         }
     }
@@ -293,8 +304,8 @@ impl Default for NetworkSettings {
 
 impl NetworkSettings {
     /// Settings that keep everything on this machine: no DHT, no
-    /// trackers, a listener on 127.0.0.1 at any free port. For tests and
-    /// local swarms.
+    /// trackers, a listener on 127.0.0.1 at any free port, and peers on
+    /// this machine allowed. For tests and local swarms.
     #[must_use]
     pub fn local_only() -> Self {
         Self {
@@ -305,6 +316,7 @@ impl NetworkSettings {
             upnp: false,
             dht: false,
             trackers: false,
+            allow_lan: true,
             rate_limits: RateLimits::default(),
         }
     }
