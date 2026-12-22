@@ -1155,3 +1155,37 @@ fn a_paused_episode_kept_halfway_is_not_missing() {
     assert_eq!(d.state, DownloadState::Downloading);
     assert_eq!(fx.root_in_engine(id), Some(RootKind::Anime));
 }
+
+/// A Keep the engine fails before the move leaves the episode cached;
+/// one it fails after the move, its state not saved in the library root
+/// yet, is a Keep all the same, and the next start finishes it.
+#[test]
+fn a_keep_failed_before_its_move_stays_cached_and_after_it_is_kept() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fx = Fixture::with_cache(ROOMY);
+    private_dir(&fx.anime_root());
+    fx.service.reconcile().unwrap();
+    let id = fx.cache(20);
+    fx.complete(id);
+    fx.launcher.engine().fail_next(EngineError::Io(
+        "move the download's folder",
+        std::io::ErrorKind::PermissionDenied,
+    ));
+    assert!(matches!(
+        fx.service.promote(id),
+        Err(DownloadError::Engine(EngineError::Io(..)))
+    ));
+    assert_eq!(fx.stored(id).purpose, DownloadPurpose::Cache);
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Cache));
+
+    let state = fx.anime_root().join(".state");
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
+    let kept = fx.service.promote(id);
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    kept.unwrap();
+    assert_eq!(fx.stored(id).purpose, DownloadPurpose::Download);
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Anime));
+    let fx = fx.restart();
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Anime));
+    assert!(state.join(format!("{}.state", fx.hash(id))).is_file());
+}
