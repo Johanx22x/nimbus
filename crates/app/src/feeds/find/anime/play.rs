@@ -38,7 +38,7 @@ use domain::episode::EpisodeNumber;
 use parser::{
     anime::{Kind, Resolution},
     episode_match::{Confidence, Coverage, EntryKind},
-    languages::Lang,
+    languages::{Lang, Variant},
     matching::Strength,
     release::Language,
 };
@@ -54,7 +54,9 @@ const NOT_PLAYABLE: &[&str] = &[
     ".avi", ".ts", ".m2ts", ".ogm", ".wmv", ".flv", ".mov", ".rmvb", ".mpg", ".vob",
 ];
 
-/// How Play picks a release: Settings → Player.
+/// How Play picks a release: Settings → Player. The default lists
+/// English subtitles; [`PlayPrefs::for_ui_language`] follows the UI
+/// language instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayPrefs {
     /// Subtitle languages, most wanted first; empty for no preference.
@@ -75,6 +77,27 @@ impl Default for PlayPrefs {
             min_seeders: DEFAULT_MIN_SEEDERS,
             always_choose: false,
         }
+    }
+}
+
+impl PlayPrefs {
+    /// The defaults for a user whose UI is in `language`, a language tag
+    /// such as [`crate::i18n::I18n::language`] gives (`es`, `en`): in
+    /// Spanish, subtitles in Latin American Spanish, then any Spanish,
+    /// then English; in any other language, English. The rest as
+    /// [`PlayPrefs::default`].
+    #[must_use]
+    pub fn for_ui_language(language: &str) -> Self {
+        let primary = language.split(['-', '_']).next().unwrap_or_default();
+        let mut prefs = Self::default();
+        if primary.eq_ignore_ascii_case("es") {
+            prefs.subtitles = vec![
+                Lang::with(Language::Spanish, Variant::Latino),
+                Lang::plain(Language::Spanish),
+                Lang::plain(Language::English),
+            ];
+        }
+        prefs
     }
 }
 

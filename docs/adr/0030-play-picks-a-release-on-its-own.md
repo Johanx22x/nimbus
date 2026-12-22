@@ -60,7 +60,9 @@ episode, choosing quality and seeders for the user.
   fonts are fetched. Then title, feed and order found, so the same
   results give the same pick.
 - **Settings → Player:** subtitle languages (ordered), quality, minimum
-  seeders, and "Always let me choose" (off: Play picks).
+  seeders, and "Always let me choose" (off: Play picks). The subtitle
+  languages start from the UI language: `ES Latino`, `ES`, `EN` for a
+  Spanish UI, `EN` otherwise.
 - **Visible and changeable:** the Now playing bar shows the pick on one
   line (group, resolution, subtitles, seeders) with **Change**, which
   opens the list.

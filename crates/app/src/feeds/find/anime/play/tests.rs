@@ -77,6 +77,30 @@ fn the_defaults_are_the_owners() {
 }
 
 #[test]
+fn the_subtitles_follow_the_ui_language() {
+    let es = PlayPrefs::for_ui_language("es");
+    assert_eq!(es.subtitles, [LATINO, ES, EN]);
+    assert_eq!(
+        PlayPrefs::for_ui_language("es-MX").subtitles,
+        [LATINO, ES, EN]
+    );
+    assert_eq!(PlayPrefs::for_ui_language("ES").subtitles, [LATINO, ES, EN]);
+    for other in ["en", "en-GB", "", "esperanto", "fr"] {
+        assert_eq!(
+            PlayPrefs::for_ui_language(other),
+            PlayPrefs::default(),
+            "{other}"
+        );
+    }
+    // Only the subtitles change.
+    let d = PlayPrefs::default();
+    assert_eq!(
+        (es.quality, es.min_seeders, es.always_choose),
+        (d.quality, d.min_seeders, d.always_choose)
+    );
+}
+
+#[test]
 fn subtitle_languages_go_in_the_users_order() {
     let items = [
         ("[A] Example Anime - 03 [1080p][Sub EN]", 50),
