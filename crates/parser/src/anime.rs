@@ -23,8 +23,9 @@
 //!   hex digits.
 //! - The title ends at the first season, part or episode marker, at the
 //!   episode number, or at a technical tag such as `1080p`, `x264` or
-//!   `BD`. Kind, batch and complete words and technical tags that end the
-//!   title (`Example Anime OVA - 02`) are taken out of it, as long as
+//!   `BD`. Kind, batch, complete and version words and technical tags
+//!   that end the title (`Example Anime OVA - 02`, `Example Anime v2
+//!   [1080p]`) are taken out of it, as long as
 //!   some title is left. Other kind words, and tag words that are also
 //!   ordinary words (`Web`, `TV`, `Opus`, `Raw`, `Dual`), are part of the
 //!   title before its end (`The Movie Club - 03` is a regular episode)
@@ -806,8 +807,8 @@ fn version_prefix(s: &str) -> Option<(u8, &str)> {
 }
 
 /// A whole token read as an episode number or range: `03`, `12.5`,
-/// `03v2`, `01-12`, `01~12`, and with `episode_marker`, `01-e12` and
-/// `01e02`.
+/// `03v2`, `01-12`, `01~12`, and with `episode_marker`, `01-e12`,
+/// `01-ep12` and `01e02`.
 fn spec(s: &str, episode_marker: bool) -> Option<Spec> {
     let (start, digits, decimal, mut rest) = number(s)?;
     let mut version = None;
@@ -821,7 +822,9 @@ fn spec(s: &str, episode_marker: bool) -> Option<Spec> {
             .strip_prefix(['-', '~'])
             .map(|r| {
                 if episode_marker {
-                    r.strip_prefix('e').unwrap_or(r)
+                    r.strip_prefix("ep")
+                        .or_else(|| r.strip_prefix('e'))
+                        .unwrap_or(r)
                 } else {
                     r
                 }
@@ -1047,20 +1050,8 @@ fn classify(t: &Token, next: Option<&Token>, after_audio: bool) -> (What, usize,
     if let Some((v, "")) = version_prefix(key) {
         return push(What::Version(v), t.start, 1);
     }
-    if let Some(next) = next {
-        // The next token may carry a dashed suffix: `H.264-Group` in a
-        // dotted name is `h` and `264-group`.
-        let head = next
-            .key
-            .split('-')
-            .next()
-            .unwrap_or_default()
-            .replace('.', "");
-        for second in [next.norm.as_str(), head.as_str()] {
-            if let Some(what) = word_of(&format!("{}{second}", t.norm)) {
-                return push(what, t.start, 2);
-            }
-        }
+    if let Some(what) = next.and_then(|next| two_word(t, next)) {
+        return push(what, t.start, 2);
     }
     if let Some(what) = word_of(&t.norm) {
         return push(what, t.start, 1);
@@ -1085,6 +1076,27 @@ fn classify(t: &Token, next: Option<&Token>, after_audio: bool) -> (What, usize,
     push(what, t.start, 1)
 }
 
+/// A kind, batch, complete or tag word written as two tokens: `Dual
+/// Audio`, `OVA 2`, `OVA 01-03`, `H.264` in a dotted name.
+fn two_word(t: &Token, next: &Token) -> Option<What> {
+    // A kind and a range as written: `norm` drops the dash, which would
+    // make `01-03` into `0103`.
+    if let Some((kind, Some(spec))) = kind_of(&format!("{}{}", t.norm, next.key)) {
+        return Some(What::KindNumber(kind, spec));
+    }
+    // The next token may carry a dashed suffix: `H.264-Group` in a
+    // dotted name is `h` and `264-group`.
+    let head = next
+        .key
+        .split('-')
+        .next()
+        .unwrap_or_default()
+        .replace('.', "");
+    [next.norm.as_str(), head.as_str()]
+        .into_iter()
+        .find_map(|second| word_of(&format!("{}{second}", t.norm)))
+}
+
 /// A kind, batch, complete or tag word.
 fn word_of(norm: &str) -> Option<What> {
     if let Some((kind, number)) = kind_of(norm) {
@@ -1101,22 +1113,36 @@ fn word_of(norm: &str) -> Option<What> {
     tag_of(norm).map(|(hit, more)| What::Tag(hit, more, !TITLE_WORDS.contains(&norm)))
 }
 
-/// `s01e02`, `s01e02v2`, `s01e01-e03`, `s01e01e02`.
+/// `s01e02`, `s01e02v2`, `s01e01-e03`, `s01e01e02`, `s01e01-s01e03`.
 fn season_episode(key: &str) -> Option<What> {
-    let rest = key.strip_prefix('s')?;
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if !(1..=3).contains(&digits) {
-        return None;
-    }
-    let season: u32 = rest[..digits].parse().ok()?;
-    let ep = rest[digits..].strip_prefix('e')?;
-    let ep = spec(ep, true)?;
+    let (season, ep) = season_prefix(key)?;
+    let ep = spec(ep, true).or_else(|| {
+        // `s01e01-s01e03`: a range within one season.
+        let (first, last) = ep.split_once(['-', '~'])?;
+        let (again, last) = season_prefix(last)?;
+        (again == season)
+            .then(|| spec(&format!("{first}-{last}"), true))
+            .flatten()
+    })?;
     let season = Season {
         start: season,
         end: season,
         confidence: Confidence::High,
     };
     Some(What::SeasonEpisode(season, ep))
+}
+
+/// `s01e` at the start of `key`: the season, and the rest.
+fn season_prefix(key: &str) -> Option<(u32, &str)> {
+    let rest = key.strip_prefix('s')?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=3).contains(&digits) {
+        return None;
+    }
+    Some((
+        rest[..digits].parse().ok()?,
+        rest[digits..].strip_prefix('e')?,
+    ))
 }
 
 /// `E02`, `EP02`, `Ep.2`, `Ep 2`, `Episode 2`, `Episodes 1-12`, `#2`,
@@ -1275,7 +1301,7 @@ fn title_end(
         title_end = title_end.min(at);
     }
 
-    // Kind and tag words that end the title count, when some title is
+    // Kind, version and tag words that end the title count, when some title is
     // left before them.
     let mut run = title_end;
     for item in items
@@ -1287,6 +1313,7 @@ fn title_end(
             What::Kind(_)
             | What::Batch
             | What::Complete
+            | What::Version(_)
             | What::Tag(_, _, true)
             | What::Channels
             | What::The

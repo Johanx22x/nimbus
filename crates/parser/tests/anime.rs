@@ -245,6 +245,25 @@ const CASES: &[Case] = &[
         "Example Anime: Second Light",
     )
     .ep("3", "3"),
+    // Ranges written with the marker on both ends.
+    case("Example Anime S01E01-S01E12", "Example Anime")
+        .season(1, 1)
+        .ep("1", "12"),
+    case("Example Anime EP01-EP12", "Example Anime").ep("1", "12"),
+    // Across seasons is not one range: nothing is read.
+    case("Example Anime S01E01-S02E12", "Example Anime S01E01-S02E12"),
+    // A kind with a spaced range keeps the range.
+    case("Example Anime - OVA 01-03", "Example Anime")
+        .ep("1", "3")
+        .kind(Kind::Ova),
+    // A version with no episode is not part of the title.
+    case("[Group A] Example Anime v2 [1080p]", "Example Anime")
+        .v(2)
+        .group("Group A"),
+    case("Example Anime v2 - 03", "Example Anime")
+        .ep("3", "3")
+        .v(2),
+    case("v2", "v2"),
     // Degenerate names.
     case("", "").no_title(),
     case("   ", "").no_title(),
