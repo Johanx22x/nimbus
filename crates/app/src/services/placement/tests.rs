@@ -971,3 +971,159 @@ fn removal_never_follows_a_work_folder_replaced_by_a_link() {
     );
     assert!(moved.is_dir());
 }
+
+/// Removes download `id` with its library copy, and whether the file at
+/// `path` is still there.
+fn kept_after_removal(fx: &Fx, id: DownloadId, path: &Path) -> bool {
+    let download = fx.removed(id);
+    assert!(fx.placement.delete(&download));
+    path.exists()
+}
+
+#[test]
+fn removal_keeps_a_file_whose_time_alone_changed() {
+    let fx = Fx::new();
+    let id = fx.add(
+        32,
+        Some("Example Manga"),
+        None,
+        &[("v01.cbz", Content::Cbz(1))],
+    );
+    fx.placement.place(id).unwrap();
+    let path = fx.placed_path(id, 0);
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+        .unwrap();
+    assert!(kept_after_removal(&fx, id, &path), "the time is checked");
+}
+
+#[test]
+fn removal_keeps_a_file_edited_in_place_with_its_time_put_back() {
+    use std::os::unix::fs::FileExt as _;
+    let fx = Fx::new();
+    let id = fx.add(
+        33,
+        Some("Example Manga"),
+        None,
+        &[("v01.cbz", Content::Cbz(1))],
+    );
+    fx.placement.place(id).unwrap();
+    let path = fx.placed_path(id, 0);
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    // Same size, same time, other bytes.
+    file.write_all_at(b"XX", 10).unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+    assert!(kept_after_removal(&fx, id, &path), "the content is checked");
+}
+
+#[test]
+fn removal_keeps_an_intent_only_file_of_the_same_size_but_not_the_engines() {
+    let fx = Fx::new();
+    let id = fx.add(
+        34,
+        Some("Example Manga"),
+        None,
+        &[("v01.cbz", Content::Cbz(1))],
+    );
+    fx.store.download_set_library_root(id, &fx.manga()).unwrap();
+    fs::create_dir(fx.manga().join("Example Manga")).unwrap();
+    let intent = Path::new("Example Manga/Example Manga v01.cbz");
+    fx.store.download_intend_placement(id, 0, intent).unwrap();
+    let len = fs::metadata(fx.engine_folder(id).join("v01.cbz"))
+        .unwrap()
+        .len();
+    fs::write(
+        fx.manga().join(intent),
+        vec![b'u'; usize::try_from(len).unwrap()],
+    )
+    .unwrap();
+    assert!(kept_after_removal(&fx, id, &fx.manga().join(intent)));
+}
+
+#[test]
+fn an_intent_over_a_users_file_of_the_same_size_is_dropped() {
+    let fx = Fx::new();
+    let id = fx.add(
+        35,
+        Some("Example Manga"),
+        None,
+        &[("v01.cbz", Content::Cbz(1))],
+    );
+    fs::create_dir(fx.manga().join("Example Manga")).unwrap();
+    let intent = Path::new("Example Manga/Example Manga v01.cbz");
+    fx.store.download_intend_placement(id, 0, intent).unwrap();
+    let len = fs::metadata(fx.engine_folder(id).join("v01.cbz"))
+        .unwrap()
+        .len();
+    let users = vec![b'u'; usize::try_from(len).unwrap()];
+    fs::write(fx.manga().join(intent), &users).unwrap();
+    fx.placement.place(id).unwrap();
+    assert_eq!(fs::read(fx.manga().join(intent)).unwrap(), users);
+    assert_eq!(
+        fx.files(id)[0].placed.as_ref().unwrap().path,
+        Path::new("Example Manga/Example Manga v01 (2).cbz")
+    );
+}
+
+#[test]
+fn removal_keeps_a_folder_of_the_users_even_once_empty() {
+    let fx = Fx::new();
+    fs::create_dir(fx.manga().join("Example Manga")).unwrap();
+    let id = fx.add(
+        36,
+        Some("Example Manga"),
+        None,
+        &[("v01.cbz", Content::Cbz(1))],
+    );
+    fx.placement.place(id).unwrap();
+    let path = fx.placed_path(id, 0);
+    assert!(!kept_after_removal(&fx, id, &path));
+    assert!(
+        fx.manga().join("Example Manga").is_dir(),
+        "the user's folder"
+    );
+}
+
+#[test]
+fn a_name_given_to_another_file_during_the_check_is_never_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("Work")).unwrap();
+    let ours = dir.path().join("Work/v01.cbz");
+    fs::write(&ours, b"ours").unwrap();
+    let theirs = dir.path().join("theirs.cbz");
+    fs::write(&theirs, b"theirs").unwrap();
+    let deleted = delete_if(dir.path(), Path::new("Work/v01.cbz"), |_, _| {
+        // The user moves their file over ours while it is read.
+        fs::rename(&theirs, &ours).unwrap();
+        true
+    })
+    .unwrap();
+    assert!(!deleted);
+    assert_eq!(fs::read(&ours).unwrap(), b"theirs");
+}
+
+#[test]
+fn a_placed_file_replaced_by_a_link_is_never_followed_nor_deleted() {
+    let fx = Fx::new();
+    let id = fx.add(
+        37,
+        Some("Example Manga"),
+        None,
+        &[("v01.cbz", Content::Cbz(1))],
+    );
+    fx.placement.place(id).unwrap();
+    let path = fx.placed_path(id, 0);
+    // The user moved the file out, times kept, and linked to it.
+    let moved = fx.dir.path().join("moved.cbz");
+    fs::rename(&path, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &path).unwrap();
+    let download = fx.removed(id);
+    assert!(fx.placement.delete(&download));
+    assert!(moved.exists());
+    assert!(
+        fs::symlink_metadata(&path).unwrap().is_symlink(),
+        "the user's link"
+    );
+}
