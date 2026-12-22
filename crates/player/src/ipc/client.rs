@@ -122,8 +122,19 @@ struct State {
     observers: HashMap<ObserverId, Property>,
 }
 
+/// The writing half, and whether a failed write may have left part of
+/// a line on the stream.
+struct Writer {
+    out: Box<dyn Write + Send>,
+    /// A write failed after an unknown number of bytes. mpv would join
+    /// that fragment to the next line and refuse both, so the next
+    /// request starts with a newline that ends the fragment on its own
+    /// (mpv ignores an empty line).
+    torn: bool,
+}
+
 struct Shared {
-    writer: Mutex<Box<dyn Write + Send>>,
+    writer: Mutex<Writer>,
     state: Mutex<State>,
     counters: Counters,
 }
@@ -151,7 +162,10 @@ impl Shared {
 /// forever.
 pub fn connect<R: Read, W: Write + Send + 'static>(reader: R, writer: W) -> (Client, EventLoop<R>) {
     let shared = Arc::new(Shared {
-        writer: Mutex::new(Box::new(writer)),
+        writer: Mutex::new(Writer {
+            out: Box::new(writer),
+            torn: false,
+        }),
         state: Mutex::new(State {
             closed: false,
             next_request: 1,
@@ -309,16 +323,21 @@ impl Client {
             reply: rx,
             shared: self.shared.clone(),
         };
-        let line = request_line(args, id);
+        let mut line = request_line(args, id);
         let mut writer = self
             .shared
             .writer
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        writer
+        if writer.torn {
+            line.insert(0, b'\n');
+        }
+        let written = writer
+            .out
             .write_all(&line)
-            .and_then(|()| writer.flush())
-            .map_err(Error::Io)?;
+            .and_then(|()| writer.out.flush());
+        writer.torn = written.is_err();
+        written.map_err(Error::Io)?;
         Ok(ticket)
     }
 }

@@ -546,6 +546,41 @@ fn a_failed_write_frees_the_slot() {
     assert_eq!(client.pending(), 0);
 }
 
+/// A write that fails part way must not glue its fragment to the next
+/// request: mpv would refuse the joined line and the next waiter would
+/// time out.
+#[test]
+fn a_torn_write_does_not_spoil_the_next_request() {
+    /// Takes the first 10 bytes of the first request, then fails it;
+    /// writes everything after that.
+    #[derive(Clone, Default)]
+    struct TearsOnce(Sent, Arc<Mutex<bool>>);
+    impl Write for TearsOnce {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut torn = self.1.lock().unwrap();
+            if *torn {
+                return self.0.write(buf);
+            }
+            *torn = true;
+            self.0.write(&buf[..10])?;
+            Err(io::ErrorKind::TimedOut.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let out = TearsOnce::default();
+    let (client, _loop) = connect(io::empty(), out.clone());
+    assert!(matches!(client.send(&Command::Stop), Err(Error::Io(_))));
+    let ticket = client.send(&Command::Get(Property::Pause)).unwrap();
+    let bytes = out.0.0.lock().unwrap().clone();
+    let text = String::from_utf8(bytes).unwrap();
+    let last = text.lines().last().unwrap();
+    let request: Value = serde_json::from_str(last).unwrap();
+    assert_eq!(request["request_id"], json!(ticket.request_id()));
+    assert_eq!(request["command"], json!(["get_property", "pause"]));
+}
+
 // Events and observers.
 
 #[test]
