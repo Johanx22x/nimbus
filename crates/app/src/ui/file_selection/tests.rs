@@ -815,3 +815,46 @@ fn a_listed_torrent_draws_no_frame_while_idle(cx: &mut TestAppContext) {
     }
     assert_eq!(d.view.read_with(d.cx, |v, _| v.frames()), before);
 }
+
+#[gpui::test]
+fn the_dialog_is_centred_and_fits_from_360_to_2560(cx: &mut TestAppContext) {
+    globals(cx, true);
+    let feeds = Feeds::new();
+    let (feed, _) = feeds.add("Feed A", PLAIN);
+    let downloads = Downloads::new();
+    let m = volumes(40);
+    downloads.publish(&m);
+    let request = OpenFiles {
+        picked: magnet_pick(&feed, &m),
+        have: Holdings::default(),
+        work: None,
+        local: None,
+    };
+    let mut d = open(request, backend(&feeds, &downloads, roomy), cx);
+    d.choosing();
+    for (w, h) in [(360.0, 640.0), (1280.0, 900.0), (2560.0, 1440.0)] {
+        d.cx.simulate_resize(size(px(w), px(h)));
+        d.cx.run_until_parked();
+        let dialog = d.cx.debug_bounds("file-selection").expect("the dialog");
+        assert!(dialog.size.width <= px(DIALOG_MAX), "{w}: {dialog:?}");
+        assert!(dialog.size.width < px(w), "{w}: room on the sides");
+        let (cx_, cy) = (dialog.center().x, dialog.center().y);
+        assert!((cx_ - px(w / 2.0)).abs() < px(1.0), "{w}: centred across");
+        assert!((cy - px(h / 2.0)).abs() < px(1.0), "{w}: centred down");
+        // Four rows, a toolbar and a footer: it does not stretch to the
+        // window's height.
+        assert!(dialog.size.height < px(560.0), "{w}: {dialog:?}");
+        for part in [
+            "files-row-0",
+            "files-row-3",
+            "files-download",
+            "files-summary",
+        ] {
+            let at = d.cx.debug_bounds(part).expect(part);
+            assert!(
+                at.left() >= dialog.left() && at.right() <= dialog.right(),
+                "{w}: {part} inside the dialog"
+            );
+        }
+    }
+}
