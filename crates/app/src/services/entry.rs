@@ -580,6 +580,56 @@ impl Services {
         self.known_titles.insert(key, media.title.clone());
     }
 
+    /// Notes the tracker's cover of `key` as a page showed it, for
+    /// [`Services::work_cover`].
+    pub fn note_cover(&mut self, key: WorkKey, cover: Option<tracker::ImageUrl>) {
+        match cover {
+            Some(url) => {
+                self.known_covers.insert(key, url);
+            }
+            None => {
+                self.known_covers.remove(&key);
+            }
+        }
+    }
+
+    /// The tracker's cover of `key`: from the lists, a work being added,
+    /// or a page read this session.
+    #[must_use]
+    pub fn work_cover(&self, key: WorkKey) -> Option<tracker::ImageUrl> {
+        self.remote
+            .entries
+            .iter()
+            .chain(self.adding.values())
+            .find(|e| e.media.kind == key.kind && e.media.id == key.id)
+            .and_then(|e| e.cover.clone())
+            .or_else(|| self.known_covers.get(&key).cloned())
+    }
+
+    /// Where the cover of a download's work comes from, by the rule every
+    /// cover follows ([`crate::ui::cover::sources`]): the tracker's cover
+    /// of the entry it was picked for (`remote`), then the first page of
+    /// the local work linked to that entry or the one it was placed into
+    /// (`work`). Either may be missing.
+    #[must_use]
+    pub fn download_cover(
+        &self,
+        remote: Option<WorkKey>,
+        work: Option<domain::ids::WorkId>,
+    ) -> (Option<std::path::PathBuf>, Option<tracker::ImageUrl>) {
+        use crate::nav::WorkKey as Key;
+        let find = |key| super::library::find(self.local(), self.remote(), key);
+        let by_entry = remote.and_then(|key| find(Key::Remote(key)));
+        let by_work = work.and_then(|id| find(Key::Local(id)));
+        let url = remote
+            .and_then(|key| self.work_cover(key))
+            .or_else(|| by_work.as_ref().and_then(|i| i.list_cover().cloned()));
+        let file = by_work
+            .and_then(|i| i.cover)
+            .or_else(|| by_entry.and_then(|i| i.cover));
+        (file, url)
+    }
+
     /// The title of `key` in the user's language: from the lists, a work
     /// being added, or a page read this session.
     #[must_use]

@@ -199,6 +199,9 @@ pub struct Services {
     /// The titles of the works pages showed, so a question about an entry
     /// no longer in the lists can still name its work.
     known_titles: BTreeMap<WorkKey, tracker::Title>,
+    /// The tracker's covers of the works pages showed, so a work not in
+    /// the lists, as one a download was picked for, keeps its cover.
+    known_covers: BTreeMap<WorkKey, tracker::ImageUrl>,
 }
 
 /// Why a work could not be added to the lists, or why it was taken off
@@ -291,6 +294,7 @@ impl Services {
             entry_state: entry::EntryState::default(),
             known_safe: BTreeSet::new(),
             known_titles: BTreeMap::new(),
+            known_covers: BTreeMap::new(),
         }
     }
 

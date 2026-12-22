@@ -69,6 +69,10 @@ pub enum ActivityEvent {
     ReviewConflicts,
 }
 
+/// Where a download row's cover comes from: the first page of a file,
+/// the tracker's image ([`Services::download_cover`]).
+type DownloadArt = (Option<std::path::PathBuf>, Option<tracker::ImageUrl>);
+
 /// The indicator. The root view owns one and tells it the sidebar's
 /// width each frame.
 pub struct ActivityIndicator {
@@ -821,7 +825,37 @@ impl ActivityIndicator {
         }
     }
 
-    fn download_row(d: &Download, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A download row's cover: the one of the work it was picked for, by
+    /// the rule every cover follows; the plain tile without one.
+    fn download_cover(
+        d: &Download,
+        (file, url): &DownloadArt,
+        images: &Entity<ImageCache>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let id = d.id;
+        let sources = super::cover::sources(file.as_deref(), url.as_ref());
+        let art = (!sources.is_empty())
+            .then(|| super::cover::first_of(&d.name, &sources, images, false, theme.radii.sm, cx));
+        div()
+            .debug_selector(move || format!("activity-download-cover-{id}"))
+            .w(px(34.0))
+            .h(px(48.0))
+            .flex_none()
+            .rounded(theme.radii.sm)
+            .overflow_hidden()
+            .bg(theme.colors.anime.1)
+            .children(art)
+    }
+
+    fn download_row(
+        d: &Download,
+        art: &DownloadArt,
+        images: &Entity<ImageCache>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let c = theme.colors;
         let id = d.id;
         let mut meta = FluentArgs::new();
@@ -834,14 +868,7 @@ impl ActivityIndicator {
             .px(theme.spacing.md)
             .py(theme.spacing.sm)
             .rounded(theme.radii.lg)
-            .child(
-                div()
-                    .w(px(34.0))
-                    .h(px(48.0))
-                    .flex_none()
-                    .rounded(theme.radii.sm)
-                    .bg(c.anime.1),
-            )
+            .child(Self::download_cover(d, art, images, theme, cx))
             .child(
                 div()
                     .flex_1()
@@ -933,6 +960,10 @@ impl ActivityIndicator {
         let services = self.services.read(cx);
         let network = services.network();
         let downloads = services.downloads().to_vec();
+        let arts: Vec<_> = downloads
+            .iter()
+            .map(|d| services.download_cover(d.remote, d.work))
+            .collect();
         let covers = self.covers_row(cx);
         let conflicts = self.conflicts(cx);
         let (net, net_color) = match network {
@@ -996,7 +1027,7 @@ impl ActivityIndicator {
                             .when(conflicts > 0, |d| {
                                 d.child(Self::needs_you(conflicts, &theme, cx))
                             })
-                            .child(Self::downloads(&downloads, &theme, cx)),
+                            .child(Self::downloads(&downloads, &arts, &self.images, &theme, cx)),
                     ),
                 ))
                 .when_some(covers, |d, row| d.child(Self::covers(row, &theme, cx))),
@@ -1004,9 +1035,12 @@ impl ActivityIndicator {
         .with_priority(1)
     }
 
-    /// The downloads section: its heading and a row each.
+    /// The downloads section: its heading and a row each, with the
+    /// cover sources of each one's work in `arts`.
     fn downloads(
         downloads: &[Download],
+        arts: &[DownloadArt],
+        images: &Entity<ImageCache>,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1039,7 +1073,10 @@ impl ActivityIndicator {
             .children(
                 downloads
                     .iter()
-                    .map(|d| Self::download_row(d, theme, cx).into_any_element())
+                    .zip(arts)
+                    .map(|(d, art)| {
+                        Self::download_row(d, art, images, theme, cx).into_any_element()
+                    })
                     .collect::<Vec<_>>(),
             )
     }

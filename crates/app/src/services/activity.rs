@@ -219,6 +219,12 @@ pub struct Download {
     pub paused: bool,
     /// Time left at the current rate, when the engine knows it.
     pub eta: Option<Duration>,
+    /// The tracker entry it was picked for, if any: its cover is the
+    /// row's.
+    pub remote: Option<tracker::sync::WorkKey>,
+    /// The local work it was picked for or placed into, if any: its
+    /// cover stands in for the entry's.
+    pub work: Option<domain::ids::WorkId>,
 }
 
 /// Why sync needs the user.
@@ -360,6 +366,8 @@ mod tests {
             peers: 3,
             paused,
             eta: None,
+            remote: None,
+            work: None,
         }
     }
 

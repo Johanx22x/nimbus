@@ -371,6 +371,8 @@ fn downloads_show_once_a_source_reports_them(cx: &mut TestAppContext) {
                 peers: 31,
                 paused: false,
                 eta: None,
+                remote: None,
+                work: None,
             }]),
             cx,
         );
@@ -670,6 +672,8 @@ fn a_long_downloads_list_scrolls_in_a_short_window(cx: &mut TestAppContext) {
             peers: 4,
             paused: false,
             eta: None,
+            remote: None,
+            work: None,
         })
         .collect();
     services.update(cx, |s, cx| s.apply(Event::Downloads(downloads), cx));
@@ -779,4 +783,104 @@ fn covers_show_only_while_they_load(cx: &mut TestAppContext) {
     let next = row(cx).expect("loading again");
     assert_eq!(next.left, 2);
     assert!(next.done.abs() < 1e-6, "{next:?}");
+}
+
+/// A download row's cover: the tracker's cover of the entry it was
+/// picked for, from the lists or from a page read this session; for a
+/// local work only, its first page; else the plain tile.
+#[gpui::test]
+fn download_rows_show_the_cover_of_the_work_they_were_picked_for(cx: &mut TestAppContext) {
+    use std::{path::PathBuf, sync::Arc};
+
+    use tracker::{ListStatus, MediaKind as RKind, fake, sync::WorkKey as RemoteKey};
+
+    use crate::services::model::{LocalSnapshot, RemoteSnapshot};
+    use crate::ui::cover::testing::{Recorder, url, with_art};
+
+    init(cx);
+    let recorder = Recorder::install(cx);
+    let services = cx.new(|_| Services::detached());
+    let manga = |id| RemoteKey {
+        kind: RKind::Manga,
+        id: tracker::RemoteId(id),
+    };
+    let remote = RemoteSnapshot {
+        entries: vec![with_art(fake::entry(
+            RKind::Manga,
+            4,
+            "Example Manga",
+            ListStatus::Current,
+            0,
+        ))],
+        ..RemoteSnapshot::default()
+    };
+    // A local work linked to the listed entry, with a file on disk, and
+    // one on its own.
+    let file = PathBuf::from("/library/Example Manga/v01.cbz");
+    let loose = PathBuf::from("/library/Lantern Atlas/v01.cbz");
+    let mut linked = crate::services::library::tests::work(6, "Example Manga", 1, 0, Some(4));
+    linked.cover = Some(file.clone());
+    let mut alone = crate::services::library::tests::work(8, "Lantern Atlas", 1, 0, None);
+    alone.cover = Some(loose.clone());
+    let local = LocalSnapshot {
+        works: vec![linked, alone],
+    };
+    let read = url("page-cover/5.png");
+    services.update(cx, |s, cx| {
+        s.apply(Event::Remote(Arc::new(remote)), cx);
+        s.apply(Event::Local(Arc::new(local)), cx);
+        s.note_cover(manga(5), Some(read.clone()));
+    });
+    let work = domain::ids::WorkId::from_raw;
+    let picked = |remote, local| services.read_with(cx, |s, _| s.download_cover(remote, local));
+    let listed = url("list-cover/4.png");
+    assert_eq!(
+        picked(Some(manga(4)), Some(work(6))),
+        (Some(file.clone()), Some(listed.clone())),
+        "the entry's cover, the linked work's file behind it"
+    );
+    assert_eq!(
+        picked(Some(manga(4)), None),
+        (Some(file), Some(listed.clone())),
+        "the work placed for the entry is found through the link"
+    );
+    assert_eq!(picked(Some(manga(5)), None), (None, Some(read.clone())));
+    assert_eq!(picked(None, Some(work(8))), (Some(loose), None));
+    assert_eq!(picked(Some(manga(9)), None), (None, None));
+
+    let download = |id, remote| Download {
+        id,
+        name: format!("Example Manga v0{id}"),
+        progress: 0.99,
+        rate: 0,
+        peers: 2,
+        paused: false,
+        eta: None,
+        remote,
+        work: None,
+    };
+    let (_root, cx) = root(&services, cx);
+    services.update(cx, |s, cx| {
+        s.apply(Event::Status(signed_in(0)), cx);
+        s.apply(
+            Event::Downloads(vec![
+                download(1, Some(manga(4))),
+                download(2, Some(manga(5))),
+                download(3, None),
+            ]),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    click(cx, "activity-chip");
+    cx.run_until_parked();
+    assert!(recorder.asked(&listed), "the listed entry's cover");
+    assert!(recorder.asked(&read), "the cover of a page read");
+    for selector in [
+        "activity-download-cover-1",
+        "activity-download-cover-2",
+        "activity-download-cover-3",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+    }
 }
