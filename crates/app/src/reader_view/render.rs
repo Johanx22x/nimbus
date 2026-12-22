@@ -474,7 +474,10 @@ impl ReaderView {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleImmersive, _, cx| {
-                this.toggle_immersive(cx);
+                // Only the full reader has bars to hide.
+                if this.presentation == Presentation::Full {
+                    this.toggle_immersive(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CloseReader, _, cx| {
                 // Escape closes an open menu first.

@@ -2107,3 +2107,24 @@ fn the_mini_card_stays_inside_a_smaller_window(cx: &mut TestAppContext) {
         (rig.reader.read_with(rig.cx, |r, _| r.mini_width()) - MiniSize::Large.width()).abs() < 0.5
     );
 }
+
+#[gpui::test]
+fn h_only_hides_the_bars_of_the_full_reader(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    for presentation in [Presentation::Docked, Presentation::Mini] {
+        rig.update(|r, cx| r.set_presentation(presentation, cx));
+        rig.cx.executor().advance_clock(BARS_FADE * 2);
+        rig.draw();
+        let focus = rig.reader.read_with(rig.cx, |r, _| r.focus.clone());
+        rig.cx.update(|window, cx| window.focus(&focus, cx));
+        rig.keys("h");
+        assert!(
+            !rig.reader.read_with(rig.cx, |r, _| r.immersive()),
+            "{presentation:?}: H hid bars that are not there"
+        );
+        assert_eq!(rig.count(ReaderEvent::LayoutChanged), 0, "{presentation:?}");
+    }
+    rig.update(|r, cx| r.set_presentation(Presentation::Full, cx));
+    rig.keys("h");
+    assert!(rig.reader.read_with(rig.cx, |r, _| r.immersive()));
+}
