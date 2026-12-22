@@ -28,7 +28,9 @@ sha2 = "0.11"
 # crypto-hash. The HTTP API features stay off.
 librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls"] }
 # The engine's own runtime, on its own threads.
-tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "time", "sync", "macros", "net"] }
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util"] }
+# Stream route tokens from the OS random source. Already in the tree.
+getrandom = "0.3"
 # Stats pushed to the UI: blocking or async receivers. Already in the tree.
 async-channel = "2.5"
 # The engine root must be ours: owner uid and mode checked (S3 finding 15).
