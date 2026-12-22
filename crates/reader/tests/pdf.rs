@@ -410,3 +410,32 @@ fn a_long_chain_of_references_does_not_overflow_the_render_stack() {
         Err(ReaderError::MalformedPdf(_))
     ));
 }
+
+#[test]
+fn a_page_with_more_operators_than_a_scan_is_rendered() {
+    // Looking for the one image goes through the content once, keeping a
+    // transform per `q`: 256 MiB of `q` would keep gigabytes. A scan's
+    // page has a handful of operators; one with many is rendered.
+    let page = |nesting: usize| {
+        let mut content = "q ".repeat(nesting);
+        content.push_str("36 0 0 54 0 0 cm /Im0 Do ");
+        content.push_str(&"Q ".repeat(nesting));
+        raw(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 36 54] \
+              /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>"
+                .to_vec(),
+            stream("", content.as_bytes()),
+            stream(
+                "/Type /XObject /Subtype /Image /Width 2 /Height 3 \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                &[0, 50, 100, 150, 200, 250],
+            ),
+        ])
+    };
+    assert!(open(page(1)).unwrap().is_extracted(0).unwrap());
+    let nested = open(page(1_000)).unwrap();
+    assert!(!nested.is_extracted(0).unwrap());
+    assert!(nested.read_page(0).is_ok());
+}

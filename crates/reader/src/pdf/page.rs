@@ -19,6 +19,11 @@ use crate::{DecodeError, ImageLimits, ReaderError};
 /// How close, in points, the image must come to each edge of the page.
 const EDGE_TOLERANCE: f64 = 1.5;
 
+/// Most operators a page drawing one scanned image is looked through for
+/// it. A scan's page has a handful; past this many it is rendered, which
+/// also bounds the transforms kept for nested `q`.
+const MAX_SCAN_OPERATORS: usize = 256;
+
 /// A page image taken out of the file without rendering.
 #[derive(Debug)]
 pub(crate) enum Extracted {
@@ -101,7 +106,12 @@ fn sole_image<'a>(page: &Page<'a>) -> Option<(Stream<'a>, [f64; 6])> {
     let mut saved = Vec::new();
     let mut found = None;
     let mut ops = page.typed_operations();
+    let mut seen = 0;
     while let Some(op) = ops.next() {
+        seen += 1;
+        if seen > MAX_SCAN_OPERATORS {
+            return None;
+        }
         match op {
             TypedInstruction::SaveState(_) => saved.push(ctm),
             TypedInstruction::RestoreState(_) => ctm = saved.pop().unwrap_or(IDENTITY),
