@@ -287,9 +287,22 @@ mod tests {
         // A linked entry that is not one of the seasons.
         let p = placement(99, Some(1), Some(&chain));
         assert_eq!(p.entry_of(None, 2), Some((99, 2)));
-        // An unknown count maps nothing: the number is the entry's.
+        // An unknown count maps nothing: the number is the entry's; a
+        // count of 0 is unknown.
         let p = placement(10, None, Some(&chain));
         assert_eq!(p.entry_of(None, 30), Some((10, 30)));
+        let p = placement(10, Some(0), Some(&chain));
+        assert_eq!(p.entry_of(None, 30), Some((10, 30)));
+    }
+
+    #[test]
+    fn the_last_episode_of_the_linked_entry_is_its_own_whatever_the_chain_says() {
+        // The lists give 12, the chain's count is 11: 12 is still the
+        // linked entry's, only 13 is past it.
+        let chain = [(10, Some(11)), (20, Some(12))];
+        let p = placement(10, Some(12), Some(&chain));
+        assert_eq!(p.entry_of(None, 12), Some((10, 12)));
+        assert_eq!(p.entry_of(None, 13), Some((20, 2)));
     }
 
     #[test]
