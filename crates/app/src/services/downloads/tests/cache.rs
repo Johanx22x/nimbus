@@ -187,7 +187,7 @@ fn a_cached_episode_seeds_from_the_cache_and_is_never_placed() {
     assert!(!fx.anime_root().join(&hash).exists());
     fx.complete(id);
     let d = fx.stored(id);
-    assert_eq!(d.state, DownloadState::Seeding);
+    assert_eq!(d.state, DownloadState::Seeding, "{:?}", fx.service.rows());
     assert_eq!(d.downloaded, d.selected_bytes);
     assert_eq!(
         *fx.recorder.complete.lock().unwrap(),
