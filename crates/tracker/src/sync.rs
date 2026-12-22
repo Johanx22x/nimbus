@@ -642,6 +642,14 @@ fn push_for(key: WorkKey, p: &Pending, l: Option<&LocalEntry>, r: Option<&ListEn
     }
 }
 
+/// Whether changes are only updates of an entry known by its tracker
+/// id: no local work is linked to it and none of them adds it. Such an
+/// entry is updated while it is on a list, never created: off the
+/// lists, it was taken off them (ADR 0020).
+fn is_update_only(local: &LocalSide) -> bool {
+    !local.linked && local.add_status.is_none()
+}
+
 /// The pull for one remote entry; `None` when the stored entry already
 /// matches.
 fn pull_for(
@@ -829,6 +837,21 @@ fn send(tracker: &dyn Tracker, token: &AccessToken, user: UserId, p: &Push) -> R
                 None,
             ),
         });
+    }
+    // An entry known only by its id, gone from the tracker: taken off the
+    // lists since they were read, or never on them. The list given to
+    // the plan may miss an entry (a hidden custom list), so only the
+    // fresh read tells.
+    if fresh.is_none() && is_update_only(&p.local) {
+        return Ok(Sent::Skipped(
+            Pull {
+                key,
+                progress: p.local.progress,
+                status: None,
+                remote_updated_at: None,
+            },
+            None,
+        ));
     }
     match (decide(key, &p.local, fresh.as_ref()), fresh) {
         (Decision::Update(update), _) => match tracker.update_entry(token, &update) {
@@ -1200,8 +1223,30 @@ mod tests {
         assert_eq!(p.push[0].update.status, Some(Current));
         assert_eq!(p.push[0].update.progress, Some(prog(2, 0)));
         assert!(p.push[0].creates);
-        let p = run(&[change(1, 10, 0, Some(Planning), 100)], &[], &[]);
-        assert_eq!(p.push[0].update.status, Some(Planning));
+    }
+
+    #[test]
+    fn a_change_to_an_entry_known_only_by_its_id_never_creates_it() {
+        // Queued while the lists showed it (a sequel's episode), then
+        // taken off them: that is no add. The plan's list may miss it (a
+        // hidden custom list), so the fresh read decides.
+        let token = AccessToken::parse("FICTIONAL-token-for-tests").unwrap();
+        for listed in [vec![], vec![remote(10, 1, Current, 60)]] {
+            let p = run(&[change(1, 10, 2, Some(Current), 100)], &[], &listed);
+            assert_eq!(p.push.len(), 1);
+            let gone = Recorder::default();
+            let r = push(&gone, &token, UserId(1), &p.push);
+            assert_eq!(gone.calls.lock().unwrap().len(), 0, "nothing was created");
+            assert_eq!(r.done, [1]);
+            assert!(r.conflicts.is_empty() && r.updated.is_empty());
+        }
+        // With an add among its changes, it is created as before.
+        let p = run(
+            &[add(1, 10, Planning, 100), change(2, 10, 2, None, 110)],
+            &[],
+            &[],
+        );
+        assert!(p.push[0].creates);
     }
 
     #[test]
@@ -1440,7 +1485,8 @@ mod tests {
     #[test]
     fn push_stops_at_the_first_error() {
         let outbox: Vec<_> = (0..3).map(|i| change(i, 100 + i, 1, None, i)).collect();
-        let p = run(&outbox, &[], &[]);
+        let linked: Vec<_> = (0..3).map(|i| local(100 + i, 1, None, None)).collect();
+        let p = run(&outbox, &linked, &[]);
         let token = AccessToken::parse("FICTIONAL-token-for-tests").unwrap();
 
         let ok = Recorder::default();

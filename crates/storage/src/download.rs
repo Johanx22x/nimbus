@@ -73,7 +73,7 @@ use crate::codec::{
     size_from_sql, size_to_sql, to_u32,
 };
 use crate::error::{Error, Result};
-use crate::playback::{hand_over_in, position_from_sql, position_to_sql};
+use crate::playback::{hand_over_in, played_from_sql, position_from_sql, position_to_sql};
 use crate::store::Store;
 use crate::tracker::require_work;
 
@@ -324,7 +324,7 @@ impl Store {
                 "SELECT file_index, rel_path, size, selected, volume_from, volume_to, status,
                         intent_path, placed_path, placed_modified, placed_hash, role,
                         companion_of, season, episode_from, episode_to, position_ms,
-                        duration_ms, watched_at, last_played_at
+                        duration_ms, watched_at, last_played_at, played_ms
                  FROM download_files WHERE download_id = ?1 ORDER BY file_index",
             )?;
             let raws = stmt
@@ -350,6 +350,7 @@ impl Store {
                         duration_ms: r.get(17)?,
                         watched_at: r.get(18)?,
                         last_played_at: r.get(19)?,
+                        played_ms: r.get(20)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -522,7 +523,8 @@ impl Store {
             live_state(tx, id)?;
             let row: Option<PlaybackRow> = tx
                 .query_row(
-                    "SELECT role, selected, position_ms, duration_ms, watched_at, last_played_at
+                    "SELECT role, selected, position_ms, duration_ms, played_ms, watched_at,
+                            last_played_at
                      FROM download_files WHERE download_id = ?1 AND file_index = ?2",
                     params![id.raw(), index],
                     |r| {
@@ -533,11 +535,12 @@ impl Store {
                             r.get(3)?,
                             r.get(4)?,
                             r.get(5)?,
+                            r.get(6)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((role, selected, position, duration, watched, played)) = row else {
+            let Some((role, selected, position, duration, played_ms, watched, played)) = row else {
                 return Err(Error::NotFound {
                     what: "download file",
                     id: i64::from(index),
@@ -551,6 +554,7 @@ impl Store {
             let stored = played.map(|played| {
                 Ok::<_, Error>(EpisodeProgress {
                     position: position_from_sql(position, duration)?,
+                    played_ms: played_from_sql(played_ms)?,
                     watched: watched.map(|at| Watched {
                         at: Timestamp::from_millis(at),
                     }),
@@ -558,14 +562,14 @@ impl Store {
                 })
             });
             let stored = stored.transpose()?;
-            let merged = stored.map_or(progress, |s| s.merge(progress));
+            let merged = stored.map_or_else(|| progress.clamped(), |s| s.merge(progress));
             if stored == Some(merged) {
                 return Ok(false);
             }
             let (position, duration) = position_to_sql(merged.position);
             tx.execute(
                 "UPDATE download_files SET position_ms = ?3, duration_ms = ?4, watched_at = ?5,
-                     last_played_at = ?6
+                     last_played_at = ?6, played_ms = ?7
                  WHERE download_id = ?1 AND file_index = ?2",
                 params![
                     id.raw(),
@@ -573,7 +577,8 @@ impl Store {
                     position,
                     duration,
                     merged.watched.map(|w| w.at.as_millis()),
-                    merged.updated_at.as_millis()
+                    merged.updated_at.as_millis(),
+                    merged.played_ms
                 ],
             )?;
             Ok(true)
@@ -959,10 +964,11 @@ fn check_torrent(bytes: &[u8]) -> Result<()> {
 }
 
 /// What [`Store::download_record_playback`] reads of a file: role,
-/// selected, position, duration, watched and last played.
+/// selected, position, duration, played time, watched and last played.
 type PlaybackRow = (
     Option<String>,
     bool,
+    Option<i64>,
     Option<i64>,
     Option<i64>,
     Option<i64>,
@@ -1197,6 +1203,7 @@ struct RawFile {
     duration_ms: Option<i64>,
     watched_at: Option<i64>,
     last_played_at: Option<i64>,
+    played_ms: Option<i64>,
 }
 
 impl RawFile {
@@ -1233,6 +1240,7 @@ impl RawFile {
             (None, None, _) => None,
             (position, watched, Some(last_played)) => Some(EpisodeProgress {
                 position: position_from_sql(position, self.duration_ms)?,
+                played_ms: played_from_sql(self.played_ms)?,
                 watched: watched.map(|at| Watched {
                     at: Timestamp::from_millis(at),
                 }),
