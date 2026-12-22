@@ -97,7 +97,6 @@ impl Clock for ManualClock {
 /// Starts fake engines on one root, as the real one restarts on its
 /// saved state.
 struct FakeLauncher {
-    root: PathBuf,
     launches: AtomicUsize,
     current: Mutex<Option<Arc<FakeEngine>>>,
     /// The next launch fails with this; then the scripted engine call.
@@ -112,12 +111,16 @@ impl FakeLauncher {
 }
 
 impl Launch for FakeLauncher {
-    fn launch(&self, network: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
+    fn launch(
+        &self,
+        root: &Path,
+        network: &NetworkSettings,
+    ) -> Result<Arc<dyn Engine>, EngineError> {
         if let Some(e) = self.fail_launch.lock().unwrap().take() {
             return Err(e);
         }
         self.launches.fetch_add(1, Ordering::SeqCst);
-        let engine = Arc::new(FakeEngine::with_root(&self.root)?);
+        let engine = Arc::new(FakeEngine::with_root(root)?);
         engine.set_network(network.clone())?;
         if let Some(e) = self.fail_next_call.lock().unwrap().take() {
             engine.fail_next(e);
@@ -158,7 +161,6 @@ impl Fixture {
     fn on(dir: tempfile::TempDir, store: Store) -> Self {
         let root = dir.path().join("Manga").join(".engine");
         let launcher = Arc::new(FakeLauncher {
-            root: root.clone(),
             launches: AtomicUsize::new(0),
             current: Mutex::new(None),
             fail_launch: Mutex::new(None),
@@ -985,6 +987,67 @@ fn a_download_done_seeding_is_done_and_leaves_the_engine() {
     assert!(!fx.service.engine_running(), "nothing left to do");
 }
 
+/// A new downloads folder takes the downloads started after it, and only
+/// once nothing lives in the old engine root (ADR 0020).
+#[test]
+fn the_engine_root_moves_only_while_nothing_uses_it() {
+    let fx = Fixture::new();
+    let other = fx.dir.path().join("Other").join(".engine");
+    assert!(
+        matches!(
+            fx.service.set_engine_root(other.clone()),
+            Err(DownloadError::RootInUse)
+        ),
+        "not before the downloads are loaded"
+    );
+    fx.service.reconcile().unwrap();
+    let (fx, id) = seeding_download(fx, 73);
+    assert!(matches!(
+        fx.service.set_engine_root(other.clone()),
+        Err(DownloadError::RootInUse)
+    ));
+    assert_eq!(fx.service.engine_root(), fx.root(), "unchanged");
+    let hash = fx.hash(id);
+    fx.launcher.engine().stop_seeding(hash).unwrap();
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).state, DownloadState::Done);
+    fx.service.set_engine_root(other.clone()).unwrap();
+    assert_eq!(fx.service.engine_root(), other);
+
+    let next = fx.start(74);
+    assert!(
+        other.join(fx.hash(next).to_string()).is_dir(),
+        "the new download is in the new root"
+    );
+    assert!(
+        matches!(
+            fx.service.set_engine_root(fx.root()),
+            Err(DownloadError::RootInUse)
+        ),
+        "and holds it there"
+    );
+}
+
+/// The caps the service reports are the ones the engine applies, raised
+/// to the smallest that works, whether or not the engine runs.
+#[test]
+fn the_service_reports_raised_caps() {
+    let fx = Fixture::new();
+    fx.service.reconcile().unwrap();
+    let low = NetworkSettings {
+        rate_limits: torrent::RateLimits::from_bytes_per_second(1024, 0),
+        ..NetworkSettings::default()
+    };
+    fx.service.set_network(low.clone()).unwrap();
+    let raised = torrent::RateLimits::from_bytes_per_second(torrent::MIN_RATE_LIMIT, 0);
+    assert_eq!(fx.service.network().rate_limits, raised, "stopped");
+    let (fx, _) = seeding_download(fx, 75);
+    fx.service.set_network(low).unwrap();
+    assert!(fx.service.engine_running());
+    assert_eq!(fx.service.network().rate_limits, raised, "running");
+    assert_eq!(fx.launcher.engine().network().rate_limits, raised);
+}
+
 #[test]
 fn a_done_download_still_in_the_engine_leaves_it_on_the_next_start() {
     let (fx, id) = seeding_download(Fixture::new(), 71);
@@ -1422,7 +1485,7 @@ struct SlowLauncher {
 }
 
 impl Launch for SlowLauncher {
-    fn launch(&self, _: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
+    fn launch(&self, _: &Path, _: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
         let mut last = self.last_stopped.lock().unwrap();
         let before = last.as_ref().is_none_or(|s| s.load(Ordering::SeqCst));
         self.before.lock().unwrap().push(before);

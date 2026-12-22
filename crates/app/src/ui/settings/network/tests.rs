@@ -1,0 +1,661 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Settings → Network and downloads on the in-memory engine: values go
+//! to `settings.toml` and to the engine, once per change. No network, no
+//! real window.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use gpui::{
+    AppContext as _, Context, FocusHandle, Modifiers, Render, TestAppContext, VisualTestContext,
+    Window, size,
+};
+use torrent::{Engine as _, NetworkSettings, fake::FakeEngine};
+
+use super::*;
+use crate::{
+    account::Account,
+    feeds::FeedsService,
+    i18n::I18n,
+    links::LinkInbox,
+    settings::SettingsStore,
+    ui::{
+        feeds::FeedsView,
+        focus_key_bindings,
+        folders::FoldersView,
+        login::LoginView,
+        settings::{Section, SettingsView},
+        with_focus_keys,
+    },
+};
+
+/// The download service's part, on the in-memory engine.
+struct FakeControl {
+    engine: FakeEngine,
+    calls: Mutex<Vec<NetworkSettings>>,
+    root: Mutex<PathBuf>,
+    in_use: Mutex<bool>,
+}
+
+impl NetworkControl for FakeControl {
+    fn network(&self) -> NetworkSettings {
+        self.engine.network()
+    }
+
+    fn set_network(&self, settings: NetworkSettings) -> Result<(), DownloadError> {
+        self.calls.lock().unwrap().push(settings.clone());
+        Ok(self.engine.set_network(settings)?)
+    }
+
+    fn engine_root(&self) -> PathBuf {
+        self.root.lock().unwrap().clone()
+    }
+
+    fn set_engine_root(&self, root: PathBuf) -> Result<(), DownloadError> {
+        if *self.in_use.lock().unwrap() {
+            return Err(DownloadError::RootInUse);
+        }
+        *self.root.lock().unwrap() = root;
+        Ok(())
+    }
+}
+
+/// The window's root, as the app's: it holds focus when no control
+/// does, and takes Tab.
+struct Host {
+    settings: Entity<SettingsView>,
+    focus: FocusHandle,
+}
+
+impl Render for Host {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        with_focus_keys(div().track_focus(&self.focus))
+            .size_full()
+            .child(self.settings.clone())
+    }
+}
+
+struct Screen<'a> {
+    network: Entity<NetworkView>,
+    control: Arc<FakeControl>,
+    dir: tempfile::TempDir,
+    cx: &'a mut VisualTestContext,
+}
+
+fn open(cx: &mut TestAppContext) -> Screen<'_> {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SettingsStore::load(dir.path().join("settings.toml"));
+    cx.update(|cx| {
+        cx.set_global(Prefs::new(store));
+        cx.set_global(I18n::new("en"));
+        cx.set_global(Theme::shelf_dark("sans-serif".into()));
+        cx.bind_keys(focus_key_bindings());
+    });
+    let control = Arc::new(FakeControl {
+        engine: FakeEngine::new(),
+        calls: Mutex::new(Vec::new()),
+        root: Mutex::new(dir.path().join("Manga").join(".engine")),
+        in_use: Mutex::new(false),
+    });
+    let services = cx.new(|_| Services::detached());
+    let (host, cx) = cx.add_window_view(move |window, cx| {
+        let inbox = cx.new(|_| LinkInbox::default());
+        let account = cx.new(|cx| Account::new(services.clone(), &inbox, cx));
+        let login = cx.new(|cx| LoginView::new(account, services.clone(), cx));
+        let folders = cx.new(|cx| FoldersView::new(services.clone(), cx));
+        let feeds = cx.new(|cx| FeedsView::new(FeedsService::detached(), cx));
+        let settings = cx.new(|cx| SettingsView::new(services, login, folders, feeds, cx));
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        Host { settings, focus }
+    });
+    cx.simulate_resize(size(px(1280.0), px(900.0)));
+    let settings = host.read_with(cx, |h, _| h.settings.clone());
+    settings.update(cx, |s, cx| s.show(Section::Network, cx));
+    let network = settings.read_with(cx, |s, _| s.network().clone());
+    let fake = Arc::clone(&control);
+    network.update(cx, |n, _| n.set_control(fake));
+    cx.run_until_parked();
+    Screen {
+        network,
+        control,
+        dir,
+        cx,
+    }
+}
+
+impl Screen<'_> {
+    fn drawn(&mut self, selector: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.cx.run_until_parked();
+        self.cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        self.cx
+            .debug_bounds(Box::leak(selector.to_owned().into_boxed_str()))
+    }
+
+    fn click(&mut self, selector: &str) {
+        let at = self
+            .drawn(selector)
+            .unwrap_or_else(|| panic!("{selector} is not drawn"));
+        self.cx.simulate_click(at.center(), Modifiers::none());
+        self.cx.run_until_parked();
+    }
+
+    fn tab(&mut self, tab: Tab) {
+        self.network.update(self.cx, |n, cx| n.show(tab, cx));
+        self.cx.run_until_parked();
+    }
+
+    /// Types `text` into a field one character at a time, `gap` apart.
+    fn type_in(&mut self, which: Number, text: &str, gap: Duration) {
+        let field = self
+            .network
+            .read_with(self.cx, |n, _| n.field(which).clone());
+        field.update(self.cx, TextField::clear);
+        for c in text.chars() {
+            self.cx.executor().advance_clock(gap);
+            field.update(self.cx, |f, cx| f.insert(&c.to_string(), cx));
+            self.cx.run_until_parked();
+        }
+    }
+
+    fn text(&mut self, which: Number) -> String {
+        let field = self
+            .network
+            .read_with(self.cx, |n, _| n.field(which).clone());
+        field.read_with(self.cx, |f, _| f.text().to_owned())
+    }
+
+    fn settle(&mut self) {
+        self.cx.executor().advance_clock(DEBOUNCE * 2);
+        self.cx.run_until_parked();
+    }
+
+    fn calls(&self) -> usize {
+        self.control.calls.lock().unwrap().len()
+    }
+
+    fn prefs(&mut self) -> NetworkPrefs {
+        self.cx.update(|_, cx| Prefs::settings(cx).network)
+    }
+
+    /// What `settings.toml` holds now.
+    fn saved(&self) -> crate::settings::Settings {
+        SettingsStore::load(self.dir.path().join("settings.toml"))
+            .get()
+            .clone()
+    }
+
+    fn error(&mut self, which: Number) -> Option<&'static str> {
+        self.network.read_with(self.cx, |n, _| n.error(which))
+    }
+}
+
+#[gpui::test]
+fn the_defaults_are_the_engines_own(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    assert_eq!(
+        s.prefs().engine_settings(),
+        NetworkSettings::default(),
+        "listening, UPnP, DHT and LAN peers off; trackers on; no caps"
+    );
+    assert_eq!(s.text(Number::Ratio), "1");
+    assert_eq!(s.text(Number::Hours), "72");
+    assert_eq!(s.text(Number::Download), "", "no cap: the placeholder");
+    assert!(s.drawn("network-folder-path").is_some());
+    assert!(s.drawn("network-folder-change").is_some());
+    s.tab(Tab::Connection);
+    for off in [
+        "network-listen:false",
+        "network-dht:false",
+        "network-lan:false",
+    ] {
+        assert!(s.drawn(off).is_some(), "{off}");
+    }
+    assert!(s.drawn("network-trackers:true").is_some());
+    assert!(
+        s.drawn("network-upnp:false").is_none(),
+        "only while listening"
+    );
+    assert!(s.drawn("network-ports").is_none(), "only while listening");
+    assert!(s.drawn("network-lan-warning").is_none());
+    assert_eq!(s.calls(), 0, "opening applies nothing");
+}
+
+#[gpui::test]
+fn each_switch_is_saved_and_applied_once(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    s.tab(Tab::Connection);
+    s.click("network-dht:false");
+    assert_eq!(s.calls(), 1);
+    assert!(s.control.engine.network().dht);
+    assert!(s.saved().network.dht);
+
+    s.click("network-listen:false");
+    assert_eq!(s.calls(), 2);
+    assert!(matches!(
+        s.control.engine.network().listen,
+        torrent::Listen::On { ref ports, .. } if *ports == (6881..=6889)
+    ));
+    assert!(s.drawn("network-ports").is_some());
+    s.click("network-upnp:false");
+    assert_eq!(s.calls(), 3);
+    assert!(s.control.engine.network().upnp);
+
+    s.click("network-trackers:true");
+    assert_eq!(s.calls(), 4);
+    assert!(!s.control.engine.network().trackers);
+
+    s.click("network-lan:false");
+    assert_eq!(s.calls(), 5);
+    assert!(s.control.engine.network().allow_lan);
+    assert!(
+        s.drawn("network-lan-warning").is_some(),
+        "one short warning"
+    );
+    s.click("network-lan:true");
+    assert!(s.drawn("network-lan-warning").is_none());
+
+    s.click("network-listen:true");
+    assert!(
+        !s.control.engine.network().upnp,
+        "no UPnP without a listener"
+    );
+    assert!(s.drawn("network-upnp:true").is_none());
+    let saved = s.saved().network;
+    assert!(saved.upnp, "the choice is kept for the next time");
+    assert!(saved.dht && !saved.trackers && !saved.listen && !saved.allow_lan);
+    assert_eq!(s.calls(), 7, "one apply per click");
+}
+
+#[gpui::test]
+fn typed_numbers_apply_once_typing_pauses(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    s.type_in(Number::Download, "2048", Duration::from_millis(150));
+    assert_eq!(s.calls(), 0, "not while typing");
+    s.settle();
+    assert_eq!(s.calls(), 1, "once for the whole number");
+    assert_eq!(
+        s.control.engine.network().rate_limits.download,
+        std::num::NonZeroU32::new(2048 * 1024)
+    );
+    assert_eq!(s.saved().network.download_kib, 2048);
+
+    // Enter applies at once, and the pause after it adds nothing.
+    s.type_in(Number::Hours, "12", Duration::ZERO);
+    let field = s
+        .network
+        .read_with(s.cx, |n, _| n.field(Number::Hours).clone());
+    field.update(s.cx, |_, cx| cx.emit(FieldEvent::Submit));
+    s.cx.run_until_parked();
+    assert_eq!(s.calls(), 2);
+    s.settle();
+    assert_eq!(s.calls(), 2);
+    assert_eq!(
+        s.control.engine.network().seeding.time,
+        Some(Duration::from_hours(12))
+    );
+
+    // Empty is no limit; zero is no seeding.
+    s.type_in(Number::Ratio, "", Duration::ZERO);
+    s.type_in(Number::Hours, "0", Duration::ZERO);
+    s.settle();
+    assert_eq!(s.calls(), 3);
+    assert_eq!(
+        s.control.engine.network().seeding,
+        torrent::SeedLimits {
+            ratio: None,
+            time: Some(Duration::ZERO),
+        }
+    );
+    let saved = s.saved().network;
+    assert_eq!((saved.seed_ratio, saved.seed_hours), (None, Some(0)));
+    s.type_in(Number::Ratio, "1.5", Duration::ZERO);
+    s.settle();
+    assert_eq!(s.saved().network.seed_ratio, Some(150));
+    assert_eq!(s.calls(), 4);
+}
+
+#[gpui::test]
+fn a_cap_the_engine_raises_is_shown_and_saved_raised(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    s.type_in(Number::Upload, "4", Duration::ZERO);
+    s.settle();
+    assert_eq!(s.calls(), 1);
+    assert_eq!(s.text(Number::Upload), "16", "the engine's 16 KiB/s");
+    assert_eq!(s.saved().network.upload_kib, 16);
+    s.settle();
+    assert_eq!(s.calls(), 1, "showing the raised value applies nothing");
+}
+
+#[gpui::test]
+fn wrong_numbers_are_said_under_their_field_and_not_applied(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    s.type_in(Number::Download, "fast", Duration::ZERO);
+    assert_eq!(s.error(Number::Download), Some("network-error-whole"));
+    assert!(s.drawn("network-download-error").is_some(), "at once");
+    s.type_in(Number::Ratio, "1.234", Duration::ZERO);
+    assert_eq!(s.error(Number::Ratio), Some("network-error-ratio"));
+    s.type_in(Number::Hours, "9000", Duration::ZERO);
+    assert_eq!(s.error(Number::Hours), Some("network-error-hours-high"));
+    s.type_in(Number::Upload, "9999999", Duration::ZERO);
+    assert_eq!(s.error(Number::Upload), Some("network-error-rate-high"));
+    s.settle();
+    assert_eq!(s.calls(), 0, "nothing applied while one is wrong");
+    assert_eq!(s.saved().network, NetworkPrefs::default());
+
+    for (which, text) in [
+        (Number::Download, ""),
+        (Number::Ratio, "2"),
+        (Number::Hours, "48"),
+        (Number::Upload, "100"),
+    ] {
+        s.type_in(which, text, Duration::ZERO);
+    }
+    assert!(Number::ALL.iter().all(|w| s.error(*w).is_none()));
+    assert!(s.drawn("network-download-error").is_none());
+    s.settle();
+    assert_eq!(s.calls(), 1, "all at once, once right");
+
+    s.tab(Tab::Connection);
+    s.click("network-listen:false");
+    let applied = s.calls();
+    s.type_in(Number::PortFrom, "70000", Duration::ZERO);
+    assert_eq!(s.error(Number::PortFrom), Some("network-error-port"));
+    assert!(s.drawn("network-port-from-error").is_some());
+    s.type_in(Number::PortFrom, "9000", Duration::ZERO);
+    s.type_in(Number::PortTo, "10", Duration::ZERO);
+    assert_eq!(s.error(Number::PortTo), Some("network-error-port-order"));
+    s.settle();
+    assert_eq!(s.calls(), applied);
+    s.type_in(Number::PortTo, "9010", Duration::ZERO);
+    s.settle();
+    assert_eq!(s.calls(), applied + 1);
+    assert_eq!(
+        s.saved().network.ports,
+        PortRange {
+            from: 9000,
+            to: 9010
+        }
+    );
+}
+
+#[gpui::test]
+fn the_section_draws_nothing_while_idle(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    s.type_in(Number::Download, "512", Duration::ZERO);
+    s.settle();
+    let frames = |s: &mut Screen<'_>| s.network.read_with(s.cx, |n, _| n.frames);
+    let settled = frames(&mut s);
+    assert!(settled > 0);
+    for _ in 0..10 {
+        s.cx.executor().advance_clock(Duration::from_secs(3));
+        s.cx.run_until_parked();
+    }
+    assert_eq!(frames(&mut s), settled, "no frame without a change");
+}
+
+#[gpui::test]
+fn a_new_folder_takes_new_downloads_and_waits_for_old_ones(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    let books = s.dir.path().join("Books");
+    std::fs::create_dir(&books).unwrap();
+    let books = books.canonicalize().unwrap();
+
+    *s.control.in_use.lock().unwrap() = true;
+    s.click("network-folder-change");
+    assert!(s.cx.did_prompt_for_paths());
+    let chosen = books.clone();
+    s.cx.simulate_path_prompt_response(move |o| {
+        assert!(o.directories && !o.files && !o.multiple);
+        Some(vec![chosen])
+    });
+    s.cx.run_until_parked();
+    assert_eq!(
+        s.network.read_with(s.cx, |n, _| n.folder_error()),
+        Some(FolderProblem::InUse)
+    );
+    assert!(s.drawn("network-folder-error").is_some());
+    assert_eq!(s.saved().library.downloads_folder, None, "unchanged");
+
+    *s.control.in_use.lock().unwrap() = false;
+    s.network.update(s.cx, |n, cx| n.use_folder(&books, cx));
+    s.cx.run_until_parked();
+    assert_eq!(s.network.read_with(s.cx, |n, _| n.folder_error()), None);
+    assert_eq!(s.saved().library.downloads_folder, Some(books.clone()));
+    assert_eq!(s.control.engine_root(), books.join(".engine"));
+    assert_eq!(s.calls(), 0, "a folder is not a network change");
+
+    // Inside the engine's folder, or a system one: refused here.
+    let inside = books.join(".engine").join("x");
+    std::fs::create_dir_all(&inside).unwrap();
+    for (path, problem) in [
+        (inside, FolderProblem::InsideEngine),
+        (PathBuf::from("/"), FolderProblem::System),
+        (PathBuf::from("/etc"), FolderProblem::System),
+        (PathBuf::from("relative"), FolderProblem::NotAbsolute),
+        (s.dir.path().join("missing"), FolderProblem::NotAFolder),
+    ] {
+        s.network.update(s.cx, |n, cx| n.use_folder(&path, cx));
+        s.cx.run_until_parked();
+        assert_eq!(
+            s.network.read_with(s.cx, |n, _| n.folder_error()),
+            Some(problem),
+            "{path:?}"
+        );
+    }
+    assert_eq!(s.control.engine_root(), books.join(".engine"));
+}
+
+#[gpui::test]
+fn without_a_picker_a_path_can_be_typed(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    let books = s.dir.path().join("Books");
+    std::fs::create_dir(&books).unwrap();
+    assert!(s.drawn("network-folder-typed").is_none());
+    s.network.update(s.cx, |n, cx| {
+        n.folder_error = Some(FolderProblem::NoPicker);
+        n.typing = true;
+        cx.notify();
+    });
+    assert!(s.drawn("network-folder-typed").is_some());
+    let field = s.network.read_with(s.cx, |n, _| n.path_field().clone());
+    let typed = books.display().to_string();
+    field.update(s.cx, |f, cx| f.insert(&typed, cx));
+    s.click("network-folder-use");
+    assert_eq!(
+        s.saved().library.downloads_folder,
+        Some(books.canonicalize().unwrap())
+    );
+    assert!(s.drawn("network-folder-typed").is_none());
+}
+
+#[test]
+fn folders_are_checked_before_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let engine = home.join("Manga").join(".engine");
+    std::fs::create_dir_all(engine.join("abc")).unwrap();
+    std::fs::create_dir_all(home.join("Books")).unwrap();
+    let check = |p: &Path| check_folder(p, Some(&engine), Some(&home));
+    assert!(check(&home.join("Books")).is_ok());
+    assert!(check(&home.join("Manga")).is_ok(), "the folder above it");
+    assert_eq!(check(&engine), Err(FolderProblem::InsideEngine));
+    assert_eq!(check(&engine.join("abc")), Err(FolderProblem::InsideEngine));
+    assert_eq!(check(&home), Err(FolderProblem::System), "home itself");
+    assert_eq!(check(Path::new("/usr/share")), Err(FolderProblem::System));
+    assert_eq!(check(Path::new("/proc")), Err(FolderProblem::System));
+}
+
+#[test]
+fn numbers_read_as_typed() {
+    assert_eq!(parse_ratio("1"), Ok(Some(100)));
+    assert_eq!(parse_ratio("1.5"), Ok(Some(150)));
+    assert_eq!(parse_ratio("1,25"), Ok(Some(125)), "a decimal comma");
+    assert_eq!(parse_ratio(".5"), Ok(Some(50)));
+    assert_eq!(parse_ratio(" "), Ok(None));
+    assert_eq!(parse_ratio("0"), Ok(Some(0)));
+    assert_eq!(parse_ratio("1.234"), Err("network-error-ratio"));
+    assert_eq!(parse_ratio("-1"), Err("network-error-ratio"));
+    assert_eq!(parse_ratio("."), Err("network-error-ratio"));
+    assert_eq!(parse_ratio("101"), Err("network-error-ratio-high"));
+    assert_eq!(
+        parse_ratio("99999999999999999999"),
+        Err("network-error-ratio-high")
+    );
+    for h in [0, 5, 50, 100, 150, 175, 1234] {
+        assert_eq!(parse_ratio(&ratio_text(h)), Ok(Some(h)), "{h}");
+    }
+    assert_eq!(ratio_text(150), "1.5");
+    assert_eq!(ratio_text(105), "1.05");
+    assert_eq!(parse_port("6881"), Ok(6881));
+    assert_eq!(parse_port("0"), Err("network-error-port"));
+    assert_eq!(parse_port("65536"), Err("network-error-port"));
+    assert_eq!(parse_port(""), Err("network-error-port"));
+}
+
+/// Every control of the section lies inside `[left, right]` and has room.
+fn controls_within(s: &mut Screen<'_>, left: gpui::Pixels, right: gpui::Pixels, width: f32) {
+    let general = [
+        "network-tab-general",
+        "network-tab-connection",
+        "network-where",
+        "network-folder-path",
+        "network-folder-change",
+        "network-seeding",
+        "network-ratio",
+        "network-hours",
+        "network-speed",
+        "network-download",
+        "network-upload",
+    ];
+    let connection = [
+        "network-connections",
+        "network-listen:true",
+        "network-ports",
+        "network-port-from",
+        "network-port-to",
+        "network-upnp:false",
+        "network-peers",
+        "network-dht:false",
+        "network-trackers:true",
+        "network-lan:false",
+    ];
+    for (tab, selectors) in [
+        (Tab::General, &general[..]),
+        (Tab::Connection, &connection[..]),
+    ] {
+        s.tab(tab);
+        for selector in selectors {
+            let b = s
+                .drawn(selector)
+                .unwrap_or_else(|| panic!("{width}: {selector} is not drawn"));
+            assert!(
+                b.left() >= left - px(0.5) && b.right() <= right + px(0.5),
+                "{width}: {selector} {b:?} leaves {left:?}..{right:?}"
+            );
+            assert!(b.size.width > px(0.0), "{width}: {selector} is squeezed");
+        }
+    }
+}
+
+#[gpui::test]
+fn the_section_fits_a_narrow_window_and_stays_centred_on_a_wide_one(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    s.tab(Tab::Connection);
+    s.click("network-listen:false");
+    for width in [360.0, 2560.0] {
+        s.cx.simulate_resize(size(px(width), px(1200.0)));
+        let content = s.drawn("settings-content").expect("drawn");
+        let section = s.drawn("network").expect("drawn");
+        assert!(
+            section.left() >= px(0.0) && section.right() <= px(width),
+            "{width}: {section:?}"
+        );
+        let (l, r) = (content.left(), px(width) - content.right());
+        assert!((l - r).abs() <= px(1.0), "{width}: centred, {l:?} {r:?}");
+        if width > 2000.0 {
+            assert!(
+                section.size.width <= px(760.5),
+                "{width}: it does not stretch, {section:?}"
+            );
+        }
+        controls_within(&mut s, section.left(), section.right(), width);
+    }
+}
+
+/// Presses and lets go of `key`, as a keyboard does: a control clicks
+/// on the release.
+fn press(s: &mut Screen<'_>, key: &'static str) {
+    s.cx.simulate_keystrokes(key);
+    s.cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse(key).unwrap(),
+    });
+    s.cx.run_until_parked();
+}
+
+#[gpui::test]
+fn the_keyboard_walks_the_section_in_order(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    s.cx.update(|window, _| window.activate_window());
+    let focused = |s: &mut Screen<'_>, which: Number| {
+        let field = s.network.read_with(s.cx, |n, _| n.field(which).clone());
+        s.cx.update(|window, cx| {
+            gpui::Focusable::focus_handle(field.read(cx), cx).is_focused(window)
+        })
+    };
+    let mut presses = 0;
+    while !focused(&mut s, Number::Ratio) {
+        s.cx.simulate_keystrokes("tab");
+        presses += 1;
+        assert!(presses < 64, "Tab never reaches the ratio");
+    }
+    let field = s
+        .network
+        .read_with(s.cx, |n, _| n.field(Number::Ratio).clone());
+    s.drawn("network");
+    assert_eq!(
+        field.read_with(s.cx, |f, _| f.drawn_focused()),
+        Some(true),
+        "the focused field shows it"
+    );
+    // The folder's Change… comes just before: Enter opens the picker.
+    s.cx.simulate_keystrokes("shift-tab");
+    press(&mut s, "enter");
+    assert!(s.cx.did_prompt_for_paths());
+    s.cx.simulate_path_prompt_response(|_| None);
+    s.cx.run_until_parked();
+    s.cx.simulate_keystrokes("tab");
+    for next in [Number::Hours, Number::Download, Number::Upload] {
+        s.cx.simulate_keystrokes("tab");
+        assert!(focused(&mut s, next), "{next:?} after the one before");
+    }
+
+    // The connection switches, in order, each flipped with Space.
+    s.tab(Tab::Connection);
+    s.click("network-listen:false");
+    let port_to = s
+        .network
+        .read_with(s.cx, |n, _| n.field(Number::PortTo).clone());
+    s.cx.update(|window, cx| {
+        window.focus(&gpui::Focusable::focus_handle(port_to.read(cx), cx), cx);
+    });
+    for (selector, check) in [
+        (
+            "network-upnp",
+            (|p: &NetworkPrefs| p.upnp) as fn(&NetworkPrefs) -> bool,
+        ),
+        ("network-dht", |p| p.dht),
+        ("network-trackers", |p| !p.trackers),
+        ("network-lan", |p| p.allow_lan),
+    ] {
+        s.cx.simulate_keystrokes("tab");
+        press(&mut s, "space");
+        let prefs = s.prefs();
+        assert!(check(&prefs), "{selector} is next and Space flips it");
+    }
+}

@@ -49,25 +49,247 @@ pub struct Settings {
 }
 
 /// The download engine's network choices the user makes. Saved as
-/// `[network]`. Settings → Network edits them (M2 plan, PR 17); every
-/// other engine setting keeps the engine's safe default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `[network]`; Settings → Network and downloads edits them (M2 plan,
+/// PR 17). Each default is the engine's own safe one
+/// ([`torrent::NetworkSettings::default`]); a value a hand edit broke
+/// reads as its default, never as a broken file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent switches, each a setting the user sees"
+)]
 pub struct NetworkPrefs {
     /// Connect to peers on this machine or the local network, and let
     /// them connect. Off by default: a torrent from a public feed must
     /// not make the engine probe the user's LAN.
     pub allow_lan: bool,
+    /// Find peers through the DHT.
+    pub dht: bool,
+    /// Ask the torrents' trackers for peers.
+    pub trackers: bool,
+    /// Accept incoming connections, on every interface, at the first
+    /// free port of [`NetworkPrefs::ports`].
+    pub listen: bool,
+    /// The ports to listen on, while [`NetworkPrefs::listen`].
+    pub ports: PortRange,
+    /// Ask the router to forward the port (`UPnP`), while listening.
+    pub upnp: bool,
+    /// Receive cap for every download together, KiB/s; 0 is none.
+    #[serde(deserialize_with = "lenient_rate")]
+    pub download_kib: u32,
+    /// Send cap, KiB/s; 0 is none.
+    #[serde(deserialize_with = "lenient_rate")]
+    pub upload_kib: u32,
+    /// Stop seeding at this upload ratio, in hundredths; `None` is no
+    /// ratio limit, 0 no seeding. Saved as a number (`1.5`) or `"none"`.
+    #[serde(with = "seed_ratio")]
+    pub seed_ratio: Option<u32>,
+    /// Stop seeding after this many hours of it; `None` is no time
+    /// limit, 0 no seeding. Saved as a number or `"none"`.
+    #[serde(with = "seed_hours")]
+    pub seed_hours: Option<u32>,
+}
+
+/// A port range, both ends included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortRange {
+    /// The first port tried.
+    pub from: u16,
+    /// The last port tried.
+    pub to: u16,
+}
+
+impl PortRange {
+    /// The range used until the user picks one.
+    pub const DEFAULT: Self = Self {
+        from: 6881,
+        to: 6889,
+    };
+
+    /// Whether the engine can use it: no port 0, `from` up to `to`.
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        self.from != 0 && self.from <= self.to
+    }
+}
+
+impl Default for PortRange {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// The highest rate cap, KiB/s: the engine counts bytes per second in a
+/// `u32`.
+pub const MAX_RATE_KIB: u32 = u32::MAX / 1024;
+/// The highest seeding ratio limit, in hundredths.
+pub const MAX_SEED_RATIO: u32 = 100 * 100;
+/// The longest seeding time limit, in hours: a year.
+pub const MAX_SEED_HOURS: u32 = 24 * 365;
+
+impl Default for NetworkPrefs {
+    fn default() -> Self {
+        let engine = torrent::NetworkSettings::default();
+        let seeding = torrent::SeedLimits::DEFAULT;
+        Self {
+            allow_lan: engine.allow_lan,
+            dht: engine.dht,
+            trackers: engine.trackers,
+            listen: false,
+            ports: PortRange::DEFAULT,
+            upnp: engine.upnp,
+            download_kib: 0,
+            upload_kib: 0,
+            seed_ratio: seeding.ratio.map(torrent::Ratio::hundredths),
+            seed_hours: seeding
+                .time
+                .map(|t| u32::try_from(t.as_secs() / 3600).unwrap_or(MAX_SEED_HOURS)),
+        }
+    }
 }
 
 impl NetworkPrefs {
-    /// The engine's settings for these choices.
+    /// The engine's settings for these choices. A port range the engine
+    /// cannot use, from a hand edit, gives the default range.
     #[must_use]
     pub fn engine_settings(&self) -> torrent::NetworkSettings {
+        let ports = if self.ports.is_valid() {
+            self.ports
+        } else {
+            PortRange::DEFAULT
+        };
+        let bytes = |kib: u32| kib.min(MAX_RATE_KIB) * 1024;
         torrent::NetworkSettings {
+            listen: if self.listen {
+                torrent::Listen::On {
+                    address: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                    ports: ports.from..=ports.to,
+                }
+            } else {
+                torrent::Listen::Off
+            },
+            upnp: self.listen && self.upnp,
+            dht: self.dht,
+            trackers: self.trackers,
             allow_lan: self.allow_lan,
-            ..torrent::NetworkSettings::default()
+            rate_limits: torrent::RateLimits::from_bytes_per_second(
+                bytes(self.download_kib),
+                bytes(self.upload_kib),
+            ),
+            seeding: torrent::SeedLimits {
+                ratio: self
+                    .seed_ratio
+                    .map(|r| torrent::Ratio::from_hundredths(r.min(MAX_SEED_RATIO))),
+                time: self
+                    .seed_hours
+                    .map(|h| Duration::from_secs(u64::from(h.min(MAX_SEED_HOURS)) * 3600)),
+            },
         }
+    }
+}
+
+/// A rate cap as saved; anything but a whole number reads as no cap.
+fn lenient_rate<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(match Stored::deserialize(d)? {
+        Stored::Number(n) if n.is_finite() && n >= 0.0 => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped to the range first"
+            )]
+            let kib = n.min(f64::from(MAX_RATE_KIB)).round() as u32;
+            kib
+        }
+        _ => 0,
+    })
+}
+
+/// A number or a word, as a hand-edited limit may be; anything else is
+/// kept as unreadable.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stored {
+    Number(f64),
+    Word(String),
+    Other(serde::de::IgnoredAny),
+}
+
+/// The word that saves "no limit".
+const NO_LIMIT: &str = "none";
+
+/// A seeding limit read back: a number within `max` (scaled by
+/// `scale`), or "none"; anything else is the default.
+fn read_limit(stored: Stored, scale: f64, max: u32, default: Option<u32>) -> Option<u32> {
+    match stored {
+        Stored::Number(n) if n.is_finite() && n >= 0.0 => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped to the range first"
+            )]
+            let v = (n * scale).min(f64::from(max)).round() as u32;
+            Some(v)
+        }
+        Stored::Word(w) if w == NO_LIMIT => None,
+        _ => default,
+    }
+}
+
+mod seed_ratio {
+    use serde::{Deserialize as _, Deserializer, Serializer};
+
+    use super::{MAX_SEED_RATIO, NO_LIMIT, NetworkPrefs, Stored, read_limit};
+
+    #[allow(
+        clippy::ref_option,
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's signature"
+    )]
+    pub fn serialize<S: Serializer>(v: &Option<u32>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(h) => s.serialize_f64(f64::from(*h) / 100.0),
+            None => s.serialize_str(NO_LIMIT),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+        let default = NetworkPrefs::default().seed_ratio;
+        Ok(read_limit(
+            Stored::deserialize(d)?,
+            100.0,
+            MAX_SEED_RATIO,
+            default,
+        ))
+    }
+}
+
+mod seed_hours {
+    use serde::{Deserialize as _, Deserializer, Serializer};
+
+    use super::{MAX_SEED_HOURS, NO_LIMIT, NetworkPrefs, Stored, read_limit};
+
+    #[allow(
+        clippy::ref_option,
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's signature"
+    )]
+    pub fn serialize<S: Serializer>(v: &Option<u32>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(h) => s.serialize_u32(*h),
+            None => s.serialize_str(NO_LIMIT),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+        let default = NetworkPrefs::default().seed_hours;
+        Ok(read_limit(
+            Stored::deserialize(d)?,
+            1.0,
+            MAX_SEED_HOURS,
+            default,
+        ))
     }
 }
 
@@ -784,6 +1006,90 @@ mod tests {
         store.update(|s| s.network.allow_lan = false);
         store.save().unwrap();
         assert!(!SettingsStore::load(path).get().network.allow_lan);
+    }
+
+    #[test]
+    fn network_choices_round_trip_and_default_to_the_engines() {
+        let defaults = NetworkPrefs::default().engine_settings();
+        assert_eq!(defaults, torrent::NetworkSettings::default());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut store = SettingsStore::load(path.clone());
+        let chosen = NetworkPrefs {
+            allow_lan: true,
+            dht: true,
+            trackers: false,
+            listen: true,
+            ports: PortRange {
+                from: 50_000,
+                to: 50_010,
+            },
+            upnp: true,
+            download_kib: 2048,
+            upload_kib: 4,
+            seed_ratio: Some(150),
+            seed_hours: None,
+        };
+        store.update(|s| s.network = chosen);
+        store.save().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("seed_ratio = 1.5"), "{text}");
+        assert!(text.contains("seed_hours = \"none\""), "{text}");
+        assert_eq!(SettingsStore::load(path.clone()).get().network, chosen);
+
+        let engine = chosen.engine_settings();
+        assert_eq!(
+            engine.listen,
+            torrent::Listen::On {
+                address: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                ports: 50_000..=50_010,
+            }
+        );
+        assert!(engine.upnp && engine.dht && !engine.trackers && engine.allow_lan);
+        assert_eq!(
+            engine.rate_limits,
+            torrent::RateLimits::from_bytes_per_second(2048 * 1024, 4096)
+        );
+        assert_eq!(
+            engine.seeding,
+            torrent::SeedLimits {
+                ratio: Some(torrent::Ratio::from_hundredths(150)),
+                time: None,
+            }
+        );
+        let quiet = NetworkPrefs {
+            listen: false,
+            ..chosen
+        };
+        assert!(!quiet.engine_settings().upnp, "no UPnP without a listener");
+    }
+
+    #[test]
+    fn broken_network_values_read_as_their_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        fs::write(
+            &path,
+            "language = \"en\"\n[network]\ndownload_kib = -5\nupload_kib = \"fast\"\n\
+             seed_ratio = \"lots\"\nseed_hours = -1\nports = { from = 9000, to = 10 }\n",
+        )
+        .unwrap();
+        let store = SettingsStore::load(path);
+        assert_eq!(
+            store.get().language.as_deref(),
+            Some("en"),
+            "the file parsed"
+        );
+        let network = store.get().network;
+        assert_eq!((network.download_kib, network.upload_kib), (0, 0));
+        assert_eq!(network.seed_ratio, NetworkPrefs::default().seed_ratio);
+        assert_eq!(network.seed_hours, NetworkPrefs::default().seed_hours);
+        let engine = NetworkPrefs {
+            listen: true,
+            ..network
+        }
+        .engine_settings();
+        engine.check().expect("a range the engine takes");
     }
 
     #[test]
