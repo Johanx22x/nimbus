@@ -1331,6 +1331,37 @@ fn a_leftover_goes_only_from_the_root_named(kind: Kind) {
         engine.remove(hash, RemoveData::Delete, RootKind::Manga),
         Err(EngineError::NotFound)
     );
+    // A saved state alone, left by another run, goes from the root named
+    // and nowhere else.
+    let state = |root: RootKind| {
+        roots
+            .get(root)
+            .expect("root")
+            .join(".state")
+            .join(format!("{hash}.state"))
+    };
+    for root in [RootKind::Anime, RootKind::Cache] {
+        let saved = FakeEngine::with_roots(&Roots {
+            manga: None,
+            anime: (root == RootKind::Anime).then(|| roots.anime.clone().expect("anime")),
+            cache: (root == RootKind::Cache).then(|| roots.cache.clone().expect("cache")),
+        })
+        .expect("one root");
+        saved
+            .add(AddRequest {
+                root,
+                ..request(meta.clone(), &[0], true)
+            })
+            .expect("saved");
+        saved.shutdown();
+        fs::remove_dir(roots.get(root).expect("root").join(hash.to_string())).expect("rmdir");
+    }
+    assert!(state(RootKind::Anime).exists() && state(RootKind::Cache).exists());
+    engine
+        .remove(hash, RemoveData::Keep, RootKind::Cache)
+        .expect("the cache's state");
+    assert!(!state(RootKind::Cache).exists());
+    assert!(state(RootKind::Anime).exists());
     engine.shutdown();
 }
 
