@@ -25,7 +25,9 @@ use torrent::{
     NetworkSettings, RateLimits, Ratio, RemoveData, SeedEnd, SeedLimits, Source, TorrentState,
 };
 
-use common::{B, PIECE, d, enc, fixture, offline, s, tree, v1_single, v2_single, wait_for};
+use common::{
+    B, PIECE, d, enc, fixture, fixture_with, offline, s, tree, v1_single, v2_single, wait_for,
+};
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -807,6 +809,90 @@ fn seeding_overrides_and_stop(kind: Kind) {
     }
 }
 
+/// A private torrent (BEP 27) is read as private, reaches the engine as
+/// private, and has no ratio limit by default while the time limit
+/// stays; its own limits and a default of no seeding still apply.
+fn private_torrents_have_no_ratio_limit_by_default(kind: Kind) {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("engine");
+    let clock = Arc::new(ManualClock::new());
+    let network = NetworkSettings {
+        seeding: SeedLimits::DEFAULT,
+        ..offline()
+    };
+    let engine = open_with(kind, &root, &network, &clock);
+    let private = inspect(&*engine, &fixture_with(46, true).torrent);
+    let public = inspect(&*engine, &fixture(47).torrent);
+    assert!(private.private);
+    assert!(!public.private);
+    let own = SeedLimits {
+        ratio: Some(Ratio::from_hundredths(300)),
+        time: None,
+    };
+    let mut hashes = Vec::new();
+    for (meta, seeding) in [
+        (private.clone(), None),
+        (public, None),
+        (private, Some(own)),
+    ] {
+        if seeding.is_some() {
+            // The same private torrent again, now with its own limits.
+            engine
+                .remove(hashes[0], RemoveData::Delete)
+                .expect("remove");
+        }
+        let all: Vec<usize> = (0..meta.files.len()).collect();
+        hashes.push(
+            engine
+                .add(AddRequest {
+                    seeding,
+                    ..request(meta, &all, true)
+                })
+                .expect("add"),
+        );
+    }
+    let stats = |hash| wait_for(&*engine, hash, SHORT, "listed", |_| true);
+    let p = stats(hashes[2]);
+    assert!(p.private);
+    assert_eq!(p.seed_limits, own, "its own limits win");
+    assert!(!p.ratio_waived);
+    let q = stats(hashes[1]);
+    assert!(!q.private);
+    assert_eq!(q.seed_limits, SeedLimits::DEFAULT);
+    assert!(!q.ratio_waived);
+    engine.set_seeding(hashes[2], None).expect("default");
+    let p = wait_for(&*engine, hashes[2], SHORT, "private default", |s| {
+        s.seed_limits.ratio.is_none()
+    });
+    assert_eq!(p.seed_limits.time, SeedLimits::DEFAULT.time);
+    assert!(p.ratio_waived, "the private default took the ratio away");
+    // Its own limits with no ratio are not the private default's doing.
+    let no_ratio = SeedLimits {
+        ratio: None,
+        time: Some(HOUR),
+    };
+    engine
+        .set_seeding(hashes[2], Some(no_ratio))
+        .expect("own limits");
+    let p = wait_for(&*engine, hashes[2], SHORT, "own limits", |s| {
+        s.seed_limits == no_ratio
+    });
+    assert!(!p.ratio_waived);
+    engine.set_seeding(hashes[2], None).expect("default again");
+
+    // A default of no seeding is not overridden.
+    engine
+        .set_network(NetworkSettings {
+            seeding: SeedLimits::NONE,
+            ..network.clone()
+        })
+        .expect("live");
+    wait_for(&*engine, hashes[2], SHORT, "no seeding", |s| {
+        s.seed_limits == SeedLimits::NONE
+    });
+    engine.shutdown();
+}
+
 /// Rate caps: 0 is no cap, a cap below one block is raised to one, and
 /// caps apply without restarting anything.
 fn rate_limits_are_checked_and_apply_live(kind: Kind) {
@@ -969,7 +1055,47 @@ contract!(
     rate_limits_are_checked_and_apply_live,
     huge_saved_counts_saturate,
     a_finish_saved_late_is_still_final,
+    private_torrents_have_no_ratio_limit_by_default,
 );
+
+/// A private torrent seeds past the default ratio and stops at the
+/// default time instead.
+#[test]
+fn fake_private_torrent_seeds_past_the_ratio_until_the_time() {
+    let temp = tempfile::tempdir().expect("temp");
+    let clock = Arc::new(ManualClock::new());
+    let dyn_clock: Arc<dyn Clock> = clock.clone();
+    let fake = FakeEngine::with_root(&temp.path().join("engine"))
+        .expect("fake")
+        .with_clock(dyn_clock);
+    fake.set_network(NetworkSettings {
+        seeding: SeedLimits::DEFAULT,
+        ..offline()
+    })
+    .expect("settings");
+    let meta = inspect(&fake, &fixture_with(48, true).torrent);
+    let hash = fake.add(request(meta, &[0], false)).expect("add");
+    fake.complete(hash).expect("complete");
+    let size = wait_for(&fake, hash, SHORT, "seeding", |s| {
+        s.state == TorrentState::Seeding
+    })
+    .selected_bytes;
+    fake.add_uploaded(hash, size * 5).expect("upload");
+    std::thread::sleep(Duration::from_millis(300));
+    let stats = wait_for(&fake, hash, SHORT, "counted", |s| {
+        s.uploaded_bytes == size * 5
+    });
+    assert_eq!(
+        stats.state,
+        TorrentState::Seeding,
+        "ratio 5 does not end it"
+    );
+    clock.advance(SeedLimits::DEFAULT.time.expect("a time limit"));
+    wait_for(&fake, hash, SHORT, "time reached", |s| {
+        s.state == TorrentState::Finished(SeedEnd::Time)
+    });
+    fake.shutdown();
+}
 
 /// The ratio counts uploads over every run, and the fake's rates are
 /// held to the caps (the real engine's caps are in the swarm tests).

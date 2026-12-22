@@ -257,6 +257,13 @@ pub trait DownloadControl: Send + Sync {
     /// As [`DownloadService::keep_link`].
     fn keep_link(&self, id: DownloadId) -> Result<(), DownloadError>;
 
+    /// As [`DownloadService::settle_link`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::settle_link`].
+    fn settle_link(&self, id: DownloadId, choice: LinkChoice) -> Result<(), DownloadError>;
+
     /// As [`DownloadService::library_folder`].
     ///
     /// # Errors
@@ -300,6 +307,10 @@ impl DownloadControl for DownloadService {
 
     fn keep_link(&self, id: DownloadId) -> Result<(), DownloadError> {
         Self::keep_link(self, id)
+    }
+
+    fn settle_link(&self, id: DownloadId, choice: LinkChoice) -> Result<(), DownloadError> {
+        Self::settle_link(self, id, choice)
     }
 
     fn library_folder(&self, id: DownloadId) -> Result<Option<PathBuf>, DownloadError> {
@@ -378,6 +389,22 @@ impl Clock for SystemClock {
 /// Where the downloads the activity indicator shows go.
 pub type Notify = Arc<dyn Fn(Vec<activity::Download>) + Send + Sync>;
 
+/// Runs after the service changed a work's tracker link
+/// ([`DownloadService::settle_link`]), so the library is read again.
+pub type LinksChanged = Arc<dyn Fn() + Send + Sync>;
+
+/// What settling a download's link conflict does with its work's link
+/// ([`DownloadService::settle_link`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LinkChoice {
+    /// The work stays linked to the entry it was linked to.
+    Keep,
+    /// The work is linked to the entry the download was picked for.
+    Picked,
+    /// The work is linked to no entry of that tracker.
+    Unlink,
+}
+
 /// What [`DownloadService::new`] needs.
 pub struct Setup {
     /// The library database.
@@ -401,6 +428,8 @@ pub struct Setup {
     pub clock: Arc<dyn Clock>,
     /// See [`WRITE_INTERVAL`].
     pub write_interval: Duration,
+    /// See [`LinksChanged`].
+    pub links_changed: LinksChanged,
 }
 
 impl Setup {
@@ -419,6 +448,7 @@ impl Setup {
             library: Arc::new(NoLibrary),
             clock: Arc::new(SystemClock),
             write_interval: WRITE_INTERVAL,
+            links_changed: Arc::new(|| {}),
         }
     }
 }
@@ -753,6 +783,7 @@ impl DownloadError {
 fn engine_message_id(e: &EngineError) -> &'static str {
     match e {
         EngineError::Metainfo(_) | EngineError::Mismatch(_) => "download-error-bad-torrent",
+        EngineError::PrivateMismatch => "download-error-private-mismatch",
         EngineError::Unsupported(_) => "download-error-unsupported",
         EngineError::NoPeerSource => "download-error-no-peers",
         EngineError::MetadataTimeout => "download-error-metadata-timeout",
@@ -816,6 +847,12 @@ pub struct Live {
     pub seeding_time: Duration,
     /// The seeding limits it follows.
     pub seed_limits: SeedLimits,
+    /// Whether the torrent is private (BEP 27), which by default has no
+    /// ratio limit ([`SeedLimits::default_for`]).
+    pub private: bool,
+    /// It has no ratio limit only because it is private
+    /// ([`torrent::Stats::ratio_waived`]).
+    pub ratio_waived: bool,
 }
 
 impl From<&Stats> for Live {
@@ -828,6 +865,8 @@ impl From<&Stats> for Live {
             seeders: s.seeders,
             seeding_time: s.seeding_time,
             seed_limits: s.seed_limits,
+            private: s.private,
+            ratio_waived: s.ratio_waived,
         }
     }
 }
@@ -1082,6 +1121,7 @@ pub struct DownloadService {
     clock: Arc<dyn Clock>,
     interval: Duration,
     inner: Mutex<Inner>,
+    links_changed: LinksChanged,
     me: Weak<Self>,
 }
 
@@ -1099,6 +1139,7 @@ impl DownloadService {
             hooks: setup.hooks,
             library: setup.library,
             clock: setup.clock,
+            links_changed: setup.links_changed,
             interval: setup.write_interval,
             inner: Mutex::new(Inner {
                 network: NetworkSettings {
@@ -1576,6 +1617,49 @@ impl DownloadService {
     /// [`DownloadError::NotFound`], or the database failing.
     pub fn keep_link(&self, id: DownloadId) -> Result<(), DownloadError> {
         self.set_link_conflict(id, false)
+    }
+
+    /// Settles the link conflict of `id` as the user chose
+    /// ([`LinkChoice`]): its work keeps its link, is linked to the entry
+    /// the download was picked for, or is unlinked from that tracker,
+    /// which sync then does not undo by matching titles
+    /// ([`storage::Store::unlink_by_user`]). Then the conflict is no longer shown, and the library is read
+    /// again when the link changed. A new link starts with no tracker
+    /// state, and what was queued for the old entry is dropped: the next
+    /// sync treats the work as linked just now (ADR 0016), so its reading
+    /// catches up an untouched planned entry by itself and is asked about
+    /// over any other.
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::NotFound`], also when the download has no work or
+    /// no entry to link; or the database failing.
+    pub fn settle_link(&self, id: DownloadId, choice: LinkChoice) -> Result<(), DownloadError> {
+        if choice == LinkChoice::Keep {
+            return self.keep_link(id);
+        }
+        let download = self.store.download(id)?.ok_or(DownloadError::NotFound)?;
+        let (Some(work), Some(target)) = (download.work, download.target) else {
+            return Err(DownloadError::NotFound);
+        };
+        match choice {
+            LinkChoice::Picked => self.store.set_link(domain::tracker::TrackerLink {
+                work,
+                tracker: target.tracker,
+                remote_id: target.remote_id,
+                status: None,
+                score: None,
+                remote_progress: None,
+                synced_at: None,
+            })?,
+            LinkChoice::Unlink => {
+                self.store.unlink_by_user(work, &target.tracker)?;
+            }
+            LinkChoice::Keep => {}
+        }
+        self.set_link_conflict(id, false)?;
+        (self.links_changed)();
+        Ok(())
     }
 
     fn set_link_conflict(&self, id: DownloadId, conflict: bool) -> Result<(), DownloadError> {

@@ -2384,3 +2384,335 @@ fn keeping_this_device_adds_a_removed_entry_back() {
             .any(|x| x.media.id == RemoteId(10) && x.progress.count == 3)
     );
 }
+
+/// A pass keeps the tracker's cover of each linked entry with its link,
+/// so it stays once the entry leaves the lists, and follows a new cover.
+#[test]
+fn a_pass_keeps_the_entrys_cover_with_the_link() {
+    let f = fixture();
+    let host = "img.example.test";
+    let url = |path: &str| tracker::ImageUrl::parse(&format!("https://{host}/{path}"), &[host]);
+    let mut lantern = fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Current,
+        1,
+    );
+    lantern.cover = url("cover/10.png");
+    f.fake.put_entry(lantern.clone());
+    let mut e = engine(&f, true);
+    assert!(e.cycle(now()).links_changed);
+    let work = f.store.works(None).unwrap()[0].id;
+    let key = e.key().clone();
+    let kept = |f: &Fixture| f.store.link_covers(&key).unwrap();
+    assert_eq!(kept(&f), [(work, format!("https://{host}/cover/10.png"))]);
+    assert!(!e.cycle(now()).links_changed, "the same cover: no change");
+
+    lantern.cover = url("cover/10b.png");
+    f.fake.put_entry(lantern);
+    assert!(e.cycle(now()).links_changed, "a new cover");
+    assert_eq!(kept(&f), [(work, format!("https://{host}/cover/10b.png"))]);
+
+    f.fake.remove_entry(MediaKind::Manga, RemoteId(10));
+    e.cycle(now());
+    assert_eq!(
+        kept(&f),
+        [(work, format!("https://{host}/cover/10b.png"))],
+        "kept once the entry leaves the lists"
+    );
+}
+
+/// An entry listed with no cover leaves the cover a page kept with the
+/// link: a pass does not clear it for the next visit to write again.
+#[test]
+fn a_pass_leaves_a_page_cover_when_the_list_has_none() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let work = atlas(&f);
+    let key = e.key().clone();
+    let page = "https://img.example.test/page/10.jpg".to_owned();
+    f.store
+        .set_link_covers(
+            &key,
+            vec![(
+                work,
+                convert::to_domain_remote(RemoteId(10)),
+                Some(page.clone()),
+            )],
+        )
+        .unwrap();
+    assert!(!e.cycle(now()).links_changed);
+    assert_eq!(f.store.link_covers(&key).unwrap(), [(work, page)]);
+}
+
+/// A work the user unlinked stays unlinked: the next pass does not link
+/// it again by its title. Linking it again by hand lifts that, so a
+/// later unlink that was not the user's lets title matching link it.
+#[test]
+fn a_work_the_user_unlinked_is_not_linked_again_by_title() {
+    let f = fixture();
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Current,
+        1,
+    ));
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let key = e.key().clone();
+    let work = f.store.works(None).unwrap()[0].id;
+    let linked = |f: &Fixture| f.store.link(work, &key).unwrap().map(|l| l.remote_id);
+    assert_eq!(linked(&f), Some(convert::to_domain_remote(RemoteId(10))));
+
+    assert!(f.store.unlink_by_user(work, &key).unwrap());
+    e.cycle(now());
+    assert_eq!(linked(&f), None, "the user's unlink sticks");
+    e.cycle(now());
+    assert_eq!(linked(&f), None, "and keeps sticking");
+
+    f.store
+        .set_link(TrackerLink {
+            work,
+            tracker: key.clone(),
+            remote_id: convert::to_domain_remote(RemoteId(10)),
+            status: None,
+            score: None,
+            remote_progress: None,
+            synced_at: None,
+        })
+        .unwrap();
+    assert!(f.store.auto_link_off(&key).unwrap().is_empty(), "lifted");
+    assert!(f.store.remove_link(work, &key).unwrap());
+    e.cycle(now());
+    assert_eq!(
+        linked(&f),
+        Some(convert::to_domain_remote(RemoteId(10))),
+        "title matching links it again"
+    );
+}
+
+/// The progress counts written to the tracker's entry `id`.
+fn counts_sent_to(f: &Fixture, id: u64) -> Vec<u32> {
+    f.fake
+        .writes()
+        .into_iter()
+        .filter_map(|w| match w {
+            FakeWrite::UpdateEntry(u) if u.media == RemoteId(id) => u.progress.map(|p| p.count),
+            _ => None,
+        })
+        .collect()
+}
+
+/// "Lantern Atlas" linked to entry 10 and read to 3 here, with the
+/// update still queued; then the user moves its link to entry 20, which
+/// the tracker has as `status` at `count`, as settling a download's link
+/// conflict does (`LinkChoice::Picked`).
+fn relinked_with_reading_queued(f: &Fixture, e: &mut Engine, status: ListStatus, count: u32) {
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        20,
+        "Lantern Atlas Side Story",
+        status,
+        count,
+    ));
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    assert_eq!(f.store.outbox_dequeue(e.key(), 10).unwrap().len(), 1);
+    f.store
+        .set_link(TrackerLink {
+            work: atlas(f),
+            tracker: e.key().clone(),
+            remote_id: convert::to_domain_remote(RemoteId(20)),
+            status: None,
+            score: None,
+            remote_progress: None,
+            synced_at: None,
+        })
+        .unwrap();
+}
+
+/// A change queued for the entry a work was linked to never goes to the
+/// entry the user moved the link to (ADR 0016, linking): over an entry
+/// with some progress, reading above it is asked about.
+#[test]
+fn a_relinked_work_asks_before_its_reading_goes_to_the_new_entry() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    relinked_with_reading_queued(&f, &mut e, ListStatus::Current, 1);
+    let report = e.cycle(now());
+    assert_eq!(counts_sent_to(&f, 20), Vec::<u32>::new(), "nothing sent");
+    assert_eq!(counts_sent_to(&f, 10), Vec::<u32>::new());
+    let c = &report.status.conflicts;
+    assert_eq!(c.len(), 1, "{c:?}");
+    assert_eq!((c[0].device.progress, c[0].tracker.progress), (3, 1));
+    // Keeping this device sends the 3, to the new entry.
+    assert!(e.resolve_conflict(atlas(&f), Keep::Device, now()).unwrap());
+    e.cycle(now());
+    assert_eq!(counts_sent_to(&f, 20), [3]);
+}
+
+/// Over an entry that is planned with no progress, the relinked work
+/// catches up by itself, as a work linked by its title does.
+#[test]
+fn a_relinked_work_catches_up_an_untouched_planned_entry() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    relinked_with_reading_queued(&f, &mut e, ListStatus::Planning, 0);
+    let report = e.cycle(now());
+    assert_eq!(counts_sent_to(&f, 20), [3]);
+    assert_eq!(counts_sent_to(&f, 10), Vec::<u32>::new());
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(report.status.pending, 0);
+}
+
+/// A planned entry that has some progress is not untouched: reading
+/// above it is asked about, never caught up by itself.
+#[test]
+fn a_relinked_work_asks_over_a_planned_entry_with_progress() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    relinked_with_reading_queued(&f, &mut e, ListStatus::Planning, 1);
+    let report = e.cycle(now());
+    assert_eq!(counts_sent_to(&f, 20), Vec::<u32>::new(), "nothing sent");
+    let c = &report.status.conflicts;
+    assert_eq!(c.len(), 1, "{c:?}");
+    assert_eq!((c[0].device.progress, c[0].tracker.progress), (3, 1));
+}
+
+/// At or below the new entry's progress the work is only linked.
+#[test]
+fn a_relinked_work_at_or_below_the_new_entry_is_only_linked() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    relinked_with_reading_queued(&f, &mut e, ListStatus::Current, 3);
+    let report = e.cycle(now());
+    assert_eq!(update_counts(&f), Vec::<u32>::new());
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(report.status.pending, 0);
+    let link = f.store.link(atlas(&f), e.key()).unwrap().unwrap();
+    assert_eq!(link.remote_progress, Some(3), "mirrors the new entry");
+}
+
+/// Reading between the relink and the next pass is queued for the new
+/// link, which mirrors nothing yet: it is asked about all the same, never
+/// sent because the lists last seen held the new entry.
+#[test]
+fn reading_right_after_a_relink_is_asked_about_too() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    relinked_with_reading_queued(&f, &mut e, ListStatus::Current, 1);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(e.record_progress(chapters[3], read(40)).unwrap(), "queued");
+    let report = e.cycle(now());
+    assert_eq!(counts_sent_to(&f, 20), Vec::<u32>::new(), "nothing sent");
+    let c = &report.status.conflicts;
+    assert_eq!(c.len(), 1, "{c:?}");
+    assert_eq!((c[0].device.progress, c[0].tracker.progress), (4, 1));
+}
+
+/// The user moves "Lantern Atlas" to entry 20 while a pass is sending its
+/// reading to entry 10: the pass, which read the links before, must not
+/// put the link back on entry 10 as it mirrors the lists.
+#[test]
+fn a_pass_in_flight_keeps_a_link_the_user_moved_meanwhile() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    let (store, key, work) = (f.store.clone(), e.key().clone(), atlas(&f));
+    f.fake.before_next_update(move || {
+        store
+            .set_link(TrackerLink {
+                work,
+                tracker: key,
+                remote_id: convert::to_domain_remote(RemoteId(20)),
+                status: None,
+                score: None,
+                remote_progress: None,
+                synced_at: None,
+            })
+            .unwrap();
+    });
+    e.cycle(now());
+    let link = f.store.link(work, e.key()).unwrap().unwrap();
+    assert_eq!(link.remote_id, convert::to_domain_remote(RemoteId(20)));
+}
+
+/// The user unlinks "Lantern Atlas" while a pass is sending its reading:
+/// the pass does not link it again, and title matching stays off for it.
+#[test]
+fn a_pass_in_flight_keeps_a_users_unlink() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    let (store, key, work) = (f.store.clone(), e.key().clone(), atlas(&f));
+    f.fake.before_next_update(move || {
+        assert!(store.unlink_by_user(work, &key).unwrap());
+    });
+    e.cycle(now());
+    assert_eq!(f.store.link(work, e.key()).unwrap(), None, "linked again");
+    assert!(f.store.auto_link_off(e.key()).unwrap().contains(&work));
+}
+
+/// A question the pass finds for "Lantern Atlas" is not kept when the
+/// user moved its link to entry 20 while the pass was sending another
+/// work's reading: it was about entry 10.
+#[test]
+fn a_pass_in_flight_keeps_no_question_about_a_link_moved_meanwhile() {
+    let f = fixture();
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        30,
+        "Salt Road",
+        ListStatus::Current,
+        1,
+    ));
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    for title in ["Lantern Atlas", "Salt Road"] {
+        let chapters = chapters_of(&f.store, title);
+        for (at, c) in (10..).zip(chapters.iter().take(3)) {
+            e.record_progress(*c, read(at)).unwrap();
+        }
+    }
+    // Reset on the tracker: asked about, never sent.
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Current,
+        0,
+    ));
+    let (store, key, work) = (f.store.clone(), e.key().clone(), atlas(&f));
+    f.fake.before_next_update(move || {
+        store
+            .set_link(TrackerLink {
+                work,
+                tracker: key,
+                remote_id: convert::to_domain_remote(RemoteId(20)),
+                status: None,
+                score: None,
+                remote_progress: None,
+                synced_at: None,
+            })
+            .unwrap();
+    });
+    e.cycle(now());
+    assert_eq!(counts_sent_to(&f, 30), [3], "the other work went");
+    assert_eq!(f.store.sync_conflicts(e.key()).unwrap(), []);
+    let link = f.store.link(work, e.key()).unwrap().unwrap();
+    assert_eq!(link.remote_id, convert::to_domain_remote(RemoteId(20)));
+}

@@ -390,6 +390,11 @@ struct LimiterInner {
     max: usize,
     busy: Mutex<usize>,
     freed: Condvar,
+    /// How often a waiter looks at its [`Cancel`] while it waits.
+    poll: Duration,
+    /// Waiters asleep on `freed`, for tests that need one waiting.
+    #[cfg(test)]
+    waiting: std::sync::atomic::AtomicUsize,
 }
 
 impl fmt::Debug for Limiter {
@@ -408,10 +413,17 @@ impl Limiter {
     /// A limiter of `max` requests at once (at least one).
     #[must_use]
     pub fn new(max: usize) -> Self {
+        Self::with_poll(max, CANCEL_POLL)
+    }
+
+    fn with_poll(max: usize, poll: Duration) -> Self {
         Self(Arc::new(LimiterInner {
             max: max.max(1),
             busy: Mutex::new(0),
             freed: Condvar::new(),
+            poll,
+            #[cfg(test)]
+            waiting: std::sync::atomic::AtomicUsize::new(0),
         }))
     }
 
@@ -423,14 +435,22 @@ impl Limiter {
             if cancel.is_cancelled() {
                 return None;
             }
+            #[cfg(test)]
+            self.0.waiting.fetch_add(1, Ordering::SeqCst);
             busy = self
                 .0
                 .freed
-                .wait_timeout(busy, CANCEL_POLL)
+                .wait_timeout(busy, self.0.poll)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
+            #[cfg(test)]
+            self.0.waiting.fetch_sub(1, Ordering::SeqCst);
         }
         if cancel.is_cancelled() {
+            // A slot is free and this waiter does not take it: the wakeup
+            // it may have taken from a freed slot goes to the next one,
+            // which would otherwise sleep until its next poll.
+            self.0.freed.notify_one();
             return None;
         }
         *busy += 1;

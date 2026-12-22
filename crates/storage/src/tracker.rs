@@ -3,6 +3,8 @@
 
 //! Links between works and tracker entries.
 
+use std::collections::BTreeSet;
+
 use domain::ids::WorkId;
 use domain::time::Timestamp;
 use domain::tracker::{
@@ -14,6 +16,10 @@ use crate::error::{Error, Result};
 use crate::store::Store;
 
 const COLUMNS: &str = "work_id, tracker, remote_id, status, score, remote_progress, synced_at";
+
+/// Rows (of `outbox` or `sync_conflicts`) of the account that owns the
+/// state of the tracker `?2` now; before any account, the rows nobody owns.
+const OWNER_NOW: &str = "owner IS (SELECT owner FROM tracker_state WHERE tracker = ?2)";
 
 type RawLink = (
     i64,
@@ -287,7 +293,14 @@ impl Store {
     }
 
     /// Creates or replaces the link between `link.work` and `link.tracker`.
-    /// A work has at most one link per tracker.
+    /// A work has at most one link per tracker. Moved to another entry,
+    /// the link keeps nothing of the old one: no cover, device base,
+    /// rewatch, held sync conflict or queued tracker change of the work
+    /// (the owner's on record: another account's are about its own links),
+    /// which were all about that entry; the next sync
+    /// treats the work as linked just now (ADR 0016). A user's earlier
+    /// unlink ([`Store::unlink_by_user`]) no longer holds once the work is
+    /// linked again.
     ///
     /// # Errors
     ///
@@ -295,11 +308,35 @@ impl Store {
     pub fn set_link(&self, link: TrackerLink) -> Result<()> {
         self.write(move |tx| {
             require_work(tx, link.work)?;
+            // A conflict held for the old entry does not apply to the new,
+            // and neither do the changes queued for it. Only the owner's
+            // now: the links are its own (a switch resets them), and
+            // another account's are held for it, about its own links.
+            for table in ["sync_conflicts", "outbox"] {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE tracker = ?2 AND work_id = ?1 AND {OWNER_NOW}
+                           AND EXISTS (SELECT 1 FROM tracker_links
+                                       WHERE work_id = ?1 AND tracker = ?2 AND remote_id != ?3)"
+                    ),
+                    params![
+                        link.work.raw(),
+                        link.tracker.as_str(),
+                        link.remote_id.as_str()
+                    ],
+                )?;
+            }
             tx.execute(
                 "INSERT INTO tracker_links
                      (work_id, tracker, remote_id, status, score, remote_progress, synced_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT (work_id, tracker) DO UPDATE SET
+                     cover_url = CASE WHEN remote_id = excluded.remote_id
+                                 THEN cover_url END,
+                     device_progress = CASE WHEN remote_id = excluded.remote_id
+                                       THEN device_progress END,
+                     rewatch_from = CASE WHEN remote_id = excluded.remote_id
+                                    THEN rewatch_from END,
                      remote_id = excluded.remote_id,
                      status = excluded.status,
                      score = excluded.score,
@@ -315,7 +352,91 @@ impl Store {
                     link.synced_at.map(Timestamp::as_millis),
                 ],
             )?;
+            tx.execute(
+                "DELETE FROM auto_link_off WHERE work_id = ?1 AND tracker = ?2",
+                params![link.work.raw(), link.tracker.as_str()],
+            )?;
             Ok(())
+        })
+    }
+
+    /// Writes what `link` mirrors of its entry (status, score, progress and
+    /// when it synced) only while the work is still linked to that entry
+    /// on that tracker: a link the user moved or removed meanwhile stays
+    /// as the user left it. Returns whether the link was written.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn refresh_link(&self, link: TrackerLink) -> Result<bool> {
+        self.write(move |tx| {
+            let n = tx.execute(
+                "UPDATE tracker_links
+                 SET status = ?4, score = ?5, remote_progress = ?6, synced_at = ?7
+                 WHERE work_id = ?1 AND tracker = ?2 AND remote_id = ?3",
+                params![
+                    link.work.raw(),
+                    link.tracker.as_str(),
+                    link.remote_id.as_str(),
+                    link.status.map(ListStatus::as_str),
+                    link.score.map(Score::points),
+                    link.remote_progress,
+                    link.synced_at.map(Timestamp::as_millis),
+                ],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    /// Stores the cover image address the tracker gave for each linked
+    /// entry: `(work, entry, url)`, each written only while `work` is
+    /// still linked to `entry` on `tracker` and only when it changes.
+    /// `None` clears it. Returns how many links changed.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn set_link_covers(
+        &self,
+        tracker: &TrackerKey,
+        covers: Vec<(WorkId, RemoteId, Option<String>)>,
+    ) -> Result<usize> {
+        let tracker = tracker.clone();
+        self.write(move |tx| {
+            let mut stmt = tx.prepare(
+                "UPDATE tracker_links SET cover_url = ?4
+                 WHERE work_id = ?1 AND tracker = ?2 AND remote_id = ?3
+                   AND cover_url IS NOT ?4",
+            )?;
+            let mut changed = 0;
+            for (work, remote, url) in &covers {
+                let url = url.as_deref().filter(|u| (1..=2048).contains(&u.len()));
+                changed +=
+                    stmt.execute(params![work.raw(), tracker.as_str(), remote.as_str(), url])?;
+            }
+            Ok(changed)
+        })
+    }
+
+    /// The cover image address stored for every link to `tracker`, by
+    /// work: only links that have one.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn link_covers(&self, tracker: &TrackerKey) -> Result<Vec<(WorkId, String)>> {
+        let tracker = tracker.clone();
+        self.read(move |tx| {
+            let mut stmt = tx.prepare(
+                "SELECT work_id, cover_url FROM tracker_links
+                 WHERE tracker = ?1 AND cover_url IS NOT NULL ORDER BY work_id",
+            )?;
+            let rows = stmt
+                .query_map([tracker.as_str()], |row| {
+                    Ok((WorkId::from_raw(row.get(0)?), row.get(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
         })
     }
 
@@ -332,6 +453,56 @@ impl Store {
                 params![work.raw(), tracker.as_str()],
             )?;
             Ok(removed > 0)
+        })
+    }
+
+    /// Removes a work's link to a tracker as the user asked, with any
+    /// sync conflict held for it, and keeps
+    /// sync from linking the work to that tracker again by its title
+    /// ([`Store::auto_link_off`]) until it is linked some other way
+    /// ([`Store::set_link`]). Returns whether there was a link.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if the work does not exist.
+    pub fn unlink_by_user(&self, work: WorkId, tracker: &TrackerKey) -> Result<bool> {
+        let tracker = tracker.clone();
+        self.write(move |tx| {
+            require_work(tx, work)?;
+            let removed = tx.execute(
+                "DELETE FROM tracker_links WHERE work_id = ?1 AND tracker = ?2",
+                params![work.raw(), tracker.as_str()],
+            )?;
+            tx.execute(
+                &format!(
+                    "DELETE FROM sync_conflicts WHERE work_id = ?1 AND tracker = ?2 AND {OWNER_NOW}"
+                ),
+                params![work.raw(), tracker.as_str()],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO auto_link_off (work_id, tracker) VALUES (?1, ?2)",
+                params![work.raw(), tracker.as_str()],
+            )?;
+            Ok(removed > 0)
+        })
+    }
+
+    /// The works the user unlinked from `tracker` ([`Store::unlink_by_user`])
+    /// and that are not linked to it since: sync does not link them by
+    /// their title.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn auto_link_off(&self, tracker: &TrackerKey) -> Result<BTreeSet<WorkId>> {
+        let tracker = tracker.clone();
+        self.read(move |tx| {
+            let mut stmt = tx
+                .prepare("SELECT work_id FROM auto_link_off WHERE tracker = ?1 ORDER BY work_id")?;
+            let rows = stmt
+                .query_map([tracker.as_str()], |row| Ok(WorkId::from_raw(row.get(0)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
         })
     }
 

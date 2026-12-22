@@ -434,17 +434,23 @@ fn download(root: &Path, seed: &Session, network: NetworkSettings, torrent: &[u8
         )
         .expect("inspect");
     let hash = meta.info_hashes.primary();
+    let peers = vec![seed.listen_addr().expect("seeder listens")];
+    // Taken before the add, not after: nothing moves before it, but a
+    // loaded machine may run the transfer for a while before this
+    // thread sees the add return, which would shorten the time measured
+    // and fail the caps' lower bounds.
     let started = Instant::now();
     leech
         .add(AddRequest {
             metainfo: meta,
             selected: vec![0],
             paused: false,
-            peers: vec![seed.listen_addr().expect("seeder listens")],
+            peers,
             seeding: Some(SeedLimits::UNLIMITED),
         })
         .expect("add");
-    wait_for(&leech, hash, WAIT, "download", |s| {
+    // A capped transfer takes its time on top of the usual wait.
+    wait_for(&leech, hash, WAIT * 2, "download", |s| {
         s.state == TorrentState::Seeding
     });
     let took = started.elapsed();

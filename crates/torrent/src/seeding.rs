@@ -97,6 +97,35 @@ impl SeedLimits {
     };
 }
 
+impl SeedLimits {
+    /// The limits a torrent with no limits of its own follows, when the
+    /// engine's default is `self`. A private torrent (BEP 27) keeps the
+    /// time limit but has no ratio limit: the trackers that mark
+    /// torrents private usually count the ratio, and stopping at one
+    /// would hurt the user's standing there. Unless the default is no
+    /// seeding at all, which stays, or has no time limit, which keeps
+    /// the ratio so the torrent still stops by itself (ADR 0019).
+    #[must_use]
+    pub const fn default_for(self, private: bool) -> Self {
+        match (private, self.ratio, self.time) {
+            (false, ..) | (_, _, None) => self,
+            (true, Some(r), _) if r.hundredths() == 0 => self,
+            (true, _, Some(time)) => Self {
+                ratio: None,
+                time: Some(time),
+            },
+        }
+    }
+
+    /// Whether a torrent following this default has no ratio limit only
+    /// because it is `private`: the default has one, and
+    /// [`SeedLimits::default_for`] took it away.
+    #[must_use]
+    pub const fn waives_ratio(self, private: bool) -> bool {
+        self.ratio.is_some() && self.default_for(private).ratio.is_none()
+    }
+}
+
 impl Default for SeedLimits {
     fn default() -> Self {
         Self::DEFAULT
@@ -295,6 +324,37 @@ mod tests {
         assert_eq!(seeding_done(&limits, 10, 100, HOUR), Some(SeedEnd::Time));
         // Both at once: the ratio is named.
         assert_eq!(seeding_done(&limits, 200, 100, HOUR), Some(SeedEnd::Ratio));
+    }
+
+    #[test]
+    fn a_private_torrent_has_no_ratio_limit_by_default() {
+        let private = SeedLimits::DEFAULT.default_for(true);
+        assert_eq!(private.ratio, None);
+        assert_eq!(private.time, SeedLimits::DEFAULT.time);
+        assert_eq!(SeedLimits::DEFAULT.default_for(false), SeedLimits::DEFAULT);
+        // No seeding stays no seeding, with or without a time limit.
+        assert_eq!(SeedLimits::NONE.default_for(true), SeedLimits::NONE);
+        let none_with_time = SeedLimits {
+            time: Some(HOUR),
+            ..SeedLimits::NONE
+        };
+        assert_eq!(none_with_time.default_for(true), none_with_time);
+        // Without a time limit the ratio stays, so it still stops.
+        let ratio_only = SeedLimits {
+            ratio: Some(Ratio::from_hundredths(100)),
+            time: None,
+        };
+        assert_eq!(ratio_only.default_for(true), ratio_only);
+        assert_eq!(
+            SeedLimits::UNLIMITED.default_for(true),
+            SeedLimits::UNLIMITED
+        );
+        // Only the first takes a ratio away.
+        assert!(SeedLimits::DEFAULT.waives_ratio(true));
+        assert!(!SeedLimits::DEFAULT.waives_ratio(false));
+        assert!(!SeedLimits::NONE.waives_ratio(true));
+        assert!(!ratio_only.waives_ratio(true));
+        assert!(!SeedLimits::UNLIMITED.waives_ratio(true));
     }
 
     #[test]
