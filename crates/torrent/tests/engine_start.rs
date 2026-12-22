@@ -17,8 +17,8 @@
 //! page cache (`posix_fadvise(DONTNEED)`, no root needed); the warm run
 //! starts again straight after. Each is run twice: with every piece
 //! checked (no record, or the one written removed), then from the
-//! verified-pieces records the clean shutdowns left (`src/verified.rs`,
-//! where the numbers are).
+//! verified-pieces records the runs before left (`src/verified.rs`, where
+//! the numbers are).
 
 mod common;
 
@@ -108,6 +108,19 @@ fn time_start(root: &Path, hashes: &[InfoHash], selected: u64) -> Timing {
                 *slot = Some(begin.elapsed());
             }
         }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Not timed: the records written once each torrent is complete, for
+    // the next start.
+    let state = root.join(".state");
+    let records = || {
+        hashes
+            .iter()
+            .filter(|h| state.join(format!("{h}.verified")).exists())
+            .count()
+    };
+    while records() < hashes.len() {
+        assert!(Instant::now() < deadline, "never recorded");
         std::thread::sleep(Duration::from_millis(10));
     }
     engine.shutdown();

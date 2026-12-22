@@ -14,14 +14,19 @@
 //! start with 15 GB seeding: about twice that, so 17 to 32 s. With this
 //! record the same start took 0.28 s cold and 0.53 s warm.
 //!
-//! **What.** At a clean [`Engine::shutdown`](crate::Engine::shutdown),
-//! once librqbit has stopped, each torrent it held gets
-//! `.state/<info hash>.verified` in its root: the pieces librqbit had
-//! verified, and for every file those pieces touch, its size, device,
-//! inode, modification and status-change times, read after the file was
-//! synced. Every start reads every record and deletes it at once, before
-//! librqbit opens any file, so a run that ends any other way (a crash, a
-//! power cut, a kill) leaves none, and the next start checks everything.
+//! **What.** Once a torrent holds every selected piece (seeding, or
+//! paused complete), librqbit writes to its files no more, and it gets
+//! `.state/<info hash>.verified` in its root, written off the engine's
+//! threads: the pieces librqbit holds, and for every file those pieces
+//! touch, its size, device, inode, modification and status-change times,
+//! read after the file was synced. Not at shutdown: syncing there took up
+//! to 9 s on a busy disk, on the way out. Any later write to a file, by
+//! librqbit or anyone, changes its stamp, so a crash or a kill leaves a
+//! record that still says only what is true. Every start reads every
+//! record and deletes it before librqbit opens a file (librqbit sets each
+//! file's length as its check ends, which moves the times anyway); the
+//! torrent is recorded again once it is complete in the new run. A
+//! torrent still downloading has no record, and is checked in full.
 //! When librqbit begins a torrent's check it asks for the bitfield
 //! ([`librqbit::VerifiedBitfields`], our patch, `vendor/librqbit`); the
 //! record is checked then, against the files as they are at that moment:
@@ -47,8 +52,11 @@
 //!
 //! **Trust.** The status-change time cannot be set back from user space:
 //! any write to a file, or `touch` restoring its modification time, moves
-//! it. So the files are what they were at shutdown, short of a write to
-//! the raw device or the disk's own corruption. The digest is no
+//! it. So the files are what they were when recorded, short of a write
+//! to the raw device, the disk's own corruption, or a write within the
+//! same clock tick as the stamp (a few milliseconds; kernels with
+//! multigrain timestamps, Linux 6.13 on, give a change right after a
+//! stat a finer time). The digest is no
 //! signature: someone who can write the root (ours, 0700, S3 finding 15)
 //! can forge a record, as they could the saved metainfo. A record
 //! therefore never decides what the player gets: the stream server hashes
@@ -63,6 +71,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use librqbit::dht::Id20;
@@ -155,9 +164,15 @@ fn bits_fit(bits: &[u8], pieces: u64) -> bool {
 
 /// Writes the record of `bits` for the torrent in `folder`: every file
 /// the set bits touch is synced, then its stamp is taken. `None` when no
-/// bit is set, the bitfield does not fit the torrent, or a file is not
-/// there to stamp.
-pub(crate) fn record(metainfo: &Metainfo, bits: &[u8], folder: &Path) -> Option<String> {
+/// bit is set, the bitfield does not fit the torrent, a file is not there
+/// to stamp, or `stop` is set before a file is synced (the engine is
+/// shutting down, and a sync can take seconds on a busy disk).
+pub(crate) fn record(
+    metainfo: &Metainfo,
+    bits: &[u8],
+    folder: &Path,
+    stop: &AtomicBool,
+) -> Option<String> {
     let pieces = piece_count(metainfo)?;
     if !bits_fit(bits, pieces) || bits.iter().all(|&b| b == 0) {
         return None;
@@ -168,6 +183,9 @@ pub(crate) fn record(metainfo: &Metainfo, bits: &[u8], folder: &Path) -> Option<
         hex(bits)
     );
     for (index, path) in touched(metainfo, bits, folder)? {
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
         // What is synced cannot be lost to a power cut after the stamp.
         File::open(&path).and_then(|f| f.sync_all()).ok()?;
         let s = Stamp::of(&path)?;
@@ -278,6 +296,8 @@ struct Pending {
 #[derive(Default)]
 pub(crate) struct Records {
     pending: Mutex<HashMap<[u8; 20], Pending>>,
+    /// Set when the engine shuts down: records being written give up.
+    pub(crate) stop: AtomicBool,
     #[cfg(test)]
     pub(crate) trusted: std::sync::atomic::AtomicUsize,
 }
@@ -308,8 +328,7 @@ impl librqbit::VerifiedBitfields for Records {
             .remove(&info_hash.0)?;
         let bits = trusted(&pending.text, &pending.metainfo, &pending.folder)?;
         #[cfg(test)]
-        self.trusted
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.trusted.fetch_add(1, Ordering::SeqCst);
         Some(bits)
     }
 }
@@ -320,6 +339,8 @@ mod tests {
     use std::os::unix::fs::FileExt as _;
 
     const PIECE: usize = 16 * 1024;
+
+    static KEEP_GOING: AtomicBool = AtomicBool::new(false);
 
     /// A two-file torrent: the first file ends inside the second's first
     /// piece. Its piece hashes are not looked at here.
@@ -362,7 +383,7 @@ mod tests {
     #[test]
     fn a_record_reads_back_while_the_files_are_unchanged() {
         let s = setup();
-        let text = record(&s.meta, &ALL, &s.folder).expect("record");
+        let text = record(&s.meta, &ALL, &s.folder, &KEEP_GOING).expect("record");
         assert_eq!(text.lines().filter(|l| l.starts_with("file ")).count(), 2);
         assert_eq!(
             trusted(text.as_bytes(), &s.meta, &s.folder),
@@ -374,7 +395,7 @@ mod tests {
     fn only_the_files_the_set_pieces_touch_are_named() {
         let s = setup();
         // Only the last piece: inside the second file alone.
-        let text = record(&s.meta, &[0x10], &s.folder).expect("record");
+        let text = record(&s.meta, &[0x10], &s.folder, &KEEP_GOING).expect("record");
         let files: Vec<&str> = text.lines().filter(|l| l.starts_with("file ")).collect();
         assert_eq!(files.len(), 1);
         assert!(files[0].starts_with("file 1 "));
@@ -390,17 +411,38 @@ mod tests {
     #[test]
     fn nothing_to_record() {
         let s = setup();
-        assert_eq!(record(&s.meta, &[0], &s.folder), None, "no piece");
-        assert_eq!(record(&s.meta, &[0xF0, 0], &s.folder), None, "too long");
-        assert_eq!(record(&s.meta, &[0xF8], &s.folder), None, "past the end");
+        assert_eq!(
+            record(&s.meta, &[0], &s.folder, &KEEP_GOING),
+            None,
+            "no piece"
+        );
+        assert_eq!(
+            record(&s.meta, &[0xF0, 0], &s.folder, &KEEP_GOING),
+            None,
+            "too long"
+        );
+        assert_eq!(
+            record(&s.meta, &[0xF8], &s.folder, &KEEP_GOING),
+            None,
+            "past the end"
+        );
+        assert_eq!(
+            record(&s.meta, &ALL, &s.folder, &AtomicBool::new(true)),
+            None,
+            "stopping"
+        );
         fs::remove_file(s.folder.join("Example 01.mkv")).expect("rm");
-        assert_eq!(record(&s.meta, &ALL, &s.folder), None, "file gone");
+        assert_eq!(
+            record(&s.meta, &ALL, &s.folder, &KEEP_GOING),
+            None,
+            "file gone"
+        );
     }
 
     #[test]
     fn a_changed_file_drops_the_record() {
         let s = setup();
-        let text = record(&s.meta, &ALL, &s.folder).expect("record");
+        let text = record(&s.meta, &ALL, &s.folder, &KEEP_GOING).expect("record");
         let file = s.folder.join("Example 01.mkv");
         let before = fs::metadata(&file).expect("stat");
         // The same length, its modification time put back: the status
@@ -422,7 +464,7 @@ mod tests {
     fn a_replaced_resized_or_missing_file_drops_the_record() {
         for change in 0..4 {
             let s = setup();
-            let text = record(&s.meta, &ALL, &s.folder).expect("record");
+            let text = record(&s.meta, &ALL, &s.folder, &KEEP_GOING).expect("record");
             let file = s.folder.join("Example 01.ass");
             match change {
                 0 => {
@@ -455,7 +497,7 @@ mod tests {
     #[test]
     fn a_truncated_or_damaged_record_is_not_trusted() {
         let s = setup();
-        let text = record(&s.meta, &ALL, &s.folder).expect("record");
+        let text = record(&s.meta, &ALL, &s.folder, &KEEP_GOING).expect("record");
         let bytes = text.as_bytes();
         for cut in 0..bytes.len() {
             assert_eq!(
@@ -493,7 +535,7 @@ mod tests {
     #[test]
     fn a_record_that_does_not_fit_the_torrent_is_not_trusted() {
         let s = setup();
-        let text = record(&s.meta, &ALL, &s.folder).expect("record");
+        let text = record(&s.meta, &ALL, &s.folder, &KEEP_GOING).expect("record");
         assert!(trusted(&forged(&text, |_| {}), &s.meta, &s.folder).is_some());
         let other = metainfo(5001, 3 * PIECE);
         assert_eq!(trusted(text.as_bytes(), &other, &s.folder), None, "hash");
@@ -528,7 +570,7 @@ mod tests {
     #[test]
     fn an_oversized_record_is_not_read() {
         let s = setup();
-        let text = record(&s.meta, &ALL, &s.folder).expect("record");
+        let text = record(&s.meta, &ALL, &s.folder, &KEEP_GOING).expect("record");
         let big = forged(&text, |l| {
             l.push("x".repeat(usize::try_from(MAX_RECORD_BYTES).expect("fits")));
         });
@@ -539,7 +581,7 @@ mod tests {
     fn each_record_is_handed_over_once() {
         use librqbit::VerifiedBitfields as _;
         let s = setup();
-        let text = record(&s.meta, &ALL, &s.folder).expect("record");
+        let text = record(&s.meta, &ALL, &s.folder, &KEEP_GOING).expect("record");
         let id = match s.meta.info_hashes.v1() {
             Some(domain::download::InfoHash::V1(h)) => Id20::new(h),
             _ => unreachable!("a v1 torrent"),
@@ -551,28 +593,35 @@ mod tests {
         assert_eq!(records.take(id), None, "taken");
     }
 
-    proptest::proptest! {
-        /// Any bytes, or a real record with bytes changed, inserted or
-        /// cut: never a panic, and nothing trusted but the record itself.
-        #[test]
-        fn arbitrary_records_are_not_trusted(
-            noise in proptest::collection::vec(proptest::num::u8::ANY, 0..512),
-            at in 0usize..1024,
-            insert in proptest::bool::ANY,
-        ) {
-            let s = setup();
-            proptest::prop_assert_eq!(trusted(&noise, &s.meta, &s.folder), None);
-            let text = record(&s.meta, &ALL, &s.folder).expect("record").into_bytes();
-            let at = at % text.len();
-            let mut bad = text.clone();
-            if insert {
-                bad.splice(at..at, noise.iter().copied());
-            } else {
-                bad.splice(at..(at + noise.len()).min(text.len()), noise.iter().copied());
-            }
-            let got = trusted(&bad, &s.meta, &s.folder);
-            proptest::prop_assert!(got.is_none() || bad == text);
-        }
+    /// Any bytes, or a real record with bytes changed, inserted or cut:
+    /// never a panic, and nothing trusted but the record itself.
+    #[test]
+    fn arbitrary_records_are_not_trusted() {
+        use proptest::prelude::*;
+        let s = setup();
+        let text = record(&s.meta, &ALL, &s.folder, &KEEP_GOING)
+            .expect("record")
+            .into_bytes();
+        let strategy = (
+            proptest::collection::vec(any::<u8>(), 0..512),
+            0..text.len(),
+            any::<bool>(),
+        );
+        proptest::test_runner::TestRunner::default()
+            .run(&strategy, |(noise, at, insert)| {
+                prop_assert_eq!(trusted(&noise, &s.meta, &s.folder), None);
+                let mut bad = text.clone();
+                let end = if insert {
+                    at
+                } else {
+                    (at + noise.len()).min(text.len())
+                };
+                bad.splice(at..end, noise.iter().copied());
+                let got = trusted(&bad, &s.meta, &s.folder);
+                prop_assert!(got.is_none() || bad == text);
+                Ok(())
+            })
+            .expect("no record but the real one is trusted");
     }
 
     #[test]

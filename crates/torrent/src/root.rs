@@ -14,9 +14,9 @@
 //!                         and seeding counts, the torrent's own seeding
 //!                         limits, and whether it finished seeding
 //!     <info hash>.move    the journal of a move out of this root
-//!     <info hash>.verified the pieces verified at the last clean
-//!                         shutdown (crate::verified); read and deleted
-//!                         on start
+//!     <info hash>.verified the pieces of a complete torrent and its
+//!                         files' stamps (crate::verified); read and
+//!                         deleted on start
 //! ```
 //!
 //! Each root keeps the state of its own torrents, so a root on a disk

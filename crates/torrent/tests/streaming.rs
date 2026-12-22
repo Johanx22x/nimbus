@@ -659,12 +659,17 @@ fn a_forged_verified_record_never_serves_changed_bytes() {
         fs::write(&file, &batch.video).expect("write");
         engine.shutdown();
     }
-    // Checked in full once; the clean shutdown records it.
+    // Checked in full once; complete, it is recorded.
     {
         let engine = leecher(&base, offline());
         wait_for(&engine, hash, WAIT, "checked", |s| {
             s.state != TorrentState::Checking && s.is_finished()
         });
+        let end = Instant::now() + WAIT;
+        while !record.exists() {
+            assert!(Instant::now() < end, "never recorded");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         engine.shutdown();
     }
     let at = 150_000u64;
