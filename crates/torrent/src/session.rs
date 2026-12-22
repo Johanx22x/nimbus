@@ -1287,6 +1287,8 @@ async fn tick_loop(shared: Arc<Shared>, every: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use domain::net::is_local_ip;
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::atomic::Ordering;
     use std::time::Instant;
 
@@ -1327,5 +1329,96 @@ mod tests {
         }
         assert_eq!(got, 2, "no snapshots after the panic");
         engine.shutdown();
+    }
+
+    /// A small deterministic generator, for addresses spread over the
+    /// whole space.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0
+        }
+    }
+
+    /// The blocklist as librqbit itself parses it agrees with
+    /// `is_local_ip`, both ways: every `/16` boundary of IPv4, every
+    /// first-segment boundary of IPv6, the IPv4 forms embedded in IPv6,
+    /// and random addresses. Only the very last address of each family
+    /// escapes: librqbit's list format ends ranges one past the last
+    /// address, which saturates there. Neither can be a peer (the IPv4
+    /// broadcast address and a reserved-scope IPv6 multicast address).
+    #[test]
+    fn librqbit_reads_the_blocklist_as_is_local_ip() {
+        let temp = tempfile::tempdir().expect("temp");
+        let root = Root::open(&temp.path().join("engine")).expect("root");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let session = runtime
+            .block_on(build_session(&root, &offline()))
+            .expect("session");
+        let unblockable: [IpAddr; 2] = [
+            Ipv4Addr::BROADCAST.into(),
+            Ipv6Addr::from_bits(u128::MAX).into(),
+        ];
+        let mut checked = 0u32;
+        let mut check = |ip: IpAddr| {
+            let expected = is_local_ip(ip) && !unblockable.contains(&ip);
+            assert_eq!(session.blocklist.has(ip), expected, "{ip}");
+            checked += 1;
+        };
+        let mut v4 = Vec::new();
+        for hi in 0..=u16::MAX {
+            let [a, b] = hi.to_be_bytes();
+            v4.push(Ipv4Addr::new(a, b, 0, 0));
+            v4.push(Ipv4Addr::new(a, b, 255, 255));
+        }
+        let mut rng = Lcg(0x5eed);
+        for _ in 0..200_000 {
+            #[allow(clippy::cast_possible_truncation, reason = "the low 32 bits")]
+            v4.push(Ipv4Addr::from_bits(rng.next() as u32));
+        }
+        for &ip in &v4 {
+            check(ip.into());
+            let [a, b, c, d] = ip.octets();
+            let (hi, lo) = (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d]));
+            #[allow(clippy::cast_possible_truncation, reason = "a random segment")]
+            let tail = rng.next() as u16;
+            for v6 in [
+                ip.to_ipv6_mapped(),
+                Ipv6Addr::new(0, 0, 0, 0, 0, 0, hi, lo),
+                Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, hi, lo),
+                Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, hi, lo),
+                Ipv6Addr::new(0x2002, hi, lo, 0, 0, 0, 0, 0),
+                Ipv6Addr::new(0x2002, hi, lo, tail, 0, 0, 0, 0xffff),
+                Ipv6Addr::new(0x2002, hi, lo, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff),
+            ] {
+                check(v6.into());
+            }
+        }
+        for first in 0..=u16::MAX {
+            check(Ipv6Addr::new(first, 0, 0, 0, 0, 0, 0, 0).into());
+            check(
+                Ipv6Addr::new(
+                    first, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+                )
+                .into(),
+            );
+        }
+        for _ in 0..200_000 {
+            let ip = Ipv6Addr::from_bits(u128::from(rng.next()) << 64 | u128::from(rng.next()));
+            check(ip.into());
+        }
+        assert!(checked > 1_000_000);
+        // And librqbit refuses those it holds, so the check means something.
+        assert!(session.blocklist.has("192.168.1.1".parse().expect("ip")));
+        assert!(!session.blocklist.has("192.0.2.1".parse().expect("ip")));
+        runtime.block_on(session.stop());
     }
 }
