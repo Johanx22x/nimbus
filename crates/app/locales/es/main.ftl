@@ -1048,13 +1048,23 @@ download-failed-folder-missing = Se borró su carpeta, así que no se volvió a 
 download-failed-bad-state = No se pudo leer lo que se guardó de ella. Quítala y añádela de nuevo para empezar otra vez.
 download-failed-lost = El motor de descargas ya no la tenía, así que no se volvió a descargar. Quítala, o añádela de nuevo para empezar otra vez.
 download-failed-no-space = No había espacio libre suficiente en el disco.
-download-failed-engine = El motor de descargas la detuvo: { $reason }
+download-failed-engine = El motor de descargas la detuvo.
 download-error-no-space = No hay espacio libre suficiente: necesita { $needed } y hay { $available } libres, y deben quedar { $margin } libres.
 download-error-already-added = Este torrent ya está en tus descargas.
 download-error-not-found = Esa descarga ya no existe.
 download-error-feed-gone = La fuente de la que venía se borró o se desactivó, así que no se puede obtener el torrent.
 download-error-not-now = Eso no se puede hacer con la descarga tal como está ahora.
-download-error-other = La descarga no pudo seguir: { $reason }
+download-error-bad-torrent = El torrent está dañado, o no es el que se pidió.
+download-error-invalid-selection = Elige al menos un archivo para descargar.
+download-error-feed = La fuente no pudo dar el archivo torrent.
+download-error-store = La base de datos de la biblioteca no pudo guardar la descarga.
+download-error-unsupported = Este tipo de torrent no se puede descargar.
+download-error-no-peers = No hay a quién pedirle este torrent: no indica ningún tracker, y buscar pares sin uno (DHT) está desactivado.
+download-error-metadata-timeout = Los datos del torrent no llegaron en un minuto. Vuelve a intentarlo más tarde.
+download-error-cancelled = Cancelado.
+download-error-folder = No se pudo usar la carpeta de descargas.
+download-error-settings = Los ajustes de red no son válidos.
+download-error-engine = El motor de descargas falló. Vuelve a intentarlo.
 download-held-folder-unavailable = La carpeta de descargas no está, como cuando su disco no está conectado. Seguirá cuando vuelva la carpeta.
 download-held-no-space = No hay espacio libre suficiente para añadir sus archivos a la biblioteca: deben quedar { $margin } libres. Libera espacio; se vuelve a intentar al iniciar de nuevo o cuando lo reintentes.
 download-held-not-placed = Todavía no se pudieron añadir sus archivos a la biblioteca. Se vuelve a intentar al iniciar de nuevo o cuando lo reintentes.
@@ -1141,3 +1151,30 @@ network-error-hours-high = Como mucho 8760 horas, un año.
 network-error-port = Escribe un puerto del 1024 al 65535.
 network-error-port-order = El último puerto no puede ser menor que el primero.
 network-error-apply = El motor de descargas no aceptó los ajustes nuevos.
+## Elegir los archivos de un torrent (flujo F3) y la primera descarga (flujo F5)
+
+files-title = Elegir archivos
+files-close = Cerrar
+files-reading = Leyendo el torrent…
+files-cancel = Cancelar
+files-back = Volver
+files-all = Elegir todos
+files-none = No elegir ninguno
+files-not-readable = No se puede leer
+files-selected = { $count ->
+    [one] 1 archivo, { $size }
+   *[other] { $count } archivos, { $size }
+}
+files-free = { $size } libres
+files-download = Descargar
+files-unavailable = Las descargas necesitan la base de datos de la biblioteca, que no se pudo abrir.
+notice-download-title = Antes de tu primera descarga
+notice-download-ip = Los pares y los trackers de cada torrent pueden ver tu dirección IP. { -app-name } no la oculta.
+notice-download-seed-both = Cada descarga se comparte hasta una proporción de { $ratio } o { $hours } horas, lo que llegue antes.
+notice-download-seed-ratio = Cada descarga se comparte hasta una proporción de { $ratio }.
+notice-download-seed-time = Cada descarga se comparte durante { $hours } horas.
+notice-download-seed-unlimited = Cada descarga se comparte hasta que la detengas.
+notice-download-seed-none = Las descargas no se comparten una vez completas.
+notice-download-folder = Los archivos van a { $folder }.
+notice-download-network = Ajustes de red
+notice-download-continue = Continuar

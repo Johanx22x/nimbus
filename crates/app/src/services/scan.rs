@@ -50,9 +50,9 @@ pub const MAX_DIR_ENTRIES: usize = 20_000;
 pub const MAX_FILE_BYTES: u64 = 8 << 30;
 
 /// Archive extensions read as chapters, in lowercase.
-const ARCHIVES: &[&str] = &["cbz", "zip", "epub"];
+pub(crate) const ARCHIVES: &[&str] = &["cbz", "zip", "epub"];
 /// Image extensions that make a folder a chapter, in lowercase.
-const IMAGES: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
+pub(crate) const IMAGES: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
 
 /// What a previous scan stored for a file: reused when nothing changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

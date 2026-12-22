@@ -102,8 +102,8 @@ use sources::search::{Release, SearchError, TorrentFile};
 use storage::Store;
 use torrent::metainfo::Metainfo;
 use torrent::{
-    AddRequest, Engine, EngineError, FREE_SPACE_MARGIN, Failure, NetworkSettings, RemoveData,
-    Session, SessionConfig, Source, Stats, TorrentState,
+    AddRequest, Cancel, Engine, EngineError, FREE_SPACE_MARGIN, Failure, InspectOptions,
+    NetworkSettings, RemoveData, Session, SessionConfig, Source, Stats, TorrentState,
 };
 use tracker::sync::WorkKey;
 
@@ -111,7 +111,7 @@ use super::{activity, convert};
 use crate::i18n::I18n;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The shortest time between two writes of one download's byte counts,
 /// and between two updates of the UI that are not a change of state (M2
@@ -475,7 +475,10 @@ impl FailureReason {
             .unwrap_or_else(|| Self::Engine(stored.to_owned()))
     }
 
-    /// The reason in the user's language.
+    /// The reason in the user's language: our own words only. The
+    /// engine's words of [`FailureReason::Engine`] are kept with the
+    /// download but never shown, since they are not ours to translate
+    /// and may quote a file name.
     #[must_use]
     pub fn message(&self, i18n: &I18n) -> String {
         match self {
@@ -491,11 +494,7 @@ impl FailureReason {
                 i18n.message("download-held-no-space", Some(&args))
             }
             Self::NotPlaced => i18n.message("download-held-not-placed", None),
-            Self::Engine(text) => {
-                let mut args = FluentArgs::new();
-                args.set("reason", text.clone());
-                i18n.message("download-failed-engine", Some(&args))
-            }
+            Self::Engine(_) => i18n.message("download-failed-engine", None),
         }
     }
 }
@@ -587,16 +586,23 @@ impl From<EngineError> for DownloadError {
 }
 
 impl DownloadError {
-    /// The error in the user's language.
+    /// The error in the user's language, in our own words only: the
+    /// engine's, the feed's and the database's own text never reaches the
+    /// user (it is not ours to translate, and the engine's may quote a
+    /// file name or a tracker's address).
     #[must_use]
     pub fn message(&self, i18n: &I18n) -> String {
         let mut args = FluentArgs::new();
+        let mut no_space = |needed: u64, available: u64| {
+            args.set("needed", size_text(needed));
+            args.set("available", size_text(available));
+            args.set("margin", size_text(FREE_SPACE_MARGIN));
+            "download-error-no-space"
+        };
         let id = match self {
-            Self::NoSpace { needed, available } => {
-                args.set("needed", size_text(*needed));
-                args.set("available", size_text(*available));
-                args.set("margin", size_text(FREE_SPACE_MARGIN));
-                "download-error-no-space"
+            Self::NoSpace { needed, available }
+            | Self::Engine(EngineError::NoSpace { needed, available }) => {
+                no_space(*needed, *available)
             }
             Self::AlreadyAdded(_) => "download-error-already-added",
             Self::NotFound => "download-error-not-found",
@@ -604,17 +610,47 @@ impl DownloadError {
             Self::FolderUnavailable => "download-error-folder-unavailable",
             Self::RootInUse => "download-error-root-in-use",
             Self::NotPausable | Self::NotResumable => "download-error-not-now",
-            Self::Mismatch
-            | Self::InvalidSelection
-            | Self::Feed(_)
-            | Self::Engine(_)
-            | Self::Store(_) => {
-                args.set("reason", self.to_string());
-                "download-error-other"
-            }
+            Self::Mismatch => "download-error-bad-torrent",
+            Self::InvalidSelection => "download-error-invalid-selection",
+            Self::Feed(_) => "download-error-feed",
+            Self::Store(_) => "download-error-store",
+            Self::Engine(e) => engine_message_id(e),
         };
         i18n.message(id, Some(&args))
     }
+}
+
+/// The message id of an engine error, in our own words.
+fn engine_message_id(e: &EngineError) -> &'static str {
+    match e {
+        EngineError::Metainfo(_) | EngineError::Mismatch(_) => "download-error-bad-torrent",
+        EngineError::Unsupported(_) => "download-error-unsupported",
+        EngineError::NoPeerSource => "download-error-no-peers",
+        EngineError::MetadataTimeout => "download-error-metadata-timeout",
+        EngineError::Cancelled => "download-error-cancelled",
+        EngineError::AlreadyAdded => "download-error-already-added",
+        EngineError::NotFound => "download-error-not-found",
+        EngineError::InvalidSelection => "download-error-invalid-selection",
+        EngineError::NoSpace { .. } => "download-error-no-space",
+        EngineError::FolderExists | EngineError::UnsafeRoot(_) | EngineError::Io(..) => {
+            "download-error-folder"
+        }
+        EngineError::Finished | EngineError::NotComplete => "download-error-not-now",
+        EngineError::Settings(_) => "download-error-settings",
+        EngineError::Engine(_) | EngineError::Panicked | EngineError::Stopped => {
+            "download-error-engine"
+        }
+    }
+}
+
+/// Bytes free for us on the disk of `folder`, or of its nearest folder
+/// that exists, as before the first download, which creates it. `None`
+/// when none can be read. Blocks on the file system.
+#[must_use]
+pub fn free_space(folder: &Path) -> Option<u64> {
+    let there = folder.ancestors().find(|p| p.is_dir())?;
+    let stat = rustix::fs::statvfs(there).ok()?;
+    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
 /// A size for people: binary units, one decimal from KiB up.
@@ -848,6 +884,9 @@ struct Inner {
     last_removal: Option<Instant>,
     /// Database writes of byte counts, for the coalescing tests.
     transfer_writes: u64,
+    /// Metadata waits under way ([`DownloadService::inspect`]): the
+    /// engine is not stopped while one runs.
+    inspecting: usize,
 }
 
 impl Inner {
@@ -1145,17 +1184,7 @@ impl DownloadService {
             return Err(DownloadError::AlreadyAdded(id));
         }
         let stored = self.store.downloads()?;
-        // The engine root, and the downloads folder, are created for the
-        // first download only, before it is recorded, so that a crash
-        // after leaves them there: with any other download recorded, a
-        // missing root means a disk that is not there.
-        if !self.engine_root().is_dir() {
-            if stored.iter().all(|d| d.state == DownloadState::Done) {
-                self.create_engine_root()?;
-            } else {
-                return Err(inner.unavailable());
-            }
-        }
+        self.ready_root(inner, &stored)?;
         // A removed download of the same torrent shares its engine
         // folder: its removal finishes first (ADR 0020).
         let pending: Vec<Download> = stored
@@ -1206,6 +1235,77 @@ impl DownloadService {
             inner.rows.insert(id, Tracked::new(download));
         }
         Ok(id)
+    }
+
+    /// The engine root, created for the first download only, before it
+    /// is recorded, so that a crash after leaves it there: with any other
+    /// download recorded, a missing root means a disk that is not there.
+    fn ready_root(&self, inner: &mut Inner, stored: &[Download]) -> Result<(), DownloadError> {
+        if !self.engine_root().is_dir() {
+            if stored.iter().all(|d| d.state == DownloadState::Done) {
+                self.create_engine_root()?;
+            } else {
+                return Err(inner.unavailable());
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the metadata of a torrent the user picked, for the file
+    /// selection (flow F3), without adding it. A .torrent file was
+    /// validated when it was read ([`fetch_source`]) and needs no
+    /// engine. A magnet link's metadata comes from peers: the engine is
+    /// started for it, as for a first download (the engine root is
+    /// created then if no download is recorded), kept running for as
+    /// long as the wait takes, and stopped after when nothing else needs
+    /// it. The wait ends at [`torrent::engine::METADATA_TIMEOUT`], or at
+    /// once when `cancel` is raised.
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::Engine`] with [`EngineError::Unsupported`] for a
+    /// torrent the engine cannot download, [`EngineError::Cancelled`],
+    /// [`EngineError::MetadataTimeout`], [`EngineError::NoPeerSource`] or
+    /// the metadata refused; [`DownloadError::FolderUnavailable`]; what
+    /// the database failed with.
+    pub fn inspect(&self, source: Source, cancel: &Cancel) -> Result<Metainfo, DownloadError> {
+        let magnet = match source {
+            Source::Torrent(metainfo) => {
+                if metainfo.info_hashes.v1().is_none() {
+                    return Err(DownloadError::Engine(EngineError::Unsupported(
+                        "v2-only torrents",
+                    )));
+                }
+                return Ok(metainfo);
+            }
+            Source::Magnet(magnet) => magnet,
+        };
+        let mut after = After::default();
+        let engine = {
+            let mut inner = self.lock();
+            let engine = self.ensure_loaded(&mut inner).and_then(|()| {
+                let stored = self.store.downloads()?;
+                self.ready_root(&mut inner, &stored)?;
+                self.ensure_engine(&mut inner, &mut after)
+            });
+            if engine.is_ok() {
+                inner.inspecting += 1;
+            }
+            engine
+        };
+        self.run(after);
+        let engine = engine?;
+        let options = InspectOptions {
+            cancel: cancel.clone(),
+            ..InspectOptions::default()
+        };
+        let result = engine.inspect(Source::Magnet(magnet), &options);
+        {
+            let mut inner = self.lock();
+            inner.inspecting = inner.inspecting.saturating_sub(1);
+            self.stop_if_idle(&mut inner);
+        }
+        Ok(result?)
     }
 
     /// Pauses a download that is not complete yet. Stopping a complete
@@ -1830,7 +1930,10 @@ impl DownloadService {
 
     /// Stops the engine when no download needs it.
     fn stop_if_idle(&self, inner: &mut Inner) {
-        if inner.engine.is_some() && !inner.rows.values().any(|t| needs_engine(t.state())) {
+        if inner.engine.is_some()
+            && inner.inspecting == 0
+            && !inner.rows.values().any(|t| needs_engine(t.state()))
+        {
             self.stop(inner);
         }
     }
@@ -2059,6 +2162,12 @@ fn new_files(metainfo: &Metainfo, selected: &[usize]) -> Result<Vec<NewFile>, Do
     {
         return Err(DownloadError::InvalidSelection);
     }
+    // One pass over the selection, not one per file: a torrent may hold
+    // thousands of files.
+    let mut chosen = vec![false; metainfo.files.len()];
+    for &i in selected {
+        chosen[i] = true;
+    }
     metainfo
         .files
         .iter()
@@ -2069,7 +2178,7 @@ fn new_files(metainfo: &Metainfo, selected: &[usize]) -> Result<Vec<NewFile>, Do
                 index,
                 rel_path: f.path.iter().collect(),
                 size: f.length,
-                selected: selected.contains(&f.index),
+                selected: chosen.get(f.index).copied().unwrap_or(false),
                 volumes: f.path.last().and_then(|name| volumes(name)),
             })
         })

@@ -11,7 +11,8 @@
 //! (ADR 0021). Each feed says how it went: searching, how many items, or
 //! why it failed, in the app's words. Weak matches wait behind a toggle
 //! that gives their count; dropped ones never show. Picking a release
-//! hands it on ([`FindEvent::Pick`]); choosing its files comes next.
+//! hands it on ([`FindEvent::Pick`]); choosing its files comes next
+//! ([`super::file_selection`]).
 //!
 //! Every feed call runs off the UI thread ([`crate::feeds::find::run`]);
 //! the panel is redrawn only when something arrives. Closing it, or
@@ -381,6 +382,24 @@ impl FindVolumes {
     /// Stops the search under way, as leaving the page does.
     pub fn stop(&mut self) {
         self.running = None;
+    }
+
+    /// What the panel was opened for.
+    #[must_use]
+    pub fn request(&self) -> &OpenFindVolumes {
+        &self.request
+    }
+
+    /// What the library has of the work, as read so far.
+    #[must_use]
+    pub fn holdings(&self) -> &Holdings {
+        &self.have
+    }
+
+    /// The query field's focus, for when the panel is shown again.
+    #[must_use]
+    pub fn query_focus(&self, cx: &App) -> FocusHandle {
+        gpui::Focusable::focus_handle(self.query.read(cx), cx)
     }
 
     /// The search as it stands, for tests.
@@ -1007,7 +1026,7 @@ fn ownership_badge(group: &Group, cx: &App) -> Option<(SharedString, gpui::Rgba)
 }
 
 /// Why a feed gave nothing, in the app's words.
-fn failure_text(why: &FeedFailure, cx: &App) -> SharedString {
+pub(crate) fn failure_text(why: &FeedFailure, cx: &App) -> SharedString {
     match why {
         FeedFailure::Open(OpenError::Key(KeyError::Unavailable(Unavailable::Locked))) => {
             cx.t("find-key-locked")
