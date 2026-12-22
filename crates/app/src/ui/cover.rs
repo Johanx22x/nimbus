@@ -379,7 +379,7 @@ const TILE_HEIGHT: f32 = 0.8;
 /// it. GPUI does not size an image from its aspect ratio, so the width
 /// is set from the height.
 #[must_use]
-pub fn tile_size(slot: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
+fn tile_size(slot: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
     let height = (slot.height * TILE_HEIGHT).min(slot.width * TILE_HEIGHT * 1.5);
     gpui::size(height * (2.0 / 3.0), height)
 }
