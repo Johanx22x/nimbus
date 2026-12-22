@@ -487,13 +487,16 @@ type CompanionFile = (PathBuf, String, usize, u64, CompanionRole);
 
 /// Pairs each companion with its video as the scanner does
 /// (`scan::video::pair`), keeping the scanner's caps; the others go to
-/// `unplayable`. `places` holds each video's folder and stem.
+/// `unplayable`. `places` holds each video's folder and stem. As in the
+/// scanner, every subtitle file is paired before the audio files, so the
+/// same ones are past [`MAX_COMPANIONS`].
 fn attach(
     videos: &mut [Video],
     places: &[(PathBuf, String)],
-    companions: Vec<CompanionFile>,
+    mut companions: Vec<CompanionFile>,
     unplayable: &mut Vec<Unplayable>,
 ) {
+    companions.sort_by_key(|c| c.4 != CompanionRole::Subtitle);
     let targets = Targets::new(
         places
             .iter()

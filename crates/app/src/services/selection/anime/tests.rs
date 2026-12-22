@@ -355,6 +355,40 @@ fn companions_the_scanner_would_skip_are_not_playable() {
 }
 
 #[test]
+fn the_cap_keeps_subtitles_before_audio_as_the_scanner_does() {
+    // The scanner pairs every subtitle file, then the audio files: past
+    // the cap, the audio is what it leaves out, wherever the torrent
+    // lists it.
+    let mut files: Vec<(String, usize)> = vec![
+        ("Example Anime - 01.mkv".into(), 10),
+        ("Example Anime - 01.ja.mka".into(), 5),
+    ];
+    for i in 0..MAX_COMPANIONS {
+        files.push((format!("Example Anime - 01.s{i:02}.ass"), 1));
+    }
+    let refs: Vec<(&str, usize)> = files.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+    let m = metainfo("Example Anime", &refs);
+    let (episodes, have) = (on(SEASON_1), have(&[], 0));
+    let c = AnimeChoice::download(&m, context(&episodes, &have));
+    let v = &c.videos()[0];
+    assert_eq!(v.companions.len(), MAX_COMPANIONS);
+    assert!(
+        v.companions
+            .iter()
+            .all(|c| c.role == CompanionRole::Subtitle),
+        "{:?}",
+        v.companions
+    );
+    assert_eq!(c.unplayable().len(), 1);
+    assert_eq!(
+        (c.unplayable()[0].file, c.unplayable()[0].why),
+        (1, Why::Skipped)
+    );
+    // Still in the torrent's order.
+    assert!(v.companions.windows(2).all(|w| w[0].file < w[1].file));
+}
+
+#[test]
 fn names_are_shown_on_one_line() {
     let mut m = metainfo("Example Anime", &[("a.mkv", 10), ("a.en.ass", 1)]);
     m.files[0].path = vec!["Example\u{200b} Anime\n - 01.mkv".to_owned()];
