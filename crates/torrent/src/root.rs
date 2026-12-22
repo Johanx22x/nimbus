@@ -1617,6 +1617,64 @@ mod tests {
         assert_eq!(whole_in(&set, &saved), RootKind::Anime);
     }
 
+    /// A journal reads back only whole: its kind, and a folder in hex of
+    /// even length, nothing after.
+    #[test]
+    fn a_journal_reads_back_only_whole() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (set, saved) = cached(temp.path());
+        let (cache, anime) = (
+            set.get(RootKind::Cache).expect("cache"),
+            set.get(RootKind::Anime).expect("anime"),
+        );
+        let hash = saved.metainfo.info_hashes.primary();
+        cache
+            .write_move(hash, RootKind::Anime, anime)
+            .expect("journal");
+        let good = fs::read_to_string(cache.move_journal(hash)).expect("read");
+        assert_eq!(
+            cache.read_move(hash),
+            Some((RootKind::Anime, anime.path().to_owned()))
+        );
+        let hex = good.lines().nth(2).expect("folder").to_owned();
+        for bad in [
+            format!("{MOVE_HEADER}\nanime\n\n"),
+            format!("{MOVE_HEADER}\nanime\n{}\n", &hex[1..]),
+            format!("{MOVE_HEADER}\nanime\n{hex}\nmore\n"),
+            format!("{MOVE_HEADER}\nanime\n{}zz\n", &hex[2..]),
+            format!("{MOVE_HEADER}\nanime\n"),
+        ] {
+            fs::write(cache.move_journal(hash), &bad).expect("write");
+            assert_eq!(cache.read_move(hash), None, "{bad:?}");
+        }
+    }
+
+    /// A rename the root it goes to refuses leaves the torrent where it
+    /// was, the error the file system's.
+    #[test]
+    fn a_refused_rename_leaves_the_torrent_where_it_was() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (set, saved) = cached(temp.path());
+        let (cache, anime) = (
+            set.get(RootKind::Cache).expect("cache"),
+            set.get(RootKind::Anime).expect("anime"),
+        );
+        fs::set_permissions(anime.path(), fs::Permissions::from_mode(0o500)).expect("chmod");
+        let failed =
+            relocate(cache, anime, RootKind::Anime, &saved, Transfer::Auto).expect_err("refused");
+        fs::set_permissions(anime.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert!(!failed.committed);
+        assert_eq!(
+            failed.error,
+            EngineError::Io(
+                "move the download's folder",
+                io::ErrorKind::PermissionDenied
+            )
+        );
+        assert_eq!(whole_in(&set, &saved), RootKind::Cache);
+    }
+
     /// The renames of a move never replace what is at their target, an
     /// empty folder included, which a plain rename would.
     #[test]
