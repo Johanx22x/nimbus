@@ -215,6 +215,7 @@ work-bubble-episode = Ep. { $number }
 work-bubble-chapter = Cap. { $number }
 work-nothing-on-disk = No hay capítulos en disco. Añade la carpeta que los contiene en Ajustes.
 work-no-episodes = No hay episodios que mostrar.
+work-no-chapters = No hay capítulos ni tomos que mostrar.
 remote-work-loading = Cargando desde el tracker…
 remote-work-not-in-lists = Aún no está en tus listas
 remote-work-add-planning = ＋ Añadir a Pendiente

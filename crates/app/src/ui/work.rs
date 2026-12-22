@@ -171,6 +171,18 @@ pub fn has_volumes(rows: &[ChapterRow]) -> bool {
     rows.iter().any(|r| r.volume.is_some())
 }
 
+/// What the list says when it has no rows, for a work of `kind` with
+/// (`on_disk`) or without a local work: a manga's list is of chapters
+/// and volumes, an anime's of episodes.
+#[must_use]
+pub fn empty_list_key(kind: MediaKind, on_disk: bool) -> &'static str {
+    match (kind, on_disk) {
+        (MediaKind::Anime, _) => "work-no-episodes",
+        (MediaKind::Manga, false) => "work-nothing-on-disk",
+        (MediaKind::Manga, true) => "work-no-chapters",
+    }
+}
+
 /// Episodes 1 to `total`, the first `watched` done and the one after
 /// them next.
 pub fn episode_items(total: u32, watched: u32, cx: &gpui::App) -> Vec<ListItem> {
@@ -814,15 +826,7 @@ impl WorkView {
             body.child(Self::skeleton(width, cx))
         } else if rows.is_empty() {
             body.child(super::muted(
-                cx.t(
-                    if item.local.is_none()
-                        && item.remote.map(|r| r.kind) == Some(RemoteKind::Manga)
-                    {
-                        "work-nothing-on-disk"
-                    } else {
-                        "work-no-episodes"
-                    },
-                ),
+                cx.t(empty_list_key(item.tab, item.local.is_some())),
                 cx,
             ))
         } else {
@@ -1223,6 +1227,22 @@ mod tests {
         assert_eq!(current.note.as_deref(), Some("Page 12"));
         assert_eq!(items[1].row().unwrap().title, "Chapter 1");
         assert_eq!(items[5].row().unwrap().note.as_deref(), Some("On disk"));
+    }
+
+    #[gpui::test]
+    fn an_empty_list_names_chapters_for_manga_and_episodes_for_anime(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let said = |kind, on_disk| cx.update(|cx| cx.t(empty_list_key(kind, on_disk)));
+        assert_eq!(
+            said(MediaKind::Manga, true),
+            "No chapters or volumes to show."
+        );
+        assert_eq!(
+            said(MediaKind::Manga, false),
+            "No chapters on disk. Add the folder that holds them in Settings."
+        );
+        assert_eq!(said(MediaKind::Anime, true), "No episodes to show.");
+        assert_eq!(said(MediaKind::Anime, false), "No episodes to show.");
     }
 
     #[gpui::test]

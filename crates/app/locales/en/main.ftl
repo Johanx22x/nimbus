@@ -212,6 +212,7 @@ work-bubble-episode = Ep { $number }
 work-bubble-chapter = Ch { $number }
 work-nothing-on-disk = No chapters on disk. Add the folder that holds them in Settings.
 work-no-episodes = No episodes to show.
+work-no-chapters = No chapters or volumes to show.
 remote-work-loading = Loading from the tracker…
 remote-work-not-in-lists = Not in your lists yet
 remote-work-add-planning = ＋ Add to Planning
