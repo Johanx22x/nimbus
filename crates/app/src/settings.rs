@@ -45,6 +45,8 @@ pub struct Settings {
     pub home: HomeSettings,
     /// What the reader remembers per work.
     pub reading: ReadingMemory,
+    /// How the reader was left: kept for the next session.
+    pub reader_layout: ReaderLayout,
     /// The sidebar's state.
     pub sidebar: SidebarSettings,
     /// How the download engine reaches the network.
@@ -415,6 +417,16 @@ impl ReadingMemory {
         self.modes
             .insert(work.raw().to_string(), mode.key().to_owned());
     }
+}
+
+/// How the user left the reader's layout, for the next session. Saved as
+/// `[reader_layout]`; every value a hand edit broke reads as its default.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReaderLayout {
+    /// The full reader hides its bars.
+    #[serde(deserialize_with = "lenient_off")]
+    pub immersive: bool,
 }
 
 /// A section of Home. The settings file names sections by

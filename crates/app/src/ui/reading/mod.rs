@@ -44,12 +44,12 @@ use crate::{
     images::ImageCache,
     nav::WorkKey,
     prefs::Prefs,
-    reader_view::{Book, Fit, Mode, Presentation, ReaderEvent, ReaderView},
+    reader_view::{Book, Fit, Layout, Mode, Presentation, ReaderEvent, ReaderView},
     services::{
         Services, library,
         model::{self, ChapterRow},
     },
-    settings::{PageFit, ReadMode, ReadingMode},
+    settings::{PageFit, ReadMode, ReaderLayout, ReadingMode},
     theme::Theme,
 };
 
@@ -152,6 +152,19 @@ pub fn fit_of(fit: PageFit) -> Fit {
         PageFit::Height => Fit::Height,
         PageFit::Width => Fit::Width,
     }
+}
+
+/// The reader's layout as the settings file kept it.
+#[must_use]
+pub fn layout_of(stored: &ReaderLayout) -> Layout {
+    Layout {
+        immersive: stored.immersive,
+    }
+}
+
+/// Writes the reader's layout into what the settings file keeps.
+pub fn store_layout(layout: Layout, stored: &mut ReaderLayout) {
+    stored.immersive = layout.immersive;
 }
 
 /// The stored mode for the reader's.
@@ -443,6 +456,7 @@ impl Reading {
         let row = &open.rows[open.index];
         let settings = Prefs::settings(cx);
         let defaults = settings.reader;
+        let layout = layout_of(&settings.reader_layout);
         let mode = settings
             .reading
             .mode(open.work)
@@ -464,6 +478,7 @@ impl Reading {
                 Direction::LeftToRight
             };
             view.set_default_direction(direction, cx);
+            view.set_layout(layout, cx);
             view
         });
         // In the update that made the reader: one opened on its last page
@@ -505,6 +520,14 @@ impl Reading {
             ReaderEvent::Expand => cx.emit(ReadingEvent::Focus),
             ReaderEvent::Dock | ReaderEvent::Mini => cx.emit(ReadingEvent::Release),
             ReaderEvent::ProgressChanged { chapter, page } => self.save(chapter, page, cx),
+            ReaderEvent::LayoutChanged => {
+                let Some(layout) = self.view().map(|v| v.read(cx).layout()) else {
+                    return;
+                };
+                Prefs::record(cx, |settings| {
+                    store_layout(layout, &mut settings.reader_layout);
+                });
+            }
             ReaderEvent::ChapterFinished { chapter } => {
                 let Some(s) = self.session.as_mut().filter(|s| s.chapter() == chapter) else {
                     return;

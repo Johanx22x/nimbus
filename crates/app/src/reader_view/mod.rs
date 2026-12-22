@@ -78,8 +78,13 @@ pub const KEY_CONTEXT: &str = "ReaderView";
 /// Progress is reported once page turns pause this long.
 pub const PROGRESS_DEBOUNCE: Duration = Duration::from_millis(750);
 
-/// The full reader hides its bars after the pointer rests this long.
-pub const CONTROLS_IDLE: Duration = Duration::from_millis(2500);
+/// In the immersive reader, a bar shows while the pointer is this close
+/// to its edge of the window, in logical pixels.
+pub const REVEAL_EDGE: f32 = 24.0;
+
+/// A bar the immersive reader showed goes this long after the pointer
+/// leaves it.
+pub const REVEAL_LINGER: Duration = Duration::from_millis(800);
 
 /// How long the page-turn animation lasts.
 pub const TURN_DURATION: Duration = Duration::from_millis(260);
@@ -121,6 +126,8 @@ actions!(
         LastPage,
         /// Close the reader.
         CloseReader,
+        /// Hide the full reader's bars, or show them again.
+        ToggleImmersive,
     ]
 );
 
@@ -137,6 +144,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("home", FirstPage, context),
         KeyBinding::new("end", LastPage, context),
         KeyBinding::new("escape", CloseReader, context),
+        KeyBinding::new("h", ToggleImmersive, context),
     ]
 }
 
@@ -182,6 +190,27 @@ pub enum ReaderEvent {
         /// The chapter finished.
         chapter: ChapterId,
     },
+    /// The user changed how the reader is laid out, in a way worth keeping
+    /// for the next session: [`ReaderView::layout`] says how it is now.
+    LayoutChanged,
+}
+
+/// A bar of the full reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    /// The top bar: title, layout and view controls.
+    Top,
+    /// The bottom bar: page turns and the scrubber.
+    Bottom,
+}
+
+/// How the user left the reader's layout, kept between sessions. The host
+/// saves it on [`ReaderEvent::LayoutChanged`] and hands it to the next
+/// reader with [`ReaderView::set_layout`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Layout {
+    /// The full reader hides its bars.
+    pub immersive: bool,
 }
 
 /// A press on the mini card, and how far it has moved.
@@ -234,8 +263,14 @@ pub struct ReaderView {
     sizes: HashMap<usize, Extent>,
     texture_limit: u32,
 
+    /// The bars are hidden, and the page has the whole reader.
+    immersive: bool,
+    /// While immersive, a bar shows over the page: [`Self::revealed`].
     controls: bool,
+    /// The bar shown, or fading out, while immersive.
+    revealed: Edge,
     over_controls: bool,
+    /// Hides a shown bar once the pointer has been away from it a while.
     idle: Option<Task<()>>,
     /// Counts the bars showing and hiding, to key their fade.
     bars_serial: usize,
@@ -277,6 +312,8 @@ pub struct ReaderView {
     strip_visible: Range<usize>,
     /// The stage's last laid-out size.
     stage: Extent,
+    /// Where the stage was last laid out, in window coordinates.
+    stage_origin: (f32, f32),
     /// The stage's first measured size.
     first_stage: Option<Extent>,
     /// A deferred prefetch is pending.
@@ -349,7 +386,9 @@ impl ReaderView {
             waiting: HashSet::new(),
             sizes: HashMap::new(),
             texture_limit: TEXTURE_LIMIT,
-            controls: true,
+            immersive: false,
+            controls: false,
+            revealed: Edge::Top,
             over_controls: false,
             idle: None,
             bars_serial: 0,
@@ -372,6 +411,7 @@ impl ReaderView {
             lag: None,
             strip_visible: 0..0,
             stage: Extent::default(),
+            stage_origin: (0.0, 0.0),
             first_stage: None,
             prefetch_queued: false,
             window_width: 0.0,
@@ -387,7 +427,6 @@ impl ReaderView {
             #[cfg(test)]
             cards_drawn: Vec::new(),
         };
-        this.show_controls(cx);
         this.prefetch(cx);
         // After the host has subscribed.
         cx.spawn(async move |this, cx| {
@@ -453,10 +492,55 @@ impl ReaderView {
         self.corner
     }
 
-    /// Whether the full reader shows its bars.
+    /// Whether the full reader shows its bars: always, unless immersive.
     #[must_use]
     pub fn controls_visible(&self) -> bool {
-        self.controls
+        !self.immersive || self.controls
+    }
+
+    /// Whether the full reader hides its bars and gives the page the
+    /// whole of it.
+    #[must_use]
+    pub fn immersive(&self) -> bool {
+        self.immersive
+    }
+
+    /// Hides the full reader's bars, or lays them out again around the
+    /// page.
+    pub fn set_immersive(&mut self, immersive: bool, cx: &mut Context<Self>) {
+        if self.immersive == immersive {
+            return;
+        }
+        self.immersive = immersive;
+        self.controls = false;
+        self.bars_fading = false;
+        self.fade = None;
+        self.idle = None;
+        self.over_controls = false;
+        self.clamp_scroll();
+        cx.emit(ReaderEvent::LayoutChanged);
+        cx.notify();
+    }
+
+    /// Hides the bars, or shows them again: the H key and the top bar's
+    /// button.
+    pub fn toggle_immersive(&mut self, cx: &mut Context<Self>) {
+        self.set_immersive(!self.immersive, cx);
+    }
+
+    /// What is worth keeping of the reader's layout for the next session.
+    #[must_use]
+    pub fn layout(&self) -> Layout {
+        Layout {
+            immersive: self.immersive,
+        }
+    }
+
+    /// Takes the layout a previous session left, without reporting it.
+    pub fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        self.immersive = layout.immersive;
+        self.controls = false;
+        cx.notify();
     }
 
     /// Files the book left out, as its source reports them.
@@ -577,7 +661,9 @@ impl ReaderView {
             self.anchor = Anchor::top_of(self.page);
         }
         self.lag = None;
-        self.show_controls(cx);
+        self.controls = false;
+        self.bars_fading = false;
+        self.idle = None;
         cx.emit(match presentation {
             Presentation::Full => ReaderEvent::Expand,
             Presentation::Docked => ReaderEvent::Dock,
@@ -722,26 +808,55 @@ impl ReaderView {
         }
     }
 
-    /// Shows the full reader's bars until the pointer rests.
-    fn show_controls(&mut self, cx: &mut Context<Self>) {
-        if !self.controls {
-            self.controls = true;
-            self.bars_serial += 1;
-            self.bars_fading = false;
-            self.fade = None;
-            cx.notify();
+    /// Shows the bar at `edge` over the page of the immersive reader.
+    fn reveal(&mut self, edge: Edge, cx: &mut Context<Self>) {
+        self.idle = None;
+        if self.controls && self.revealed == edge {
+            return;
+        }
+        self.revealed = edge;
+        self.controls = true;
+        self.bars_serial += 1;
+        self.bars_fading = false;
+        self.fade = None;
+        cx.notify();
+    }
+
+    /// Hides the immersive reader's bar once the pointer has stayed away
+    /// from it for [`REVEAL_LINGER`].
+    fn conceal_later(&mut self, cx: &mut Context<Self>) {
+        if !self.immersive || !self.controls || self.idle.is_some() {
+            return;
         }
         self.idle = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(CONTROLS_IDLE).await;
+            cx.background_executor().timer(REVEAL_LINGER).await;
             let _ = this.update(cx, |this, cx| {
-                if !this.over_controls && !this.fit_menu {
+                this.idle = None;
+                if this.controls && !this.over_controls && !this.fit_menu {
                     this.hide_controls(cx);
                 }
             });
         }));
     }
 
-    /// Hides the bars: they fade out, then are no longer drawn.
+    /// The pointer moved to `y`, in window coordinates, over the full
+    /// reader: near an edge of the immersive reader, its bar shows.
+    fn pointer_over(&mut self, y: f32, cx: &mut Context<Self>) {
+        if !self.immersive || self.stage.h <= 0.0 {
+            return;
+        }
+        let y = y - self.stage_origin.1;
+        if y <= REVEAL_EDGE {
+            self.reveal(Edge::Top, cx);
+        } else if y >= self.stage.h - REVEAL_EDGE {
+            self.reveal(Edge::Bottom, cx);
+        } else if !self.over_controls {
+            self.conceal_later(cx);
+        }
+    }
+
+    /// Hides the immersive reader's bar: it fades out, then is no longer
+    /// drawn.
     fn hide_controls(&mut self, cx: &mut Context<Self>) {
         self.controls = false;
         self.bars_serial += 1;
@@ -758,10 +873,11 @@ impl ReaderView {
         cx.notify();
     }
 
-    /// Whether the bars are drawn: shown, or fading out.
+    /// Whether the bars are drawn: laid out around the page, or while
+    /// immersive shown over it or fading out.
     #[must_use]
     pub fn bars_drawn(&self) -> bool {
-        self.controls || self.bars_fading
+        !self.immersive || self.controls || self.bars_fading
     }
 
     /// Whether the page-fit menu is open.
@@ -788,7 +904,7 @@ impl ReaderView {
     pub fn toggle_fit_menu(&mut self, cx: &mut Context<Self>) {
         self.fit_menu = !self.fit_menu;
         if !self.fit_menu {
-            self.show_controls(cx);
+            self.conceal_later(cx);
         }
         cx.notify();
     }
@@ -874,7 +990,8 @@ impl ReaderView {
 
     /// Records a stage measurement. The first one checks whether the
     /// chapter is already finished; later ones, resizes, do not.
-    fn stage_measured(&mut self, size: Extent, cx: &mut Context<Self>) {
+    fn stage_measured(&mut self, origin: (f32, f32), size: Extent, cx: &mut Context<Self>) {
+        self.stage_origin = origin;
         self.stage = size;
         self.clamp_scroll();
         self.prefetch(cx);

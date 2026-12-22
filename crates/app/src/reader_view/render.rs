@@ -12,9 +12,10 @@ use gpui::{
 };
 
 use super::{
-    CloseReader, Extent, FirstPage, Fit, KEY_CONTEXT, LastPage, Mode, NextPage, PageError,
-    PageImage, PageState, Presentation, PreviousPage, ReaderView, TURN_SLIDE, TurnLeft, TurnRight,
-    bars_animation, clamp_dock, page_box, scrub_segments, snap_animation, turn_animation,
+    CloseReader, Edge, Extent, FirstPage, Fit, KEY_CONTEXT, LastPage, Mode, NextPage, PageError,
+    PageImage, PageState, Presentation, PreviousPage, ReaderView, TURN_SLIDE, ToggleImmersive,
+    TurnLeft, TurnRight, bars_animation, clamp_dock, page_box, scrub_segments, snap_animation,
+    turn_animation,
 };
 use crate::{
     i18n::Translate,
@@ -41,6 +42,12 @@ const TOP_BAR: f32 = 64.0;
 
 /// Height of the full reader's bottom bar, at least.
 const BOTTOM_BAR: f32 = 82.0;
+
+/// The narrowest full reader whose top bar fits in one row.
+const ONE_ROW_BAR: f32 = 820.0;
+
+/// The narrowest full reader whose page turns carry their labels.
+const LABELLED_TURNS: f32 = 560.0;
 
 /// How far the full reader's bars slide as they fade.
 const BAR_SLIDE: f32 = 16.0;
@@ -136,10 +143,10 @@ fn measure(
 
 /// Records the stage size.
 fn measure_stage(view: Entity<ReaderView>) -> impl IntoElement {
-    measure(view, |this, _, size, cx| {
-        let changed = this.stage != size;
+    measure(view, |this, origin, size, cx| {
+        let changed = this.stage != size || this.stage_origin != origin;
         if changed {
-            this.stage_measured(size, cx);
+            this.stage_measured(origin, size, cx);
         }
         changed
     })
@@ -415,6 +422,9 @@ impl ReaderView {
                 let last = this.count().saturating_sub(1);
                 this.go_to(last, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleImmersive, _, cx| {
+                this.toggle_immersive(cx);
+            }))
             .on_action(cx.listener(|this, _: &CloseReader, _, cx| {
                 // Escape closes the page-fit menu first.
                 if this.fit_menu {
@@ -468,20 +478,16 @@ impl ReaderView {
                 .child(content)
                 .into_any_element()
         };
-        let bars = self.bars_drawn().then(|| {
-            let top = self.top_bar(cx).into_any_element();
-            let bottom = self.bottom_bar(cx).into_any_element();
-            let menu = self.fit_menu.then(|| self.fit_menu(cx));
-            (top, bottom, menu)
-        });
-        let root = div()
-            .id("reader-full")
-            .size_full()
+        // The page area: between the bars, or the whole reader while
+        // immersive. Nothing is drawn under a bar laid out beside it.
+        let stage = div()
+            .id("reader-stage")
+            .debug_selector(|| "reader-stage".into())
             .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .overflow_hidden()
-            .bg(theme.colors.reader)
-            .font_family(theme.font_family.clone())
-            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| this.show_controls(cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -489,17 +495,43 @@ impl ReaderView {
                     cx.notify();
                 }),
             )
-            .child(
-                div()
-                    .debug_selector(|| "reader-stage".into())
-                    .absolute()
-                    .inset_0()
-                    .child(measure_stage(view))
-                    .child(stage),
+            .child(measure_stage(view))
+            .child(stage);
+        let immersive = self.immersive;
+        let laid_out = (!immersive).then(|| {
+            (
+                self.top_bar(cx).into_any_element(),
+                self.bottom_bar(cx).into_any_element(),
             )
-            .when_some(bars, |this, (top, bottom, menu)| {
-                this.child(top).child(bottom).children(menu)
-            });
+        });
+        let overlay = (immersive && self.bars_drawn()).then(|| {
+            let from_top = self.revealed == Edge::Top;
+            let bar = if from_top {
+                self.top_bar(cx)
+            } else {
+                self.bottom_bar(cx)
+            };
+            self.fading_bar(bar, from_top, cx)
+        });
+        let menu = self.fit_menu.then(|| self.fit_menu(cx));
+        let root = div()
+            .id("reader-full")
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .bg(theme.colors.reader)
+            .font_family(theme.font_family.clone())
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.pointer_over(event.position.y.as_f32(), cx);
+            }))
+            .map(|d| match laid_out {
+                Some((top, bottom)) => d.child(top).child(stage).child(bottom),
+                None => d.child(stage),
+            })
+            .children(overlay)
+            .children(menu);
         let root = self.keyed(div().size_full().child(root), cx);
         Self::wheeled(root, cx).into_any_element()
     }
@@ -507,15 +539,17 @@ impl ReaderView {
     fn bar_hover(cx: &mut Context<Self>) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
         cx.listener(|this, hovered: &bool, _, cx| {
             this.over_controls = *hovered;
-            if !*hovered {
-                this.show_controls(cx);
+            if *hovered {
+                this.idle = None;
+            } else {
+                this.conceal_later(cx);
             }
         })
     }
 
-    /// A bar of the full reader, fading and sliding in from its edge
-    /// (`from_top`) as the bars show, and out as they hide. While it fades
-    /// out it no longer takes the pointer.
+    /// The immersive reader's bar over the page, fading and sliding in
+    /// from its edge (`from_top`) as it shows, and out as it hides. While
+    /// it fades out it no longer takes the pointer.
     fn fading_bar(
         &self,
         bar: gpui::Stateful<gpui::Div>,
@@ -523,6 +557,7 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let shown = self.controls;
+        let bar = bar.absolute().left_0().right_0();
         let bar = if shown {
             bar.occlude().on_hover(Self::bar_hover(cx))
         } else {
@@ -591,7 +626,12 @@ impl ReaderView {
             .on_click(on_click)
     }
 
-    fn top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Whether the full reader is too narrow for its top bar in one row.
+    fn narrow_bar(&self) -> bool {
+        self.window_width < ONE_ROW_BAR
+    }
+
+    fn top_bar(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let theme = Theme::get(cx).clone();
         let colors: Colors = theme.colors;
         let modes = [Mode::Single, Mode::Spread, Mode::Webtoon];
@@ -605,44 +645,94 @@ impl ReaderView {
         let pick = move |ix: usize, cx: &mut App| {
             let _ = view.update(cx, |this, cx| this.set_mode(modes[ix], cx));
         };
+        let close = Self::bar_button(
+            "close",
+            Icon::ChevronLeft,
+            cx.t("reader-close"),
+            cx,
+            cx.listener(|this, _, _, cx| this.close(cx)),
+        );
+        let view_controls = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(10.0))
+            .child(segmented(&options, selected, cx, pick))
+            .child(self.fit_button(cx));
+        let window_controls = self.window_controls(cx);
+        let row = || {
+            div()
+                .w_full()
+                .min_h(px(TOP_BAR))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+        };
         let bar = div()
             .id("reader-top")
             .debug_selector(|| "reader-top".into())
-            .absolute()
-            .left_0()
-            .right_0()
-            .h(px(TOP_BAR))
+            .flex_none()
+            .w_full()
             .px(theme.spacing.lg)
             .flex()
-            .items_center()
-            .gap(px(10.0))
+            .flex_col()
             .bg(with_alpha(colors.sidebar, 0.92))
             .border_b_1()
-            .border_color(colors.border)
-            .child(Self::bar_button(
-                "close",
-                Icon::ChevronLeft,
-                cx.t("reader-close"),
-                cx,
-                cx.listener(|this, _, _, cx| this.close(cx)),
-            ))
-            .child(self.title_block(cx))
-            .child(segmented(&options, selected, cx, pick))
+            .border_color(colors.border);
+        if self.narrow_bar() {
+            // Two rows: what the reader is and where it goes, then how the
+            // page is shown, wrapping again on the narrowest windows.
+            bar.child(
+                row()
+                    .child(close)
+                    .child(self.title_block(cx))
+                    .child(window_controls),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .pb(theme.spacing.sm)
+                    .flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .items_center()
+                    .gap(theme.spacing.sm)
+                    .child(view_controls),
+            )
+        } else {
+            bar.child(
+                row()
+                    .child(close)
+                    .child(self.title_block(cx))
+                    .child(view_controls)
+                    .child(window_controls),
+            )
+        }
+    }
+
+    /// The top bar's buttons for where the reader is: immersive, dock and
+    /// mini.
+    fn window_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let colors = Theme::get(cx).colors;
+        let immersive = self.immersive;
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(10.0))
             .child(
                 Self::bar_button(
-                    "fit",
-                    Icon::Settings,
-                    cx.t("reader-fit"),
+                    "immersive",
+                    Icon::EyeOff,
+                    cx.t(if immersive {
+                        "reader-immersive-off"
+                    } else {
+                        "reader-immersive-on"
+                    }),
                     cx,
-                    cx.listener(|this, _, _, cx| this.toggle_fit_menu(cx)),
+                    cx.listener(|this, _, _, cx| this.toggle_immersive(cx)),
                 )
-                .when(self.fit_menu, move |d| d.bg(colors.surface_raised))
-                .child({
-                    let at = std::rc::Rc::clone(&self.fit_button);
-                    canvas(move |bounds, _, _| at.set(Some(bounds)), |_, (), _, _| {})
-                        .absolute()
-                        .inset_0()
-                }),
+                .when(immersive, move |d| d.bg(colors.surface_raised)),
             )
             .child(Self::bar_button(
                 "dock",
@@ -657,11 +747,30 @@ impl ReaderView {
                 cx.t("reader-mini"),
                 cx,
                 cx.listener(|this, _, _, cx| this.set_presentation(Presentation::Mini, cx)),
-            ));
-        self.fading_bar(bar, true, cx)
+            ))
     }
 
-    /// The page-fit menu under the top bar's settings button.
+    /// The button that opens the page-fit menu; where it was drawn is
+    /// kept for the menu to hang from.
+    fn fit_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Theme::get(cx).colors;
+        Self::bar_button(
+            "fit",
+            Icon::Settings,
+            cx.t("reader-fit"),
+            cx,
+            cx.listener(|this, _, _, cx| this.toggle_fit_menu(cx)),
+        )
+        .when(self.fit_menu, move |d| d.bg(colors.surface_raised))
+        .child({
+            let at = std::rc::Rc::clone(&self.fit_button);
+            canvas(move |bounds, _, _| at.set(Some(bounds)), |_, (), _, _| {})
+                .absolute()
+                .inset_0()
+        })
+    }
+
+    /// The page-fit menu under its button.
     fn fit_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
@@ -697,13 +806,11 @@ impl ReaderView {
                     .child(div().flex_1().child(label))
                     .when(on, |d| d.child(icon(Icon::Check, 16.0, c.accent)));
                 crate::ui::focusable(el, &theme)
-            });
-        div()
+            })
+            .collect::<Vec<_>>();
+        let menu = div()
             .id("reader-fit-menu")
             .debug_selector(|| "reader-fit-menu".into())
-            .absolute()
-            .top(px(TOP_BAR + 6.0))
-            .right(theme.spacing.lg + theme.layout.control * 2.0 + px(20.0))
             .w(px(240.0))
             .p(px(6.0))
             .flex()
@@ -724,18 +831,19 @@ impl ReaderView {
                     this.toggle_fit_menu(cx);
                 }
             }))
-            .child(
-                div()
-                    .mx(px(10.0))
-                    .mt(theme.spacing.sm)
-                    .mb(theme.spacing.xs)
-                    .text_size(theme.text.small)
-                    .font_weight(theme.weights.bold)
-                    .text_color(c.text_muted)
-                    .child(cx.t("reader-fit")),
-            )
-            .children(rows)
-            .into_any_element()
+            .on_hover(Self::bar_hover(cx))
+            .children(rows);
+        let at = self.fit_button.get().unwrap_or_default();
+        gpui::deferred(
+            gpui::anchored()
+                .anchor(gpui::Anchor::TopRight)
+                .attach(at, gpui::Anchor::BottomRight)
+                .offset(gpui::point(px(0.0), px(6.0)))
+                .snap_to_window_with_margin(px(8.0))
+                .child(menu),
+        )
+        .with_priority(1)
+        .into_any_element()
     }
 
     /// The scrubber: one segment per run of pages, the current ones in
@@ -790,7 +898,7 @@ impl ReaderView {
             .children(segments)
     }
 
-    fn bottom_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn bottom_bar(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let theme = Theme::get(cx).clone();
         let colors = theme.colors;
         let skipped = self.skipped();
@@ -817,22 +925,34 @@ impl ReaderView {
                     .child(self.page_label(cx)),
             )
             .child(div().flex_none().child(right_end));
-        let bar = div()
+        // Narrow, the turns are icons: the scrubber keeps its room.
+        let narrow = self.window_width < LABELLED_TURNS;
+        let turn = |this: &Self, left: bool, cx: &mut Context<Self>| {
+            if narrow {
+                this.turn_icon(left, cx).into_any_element()
+            } else {
+                this.turn_button(left, cx).into_any_element()
+            }
+        };
+        div()
             .id("reader-bottom")
             .debug_selector(|| "reader-bottom".into())
-            .absolute()
-            .left_0()
-            .right_0()
+            .flex_none()
+            .w_full()
             .min_h(px(BOTTOM_BAR))
             .px(theme.spacing.lg)
             .py(theme.spacing.sm)
             .flex()
             .items_center()
-            .gap(theme.spacing.lg)
+            .gap(if narrow {
+                theme.spacing.sm
+            } else {
+                theme.spacing.lg
+            })
             .bg(with_alpha(colors.sidebar, 0.92))
             .border_t_1()
             .border_color(colors.border)
-            .child(self.turn_button(true, cx))
+            .child(turn(self, true, cx))
             .child(
                 div()
                     .flex_1()
@@ -854,8 +974,7 @@ impl ReaderView {
                         )
                     }),
             )
-            .child(self.turn_button(false, cx));
-        self.fading_bar(bar, false, cx)
+            .child(turn(self, false, cx))
     }
 
     /// The labelled button that turns towards its side: "Next" on the

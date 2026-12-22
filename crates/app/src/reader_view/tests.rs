@@ -426,32 +426,99 @@ fn the_wheel_scrolls_the_strip_in_webtoon_mode(cx: &mut TestAppContext) {
     assert_eq!(rig.page(), 1, "the page under the top edge is current");
 }
 
-#[gpui::test]
-fn the_bars_hide_when_the_pointer_rests(cx: &mut TestAppContext) {
-    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
-    let visible = |rig: &mut Rig<'_>| rig.reader.read_with(rig.cx, |r, _| r.controls_visible());
-    // Rest the pointer over the page, not over a bar.
-    rig.cx
-        .simulate_mouse_move(point(px(300.0), px(300.0)), None, Modifiers::none());
-    rig.draw();
-    assert!(visible(&mut rig));
-    rig.cx
-        .executor()
-        .advance_clock(CONTROLS_IDLE + Duration::from_millis(10));
-    rig.draw();
-    assert!(!visible(&mut rig));
-    rig.cx
-        .simulate_mouse_move(point(px(320.0), px(300.0)), None, Modifiers::none());
-    rig.draw();
-    assert!(visible(&mut rig), "moving the pointer brings the bars back");
+/// Where page `index` is drawn.
+fn page_bounds(rig: &mut Rig<'_>, index: usize) -> Option<gpui::Bounds<gpui::Pixels>> {
+    // The selector must be static; tests ask for a handful of pages.
+    let name: &'static str = Box::leak(format!("reader-page-{index}").into_boxed_str());
+    rig.cx.debug_bounds(name)
+}
 
-    // Over a bar, they stay.
+/// Moves the pointer without a button down.
+fn hover(rig: &mut Rig<'_>, x: f32, y: f32) {
     rig.cx
-        .simulate_mouse_move(point(px(320.0), px(10.0)), None, Modifiers::none());
+        .simulate_mouse_move(point(px(x), px(y)), None, Modifiers::none());
     rig.draw();
-    rig.cx.executor().advance_clock(CONTROLS_IDLE * 2);
+}
+
+fn wait(rig: &mut Rig<'_>, time: Duration) {
+    rig.cx.executor().advance_clock(time);
     rig.draw();
-    assert!(visible(&mut rig), "the bars hid under the pointer");
+}
+
+#[gpui::test]
+fn the_bars_stay_while_the_pointer_rests(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    hover(&mut rig, 300.0, 300.0);
+    wait(&mut rig, Duration::from_secs(30));
+    assert!(rig.reader.read_with(rig.cx, |r, _| r.controls_visible()));
+    assert!(rig.cx.debug_bounds("reader-top").is_some());
+    assert!(rig.cx.debug_bounds("reader-bottom").is_some());
+}
+
+#[gpui::test]
+fn immersive_gives_the_page_the_whole_reader(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    let (w, h) = rig.viewport();
+    hover(&mut rig, w / 2.0, h / 2.0);
+    rig.keys("h");
+    assert!(rig.reader.read_with(rig.cx, |r, _| r.immersive()));
+    assert_eq!(rig.count(ReaderEvent::LayoutChanged), 1);
+    assert!(rig.cx.debug_bounds("reader-top").is_none());
+    assert!(rig.cx.debug_bounds("reader-bottom").is_none());
+    let stage = rig.cx.debug_bounds("reader-stage").expect("the stage");
+    assert_eq!(stage.size, gpui::size(px(w), px(h)));
+
+    // The pointer at the top edge shows the top bar over the page.
+    hover(&mut rig, w / 2.0, 4.0);
+    assert!(rig.cx.debug_bounds("reader-top").is_some());
+    assert!(rig.cx.debug_bounds("reader-bottom").is_none());
+    assert_eq!(
+        rig.cx.debug_bounds("reader-stage").map(|b| b.size),
+        Some(stage.size),
+        "the shown bar moved the page"
+    );
+    // Away from it, it goes a moment later.
+    hover(&mut rig, w / 2.0, h / 2.0);
+    assert!(
+        rig.cx.debug_bounds("reader-top").is_some(),
+        "it went at once"
+    );
+    wait(&mut rig, REVEAL_LINGER + BARS_FADE * 2);
+    assert!(rig.cx.debug_bounds("reader-top").is_none());
+    // The bottom edge shows the bottom bar.
+    hover(&mut rig, w / 2.0, h - 4.0);
+    assert!(rig.cx.debug_bounds("reader-bottom").is_some());
+    assert!(rig.cx.debug_bounds("reader-top").is_none());
+
+    // H again lays the bars out around the page.
+    rig.keys("h");
+    assert!(!rig.reader.read_with(rig.cx, |r, _| r.immersive()));
+    assert_eq!(rig.count(ReaderEvent::LayoutChanged), 2);
+    let top = rig.cx.debug_bounds("reader-top").expect("the top bar");
+    let stage = rig.cx.debug_bounds("reader-stage").expect("the stage");
+    assert!(
+        stage.top() >= top.bottom() - px(0.5),
+        "{stage:?} under {top:?}"
+    );
+}
+
+#[gpui::test]
+fn a_shown_bar_stays_under_the_pointer(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    let (w, _) = rig.viewport();
+    rig.update(|r, cx| r.set_immersive(true, cx));
+    hover(&mut rig, w / 2.0, 4.0);
+    hover(&mut rig, w / 2.0, 30.0);
+    wait(&mut rig, REVEAL_LINGER * 4);
+    assert!(
+        rig.cx.debug_bounds("reader-top").is_some(),
+        "it hid under the pointer"
+    );
+    // The top bar's button takes the bars back.
+    let button = rig.cx.debug_bounds("immersive").expect("the button");
+    rig.cx.simulate_click(button.center(), Modifiers::none());
+    rig.draw();
+    assert!(!rig.reader.read_with(rig.cx, |r, _| r.immersive()));
 }
 
 #[gpui::test]
@@ -766,7 +833,8 @@ fn a_short_strip_finishes_once(cx: &mut TestAppContext) {
 fn page_keys_move_the_strip_by_a_screen(cx: &mut TestAppContext) {
     no_wheel_easing(cx);
     let mut rig = open(cx, FakeBook::sized(10, 32, 480), 0, Mode::Webtoon);
-    let (_, h) = rig.viewport();
+    // A screen of the strip: the page area between the bars.
+    let h = rig.reader.read_with(rig.cx, |r, _| r.stage.h);
     let strip = |rig: &mut Rig<'_>| {
         rig.reader.read_with(rig.cx, |r, _| {
             let strip = r.strip_layout();
@@ -862,7 +930,11 @@ fn a_page_wider_than_the_screen_pans(cx: &mut TestAppContext) {
 fn a_spread_wider_than_the_screen_opens_where_reading_starts(cx: &mut TestAppContext) {
     let mut rig = open(cx, FakeBook::sized(4, 48, 48), 1, Mode::Spread);
     rig.update(|r, cx| r.set_fit(Fit::Height, cx));
+    // Two square pages as tall as the stage are wider than the window.
+    rig.cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+    rig.draw();
     let (w, _) = rig.viewport();
+    assert!(rig.reader.read_with(rig.cx, |r, _| r.overflow_x()) > 0.0);
     // Right to left: page 2 is the right one, and shows whole.
     let first = rig.cx.debug_bounds("reader-page-1").expect("page 2");
     assert!(first.right().as_f32() <= w + 0.5, "{first:?}");
@@ -1244,21 +1316,18 @@ fn narrowing_the_window_does_not_finish_the_chapter(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_bars_fade_out_before_they_go(cx: &mut TestAppContext) {
+fn a_shown_bar_fades_out_before_it_goes(cx: &mut TestAppContext) {
     let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
-    rig.cx
-        .simulate_mouse_move(point(px(300.0), px(300.0)), None, Modifiers::none());
-    rig.draw();
-    rig.cx
-        .executor()
-        .advance_clock(CONTROLS_IDLE + Duration::from_millis(10));
-    rig.draw();
+    let (w, h) = rig.viewport();
+    rig.update(|r, cx| r.set_immersive(true, cx));
+    hover(&mut rig, w / 2.0, 4.0);
+    hover(&mut rig, w / 2.0, h / 2.0);
+    wait(&mut rig, REVEAL_LINGER + Duration::from_millis(10));
     let drawn = |rig: &mut Rig<'_>| rig.reader.read_with(rig.cx, |r, _| r.bars_drawn());
     assert!(!rig.reader.read_with(rig.cx, |r, _| r.controls_visible()));
-    assert!(drawn(&mut rig), "the bars popped out instead of fading");
+    assert!(drawn(&mut rig), "the bar popped out instead of fading");
     assert!(rig.cx.debug_bounds("reader-top").is_some());
-    rig.cx.executor().advance_clock(BARS_FADE * 2);
-    rig.draw();
+    wait(&mut rig, BARS_FADE * 2);
     assert!(!drawn(&mut rig));
     assert!(rig.cx.debug_bounds("reader-top").is_none());
 }
@@ -1267,20 +1336,75 @@ fn the_bars_fade_out_before_they_go(cx: &mut TestAppContext) {
 fn with_reduced_motion_the_bars_go_at_once(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
-    rig.cx
-        .simulate_mouse_move(point(px(300.0), px(300.0)), None, Modifiers::none());
-    rig.draw();
-    rig.cx
-        .executor()
-        .advance_clock(CONTROLS_IDLE + Duration::from_millis(10));
-    rig.draw();
+    let (w, h) = rig.viewport();
+    rig.update(|r, cx| r.set_immersive(true, cx));
+    hover(&mut rig, w / 2.0, 4.0);
+    hover(&mut rig, w / 2.0, h / 2.0);
+    wait(&mut rig, REVEAL_LINGER + Duration::from_millis(10));
     assert!(!rig.reader.read_with(rig.cx, |r, _| r.bars_drawn()));
+}
+
+#[gpui::test]
+fn the_page_is_never_drawn_under_a_bar(cx: &mut TestAppContext) {
+    let mut rig = open(cx, mixed_spread(), 1, Mode::Single);
+    for mode in [Mode::Single, Mode::Spread, Mode::Webtoon] {
+        rig.update(|r, cx| r.set_mode(mode, cx));
+        for (w, h) in [(360.0, 640.0), (1280.0, 800.0), (2560.0, 1440.0)] {
+            rig.cx.simulate_resize(gpui::size(px(w), px(h)));
+            rig.draw();
+            let top = rig.cx.debug_bounds("reader-top").expect("the top bar");
+            let bottom = rig
+                .cx
+                .debug_bounds("reader-bottom")
+                .expect("the bottom bar");
+            let stage = rig.cx.debug_bounds("reader-stage").expect("the stage");
+            let at = format!("{mode:?} at {w}");
+            assert!(
+                stage.top() >= top.bottom() - px(0.5),
+                "{at}: {stage:?} {top:?}"
+            );
+            assert!(
+                stage.bottom() <= bottom.top() + px(0.5),
+                "{at}: {stage:?} {bottom:?}"
+            );
+            assert!(stage.size.height > px(0.0), "{at}: no room for the page");
+            for name in [
+                "close",
+                "fit",
+                "immersive",
+                "dock",
+                "mini",
+                "turn-left",
+                "turn-right",
+            ] {
+                let b = rig
+                    .cx
+                    .debug_bounds(name)
+                    .unwrap_or_else(|| panic!("{at}: {name}"));
+                assert!(
+                    b.left() >= px(0.0)
+                        && b.right() <= px(w)
+                        && b.bottom() <= top.bottom().max(bottom.bottom()),
+                    "{at}: {name} {b:?}"
+                );
+            }
+            if mode != Mode::Webtoon {
+                for page in rig.reader.read_with(rig.cx, |r, _| r.visible()) {
+                    let b = page_bounds(&mut rig, page).expect("the page");
+                    assert!(
+                        b.top() >= stage.top() - px(0.5) && b.bottom() <= stage.bottom() + px(0.5),
+                        "{at}: page {page} {b:?} outside {stage:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[gpui::test]
 fn the_top_bar_has_icon_buttons_and_a_fit_menu(cx: &mut TestAppContext) {
     let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
-    for name in ["close", "fit", "dock", "mini"] {
+    for name in ["close", "fit", "immersive", "dock", "mini"] {
         let b = rig
             .cx
             .debug_bounds(name)

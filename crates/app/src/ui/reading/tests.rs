@@ -661,6 +661,27 @@ fn the_next_chapter_opens_in_the_same_dock(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+fn the_reader_layout_is_kept_for_the_next_session(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    app.continue_reading();
+    app.keys("h");
+    let view = app.view().unwrap();
+    assert!(view.read_with(app.cx, |v, _| v.immersive()));
+    let stored = app
+        .cx
+        .update(|_, cx| Prefs::settings(cx).reader_layout.clone());
+    assert!(stored.immersive, "not saved: {stored:?}");
+    app.keys("escape");
+    assert!(app.view().is_none(), "the reader stayed open");
+    app.continue_reading();
+    let view = app.view().unwrap();
+    assert!(
+        view.read_with(app.cx, |v, _| v.immersive()),
+        "the next session forgot"
+    );
+}
+
 impl App<'_> {
     fn update_focus_to_reader(&mut self) {
         let view = self.view().unwrap();
