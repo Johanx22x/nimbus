@@ -11,7 +11,7 @@
 //!   images; each item is one chapter (or one volume, when only a volume
 //!   number is found). A file named as a RAR, 7z or tar archive (`.cbr`,
 //!   `.rar`, …) that is really a ZIP is an archive too; a real one is
-//!   not readable here (placement repacks downloaded ones, ADR 0027).
+//!   not readable here (placement repacks downloaded ones, ADR 0028).
 //! - Archives directly inside the library folder are grouped into series
 //!   by the title the parser reads from their names. Such a series has no
 //!   folder of its own: its path is the title.

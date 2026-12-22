@@ -529,7 +529,7 @@ pub enum FailureReason {
     /// runs again on the next start or a retry.
     NotPlaced,
     /// Not a failure: complete, but some of its files are RAR, 7z or tar
-    /// archives and there is no `bsdtar` to repack them (ADR 0027); the
+    /// archives and there is no `bsdtar` to repack them (ADR 0028); the
     /// rest is placed. Shown, never stored; placement runs again on the
     /// next start or a retry.
     NeedsRepacker,

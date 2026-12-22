@@ -20,7 +20,7 @@
 //! - **RAR, 7z and tar** (`.cbr`, `.rar`, `.cb7`, `.7z`, `.cbt`, `.tar`)
 //!   are told by their bytes: one that is really a ZIP is placed as the
 //!   `.cbz` (or `.epub`) it is; a real one is repacked as a `.cbz` by
-//!   [`super::repack`], outside the app process (ADR 0027), written to
+//!   [`super::repack`], outside the app process (ADR 0028), written to
 //!   the temporary file and checked with the reader like any book. The
 //!   engine's copy stays as it is, for seeding. Without `bsdtar` such a
 //!   file waits, and the download says why, until a retry finds it.

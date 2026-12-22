@@ -110,7 +110,7 @@ pub struct Backend {
     /// Reads the free space on a folder's disk; blocks.
     pub free_space: fn(&Path) -> Option<u64>,
     /// Whether RAR, 7z and tar archives can be repacked, as the system
-    /// has `bsdtar` (ADR 0027); blocks.
+    /// has `bsdtar` (ADR 0028); blocks.
     pub repacks: fn() -> bool,
 }
 

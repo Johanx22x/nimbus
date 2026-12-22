@@ -7,7 +7,7 @@
 //! Each entry is one thing the library can hold: an archive the reader
 //! opens (`.cbz`, `.zip`, `.epub`), a RAR, 7z or tar archive placement
 //! repacks as a CBZ (`.cbr`, `.rar`, `.cb7`, `.7z`, `.cbt`, `.tar`; ADR
-//! 0027) when the system has `bsdtar`, a folder of page images taken
+//! 0028) when the system has `bsdtar`, a folder of page images taken
 //! whole, or a file it cannot read. Unreadable files are listed, marked,
 //! and never selected: ADR 0020 keeps them out of the library, so
 //! downloading them would only fill the disk. Without `bsdtar` a RAR,

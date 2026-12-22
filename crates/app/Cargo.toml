@@ -55,7 +55,7 @@ unic-langid = "0.9"
 # Internationalised feed hosts to punycode; already in the tree through `sources`.
 url = "2.5.9"
 zbus = "5.19"
-# Writes the CBZ that RAR, 7z and tar archives are repacked into (ADR 0027),
+# Writes the CBZ that RAR, 7z and tar archives are repacked into (ADR 0028),
 # and the generated test CBZ; already in the tree through `reader`.
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zeroize = "1"

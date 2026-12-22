@@ -26,7 +26,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | rusqlite_migration | Apache-2.0 | Schema migrations (`storage` crate) | in use (M1) |
 | image | MIT OR Apache-2.0 | Image decoding (JPEG, PNG, WebP, GIF) | in use (`reader`, app) |
 | fast_image_resize | MIT OR Apache-2.0 | Downscaling pages | in use (`reader`) |
-| zip | MIT | CBZ and EPUB archives; writing the generated test CBZ | in use (`reader`; app and `torrent` tests, and the `reader-view` example) |
+| zip | MIT | CBZ and EPUB archives; writing the CBZ that RAR, 7z and tar archives are repacked into (ADR 0028); writing the generated test CBZ | in use (`reader`, app; `torrent` tests, and the `reader-view` example) |
 | rbook | Apache-2.0 | EPUB package parsing | in use (`reader`) |
 | quick-xml | MIT | Scanning EPUB page markup for images; reading RSS, Atom and Torznab feeds (ADR 0017) | in use (`reader`, `sources`) |
 | thiserror | MIT OR Apache-2.0 | Error types | in use (`reader`, `fetch`, `sources`) |
@@ -138,6 +138,8 @@ crate's two are checked by hand here.
 | Program | Licence | Use | Status |
 |---|---|---|---|
 | mpv | GPL-2.0-or-later | Video playback, started as a separate process over its JSON IPC socket | planned (M3) |
+| bsdtar (libarchive) | BSD-2-Clause (a few files under other permissive terms, as the distribution package lists: BSD-4-Clause-UC, Apache-2.0 OR CC0-1.0 OR OpenSSL) | Optional. Reads downloaded RAR (4 and 5), 7z and tar archives in a separate process and writes their entries as a tar stream, from which Teno writes a CBZ itself (ADR 0028). Found only in system folders, never bundled; without it those files stay unreadable. libarchive's RAR reader is its own code, not the official RAR decompressor, whose licence is not GPL-compatible | in use (app, placement) |
+| bubblewrap (`bwrap`) | LGPL-2.1-or-later | Optional. Runs `bsdtar` with no network, no home and only the archive visible, when it is installed and works (ADR 0028) | in use (app, placement) |
 | ffmpeg | LGPL-2.1-or-later or GPL, by build | Generates test media during tests only | planned (M3) |
 
 ## Web services

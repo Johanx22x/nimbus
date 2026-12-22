@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Archives the reader cannot open (RAR, 7z, tar) repacked as a CBZ of
-//! their pages, outside the app process (ADR 0027).
+//! their pages, outside the app process (ADR 0028).
 //!
 //! Teno has no decoder of its own for these formats. When the system has
 //! `bsdtar` (libarchive, BSD-2-Clause), it is run as a separate process
