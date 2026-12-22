@@ -1,0 +1,1174 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Settings → Network and downloads (M2 plan, PR 17): where downloads go,
+//! when they stop seeding, the rate caps, and how the engine reaches the
+//! network. Everything is saved to `settings.toml` (`[network]`,
+//! `library.downloads_folder`) and applied to the running engine at once,
+//! off the UI thread, through [`NetworkControl`]:
+//!
+//! - a switch applies on the click;
+//! - a typed number applies once typing pauses ([`DEBOUNCE`]) or on
+//!   Enter, and only when every number on the screen is valid; one that
+//!   is not says why under its field and nothing is applied;
+//! - a rate cap the engine raised (below 16 KiB/s, ADR 0019) is shown,
+//!   and saved, as the engine reports it.
+//! - a change the engine refuses is said once, under the tabs, and
+//!   undone: the saved choices and the fields go back to those in force.
+//!
+//! A new downloads folder takes the downloads started after it; the
+//! service refuses the move while any download still lives in the old
+//! one ([`crate::services::downloads::DownloadService::set_engine_root`]),
+//! so an existing download never loses its folder.
+
+#[cfg(test)]
+mod tests;
+
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement,
+    PathPromptOptions, Render, SharedString, Styled, Task, Window, div,
+    prelude::FluentBuilder as _, px,
+};
+
+use super::{panel, row};
+use crate::{
+    i18n::Translate,
+    prefs::Prefs,
+    services::{
+        Services,
+        downloads::{DownloadError, NetworkControl},
+    },
+    settings::{MAX_RATE_KIB, MAX_SEED_HOURS, MAX_SEED_RATIO, NetworkPrefs, PortRange},
+    theme::Theme,
+    ui::{
+        button,
+        entry::controls::switch_row,
+        icons::{Icon, icon},
+        input::{FieldEvent, TextField},
+        section_title, segmented,
+    },
+};
+
+/// How long typing must pause before a typed number is applied.
+pub const DEBOUNCE: Duration = Duration::from_millis(700);
+
+/// The longest number a field takes.
+const NUMBER_CHARS: usize = 10;
+/// Longest typed path.
+const MAX_PATH_CHARS: usize = 4096;
+
+/// The two halves of the section, as the design's tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tab {
+    /// The folder, seeding and speed.
+    #[default]
+    General,
+    /// Listening, peers and the local network.
+    Connection,
+}
+
+/// A typed number on the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Number {
+    /// The receive cap, KiB/s.
+    Download,
+    /// The send cap, KiB/s.
+    Upload,
+    /// The seeding ratio limit.
+    Ratio,
+    /// The seeding time limit, hours.
+    Hours,
+    /// The first listening port.
+    PortFrom,
+    /// The last listening port.
+    PortTo,
+}
+
+impl Number {
+    /// Every field.
+    pub const ALL: [Self; 6] = [
+        Self::Download,
+        Self::Upload,
+        Self::Ratio,
+        Self::Hours,
+        Self::PortFrom,
+        Self::PortTo,
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The name tests and the layout find it by.
+    #[must_use]
+    pub fn selector(self) -> &'static str {
+        match self {
+            Self::Download => "network-download",
+            Self::Upload => "network-upload",
+            Self::Ratio => "network-ratio",
+            Self::Hours => "network-hours",
+            Self::PortFrom => "network-port-from",
+            Self::PortTo => "network-port-to",
+        }
+    }
+
+    fn error_selector(self) -> &'static str {
+        match self {
+            Self::Download => "network-download-error",
+            Self::Upload => "network-upload-error",
+            Self::Ratio => "network-ratio-error",
+            Self::Hours => "network-hours-error",
+            Self::PortFrom => "network-port-from-error",
+            Self::PortTo => "network-port-to-error",
+        }
+    }
+
+    /// What the field shows for `prefs`.
+    #[must_use]
+    pub fn text(self, prefs: &NetworkPrefs) -> String {
+        let limit = |v: Option<u32>| v.map_or_else(String::new, |v| v.to_string());
+        let cap = |kib: u32| {
+            if kib == 0 {
+                String::new()
+            } else {
+                kib.to_string()
+            }
+        };
+        match self {
+            Self::Download => cap(prefs.download_kib),
+            Self::Upload => cap(prefs.upload_kib),
+            Self::Ratio => prefs.seed_ratio.map_or_else(String::new, ratio_text),
+            Self::Hours => limit(prefs.seed_hours),
+            Self::PortFrom => prefs.ports.from.to_string(),
+            Self::PortTo => prefs.ports.to.to_string(),
+        }
+    }
+}
+
+/// A ratio in hundredths as typed: `1`, `1.5`, `0.75`.
+#[must_use]
+pub fn ratio_text(hundredths: u32) -> String {
+    let (whole, part) = (hundredths / 100, hundredths % 100);
+    match part {
+        0 => whole.to_string(),
+        p if p % 10 == 0 => format!("{whole}.{}", p / 10),
+        p => format!("{whole}.{p:02}"),
+    }
+}
+
+/// Reads a whole number up to `max`; `None` for empty text.
+///
+/// # Errors
+///
+/// The message id for text that is not one, or a larger one.
+fn whole(text: &str, max: u32, too_high: &'static str) -> Result<Option<u32>, &'static str> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("network-error-whole");
+    }
+    match text.parse::<u64>() {
+        Ok(n) if n <= u64::from(max) => Ok(Some(u32::try_from(n).unwrap_or(max))),
+        _ => Err(too_high),
+    }
+}
+
+/// Reads a ratio with at most two decimals, into hundredths; `None` for
+/// empty text.
+///
+/// # Errors
+///
+/// The message id for text that is not one, or one above the limit.
+pub fn parse_ratio(text: &str) -> Result<Option<u32>, &'static str> {
+    let text = text.trim().replace(',', ".");
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let (whole_part, part) = text.split_once('.').unwrap_or((&text, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if (whole_part.is_empty() && part.is_empty())
+        || !digits(whole_part)
+        || !digits(part)
+        || part.len() > 2
+    {
+        return Err("network-error-ratio");
+    }
+    let whole_value: u64 = if whole_part.is_empty() {
+        0
+    } else {
+        whole_part.parse().map_err(|_| "network-error-ratio-high")?
+    };
+    let fraction: u64 = format!("{part:0<2}").parse().unwrap_or(0);
+    let hundredths = whole_value.saturating_mul(100).saturating_add(fraction);
+    if hundredths > u64::from(MAX_SEED_RATIO) {
+        return Err("network-error-ratio-high");
+    }
+    Ok(Some(u32::try_from(hundredths).unwrap_or(MAX_SEED_RATIO)))
+}
+
+/// Reads a port.
+///
+/// # Errors
+///
+/// The message id for anything but a port from
+/// [`PortRange::MIN_PORT`] to 65535.
+pub fn parse_port(text: &str) -> Result<u16, &'static str> {
+    match whole(text, u32::from(u16::MAX), "network-error-port") {
+        Ok(Some(n)) if n >= u32::from(PortRange::MIN_PORT) => {
+            u16::try_from(n).map_err(|_| "network-error-port")
+        }
+        _ => Err("network-error-port"),
+    }
+}
+
+/// The numbers typed, read into `base`.
+///
+/// # Errors
+///
+/// For each field that is wrong, its message id.
+pub fn read_numbers(
+    texts: &[String; 6],
+    base: NetworkPrefs,
+) -> Result<NetworkPrefs, [Option<&'static str>; 6]> {
+    let mut errors = [None; 6];
+    let mut out = base;
+    let mut take = |which: Number, result: Result<(), &'static str>| {
+        if let Err(e) = result {
+            errors[which.index()] = Some(e);
+        }
+    };
+    let text = |which: Number| texts[which.index()].as_str();
+    take(
+        Number::Download,
+        whole(
+            text(Number::Download),
+            MAX_RATE_KIB,
+            "network-error-rate-high",
+        )
+        .map(|v| out.download_kib = v.unwrap_or(0)),
+    );
+    take(
+        Number::Upload,
+        whole(
+            text(Number::Upload),
+            MAX_RATE_KIB,
+            "network-error-rate-high",
+        )
+        .map(|v| out.upload_kib = v.unwrap_or(0)),
+    );
+    take(
+        Number::Ratio,
+        parse_ratio(text(Number::Ratio)).map(|v| out.seed_ratio = v),
+    );
+    take(
+        Number::Hours,
+        whole(
+            text(Number::Hours),
+            MAX_SEED_HOURS,
+            "network-error-hours-high",
+        )
+        .map(|v| out.seed_hours = v),
+    );
+    // A range is checked only while it is used, so a stale one never
+    // blocks a change elsewhere.
+    if base.listen {
+        let from = parse_port(text(Number::PortFrom));
+        let to = parse_port(text(Number::PortTo));
+        match (from, to) {
+            (Ok(from), Ok(to)) if from <= to => out.ports = PortRange { from, to },
+            (Ok(_), Ok(_)) => errors[Number::PortTo.index()] = Some("network-error-port-order"),
+            (from, to) => {
+                errors[Number::PortFrom.index()] = from.err();
+                errors[Number::PortTo.index()] = to.err();
+            }
+        }
+    }
+    if errors.iter().any(Option::is_some) {
+        Err(errors)
+    } else {
+        Ok(out)
+    }
+}
+
+/// Why a folder cannot be the downloads folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderProblem {
+    /// Not an absolute path.
+    NotAbsolute,
+    /// Nothing there, or not a folder.
+    NotAFolder,
+    /// The settings file cannot hold its name.
+    NotUtf8,
+    /// Inside the download engine's own folder.
+    InsideEngine,
+    /// The root, the home folder itself, or a folder of the system.
+    System,
+    /// Downloads still live in the current folder.
+    InUse,
+    /// The system has no folder picker; type the path instead.
+    NoPicker,
+    /// The engine could not take it.
+    Failed,
+}
+
+impl FolderProblem {
+    fn id(self) -> &'static str {
+        match self {
+            Self::NotAbsolute => "folders-error-not-absolute",
+            Self::NotAFolder => "folders-error-not-a-folder",
+            Self::NotUtf8 => "folders-error-not-utf8",
+            Self::InsideEngine => "network-folder-error-engine",
+            Self::System => "network-folder-error-system",
+            Self::InUse => "network-folder-error-in-use",
+            Self::NoPicker => "folders-error-no-picker",
+            Self::Failed => "network-folder-error-failed",
+        }
+    }
+}
+
+/// System folders downloads never go into; mounted disks under
+/// `/run/media` are the exception to `/run`.
+const SYSTEM: [&str; 17] = [
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/proc",
+    "/run",
+    "/sbin",
+    "/sys",
+    "/usr",
+    "/var/cache",
+    "/var/lib",
+    "/var/log",
+    "/var/spool",
+];
+
+/// Whether `path`, links resolved, is in a folder of the system.
+fn is_system(path: &Path) -> bool {
+    SYSTEM
+        .iter()
+        .any(|s| path.starts_with(s) && !path.starts_with("/run/media"))
+}
+
+/// Checks a folder for downloads: an existing folder, links resolved,
+/// not the root, the home folder or a system folder, and not inside an
+/// engine root, the current one (`engine_root`) or any other (a `.engine`
+/// folder).
+///
+/// # Errors
+///
+/// [`FolderProblem`] when it cannot be used.
+pub fn check_folder(
+    path: &Path,
+    engine_root: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<PathBuf, FolderProblem> {
+    if !path.is_absolute() {
+        return Err(FolderProblem::NotAbsolute);
+    }
+    let path = path.canonicalize().map_err(|_| FolderProblem::NotAFolder)?;
+    if !path.is_dir() {
+        return Err(FolderProblem::NotAFolder);
+    }
+    if path.to_str().is_none() {
+        return Err(FolderProblem::NotUtf8);
+    }
+    let engine = engine_root.map(|r| r.canonicalize().unwrap_or_else(|_| r.to_owned()));
+    if engine.is_some_and(|r| path.starts_with(r))
+        || path
+            .components()
+            .any(|c| c == Component::Normal(".engine".as_ref()))
+    {
+        return Err(FolderProblem::InsideEngine);
+    }
+    let home = home.map(|h| h.canonicalize().unwrap_or_else(|_| h.to_owned()));
+    if path.parent().is_none() || home.is_some_and(|h| h == path) || is_system(&path) {
+        return Err(FolderProblem::System);
+    }
+    Ok(path)
+}
+
+/// The section.
+pub struct NetworkView {
+    services: Entity<Services>,
+    /// Set by tests: the engine to apply to instead of the services'.
+    control: Option<Arc<dyn NetworkControl>>,
+    tab: Tab,
+    fields: [Entity<TextField>; 6],
+    errors: [Option<&'static str>; 6],
+    /// The typed path, shown once the picker turned out to be missing.
+    path_field: Entity<TextField>,
+    folder_error: Option<FolderProblem>,
+    /// The picker turned out to be missing: the path is typed instead.
+    typing: bool,
+    /// Applying failed: the engine did not take the settings.
+    apply_error: bool,
+    /// The choices the engine last took: a change it refuses goes back
+    /// to them.
+    applied: NetworkPrefs,
+    debounce: Option<Task<()>>,
+    /// One apply runs at a time; a change made meanwhile is applied
+    /// after it, with the settings as they are then.
+    applying: Option<Task<()>>,
+    apply_again: bool,
+    picking: Option<Task<()>>,
+    moving: Option<Task<()>>,
+    /// Frames drawn, for tests.
+    #[cfg(test)]
+    pub(crate) frames: usize,
+}
+
+impl NetworkView {
+    /// The section, applying through the services' download service.
+    pub fn new(services: Entity<Services>, cx: &mut Context<Self>) -> Self {
+        let prefs = Prefs::settings(cx).network;
+        let fields = Number::ALL.map(|which| {
+            let placeholder = match which {
+                Number::PortFrom | Number::PortTo => SharedString::default(),
+                _ => cx.t("network-no-limit"),
+            };
+            let field = cx.new(|cx| {
+                let mut f = TextField::new(placeholder, NUMBER_CHARS, cx).centered();
+                f.insert(&which.text(&prefs), cx);
+                f
+            });
+            cx.subscribe(&field, move |this, _, event, cx| match event {
+                FieldEvent::Changed => this.typed(cx),
+                FieldEvent::Submit => this.commit(cx),
+                FieldEvent::Cancel => {}
+            })
+            .detach();
+            field
+        });
+        let path_field =
+            cx.new(|cx| TextField::new(cx.t("folders-path-placeholder"), MAX_PATH_CHARS, cx));
+        cx.subscribe(&path_field, |this, _, event, cx| match event {
+            FieldEvent::Submit => this.use_typed_folder(cx),
+            FieldEvent::Changed => {
+                if this.folder_error.take().is_some() {
+                    cx.notify();
+                }
+            }
+            FieldEvent::Cancel => {}
+        })
+        .detach();
+        Self {
+            services,
+            control: None,
+            tab: Tab::default(),
+            fields,
+            errors: [None; 6],
+            path_field,
+            folder_error: None,
+            typing: false,
+            apply_error: false,
+            applied: prefs,
+            debounce: None,
+            applying: None,
+            apply_again: false,
+            picking: None,
+            moving: None,
+            #[cfg(test)]
+            frames: 0,
+        }
+    }
+
+    /// Applies to `control` instead of the services' download service.
+    pub fn set_control(&mut self, control: Arc<dyn NetworkControl>) {
+        self.control = Some(control);
+    }
+
+    fn control(&self, cx: &gpui::App) -> Option<Arc<dyn NetworkControl>> {
+        self.control.clone().or_else(|| {
+            self.services
+                .read(cx)
+                .download_service()
+                .map(|s| Arc::clone(s) as Arc<dyn NetworkControl>)
+        })
+    }
+
+    /// The field of `which`.
+    #[must_use]
+    pub fn field(&self, which: Number) -> &Entity<TextField> {
+        &self.fields[which.index()]
+    }
+
+    /// The typed-path field.
+    #[must_use]
+    pub fn path_field(&self) -> &Entity<TextField> {
+        &self.path_field
+    }
+
+    /// What is wrong with `which`, if anything.
+    #[must_use]
+    pub fn error(&self, which: Number) -> Option<&'static str> {
+        self.errors[which.index()]
+    }
+
+    /// Why the last folder change failed.
+    #[must_use]
+    pub fn folder_error(&self) -> Option<FolderProblem> {
+        self.folder_error
+    }
+
+    /// The tab on screen.
+    #[must_use]
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    /// Shows `tab`.
+    pub fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.tab = tab;
+            cx.notify();
+        }
+    }
+
+    fn texts(&self, cx: &gpui::App) -> [String; 6] {
+        Number::ALL.map(|w| self.field(w).read(cx).text().to_owned())
+    }
+
+    /// A number changed: say at once what is wrong, and apply once
+    /// typing pauses.
+    fn typed(&mut self, cx: &mut Context<Self>) {
+        let errors = match read_numbers(&self.texts(cx), Prefs::settings(cx).network) {
+            Ok(_) => [None; 6],
+            Err(errors) => errors,
+        };
+        if errors != self.errors {
+            self.errors = errors;
+            cx.notify();
+        }
+        let timer = cx.background_executor().timer(DEBOUNCE);
+        self.debounce = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, Self::commit);
+        }));
+    }
+
+    /// Saves and applies the typed numbers, if they are all valid and
+    /// change something.
+    pub fn commit(&mut self, cx: &mut Context<Self>) {
+        self.debounce = None;
+        let current = Prefs::settings(cx).network;
+        match read_numbers(&self.texts(cx), current) {
+            Ok(next) => {
+                if self.errors != [None; 6] {
+                    self.errors = [None; 6];
+                    cx.notify();
+                }
+                if next != current {
+                    self.change(cx, |p| *p = next);
+                }
+            }
+            Err(errors) => {
+                if errors != self.errors {
+                    self.errors = errors;
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Saves a change of the network choices and applies it.
+    fn change(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut NetworkPrefs)) {
+        Prefs::update(cx, |s| edit(&mut s.network));
+        self.apply(cx);
+    }
+
+    /// Flips a switch: saved and applied at once, typed numbers too when
+    /// they are valid.
+    fn flip(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut NetworkPrefs)) {
+        self.debounce = None;
+        let current = Prefs::settings(cx).network;
+        let mut next = read_numbers(&self.texts(cx), current).unwrap_or(current);
+        edit(&mut next);
+        self.errors = read_numbers(&self.texts(cx), next)
+            .err()
+            .unwrap_or([None; 6]);
+        self.change(cx, |p| *p = next);
+    }
+
+    /// Sends the saved choices to the engine, off the UI thread, then
+    /// shows what it reports.
+    fn apply(&mut self, cx: &mut Context<Self>) {
+        let wanted = Prefs::settings(cx).network;
+        let Some(control) = self.control(cx) else {
+            // No engine yet: it starts with these. The caps are shown as
+            // it will raise them.
+            self.applied = self.adopt(wanted.engine_settings().rate_limits.raised(), wanted, cx);
+            return;
+        };
+        if self.applying.is_some() {
+            self.apply_again = true;
+            return;
+        }
+        let settings = wanted.engine_settings();
+        let answer = cx.background_spawn(async move {
+            let result = control.set_network(settings);
+            (result, control.network())
+        });
+        self.applying = Some(cx.spawn(async move |this, cx| {
+            let (result, reported) = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.applying = None;
+                let failed = result.is_err();
+                if let Err(e) = &result {
+                    tracing::warn!("cannot apply the network settings: {}", log_text(e));
+                }
+                if failed != this.apply_error {
+                    this.apply_error = failed;
+                    cx.notify();
+                }
+                if std::mem::take(&mut this.apply_again) {
+                    // A newer change goes next; it is the one kept or
+                    // undone.
+                    if !failed {
+                        this.applied = this.adopt(reported.rate_limits, wanted, cx);
+                    }
+                    this.apply(cx);
+                } else if failed {
+                    this.restore(cx);
+                } else {
+                    this.applied = this.adopt(reported.rate_limits, wanted, cx);
+                }
+            });
+        }));
+    }
+
+    /// The engine refused the change: the saved choices, and every
+    /// field, go back to those it last took.
+    fn restore(&mut self, cx: &mut Context<Self>) {
+        let applied = self.applied;
+        self.debounce = None;
+        Prefs::update(cx, |s| s.network = applied);
+        for which in Number::ALL {
+            self.field(which).clone().update(cx, |f, cx| {
+                f.clear(cx);
+                f.insert(&which.text(&applied), cx);
+            });
+        }
+        self.errors = [None; 6];
+        cx.notify();
+    }
+
+    /// Takes the caps the engine reports for `sent`: a raised cap is
+    /// saved and shown as raised, unless the field changed meanwhile.
+    /// Returns the choices the engine took.
+    fn adopt(
+        &mut self,
+        reported: torrent::RateLimits,
+        sent: NetworkPrefs,
+        cx: &mut Context<Self>,
+    ) -> NetworkPrefs {
+        let kib = |cap: Option<std::num::NonZeroU32>| cap.map_or(0, |c| c.get() / 1024);
+        let (download, upload) = (kib(reported.download), kib(reported.upload));
+        let shown = NetworkPrefs {
+            download_kib: download,
+            upload_kib: upload,
+            ..sent
+        };
+        if (download, upload) == (sent.download_kib, sent.upload_kib) {
+            return shown;
+        }
+        for which in [Number::Download, Number::Upload] {
+            let field = self.field(which).clone();
+            let unchanged = field.read(cx).text().trim() == which.text(&sent);
+            if unchanged {
+                field.update(cx, |f, cx| {
+                    f.clear(cx);
+                    f.insert(&which.text(&shown), cx);
+                });
+            }
+        }
+        // The typed text changed: no second apply for the same caps.
+        self.debounce = None;
+        if Prefs::settings(cx).network == sent {
+            Prefs::update(cx, |s| {
+                s.network.download_kib = download;
+                s.network.upload_kib = upload;
+            });
+        }
+        cx.notify();
+        shown
+    }
+
+    /// Opens the system folder picker for a new downloads folder.
+    pub fn pick_folder(&mut self, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(cx.t("network-folder-picker-accept")),
+        });
+        self.picking = Some(cx.spawn(async move |this, cx| {
+            let answer = chosen.await;
+            let _ = this.update(cx, |this, cx| {
+                this.picking = None;
+                match answer {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            this.use_folder(&path, cx);
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => {
+                        tracing::info!("no folder picker: {e:#}");
+                        this.folder_error = Some(FolderProblem::NoPicker);
+                        this.typing = true;
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        this.folder_error = Some(FolderProblem::NoPicker);
+                        this.typing = true;
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+    }
+
+    fn use_typed_folder(&mut self, cx: &mut Context<Self>) {
+        let typed = self.path_field.read(cx).text().to_owned();
+        if typed.trim().is_empty() {
+            return;
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let path = crate::ui::folders::expand_typed(&typed, home.as_deref());
+        self.use_folder(&path, cx);
+    }
+
+    /// Makes `path` the downloads folder for the downloads started from
+    /// now on, if it can be one and nothing lives in the current one.
+    pub fn use_folder(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let control = self.control(cx);
+        let library = &Prefs::settings(cx).library;
+        let current_root = control
+            .as_ref()
+            .map(|c| c.engine_root())
+            .or_else(|| library.engine_root());
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let folder = match check_folder(path, current_root.as_deref(), home.as_deref()) {
+            Ok(folder) => folder,
+            Err(e) => {
+                self.folder_error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        if library.downloads_folder().as_deref() == Some(folder.as_path()) {
+            self.folder_error = None;
+            cx.notify();
+            return;
+        }
+        let Some(control) = control else {
+            self.save_folder(folder, cx);
+            return;
+        };
+        let root = folder.join(".engine");
+        let answer = cx.background_spawn(async move { control.set_engine_root(root) });
+        self.moving = Some(cx.spawn(async move |this, cx| {
+            let result = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.moving = None;
+                match result {
+                    Ok(()) => this.save_folder(folder, cx),
+                    Err(DownloadError::RootInUse) => {
+                        this.folder_error = Some(FolderProblem::InUse);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        tracing::warn!("cannot move the downloads folder: {}", log_text(&e));
+                        this.folder_error = Some(FolderProblem::Failed);
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+    }
+
+    fn save_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        Prefs::update(cx, |s| s.library.downloads_folder = Some(folder));
+        self.folder_error = None;
+        self.typing = false;
+        self.path_field.update(cx, TextField::clear);
+        cx.notify();
+    }
+
+    fn number(&self, which: Number, unit: Option<&'static str>, cx: &Context<Self>) -> gpui::Div {
+        let theme = Theme::get(cx);
+        div()
+            .debug_selector(move || which.selector().to_owned())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme.spacing.sm)
+            .child(div().w(px(112.0)).child(self.field(which).clone()))
+            .when_some(unit, |d, unit| {
+                d.child(
+                    div()
+                        .text_size(theme.text.caption)
+                        .text_color(theme.colors.text_muted)
+                        .child(cx.t(unit)),
+                )
+            })
+    }
+
+    /// A row with a number, and its error under it.
+    fn number_row(
+        &self,
+        label: &'static str,
+        which: Number,
+        unit: Option<&'static str>,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let control = self.number(which, unit, cx);
+        let error = self.error(which).map(|id| cx.t(id));
+        with_line(
+            row(div().child(cx.t(label)), None, Some(control), cx),
+            error.map(|e| (which.error_selector(), e, true)),
+            cx,
+        )
+    }
+
+    /// A row that is a switch.
+    fn switch(
+        id: &'static str,
+        label: &'static str,
+        on: bool,
+        cx: &Context<Self>,
+        edit: fn(&mut NetworkPrefs, bool),
+    ) -> gpui::AnyElement {
+        let me = cx.entity().downgrade();
+        div()
+            .px(px(12.0))
+            .py(px(13.0))
+            .child(switch_row(
+                id,
+                cx.t(label),
+                on,
+                true,
+                cx,
+                move |_, _, cx| {
+                    let _ = me.update(cx, |this, cx| this.flip(cx, |p| edit(p, !on)));
+                },
+            ))
+            .into_any_element()
+    }
+
+    /// The downloads folder: its path, Change…, and the typed path
+    /// once the picker turned out to be missing.
+    fn folder_row(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = Theme::get(cx).clone();
+        let folder = Prefs::settings(cx)
+            .library
+            .downloads_folder()
+            .map_or_else(SharedString::default, |p| {
+                SharedString::from(p.display().to_string())
+            });
+        let pick = cx.entity().downgrade();
+        let change = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(theme.spacing.md)
+            .child(
+                div()
+                    .debug_selector(|| "network-folder-path".into())
+                    .min_w_0()
+                    .text_size(theme.text.caption)
+                    .text_color(theme.colors.text_sub)
+                    .child(folder),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "network-folder-change".into())
+                    .child(button(
+                        "network-folder-change",
+                        cx.t("network-folder-change"),
+                        false,
+                        cx,
+                        move |_, _, cx| {
+                            let _ = pick.update(cx, NetworkView::pick_folder);
+                        },
+                    )),
+            );
+        let typed = self.typing.then(|| {
+            let use_it = cx.entity().downgrade();
+            div()
+                .px(px(18.0))
+                .pb(px(12.0))
+                .flex()
+                .gap(theme.spacing.sm)
+                .child(
+                    div()
+                        .debug_selector(|| "network-folder-typed".into())
+                        .flex_1()
+                        .child(self.path_field.clone()),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "network-folder-use".into())
+                        .child(button(
+                            "network-folder-use",
+                            cx.t("network-folder-use"),
+                            false,
+                            cx,
+                            move |_, _, cx| {
+                                let _ = use_it.update(cx, NetworkView::use_typed_folder);
+                            },
+                        )),
+                )
+        });
+        let folder_row = with_line(
+            row(div().child(cx.t("network-folder")), None, Some(change), cx),
+            self.folder_error
+                .map(|e| ("network-folder-error", cx.t(e.id()), true)),
+            cx,
+        );
+        div()
+            .flex()
+            .flex_col()
+            .child(folder_row)
+            .children(typed)
+            .into_any_element()
+    }
+
+    fn general(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let folder_row = self.folder_row(cx);
+        vec![
+            block("network-where", cx.t("network-where"), vec![folder_row], cx),
+            block(
+                "network-seeding",
+                cx.t("network-seeding"),
+                vec![
+                    self.number_row("network-ratio", Number::Ratio, None, cx),
+                    self.number_row(
+                        "network-hours",
+                        Number::Hours,
+                        Some("network-unit-hours"),
+                        cx,
+                    ),
+                ],
+                cx,
+            ),
+            block(
+                "network-speed",
+                cx.t("network-speed"),
+                vec![
+                    self.number_row(
+                        "network-download",
+                        Number::Download,
+                        Some("network-unit-rate"),
+                        cx,
+                    ),
+                    self.number_row(
+                        "network-upload",
+                        Number::Upload,
+                        Some("network-unit-rate"),
+                        cx,
+                    ),
+                ],
+                cx,
+            ),
+        ]
+    }
+
+    fn connection(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let theme = Theme::get(cx).clone();
+        let prefs = Prefs::settings(cx).network;
+        let mut listening = vec![Self::switch(
+            "network-listen",
+            "network-listen",
+            prefs.listen,
+            cx,
+            |p, on| p.listen = on,
+        )];
+        if prefs.listen {
+            let ports = div()
+                .debug_selector(|| "network-ports".into())
+                .flex()
+                .items_center()
+                .gap(theme.spacing.sm)
+                .child(self.number(Number::PortFrom, None, cx))
+                .child(
+                    div()
+                        .text_color(theme.colors.text_muted)
+                        .child(SharedString::from("–")),
+                )
+                .child(self.number(Number::PortTo, None, cx));
+            let error = [Number::PortFrom, Number::PortTo]
+                .into_iter()
+                .find_map(|w| self.error(w).map(|id| (w.error_selector(), cx.t(id), true)));
+            listening.push(with_line(
+                row(div().child(cx.t("network-ports")), None, Some(ports), cx),
+                error,
+                cx,
+            ));
+            listening.push(Self::switch(
+                "network-upnp",
+                "network-upnp",
+                prefs.upnp,
+                cx,
+                |p, on| p.upnp = on,
+            ));
+        }
+        let lan = with_line(
+            Self::switch(
+                "network-lan",
+                "network-lan",
+                prefs.allow_lan,
+                cx,
+                |p, on| p.allow_lan = on,
+            ),
+            prefs
+                .allow_lan
+                .then(|| ("network-lan-warning", cx.t("network-lan-warning"), false)),
+            cx,
+        );
+        vec![
+            block(
+                "network-connections",
+                cx.t("network-connections"),
+                listening,
+                cx,
+            ),
+            block(
+                "network-peers",
+                cx.t("network-peers"),
+                vec![
+                    Self::switch("network-dht", "network-dht", prefs.dht, cx, |p, on| {
+                        p.dht = on;
+                    }),
+                    Self::switch(
+                        "network-trackers",
+                        "network-trackers",
+                        prefs.trackers,
+                        cx,
+                        |p, on| p.trackers = on,
+                    ),
+                    lan,
+                ],
+                cx,
+            ),
+        ]
+    }
+}
+
+/// An error for the log: the kind, never the engine's own words, which
+/// may name a file.
+fn log_text(e: &DownloadError) -> &'static str {
+    match e {
+        DownloadError::Engine(_) => "the engine refused",
+        DownloadError::RootInUse => "downloads use the folder",
+        DownloadError::FolderUnavailable => "the folder is not there",
+        _ => "the download service failed",
+    }
+}
+
+/// `el` with a line under it: an error, or a warning when not `error`.
+fn with_line(
+    el: impl IntoElement,
+    line: Option<(&'static str, SharedString, bool)>,
+    cx: &gpui::App,
+) -> gpui::AnyElement {
+    let theme = Theme::get(cx);
+    let c = theme.colors;
+    div()
+        .flex()
+        .flex_col()
+        .child(el)
+        .when_some(line, |d, (selector, text, error)| {
+            let color = if error { c.error } else { c.accent };
+            d.child(
+                div()
+                    .debug_selector(move || selector.to_owned())
+                    .px(px(18.0))
+                    .pb(px(12.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(theme.text.small)
+                    .text_color(color)
+                    .child(icon(Icon::Alert, 14.0, color))
+                    .child(text),
+            )
+        })
+        .into_any_element()
+}
+
+/// A titled panel of rows.
+fn block(
+    selector: &'static str,
+    title: SharedString,
+    rows: Vec<gpui::AnyElement>,
+    cx: &gpui::App,
+) -> gpui::AnyElement {
+    let theme = Theme::get(cx);
+    div()
+        .debug_selector(move || selector.to_owned())
+        .flex()
+        .flex_col()
+        .gap(theme.spacing.md)
+        .child(div().pt(px(14.0)).child(section_title(title, cx)))
+        .child(panel(rows, cx))
+        .into_any_element()
+}
+
+impl Render for NetworkView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.frames += 1;
+        }
+        let theme = Theme::get(cx).clone();
+        let me = cx.entity().downgrade();
+        let tabs = segmented(
+            &[
+                ("network-tab-general", cx.t("network-tab-general")),
+                ("network-tab-connection", cx.t("network-tab-connection")),
+            ],
+            usize::from(self.tab == Tab::Connection),
+            cx,
+            move |ix, cx| {
+                let tab = if ix == 0 {
+                    Tab::General
+                } else {
+                    Tab::Connection
+                };
+                let _ = me.update(cx, |this, cx| this.show(tab, cx));
+            },
+        );
+        let blocks = match self.tab {
+            Tab::General => self.general(cx),
+            Tab::Connection => self.connection(cx),
+        };
+        let apply_error = self.apply_error.then(|| {
+            with_line(
+                div(),
+                Some(("network-apply-error", cx.t("network-error-apply"), true)),
+                cx,
+            )
+        });
+        div()
+            .debug_selector(|| "network".into())
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.md)
+            .child(div().flex().child(tabs))
+            .children(apply_error)
+            .children(blocks)
+    }
+}
