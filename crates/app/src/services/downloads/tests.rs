@@ -1038,20 +1038,38 @@ fn stopping_seeding_makes_it_done_at_once_and_drops_the_engine_copy() {
 #[test]
 fn a_link_conflict_shows_until_the_user_keeps_the_link() {
     let (fx, id) = seeding_download(Fixture::new(), 76);
-    assert!(!fx.service.rows()[0].conflict);
+    assert!(!fx.service.rows()[0].download.link_conflict);
     let lists = fx.recorder.lists.lock().unwrap().len();
     fx.service.note_conflict(id);
-    assert!(fx.service.rows()[0].conflict);
+    assert!(fx.service.rows()[0].download.link_conflict);
     assert!(
         fx.recorder.lists.lock().unwrap().len() > lists,
         "the screens hear of it"
     );
     fx.service.keep_link(id).unwrap();
-    assert!(!fx.service.rows()[0].conflict);
+    assert!(!fx.service.rows()[0].download.link_conflict);
     assert!(matches!(
         fx.service.keep_link(DownloadId::from_raw(9999)),
         Err(DownloadError::NotFound)
     ));
+}
+
+/// Placement does not run again for a placed download, so the conflict
+/// it found is kept with the download, and so is the user's answer.
+#[test]
+fn a_link_conflict_is_still_shown_after_a_restart_until_kept() {
+    let (fx, id) = seeding_download(Fixture::new(), 77);
+    fx.service.note_conflict(id);
+    assert!(fx.stored(id).link_conflict, "stored");
+    let fx = fx.restart();
+    assert!(fx.service.rows()[0].download.link_conflict, "shown again");
+    fx.service.keep_link(id).unwrap();
+    assert!(!fx.stored(id).link_conflict);
+    let fx = fx.restart();
+    assert!(
+        !fx.service.rows()[0].download.link_conflict,
+        "kept for good"
+    );
 }
 
 #[test]

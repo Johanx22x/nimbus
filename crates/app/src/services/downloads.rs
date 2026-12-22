@@ -825,12 +825,6 @@ pub struct DownloadRow {
     /// downloads folder is unavailable on a download that needs the
     /// engine, cleared once the engine starts.
     pub held: Option<FailureReason>,
-    /// Placement found its work linked to another entry of the tracker
-    /// it was picked for ([`super::placement::Link::Conflict`]), and the
-    /// link was left as it is: shown until the user keeps it
-    /// ([`DownloadService::keep_link`]). Not stored: placement does not
-    /// run again for a placed download, so it is gone after a restart.
-    pub conflict: bool,
 }
 
 impl DownloadRow {
@@ -961,7 +955,6 @@ impl Tracked {
                 download,
                 live: None,
                 held: None,
-                conflict: false,
             },
             written: counts,
             latest: counts,
@@ -1531,26 +1524,29 @@ impl DownloadService {
     }
 
     /// Placement left the work of `id` linked to another tracker entry
-    /// ([`DownloadRow::conflict`]).
+    /// ([`Download::link_conflict`]): stored, since placement does not
+    /// run again for a placed download.
     pub fn note_conflict(&self, id: DownloadId) {
-        let _ = self.act(|_, inner, _| {
-            if let Some(tracked) = inner.rows.get_mut(&id) {
-                tracked.row.conflict = true;
-            }
-            Ok(())
-        });
+        if let Err(e) = self.set_link_conflict(id, true) {
+            tracing::warn!("cannot record the link conflict of {id}: {e}");
+        }
     }
 
     /// The user keeps the work's link as it is: the conflict of `id` is
-    /// no longer shown.
+    /// no longer shown, after a restart included.
     ///
     /// # Errors
     ///
-    /// [`DownloadError::NotFound`].
+    /// [`DownloadError::NotFound`], or the database failing.
     pub fn keep_link(&self, id: DownloadId) -> Result<(), DownloadError> {
-        self.act(|_, inner, _| {
+        self.set_link_conflict(id, false)
+    }
+
+    fn set_link_conflict(&self, id: DownloadId, conflict: bool) -> Result<(), DownloadError> {
+        self.act(|this, inner, _| {
             let tracked = inner.rows.get_mut(&id).ok_or(DownloadError::NotFound)?;
-            tracked.row.conflict = false;
+            this.store.download_set_link_conflict(id, conflict)?;
+            tracked.row.download.link_conflict = conflict;
             Ok(())
         })
     }

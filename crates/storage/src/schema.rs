@@ -348,6 +348,11 @@ CREATE TABLE entry_conflicts (
 ///   case-sensitive. On a case-insensitive file system two records could
 ///   name one file; the size, time and hash check before deleting is
 ///   then what keeps the other file.
+/// - `link_conflict` is set when placement found the download's work
+///   linked to another entry of the tracker it was picked for and left
+///   the link as it was, and cleared once the user keeps the link: the
+///   Downloads screen shows it across restarts, since placement does not
+///   run again for a placed download.
 /// - `download_folders` lists the work folders Teno created itself in a
 ///   managed folder (`root`, absolute; recorded right after creating one,
 ///   never for one that was already there), so removal may delete a work
@@ -380,6 +385,7 @@ CREATE TABLE downloads (
     delete_library_copy INTEGER NOT NULL DEFAULT 0 CHECK (delete_library_copy IN (0, 1)),
     work_title          TEXT CHECK (length(work_title) BETWEEN 1 AND 512),
     library_root        BLOB CHECK (length(library_root) >= 1),
+    link_conflict       INTEGER NOT NULL DEFAULT 0 CHECK (link_conflict IN (0, 1)),
     UNIQUE (id, kind),
     CHECK (torrent IS NOT NULL OR magnet IS NOT NULL),
     CHECK ((tracker IS NULL) = (remote_id IS NULL)),

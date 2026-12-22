@@ -239,7 +239,7 @@ impl Item {
                 Some(Note::Failed(FailureReason::Engine(String::new())))
             }
             (_, _, Some(reason)) => Some(Note::Held(reason.clone())),
-            _ if row.conflict => Some(Note::Conflict),
+            _ if d.link_conflict => Some(Note::Conflict),
             _ => None,
         };
         let group = match d.state {

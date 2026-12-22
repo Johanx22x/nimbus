@@ -582,10 +582,10 @@ fn row(raw: i64, state: DownloadState) -> DownloadRow {
             completed_at: None,
             seed_until: None,
             delete_library_copy: false,
+            link_conflict: false,
         },
         live: None,
         held: None,
-        conflict: false,
     }
 }
 
