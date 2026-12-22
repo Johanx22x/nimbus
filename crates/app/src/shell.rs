@@ -167,18 +167,33 @@ fn no_wire_trace() -> tracing_subscriber::filter::FilterFn<impl Fn(&tracing::Met
 /// information, by default), never the HTTP wire traces nor anything
 /// the download engine logs.
 fn init_logging() {
-    use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
+    subscriber(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,app=info")),
+        std::io::stderr,
+        std::io::IsTerminal::is_terminal(&std::io::stderr()),
+    )
+    .init();
+}
+
+/// The app's log subscriber: `filter` as `RUST_LOG` says, then
+/// [`no_wire_trace`] whatever it says. The tests build theirs here too.
+fn subscriber<W>(
+    filter: tracing_subscriber::EnvFilter,
+    writer: W,
+    ansi: bool,
+) -> impl tracing::Subscriber + Send + Sync + 'static
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    use tracing_subscriber::layer::SubscriberExt as _;
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,app=info")),
-        )
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .with_env_filter(filter)
+        .with_writer(writer)
+        .with_ansi(ansi)
         .finish()
         .with(no_wire_trace())
-        .init();
 }
 
 /// Runs the app. Returns when the last window closes, or at once when
@@ -627,11 +642,11 @@ mod tests {
         }
     }
 
-    /// What a subscriber built like [`init_logging`]'s, with `RUST_LOG`
-    /// at `trace`, writes while `f` runs.
+    /// What [`init_logging`]'s subscriber, with `RUST_LOG` asking for
+    /// everything and for the engine and its HTTP stack by name, writes
+    /// while `f` runs.
     fn capture(f: impl FnOnce()) -> String {
         use std::sync::{Arc, Mutex};
-        use tracing_subscriber::layer::SubscriberExt as _;
 
         #[derive(Clone, Default)]
         struct Sink(Arc<Mutex<Vec<u8>>>);
@@ -646,12 +661,11 @@ mod tests {
         }
         let sink = Sink::default();
         let writer = sink.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::new("trace"))
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish()
-            .with(no_wire_trace());
+        let subscriber = subscriber(
+            tracing_subscriber::EnvFilter::new("trace,librqbit=trace,reqwest=trace,ureq=trace"),
+            move || writer.clone(),
+            false,
+        );
         tracing::subscriber::with_default(subscriber, f);
         String::from_utf8(sink.0.lock().unwrap().clone()).unwrap()
     }
