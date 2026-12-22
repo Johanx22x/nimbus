@@ -23,13 +23,20 @@ pub enum Mode {
 /// How a page is scaled to its stage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Fit {
+    /// The whole view inside the stage: as large as fits both ways.
+    #[default]
+    Page,
     /// As wide as the stage; taller pages scroll.
     Width,
-    /// As tall as the stage.
-    #[default]
+    /// As tall as the stage; wider views pan.
     Height,
     /// One image pixel per logical pixel.
     Original,
+}
+
+impl Fit {
+    /// Every fit, in the order menus list them.
+    pub const ALL: [Self; 4] = [Self::Page, Self::Width, Self::Height, Self::Original];
 }
 
 /// Where the reader is drawn.
@@ -147,10 +154,44 @@ pub fn page_box(fit: Fit, stage: Extent, columns: usize, image: Extent) -> Exten
         UNKNOWN_PAGE
     };
     match fit {
+        Fit::Page => contain(Extent::new(column, stage.h), image),
         Fit::Width => Extent::new(column, column * image.h / image.w),
         Fit::Height => Extent::new(stage.h * image.w / image.h, stage.h),
         Fit::Original => image,
     }
+}
+
+/// The boxes the pages of one view are drawn in, side by side: every page
+/// as tall as the others, so that a spread reads as one picture, and
+/// together as large as `fit` asks. [`Fit::Original`] draws each page at
+/// its own size.
+#[must_use]
+pub fn spread_boxes(fit: Fit, stage: Extent, images: &[Extent]) -> Vec<Extent> {
+    let images: Vec<Extent> = images
+        .iter()
+        .map(|i| {
+            if i.w > 0.0 && i.h > 0.0 {
+                *i
+            } else {
+                UNKNOWN_PAGE
+            }
+        })
+        .collect();
+    // The view's width for each pixel of its height.
+    let aspect: f32 = images.iter().map(|i| i.w / i.h).sum();
+    if aspect <= 0.0 {
+        return images;
+    }
+    let height = match fit {
+        Fit::Original => return images,
+        Fit::Height => stage.h,
+        Fit::Width => stage.w / aspect,
+        Fit::Page => stage.h.min(stage.w / aspect),
+    };
+    images
+        .iter()
+        .map(|i| Extent::new(height * i.w / i.h, height))
+        .collect()
 }
 
 /// The largest size `image` fits in `stage` without cropping: the docked
@@ -345,6 +386,10 @@ mod tests {
             Extent::new(400.0, 800.0)
         );
         assert_eq!(page_box(Fit::Original, stage, 1, page), page);
+        assert_eq!(
+            page_box(Fit::Page, stage, 1, page),
+            Extent::new(400.0, 800.0)
+        );
         assert_eq!(contain(stage, page), Extent::new(400.0, 800.0));
         assert_eq!(
             contain(stage, Extent::new(2000.0, 1000.0)),
@@ -353,6 +398,31 @@ mod tests {
         // A page with no size yet gets paper proportions.
         let unknown = page_box(Fit::Height, stage, 1, Extent::default());
         assert!((unknown.w - 800.0 * 1000.0 / 1414.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_spread_fits_the_stage_at_one_height() {
+        let stage = Extent::new(1000.0, 800.0);
+        // A narrow page and a wider one.
+        let pages = [Extent::new(500.0, 1000.0), Extent::new(800.0, 1000.0)];
+        for fit in [Fit::Page, Fit::Width, Fit::Height] {
+            let boxes = spread_boxes(fit, stage, &pages);
+            assert!((boxes[0].h - boxes[1].h).abs() < 0.01, "{fit:?}: {boxes:?}");
+        }
+        let page = spread_boxes(Fit::Page, stage, &pages);
+        let width: f32 = page.iter().map(|b| b.w).sum();
+        assert!(width <= stage.w + 0.01 && page[0].h <= stage.h + 0.01);
+        // Wide pages: the width binds, not the height.
+        assert!((width - stage.w).abs() < 0.01, "{page:?}");
+        // On a wide stage the height binds.
+        let wide = spread_boxes(Fit::Page, Extent::new(3000.0, 800.0), &pages);
+        assert!((wide[0].h - 800.0).abs() < 0.01);
+        let width = spread_boxes(Fit::Width, stage, &pages);
+        assert!((width.iter().map(|b| b.w).sum::<f32>() - 1000.0).abs() < 0.01);
+        assert_eq!(spread_boxes(Fit::Original, stage, &pages), pages);
+        // Pages with no size yet get paper proportions.
+        let unknown = spread_boxes(Fit::Page, stage, &[Extent::default()]);
+        assert!((unknown[0].h - 800.0).abs() < 0.01);
     }
 
     #[test]

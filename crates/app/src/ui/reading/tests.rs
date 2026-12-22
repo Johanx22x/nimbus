@@ -800,7 +800,7 @@ fn a_book_that_names_no_direction_opens_right_to_left_by_default(cx: &mut TestAp
 #[test]
 fn page_fit_defaults_map_to_the_reader() {
     use crate::settings::{PageFit, ReadMode};
-    assert_eq!(fit_of(PageFit::Page), Fit::Height);
+    assert_eq!(fit_of(PageFit::Page), Fit::Page);
     assert_eq!(fit_of(PageFit::Height), Fit::Height);
     assert_eq!(fit_of(PageFit::Width), Fit::Width);
     for (stored, mode) in [

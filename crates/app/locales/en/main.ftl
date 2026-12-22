@@ -398,6 +398,7 @@ reader-expand = Full view
 reader-mode-single = Single
 reader-mode-spread = Two pages
 reader-mode-webtoon = Strip
+reader-fit-page = Fit page
 reader-fit-width = Fit width
 reader-fit-height = Fit height
 reader-fit-original = Original

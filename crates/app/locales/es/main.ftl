@@ -401,6 +401,7 @@ reader-expand = Vista completa
 reader-mode-single = Una página
 reader-mode-spread = Dos páginas
 reader-mode-webtoon = Tira
+reader-fit-page = Ajustar a la página
 reader-fit-width = Ajustar al ancho
 reader-fit-height = Ajustar al alto
 reader-fit-original = Original

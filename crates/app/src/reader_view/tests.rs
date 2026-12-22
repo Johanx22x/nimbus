@@ -841,21 +841,77 @@ fn the_page_scroll_stays_within_a_smaller_page(cx: &mut TestAppContext) {
 fn a_page_wider_than_the_screen_pans(cx: &mut TestAppContext) {
     let mut rig = open(cx, FakeBook::sized(2, 8000, 100), 0, Mode::Single);
     rig.update(|r, cx| r.set_fit(Fit::Original, cx));
-    let pan = |rig: &mut Rig<'_>| rig.reader.read_with(rig.cx, |r, _| r.pan_x);
-    rig.wheel(ScrollDelta::Pixels(point(px(-300.0), px(0.0))));
-    assert!((pan(&mut rig) - 300.0).abs() < 0.5);
+    let pan = |rig: &mut Rig<'_>| rig.reader.read_with(rig.cx, |r, _| r.pan_left());
     let (w, h) = rig.viewport();
+    let end = 8000.0 - w;
+    // Right to left: the page opens at its right edge.
+    assert!((pan(&mut rig) - end).abs() < 0.5, "{}", pan(&mut rig));
+    rig.wheel(ScrollDelta::Pixels(point(px(300.0), px(0.0))));
+    assert!((pan(&mut rig) - (end - 300.0)).abs() < 0.5);
     let (x, y) = (w / 2.0, h / 2.0);
     rig.mouse_down(x, y);
-    rig.mouse_move(x - 100.0, y);
-    rig.mouse_up(x - 100.0, y);
-    assert!((pan(&mut rig) - 400.0).abs() < 0.5);
-    rig.wheel(ScrollDelta::Pixels(point(px(-100_000.0), px(0.0))));
-    assert!(
-        (pan(&mut rig) - (8000.0 - w)).abs() < 0.5,
-        "panned past the edge"
-    );
+    rig.mouse_move(x + 100.0, y);
+    rig.mouse_up(x + 100.0, y);
+    assert!((pan(&mut rig) - (end - 400.0)).abs() < 0.5);
+    rig.wheel(ScrollDelta::Pixels(point(px(100_000.0), px(0.0))));
+    assert!(pan(&mut rig).abs() < 0.5, "panned past the edge");
     assert_eq!(rig.page(), 0, "a sideways wheel turned the page");
+}
+
+#[gpui::test]
+fn a_spread_wider_than_the_screen_opens_where_reading_starts(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::sized(4, 48, 48), 1, Mode::Spread);
+    rig.update(|r, cx| r.set_fit(Fit::Height, cx));
+    let (w, _) = rig.viewport();
+    // Right to left: page 2 is the right one, and shows whole.
+    let first = rig.cx.debug_bounds("reader-page-1").expect("page 2");
+    assert!(first.right().as_f32() <= w + 0.5, "{first:?}");
+    assert!((first.right().as_f32() - w).abs() < 0.5, "{first:?}");
+    let second = rig.cx.debug_bounds("reader-page-2").expect("page 3");
+    assert!(second.right() <= first.left() + px(0.5));
+}
+
+/// Pages 1 and 2 of a book whose page 2 is wider than page 1.
+fn mixed_spread() -> FakeBook {
+    let mut source = FakeBook::new(4);
+    source.data[2] = Some(cbz::page_png(2, 44, 48));
+    source
+}
+
+#[gpui::test]
+fn a_spread_fits_inside_the_stage_at_one_height(cx: &mut TestAppContext) {
+    let mut rig = open(cx, mixed_spread(), 1, Mode::Spread);
+    for (w, h) in [
+        (880.0, 600.0),
+        (1280.0, 800.0),
+        (2560.0, 1440.0),
+        (360.0, 640.0),
+    ] {
+        rig.cx.simulate_resize(gpui::size(px(w), px(h)));
+        rig.draw();
+        let stage = rig.cx.debug_bounds("reader-stage").expect("the stage");
+        let a = rig.cx.debug_bounds("reader-page-1").expect("page 2");
+        let b = rig.cx.debug_bounds("reader-page-2").expect("page 3");
+        assert!(
+            (a.size.height - b.size.height).abs() < px(0.5),
+            "{w}: {a:?} {b:?}"
+        );
+        for page in [a, b] {
+            assert!(
+                page.left() >= stage.left() - px(0.5)
+                    && page.right() <= stage.right() + px(0.5)
+                    && page.top() >= stage.top() - px(0.5)
+                    && page.bottom() <= stage.bottom() + px(0.5),
+                "{w}: {page:?} outside {stage:?}"
+            );
+        }
+        // Centred both ways.
+        let (left, right) = (b.left().min(a.left()), a.right().max(b.right()));
+        let margins = (left - stage.left(), stage.right() - right);
+        assert!((margins.0 - margins.1).abs() <= px(1.0), "{w}: {margins:?}");
+        let margins = (a.top() - stage.top(), stage.bottom() - a.bottom());
+        assert!((margins.0 - margins.1).abs() <= px(1.0), "{w}: {margins:?}");
+    }
 }
 
 #[gpui::test]
@@ -1248,7 +1304,7 @@ fn the_top_bar_has_icon_buttons_and_a_fit_menu(cx: &mut TestAppContext) {
     rig.draw();
     let original = rig
         .cx
-        .debug_bounds("reader-fit-2")
+        .debug_bounds("reader-fit-3")
         .expect("the menu lists Original");
     rig.cx.simulate_click(original.center(), Modifiers::none());
     rig.draw();

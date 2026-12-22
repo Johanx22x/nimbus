@@ -148,7 +148,8 @@ pub fn default_mode(mode: ReadMode) -> Mode {
 #[must_use]
 pub fn fit_of(fit: PageFit) -> Fit {
     match fit {
-        PageFit::Page | PageFit::Height => Fit::Height,
+        PageFit::Page => Fit::Page,
+        PageFit::Height => Fit::Height,
         PageFit::Width => Fit::Width,
     }
 }

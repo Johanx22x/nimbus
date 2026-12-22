@@ -10,12 +10,11 @@ use gpui::{
     ParentElement, Render, Rgba, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
     Window, canvas, div, img, prelude::FluentBuilder as _, px,
 };
-use reader::Direction;
 
 use super::{
     CloseReader, Extent, FirstPage, Fit, KEY_CONTEXT, LastPage, Mode, NextPage, PageError,
     PageImage, PageState, Presentation, PreviousPage, ReaderView, TURN_SLIDE, TurnLeft, TurnRight,
-    bars_animation, clamp_dock, contain, page_box, scrub_segments, snap_animation, turn_animation,
+    bars_animation, clamp_dock, page_box, scrub_segments, snap_animation, turn_animation,
 };
 use crate::{
     i18n::Translate,
@@ -198,10 +197,6 @@ fn glass_button(
 }
 
 impl ReaderView {
-    fn rtl(&self) -> bool {
-        self.direction == Direction::RightToLeft
-    }
-
     /// "3 / 24", or "2–3 / 24" for a spread.
     fn page_label(&self, cx: &App) -> SharedString {
         let view = self.visible();
@@ -230,6 +225,7 @@ impl ReaderView {
         let theme = Theme::get(cx).clone();
         let frame = div()
             .id(("page", index))
+            .debug_selector(move || format!("reader-page-{index}"))
             .flex_none()
             .w(px(size.w))
             .h(px(size.h));
@@ -314,11 +310,11 @@ impl ReaderView {
         }
     }
 
-    /// The pages of the current view, laid out by `boxes` and wrapped in
-    /// the page-turn animation.
+    /// The pages of the current view in `boxes` (reading order), wrapped
+    /// in the page-turn animation.
     fn paged_content(
         &mut self,
-        boxes: impl Fn(&Self, usize, Extent) -> Extent,
+        boxes: &[Extent],
         compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -327,15 +323,13 @@ impl ReaderView {
         let device = self.device_scale;
         let mut pages: Vec<AnyElement> = states
             .into_iter()
-            .map(|(i, state)| {
-                let size = boxes(self, view.len(), self.size_of(i));
-                Self::page_element(i, state, size, compact, device, cx)
-            })
+            .zip(boxes)
+            .map(|((i, state), size)| Self::page_element(i, state, *size, compact, device, cx))
             .collect();
         if self.rtl() {
             pages.reverse();
         }
-        let base = -self.pan_x;
+        let base = -self.pan_left();
         let content = div()
             .relative()
             .flex()
@@ -380,7 +374,7 @@ impl ReaderView {
         self.release_unheld(cx);
         let fit = self.strip_fit();
         let stage = self.stage;
-        let pan = self.pan_x;
+        let pan = self.pan_left();
         let device = self.device_scale;
         let mut pages = Vec::with_capacity(visible.len());
         for i in visible {
@@ -459,14 +453,10 @@ impl ReaderView {
         } else if self.mode == Mode::Webtoon {
             self.strip(window, cx)
         } else {
-            let fit = self.fit;
             let tall = self.page_overflow() > 0.0;
             let wide = self.overflow_x() > 0.0;
-            let content = self.paged_content(
-                move |this, columns, image| page_box(fit, this.stage, columns, image),
-                false,
-                cx,
-            );
+            let boxes = self.view_boxes();
+            let content = self.paged_content(&boxes, false, cx);
             div()
                 .size_full()
                 .overflow_hidden()
@@ -501,6 +491,7 @@ impl ReaderView {
             )
             .child(
                 div()
+                    .debug_selector(|| "reader-stage".into())
                     .absolute()
                     .inset_0()
                     .child(measure_stage(view))
@@ -675,13 +666,16 @@ impl ReaderView {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let fits = [
+            (Fit::Page, cx.t("reader-fit-page")),
             (Fit::Width, cx.t("reader-fit-width")),
             (Fit::Height, cx.t("reader-fit-height")),
             (Fit::Original, cx.t("reader-fit-original")),
         ];
         let rows = fits
             .into_iter()
-            .filter(|(fit, _)| self.mode != Mode::Webtoon || *fit != Fit::Height)
+            .filter(|(fit, _)| {
+                self.mode != Mode::Webtoon || matches!(fit, Fit::Width | Fit::Original)
+            })
             .map(|(fit, label)| {
                 let on = self.fit == fit;
                 let el = div()
@@ -979,7 +973,8 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let view = cx.entity();
-        let content = self.paged_content(|this, _, image| contain(this.stage, image), mini, cx);
+        let boxes = self.view_boxes();
+        let content = self.paged_content(&boxes, mini, cx);
         div().flex_1().min_h_0().relative().overflow_hidden().child(
             div()
                 .absolute()

@@ -60,7 +60,7 @@ use reader::{Direction, PageSource};
 pub use layout::{
     CORNER_MARGIN, Corner, DOCK_DEFAULT, DOCK_MAX, DOCK_MIN, Extent, Fit, MAIN_MIN, Mode,
     Presentation, SCRUB_SEGMENTS, UNKNOWN_PAGE, WHEEL_TURN_PX, clamp_dock, contain, corner_origin,
-    nearest_corner, next_view, page_box, previous_view, scrub_segments, view_at,
+    nearest_corner, next_view, page_box, previous_view, scrub_segments, spread_boxes, view_at,
 };
 pub use pages::{PageError, PageImage, PageState, TEXTURE_LIMIT};
 pub use strip::{Anchor, Strip};
@@ -263,7 +263,9 @@ pub struct ReaderView {
     wheel: WheelTurns,
     /// How far a page taller than the stage is scrolled down, in pixels.
     page_scroll: f32,
-    /// How far a page wider than the stage is panned right, in pixels.
+    /// How far a view wider than the stage is panned from the edge its
+    /// reading starts at (the right one in a right-to-left book), in
+    /// pixels.
     pan_x: f32,
     pan: Option<Pan>,
     /// Where the strip is.
@@ -1134,7 +1136,7 @@ impl ReaderView {
     /// and down the book.
     fn wheel(&mut self, dx: f32, dy: f32, notch: bool, cx: &mut Context<Self>) {
         if dx != 0.0 && self.overflow_x() > 0.0 {
-            self.pan_x = (self.pan_x - dx).clamp(0.0, self.overflow_x());
+            self.set_pan_left(self.pan_left() - dx);
             cx.notify();
         }
         if dy == 0.0 {
@@ -1167,12 +1169,42 @@ impl ReaderView {
         }
     }
 
-    /// The column the current view's pages are laid out in.
+    /// The boxes the current view's pages are laid out in, in reading
+    /// order.
     fn view_boxes(&self) -> Vec<Extent> {
-        let view = self.visible();
-        let columns = view.len();
-        view.map(|i| page_box(self.fit, self.stage, columns, self.size_of(i)))
-            .collect()
+        let sizes: Vec<Extent> = self.visible().map(|i| self.size_of(i)).collect();
+        spread_boxes(self.paged_fit(), self.stage, &sizes)
+    }
+
+    /// How the paged view is scaled: the docked and mini readers show the
+    /// whole page.
+    fn paged_fit(&self) -> Fit {
+        if self.presentation == Presentation::Full {
+            self.fit
+        } else {
+            Fit::Page
+        }
+    }
+
+    /// How far the view is panned from the stage's left edge: the stored
+    /// pan counts from the edge reading starts at.
+    #[must_use]
+    pub fn pan_left(&self) -> f32 {
+        let overflow = self.overflow_x().max(0.0);
+        let pan = self.pan_x.clamp(0.0, overflow);
+        if self.rtl() { overflow - pan } else { pan }
+    }
+
+    /// Pans the view to `left` pixels from the stage's left edge, within
+    /// what it overflows by.
+    fn set_pan_left(&mut self, left: f32) {
+        let overflow = self.overflow_x().max(0.0);
+        let left = left.clamp(0.0, overflow);
+        self.pan_x = if self.rtl() { overflow - left } else { left };
+    }
+
+    fn rtl(&self) -> bool {
+        self.direction == Direction::RightToLeft
     }
 
     /// How much taller than the stage the current view is.
@@ -1297,7 +1329,7 @@ impl ReaderView {
         if let Some(pan) = self.pan.as_mut() {
             let (dx, dy) = (x - pan.last.0, y - pan.last.1);
             pan.last = (x, y);
-            self.pan_x = (self.pan_x - dx).clamp(0.0, self.overflow_x().max(0.0));
+            self.set_pan_left(self.pan_left() - dx);
             if self.paging() == Mode::Webtoon {
                 self.scroll_strip(-dy, false, cx);
             } else {
