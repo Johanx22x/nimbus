@@ -435,6 +435,17 @@ fn numbers_and_reasons_are_said_in_our_words(cx: &mut TestAppContext) {
         "{private:?}"
     );
     assert!(private.iter().any(|t| t == "0 h of 72 h"), "{private:?}");
+    // A public torrent with no ratio limit says only its ratio.
+    let mut public = s.item(st.seeding);
+    let live = public.live.as_mut().expect("seeding live");
+    live.seed_limits.ratio = None;
+    let public = s.cx.update(|_, cx| {
+        numbers(&public, cx)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    });
+    assert!(public.iter().any(|t| t == "Ratio 0.00"), "{public:?}");
     let failed = s.item(st.failed);
     let words = s.cx.update(|_, cx| match failed.note {
         Some(Note::Failed(r)) => r.message(cx.global::<I18n>()),
@@ -628,6 +639,9 @@ fn a_link_conflict_names_both_entries_and_can_relink_or_unlink(cx: &mut TestAppC
         line(None, Some("Salt Road"), &mut s),
         "Its work is linked to another tracker entry, and the link was left as it is."
     );
+    let labels =
+        s.cx.update(|_, cx| [Act::LinkPicked, Act::Unlink].map(|a| cx.t(a.label()).to_string()));
+    assert_eq!(labels, ["Link to this download's entry", "Unlink"]);
     let Some(Note::Conflict { picked, .. }) = s.item(st.done).note else {
         panic!("a conflict");
     };
@@ -637,6 +651,54 @@ fn a_link_conflict_names_both_entries_and_can_relink_or_unlink(cx: &mut TestAppC
         s.calls(),
         [format!("settle link {} Picked", st.done)],
         "the service settles it"
+    );
+}
+
+/// The entry the work is linked to is the one its own local work's link
+/// names, not another work's; the picked one is the download's target.
+#[gpui::test]
+fn a_link_conflict_names_the_entry_its_work_is_linked_to(cx: &mut TestAppContext) {
+    use crate::services::{
+        convert,
+        library::tests::work,
+        model::{LocalSnapshot, RemoteSnapshot},
+        worker::Event,
+    };
+    use tracker::{ListStatus, MediaKind as RKind, RemoteId, fake};
+    globals(cx);
+    let st = states();
+    let services = cx.new(|_| Services::detached());
+    let remote = RemoteSnapshot {
+        entries: vec![
+            fake::entry(RKind::Manga, 4, "Lantern Atlas", ListStatus::Current, 0),
+            fake::entry(RKind::Manga, 6, "Salt Road", ListStatus::Planning, 0),
+        ],
+        ..RemoteSnapshot::default()
+    };
+    // Another work, linked to the picked entry, comes first.
+    let local = LocalSnapshot {
+        works: vec![
+            work(8, "Salt Road", 1, 0, Some(6)),
+            work(7, "Example Manga", 1, 0, Some(4)),
+        ],
+    };
+    services.update(cx, |s, cx| {
+        s.apply(Event::Remote(Arc::new(remote)), cx);
+        s.apply(Event::Local(Arc::new(local)), cx);
+    });
+    let mut d = st.fx.stored(st.done);
+    d.work = Some(domain::ids::WorkId::from_raw(7));
+    d.target = Some(domain::download::DownloadTarget {
+        tracker: domain::tracker::TrackerKey::new("example-tracker").unwrap(),
+        remote_id: convert::to_domain_remote(RemoteId(6)),
+    });
+    let note = services.read_with(cx, |s, _| conflict_note(&d, s));
+    assert_eq!(
+        note,
+        Note::Conflict {
+            current: Some("Lantern Atlas".into()),
+            picked: Some("Salt Road".into()),
+        }
     );
 }
 

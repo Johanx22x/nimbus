@@ -1150,7 +1150,9 @@ fn conflicted(seed: u8) -> (Fixture, DownloadId, WorkId, TrackerKey) {
 #[test]
 fn a_link_conflict_can_link_the_work_to_the_picked_entry() {
     let (fx, id, work, tracker) = conflicted(78);
-    fx.service.settle_link(id, LinkChoice::Picked).unwrap();
+    // Through the trait the Downloads screen calls.
+    let control: &dyn DownloadControl = &*fx.service;
+    control.settle_link(id, LinkChoice::Picked).unwrap();
     let link = fx.store.link(work, &tracker).unwrap().expect("linked");
     assert_eq!(link.remote_id, convert::to_domain_remote(RemoteId(4242)));
     assert_eq!(
