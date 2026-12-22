@@ -151,6 +151,7 @@ impl Fixture {
                 0,
                 EpisodeProgress {
                     position: None,
+                    played_ms: None,
                     watched: watched.then_some(Watched { at }),
                     updated_at: at,
                 },
