@@ -546,6 +546,17 @@ fn the_sidebar_is_named_for_a_screen_reader(cx: &mut TestAppContext) {
     });
     let toggle_node = a11y(cx, "sidebar-toggle");
     assert_eq!(toggle_node.len(), 1);
+    let expanded = cx.update(|window, _| {
+        let json = window.debug_a11y_tree_json().unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|n| n["element_id"].as_str() == Some("Name(\"sidebar-toggle\")"))
+            .and_then(|n| n["aria"]["expanded"].as_bool())
+    });
+    assert_eq!(expanded, Some(true), "the sidebar is open");
     assert_eq!(
         (toggle_node[0].0.as_str(), toggle_node[0].1.as_deref()),
         ("Button", Some(toggle.as_ref()))
