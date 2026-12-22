@@ -955,3 +955,5 @@ download-error-not-found = Esa descarga ya no existe.
 download-error-feed-gone = La fuente de la que venía se borró o se desactivó, así que no se puede obtener el torrent.
 download-error-not-now = Eso no se puede hacer con la descarga tal como está ahora.
 download-error-other = La descarga no pudo seguir: { $reason }
+download-held-folder-unavailable = La carpeta de descargas no está, como cuando su disco no está conectado. Seguirá cuando vuelva la carpeta.
+download-error-folder-unavailable = La carpeta de descargas no está, como cuando su disco no está conectado. Conéctalo y vuelve a intentarlo.

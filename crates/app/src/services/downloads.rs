@@ -27,6 +27,13 @@
 //!   now, as the user asked. A torrent in the engine that no download
 //!   names any more is removed from it, with its engine folder, which
 //!   only ever holds the engine's own copy.
+//! - **A missing engine root is a disk that is away**, not downloads to
+//!   start over: the engine, which would create it again, empty, with
+//!   the downloads folder above it, is not started, and the downloads
+//!   that need it wait as [`FailureReason::FolderUnavailable`]
+//!   ([`DownloadRow::held`]) without failing. They go on once it is back,
+//!   on the next start or the next action. Only the first download
+//!   creates the two folders.
 //! - **The user's choices win**: a paused or failed download the engine
 //!   resumed on its own is paused again, and the engine's numbers never
 //!   take a download out of `paused`.
@@ -54,7 +61,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -289,6 +296,11 @@ pub enum FailureReason {
     Lost,
     /// The disk had no room for it.
     NoSpace,
+    /// Not a failure: the downloads folder is not there, as when its disk
+    /// is not mounted, so the engine does not start. Shown on the
+    /// downloads that wait ([`DownloadRow::held`]), never stored; they go
+    /// on once the folder is back.
+    FolderUnavailable,
     /// The engine stopped it, in its own words (one line, cleaned; they
     /// may quote a file name, so they are for the UI only).
     Engine(String),
@@ -320,6 +332,7 @@ impl FailureReason {
             Self::BadState => Some("bad-state"),
             Self::Lost => Some("lost"),
             Self::NoSpace => Some("no-space"),
+            Self::FolderUnavailable => Some("folder-unavailable"),
             Self::Engine(_) => None,
         }
     }
@@ -342,6 +355,7 @@ impl FailureReason {
             Self::BadState,
             Self::Lost,
             Self::NoSpace,
+            Self::FolderUnavailable,
         ];
         stored
             .strip_prefix(REASON_PREFIX)
@@ -357,6 +371,7 @@ impl FailureReason {
             Self::BadState => i18n.message("download-failed-bad-state", None),
             Self::Lost => i18n.message("download-failed-lost", None),
             Self::NoSpace => i18n.message("download-failed-no-space", None),
+            Self::FolderUnavailable => i18n.message("download-held-folder-unavailable", None),
             Self::Engine(text) => {
                 let mut args = FluentArgs::new();
                 args.set("reason", text.clone());
@@ -391,6 +406,10 @@ pub enum DownloadError {
     NotResumable,
     /// The feed that returned the link is gone or turned off.
     FeedGone,
+    /// The downloads folder is not there, as when its disk is not
+    /// mounted: the engine is not started, so that it does not create a
+    /// new, empty folder in its place.
+    FolderUnavailable,
     /// The feed could not fetch the torrent.
     Feed(SearchError),
     /// The engine refused or failed.
@@ -413,6 +432,7 @@ impl fmt::Display for DownloadError {
             Self::NotPausable => f.write_str("the download cannot be paused now"),
             Self::NotResumable => f.write_str("the download cannot be resumed now"),
             Self::FeedGone => f.write_str("the feed is gone or turned off"),
+            Self::FolderUnavailable => f.write_str("the downloads folder is not there"),
             Self::Feed(e) => e.fmt(f),
             Self::Engine(e) => e.fmt(f),
             Self::Store(e) => e.fmt(f),
@@ -458,6 +478,7 @@ impl DownloadError {
             Self::AlreadyAdded(_) => "download-error-already-added",
             Self::NotFound => "download-error-not-found",
             Self::FeedGone => "download-error-feed-gone",
+            Self::FolderUnavailable => "download-error-folder-unavailable",
             Self::NotPausable | Self::NotResumable => "download-error-not-now",
             Self::Mismatch
             | Self::InvalidSelection
@@ -524,6 +545,10 @@ pub struct DownloadRow {
     pub download: Download,
     /// As the engine last reported it, while the engine runs.
     pub live: Option<Live>,
+    /// Why it cannot go on now, though it has not failed: set while the
+    /// downloads folder is unavailable on a download that needs the
+    /// engine, cleared once the engine starts.
+    pub held: Option<FailureReason>,
 }
 
 impl DownloadRow {
@@ -625,6 +650,7 @@ impl Tracked {
             row: DownloadRow {
                 download,
                 live: None,
+                held: None,
             },
             written: counts,
             latest: counts,
@@ -657,6 +683,8 @@ struct Inner {
     /// engine must not start: it would take every torrent for a stray
     /// and delete it ([`DownloadService::align`]).
     loaded: bool,
+    /// Whether the engine last could not start for want of its folder.
+    folder_unavailable: bool,
     last_notify: Option<Instant>,
     /// Database writes of byte counts, for the coalescing tests.
     transfer_writes: u64,
@@ -672,6 +700,18 @@ impl Inner {
 
     fn engine(&self) -> Option<Arc<dyn Engine>> {
         self.engine.as_ref().map(|r| Arc::clone(&r.engine))
+    }
+
+    /// Records that the engine root is not there, on the downloads that
+    /// wait for it.
+    fn unavailable(&mut self) -> DownloadError {
+        self.folder_unavailable = true;
+        for tracked in self.rows.values_mut() {
+            if needs_engine(tracked.state()) {
+                tracked.row.held = Some(FailureReason::FolderUnavailable);
+            }
+        }
+        DownloadError::FolderUnavailable
     }
 }
 
@@ -740,16 +780,20 @@ impl DownloadService {
             self.check_paused_folders(&mut inner);
             let wanted =
                 !removed.is_empty() || inner.rows.values().any(|t| needs_engine(t.state()));
-            if wanted {
-                match self.ensure_engine(&mut inner, &mut after) {
-                    Ok(_) => {
-                        for download in &removed {
-                            if let Err(e) = self.clean_up(&mut inner, &mut after, download) {
-                                tracing::warn!("cannot finish removing {}: {e}", download.id);
-                            }
-                        }
+            let engine = wanted
+                && match self.ensure_engine(&mut inner, &mut after) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        tracing::warn!("cannot start the download engine: {e}");
+                        false
                     }
-                    Err(e) => tracing::warn!("cannot start the download engine: {e}"),
+                };
+            // Without its root, a removal needs no engine (clean_up).
+            if engine || !self.engine_root.is_dir() {
+                for download in &removed {
+                    if let Err(e) = self.clean_up(&mut inner, &mut after, download) {
+                        tracing::warn!("cannot finish removing {}: {e}", download.id);
+                    }
                 }
             }
             after.complete.extend(
@@ -891,16 +935,25 @@ impl DownloadService {
         if let Some(id) = inner.id_of(hash) {
             return Err(DownloadError::AlreadyAdded(id));
         }
+        let stored = self.store.downloads()?;
+        // The engine root, and the downloads folder, are created for the
+        // first download only, before it is recorded, so that a crash
+        // after leaves them there: with any other download recorded, a
+        // missing root means a disk that is not there.
+        if !self.engine_root.is_dir() {
+            if stored.iter().all(|d| d.state == DownloadState::Done) {
+                self.create_engine_root()?;
+            } else {
+                return Err(inner.unavailable());
+            }
+        }
         // A removed download of the same torrent shares its engine
         // folder: its removal finishes first (ADR 0020).
-        let pending: Vec<Download> = self
-            .store
-            .downloads()?
+        let pending: Vec<Download> = stored
             .into_iter()
             .filter(|d| d.state == DownloadState::Removed && d.info_hash == hash)
             .collect();
         if !pending.is_empty() {
-            self.ensure_engine(inner, after)?;
             for download in &pending {
                 self.clean_up(inner, after, download)?;
             }
@@ -1024,7 +1077,6 @@ impl DownloadService {
             this.store.download_remove(id, delete_library_copy)?;
             inner.rows.remove(&id);
             let download = this.store.download(id)?.ok_or(DownloadError::NotFound)?;
-            this.ensure_engine(inner, after)?;
             this.clean_up(inner, after, &download)
         })
     }
@@ -1057,10 +1109,15 @@ impl DownloadService {
         after: &mut After,
         download: &Download,
     ) -> Result<(), DownloadError> {
-        let engine = self.ensure_engine(inner, after)?;
-        match engine.remove(download.info_hash, RemoveData::Delete) {
-            Ok(()) | Err(EngineError::NotFound) => {}
-            Err(e) => return Err(e.into()),
+        // Without the engine root there is no engine copy here to delete:
+        // on a disk that is away, it is deleted as a stray once the disk
+        // is back ([`DownloadService::align`]).
+        if self.engine_root.is_dir() {
+            let engine = self.ensure_engine(inner, after)?;
+            match engine.remove(download.info_hash, RemoveData::Delete) {
+                Ok(()) | Err(EngineError::NotFound) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         if download.delete_library_copy {
             let placed = self
@@ -1089,6 +1146,13 @@ impl DownloadService {
     #[must_use]
     pub fn engine_running(&self) -> bool {
         self.lock().engine.is_some()
+    }
+
+    /// Whether the engine last could not start because the downloads
+    /// folder is not there, until it starts.
+    #[must_use]
+    pub fn folder_unavailable(&self) -> bool {
+        self.lock().folder_unavailable
     }
 
     /// Why the engine last failed to start, until it starts.
@@ -1142,6 +1206,12 @@ impl DownloadService {
             // delete every download's files as strays.
             return Err(DownloadError::NotFound);
         }
+        // The engine creates a missing root, and the folders above it,
+        // which on an unmounted disk would be a new, empty folder where
+        // the disk should be, and every download lost.
+        if !self.engine_root.is_dir() {
+            return Err(inner.unavailable());
+        }
         let engine = match self.launcher.launch(&inner.network) {
             Ok(engine) => engine,
             Err(e) => {
@@ -1150,6 +1220,7 @@ impl DownloadService {
             }
         };
         inner.engine_error = None;
+        inner.folder_unavailable = false;
         inner.generation += 1;
         let generation = inner.generation;
         for tracked in inner.rows.values_mut() {
@@ -1157,6 +1228,7 @@ impl DownloadService {
             tracked.upload_base = d.uploaded;
             tracked.written = (d.downloaded, d.uploaded);
             tracked.latest = tracked.written;
+            tracked.row.held = None;
         }
         inner.engine = Some(Running {
             engine: Arc::clone(&engine),
@@ -1467,6 +1539,26 @@ impl DownloadService {
                 }
             })
             .collect()
+    }
+
+    /// Creates the engine root (0700, as the engine wants it) for the
+    /// first download, and the downloads folder if missing: those two
+    /// folders only, the one above must be there.
+    fn create_engine_root(&self) -> Result<(), DownloadError> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let create =
+            |path: &Path, mode: u32| match std::fs::DirBuilder::new().mode(mode).create(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+                Err(_) => Err(DownloadError::FolderUnavailable),
+            };
+        if let Some(folder) = self.engine_root.parent()
+            && !folder.as_os_str().is_empty()
+            && !folder.is_dir()
+        {
+            create(folder, 0o755)?;
+        }
+        create(&self.engine_root, 0o700)
     }
 
     /// Runs the hooks and tells the UI, with the lock let go.

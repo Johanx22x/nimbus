@@ -197,6 +197,20 @@ impl Fixture {
         self.dir.path().join("Manga").join(".engine")
     }
 
+    /// The downloads folder's disk goes away, as when it is unmounted.
+    fn unmount(&self) {
+        fs::rename(self.dir.path().join("Manga"), self.dir.path().join("away")).unwrap();
+    }
+
+    /// And comes back.
+    fn remount(&self) {
+        fs::rename(self.dir.path().join("away"), self.dir.path().join("Manga")).unwrap();
+    }
+
+    fn manga(&self) -> PathBuf {
+        self.dir.path().join("Manga")
+    }
+
     fn launches(&self) -> usize {
         self.launcher.launches.load(Ordering::SeqCst)
     }
@@ -508,6 +522,11 @@ fn a_download_the_engine_forgot_fails_as_lost() {
 #[test]
 fn a_start_cut_short_before_the_engine_got_it_finishes() {
     let fx = Fixture::new();
+    // A start creates the engine root before it records the download.
+    fs::create_dir(fx.manga()).unwrap();
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+        .create(fx.root())
+        .unwrap();
     let m = metainfo(12);
     let hash = m.info_hashes.primary();
     let files = new_files(&m, &[0]).unwrap();
@@ -953,4 +972,115 @@ fn a_start_before_the_downloads_are_loaded_keeps_the_others() {
     assert_eq!(fx.stored(second).state, DownloadState::Downloading);
     let ids: Vec<DownloadId> = fx.service.rows().iter().map(|r| r.download.id).collect();
     assert_eq!(ids, vec![first, second], "both are followed");
+}
+
+fn request(seed: u8) -> StartRequest {
+    let m = metainfo(seed);
+    StartRequest {
+        source: Source::Torrent(m.clone()),
+        metainfo: m,
+        selected: vec![0],
+        work: None,
+        local_work: None,
+        feed: None,
+        release_title: "Example Manga".into(),
+    }
+}
+
+#[test]
+fn a_missing_downloads_folder_starts_no_engine_and_fails_nothing() {
+    let fx = Fixture::new();
+    let id = fx.start(42);
+    fx.service.shutdown();
+    fx.unmount();
+    let fx = fx.restart();
+    assert_eq!(fx.launches(), 0, "no engine on a missing folder");
+    assert!(!fx.manga().exists(), "the downloads folder is not created");
+    let d = fx.stored(id);
+    assert_eq!(d.state, DownloadState::Downloading, "not failed");
+    assert_eq!(d.error, None);
+    let rows = fx.service.rows();
+    assert_eq!(rows[0].held, Some(FailureReason::FolderUnavailable));
+    assert!(fx.service.folder_unavailable());
+
+    let err = fx.service.start(request(43)).unwrap_err();
+    assert!(matches!(err, DownloadError::FolderUnavailable), "{err:?}");
+    assert_eq!(fx.store.downloads().unwrap().len(), 1, "nothing kept");
+    assert!(!fx.manga().exists());
+    for lang in ["en", "es"] {
+        let i18n = I18n::new(lang);
+        for text in [
+            err.message(&i18n),
+            FailureReason::FolderUnavailable.message(&i18n),
+        ] {
+            assert!(!text.starts_with("download-"), "{lang}: {text}");
+        }
+    }
+
+    // Still waiting on the next start, then back once the disk is.
+    let fx = fx.restart();
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    fx.remount();
+    let fx = fx.restart();
+    assert_eq!(fx.launches(), 1);
+    assert!(fx.service.engine_running());
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    assert_eq!(fx.service.rows()[0].held, None);
+    assert!(!fx.service.folder_unavailable());
+}
+
+/// An unmounted disk often leaves its mount point behind, empty.
+#[test]
+fn an_empty_downloads_folder_without_the_engine_root_is_unavailable() {
+    let fx = Fixture::new();
+    let id = fx.start(44);
+    fx.service.shutdown();
+    fx.unmount();
+    fs::create_dir(fx.manga()).unwrap();
+    let fx = fx.restart();
+    assert_eq!(fx.launches(), 0);
+    assert!(!fx.root().exists(), "the engine root is not created");
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    assert_eq!(
+        fx.service.rows()[0].held,
+        Some(FailureReason::FolderUnavailable)
+    );
+}
+
+#[test]
+fn a_paused_download_cannot_resume_while_the_folder_is_missing() {
+    let fx = Fixture::new();
+    let id = fx.start(45);
+    fx.service.pause(id).unwrap();
+    fx.unmount();
+    let fx = fx.restart();
+    assert_eq!(fx.stored(id).state, DownloadState::Paused, "not failed");
+    let err = fx.service.resume(id).unwrap_err();
+    assert!(matches!(err, DownloadError::FolderUnavailable), "{err:?}");
+    assert_eq!(fx.stored(id).state, DownloadState::Paused);
+    assert_eq!(fx.launches(), 0);
+    assert!(!fx.manga().exists());
+    fx.remount();
+    fx.service.resume(id).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+}
+
+/// Removing needs no engine when its root is not there; the files left
+/// on the disk go when it is back.
+#[test]
+fn a_download_removed_while_the_folder_is_missing_is_cleaned_up_later() {
+    let fx = Fixture::new();
+    let id = fx.start(46);
+    let hash = fx.hash(id);
+    fx.service.shutdown();
+    fx.unmount();
+    let fx = fx.restart();
+    fx.service.remove(id, false).unwrap();
+    assert!(fx.store.download(id).unwrap().is_none(), "purged");
+    assert_eq!(fx.launches(), 0);
+    assert!(!fx.manga().exists());
+    fx.remount();
+    let fx = fx.restart();
+    fx.service.start(request(47)).unwrap();
+    assert!(!fx.root().join(hash.to_string()).exists(), "the stray went");
 }
