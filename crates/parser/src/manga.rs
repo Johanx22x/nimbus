@@ -678,7 +678,7 @@ fn bare_number(text: &Text) -> Option<(usize, Parsed)> {
 }
 
 /// Extra and special keywords, as whole words in lowercase.
-const KINDS: &[(&str, Kind)] = &[
+pub(crate) const KINDS: &[(&str, Kind)] = &[
     ("extras", Kind::Extra),
     ("extra", Kind::Extra),
     ("omake", Kind::Extra),
@@ -694,7 +694,7 @@ const KINDS: &[(&str, Kind)] = &[
 ];
 
 /// Japanese kind markers, matched anywhere.
-const KINDS_JA: &[(&str, Kind)] = &[
+pub(crate) const KINDS_JA: &[(&str, Kind)] = &[
     ("番外編", Kind::Extra),
     ("おまけ", Kind::Extra),
     ("特別編", Kind::Special),
