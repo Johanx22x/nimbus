@@ -515,7 +515,9 @@ impl Placement {
             };
             let target = root.join(intent);
             remove_part(root, intent, id, f.index);
-            let expected = self.expected(&engine.join(&f.rel_path), &f, intent);
+            // Told only once a file is there: a repacked one is repacked
+            // again, which a crash during the first repack makes pointless.
+            let expected = || self.expected(&engine.join(&f.rel_path), &f, intent);
             match ours(expected, &target).map_err(io_error("check a placed file"))? {
                 Some(hash) => {
                     let modified = modified(&target).map_err(io_error("read a placed file"))?;
@@ -1034,12 +1036,12 @@ impl LibraryCopy for Placement {
                 })
             } else {
                 // Only the intent: ours if it is what placement makes of
-                // the engine's copy.
-                let Some((size, hash)) = self.expected(&engine.join(&f.rel_path), f, rel) else {
-                    continue;
-                };
+                // the engine's copy, told only once a file is there.
                 delete_if(root, rel, |file, meta| {
-                    meta.len() == size && digest(file, None).is_ok_and(|h| h == hash)
+                    self.expected(&engine.join(&f.rel_path), f, rel)
+                        .is_some_and(|(size, hash)| {
+                            meta.len() == size && digest(file, None).is_ok_and(|h| h == hash)
+                        })
                 })
             };
             match removed {
@@ -1339,15 +1341,19 @@ fn hash_path(path: &Path) -> io::Result<ContentHash> {
 
 /// Whether the file at `placed` is what placement makes (`expected`: its
 /// size and digest; `None` when that cannot be told, as without the
-/// engine's copy). Its digest when it is.
-fn ours(expected: Option<(u64, ContentHash)>, placed: &Path) -> io::Result<Option<ContentHash>> {
+/// engine's copy), asked only when there is a file. Its digest when it
+/// is.
+fn ours(
+    expected: impl FnOnce() -> Option<(u64, ContentHash)>,
+    placed: &Path,
+) -> io::Result<Option<ContentHash>> {
     let found = match std::fs::symlink_metadata(placed) {
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => return Ok(None),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let Some((size, hash)) = expected else {
+    let Some((size, hash)) = expected() else {
         return Ok(None);
     };
     if found.len() != size {

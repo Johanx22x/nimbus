@@ -1466,3 +1466,70 @@ fn removal_deletes_an_intent_only_repacked_file_that_is_ours() {
     assert!(fx.placement.delete(&download));
     assert!(!fx.manga().join(ours).exists());
 }
+
+/// A repacker whose tool is a stub that notes each run in `runs` and
+/// fails; `None` when the temporary folder is not safe for a stub.
+fn counting_repacker(dir: &Path, runs: &Path) -> Option<Arc<Repacker>> {
+    let program = repack_tests::stub(dir, &format!("echo run >> '{}'; exit 3", runs.display()));
+    let Ok(tool) = repack::Tool::unsandboxed(&program) else {
+        eprintln!("skipped: the temporary folder is not safe for a stub");
+        return None;
+    };
+    Some(Arc::new(Repacker::new(tool, repack::Limits::default())))
+}
+
+fn runs(path: &Path) -> usize {
+    fs::read_to_string(path).map_or(0, |s| s.lines().count())
+}
+
+#[test]
+fn a_crash_during_a_repack_does_not_repack_twice() {
+    let fx = Fx::new();
+    let dir = repack_tests::stub_dir();
+    let counted = dir.path().join("runs");
+    let Some(repacker) = counting_repacker(dir.path(), &counted) else {
+        return;
+    };
+    *fx.repacker.lock().unwrap() = Some(repacker);
+    let id = fx.add(
+        69,
+        Some("Example Manga"),
+        None,
+        &[("Example Manga v01.cbr", Content::Rar5(2))],
+    );
+    // A crash during the repack: the intent and a temporary file, and
+    // nothing at the intended name.
+    fx.store.download_set_library_root(id, &fx.manga()).unwrap();
+    fs::create_dir(fx.manga().join("Example Manga")).unwrap();
+    let intent = Path::new("Example Manga/Example Manga v01.cbz");
+    fx.store.download_intend_placement(id, 0, intent).unwrap();
+    let part = fx.manga().join("Example Manga").join(part_name(id, 0));
+    fs::write(&part, b"half a book").unwrap();
+    let _ = fx.placement.place(id);
+    assert_eq!(runs(&counted), 1, "only the placement itself runs the tool");
+    assert!(!part.exists());
+    assert_eq!(fx.files(id)[0].status, FileStatus::Unreadable);
+}
+
+#[test]
+fn removal_of_an_intent_with_no_file_does_not_repack() {
+    let fx = Fx::new();
+    let dir = repack_tests::stub_dir();
+    let counted = dir.path().join("runs");
+    let Some(repacker) = counting_repacker(dir.path(), &counted) else {
+        return;
+    };
+    *fx.repacker.lock().unwrap() = Some(repacker);
+    let id = fx.add(
+        70,
+        Some("Example Manga"),
+        None,
+        &[("Example Manga v01.cbr", Content::Rar5(2))],
+    );
+    fx.store.download_set_library_root(id, &fx.manga()).unwrap();
+    let intent = Path::new("Example Manga/Example Manga v01.cbz");
+    fx.store.download_intend_placement(id, 0, intent).unwrap();
+    let download = fx.removed(id);
+    fx.placement.delete(&download);
+    assert_eq!(runs(&counted), 0);
+}
