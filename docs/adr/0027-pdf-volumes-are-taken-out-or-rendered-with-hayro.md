@@ -199,6 +199,15 @@ decided, combining extraction and rendering:
   has started ends, its result not kept; a page left behind is dropped
   through `want` as before. The render holds one of the cache's two page
   decode slots while it runs.
+- 2026-12-22 (`m2/polish-c` review): one sharper render is in flight per
+  reader at a time, so the pages themselves always keep one of the
+  cache's two page decode slots and one of the book's two renders; one
+  that has started runs to its end (hayro cannot be stopped) and the
+  next waits for it, instead of a second starting beside it. A page
+  whose sharper render failed, as one too heavy to render at up to
+  32 Mpx within the 10 s limit, is not asked again at any bucket until
+  it is read again (retry) or left behind: each try would hold a render
+  thread as long, and past the limit, until hayro ends.
 
 ## What would reopen it
 

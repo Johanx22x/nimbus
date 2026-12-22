@@ -2765,3 +2765,150 @@ fn the_device_scale_counts_in_the_size_drawn(cx: &mut TestAppContext) {
     assert_eq!(wanted(&mut rig, 2.0), [(0, 2)]);
     assert_eq!(wanted(&mut rig, 4.0), [(0, 4)]);
 }
+
+/// Asks now for what the frame wants sharper, without waiting for the
+/// zoom to rest, and says how many page jobs the image cache has started
+/// or queued before any of them ran: once the reader has settled, only
+/// sharper renders.
+fn sharpen_at_once(rig: &mut Rig<'_>) -> usize {
+    rig.cx.update(|_, cx| {
+        rig.reader.update(cx, |r, cx| {
+            r.sharp_planned = r.sharp_wanted();
+            r.sharpen_now(cx);
+            let cache = r.images.read(cx);
+            cache.running_in(crate::images::Lane::Page)
+                + cache.waiting_in(crate::images::Lane::Page)
+        })
+    })
+}
+
+#[gpui::test]
+fn the_pages_of_a_spread_are_rendered_sharper_one_at_a_time(cx: &mut TestAppContext) {
+    let limits = reader::BookLimits {
+        pdf: reader::PdfLimits {
+            render_width: 400,
+            render_height: 600,
+            ..reader::PdfLimits::default()
+        },
+        ..reader::BookLimits::default()
+    };
+    let pdf = reader::PdfSource::from_bytes(vector_pdf(3), limits).unwrap();
+    let at = ZoomReads::default();
+    let source = Zoomed {
+        inner: Box::new(pdf),
+        at: Arc::clone(&at),
+    };
+    let mut rig = open(cx, source, 1, Mode::Spread);
+    rig.update(|r, cx| r.set_fit(Fit::Original, cx));
+    rig.zoom_device(1.0);
+    let base = (rig.drawn_size(1), rig.drawn_size(2));
+    rig.zoom_device(2.0);
+    let wanted = rig.reader.read_with(rig.cx, |r, _| r.sharp_wanted());
+    assert_eq!(wanted.len(), 2, "both pages want it: {wanted:?}");
+    // One page decode slot is always left for the pages themselves.
+    assert_eq!(sharpen_at_once(&mut rig), 1);
+    rig.rest(sharp::SHARPEN_DELAY * 2);
+    assert_eq!(at.lock().unwrap().len(), 2, "the other followed");
+    assert!(rig.drawn_size(1).w > base.0.w);
+    assert!(rig.drawn_size(2).w > base.1.w);
+}
+
+#[gpui::test]
+fn a_render_under_way_is_not_doubled_by_another_zoom(cx: &mut TestAppContext) {
+    let (mut rig, at) = open_pdf(cx);
+    let zoom_and_sharpen = |rig: &mut Rig<'_>, share: f32| {
+        rig.cx.update(|_, cx| {
+            rig.reader.update(cx, |r, cx| {
+                r.zoom_to(share / r.device_scale, None, cx);
+                r.sharp_planned = r.sharp_wanted();
+                r.sharpen_now(cx);
+                let cache = r.images.read(cx);
+                cache.running_in(crate::images::Lane::Page)
+                    + cache.waiting_in(crate::images::Lane::Page)
+            })
+        })
+    };
+    assert_eq!(zoom_and_sharpen(&mut rig, 2.0), 1);
+    // Zoomed again before it ended: it is not stopped, so none other
+    // starts until it ends.
+    assert_eq!(zoom_and_sharpen(&mut rig, 3.0), 1);
+    rig.rest(sharp::SHARPEN_DELAY * 2);
+    let asked: Vec<reader::TargetSize> = at.lock().unwrap().iter().map(|(_, t)| *t).collect();
+    let base = rig.reader.read_with(rig.cx, |r, _| r.sizes[&0]);
+    assert_eq!(asked, [sharp::target(base, 2), sharp::target(base, 4)]);
+    assert_eq!(
+        rig.reader.read_with(rig.cx, |r, _| r.sharp_bucket(0)),
+        Some(4)
+    );
+    assert!(rig.drawn_size(0).w >= base.w * 3.5);
+}
+
+/// A vector book whose sharper renders all fail, as a page too heavy to
+/// render within the time limit at a larger size.
+struct HeavyWhenZoomed {
+    inner: reader::PdfSource,
+    at: ZoomReads,
+}
+
+impl PageSource for HeavyWhenZoomed {
+    fn pages(&self) -> &[Page] {
+        self.inner.pages()
+    }
+
+    fn read_page(&self, index: usize) -> Result<Vec<u8>, ReaderError> {
+        self.inner.read_page(index)
+    }
+
+    fn read_page_at(
+        &self,
+        index: usize,
+        target: reader::TargetSize,
+    ) -> Result<Vec<u8>, ReaderError> {
+        self.at.lock().unwrap().push((index, target));
+        Err(ReaderError::RenderTimeout {
+            index,
+            limit_ms: 10_000,
+        })
+    }
+
+    fn renders_page(&self, index: usize) -> bool {
+        self.inner.renders_page(index)
+    }
+}
+
+#[gpui::test]
+fn a_page_that_failed_to_render_sharper_is_not_asked_again(cx: &mut TestAppContext) {
+    let limits = reader::BookLimits {
+        pdf: reader::PdfLimits {
+            render_width: 400,
+            render_height: 600,
+            ..reader::PdfLimits::default()
+        },
+        ..reader::BookLimits::default()
+    };
+    let at = ZoomReads::default();
+    let source = HeavyWhenZoomed {
+        inner: reader::PdfSource::from_bytes(vector_pdf(2), limits).unwrap(),
+        at: Arc::clone(&at),
+    };
+    let mut rig = open(cx, source, 0, Mode::Single);
+    rig.update(|r, cx| r.set_fit(Fit::Original, cx));
+    rig.zoom_device(1.0);
+    let base = rig.drawn_size(0);
+    rig.zoom_device(2.0);
+    rig.rest(sharp::SHARPEN_DELAY * 2);
+    assert_eq!(at.lock().unwrap().len(), 1);
+    assert_eq!(rig.drawn_size(0), base, "the base is still drawn");
+    // Neither another bucket nor zooming out and in again tries anew.
+    rig.zoom_device(3.0);
+    rig.rest(sharp::SHARPEN_DELAY * 2);
+    rig.zoom_device(1.0);
+    rig.rest(sharp::SHARPEN_DELAY * 2);
+    rig.zoom_device(4.0);
+    rig.rest(sharp::SHARPEN_DELAY * 2);
+    assert_eq!(at.lock().unwrap().len(), 1, "asked once");
+    // Read again, it may.
+    rig.update(|r, cx| r.retry(0, cx));
+    rig.rest(sharp::SHARPEN_DELAY * 2);
+    assert_eq!(at.lock().unwrap().len(), 2);
+}

@@ -10,9 +10,17 @@
 //! (half-octave steps over the base), through the image cache under a key
 //! of its own per bucket: zooming back to a bucket finds it there. The
 //! base image is drawn until the sharper one is ready, and the last sharp
-//! one while another bucket's loads. A bucket no longer wanted that has
-//! not started rendering is dropped from the cache's queue; a page left
-//! behind is dropped by the source itself ([`PageSource::want`]).
+//! one while another bucket's loads.
+//!
+//! One sharper render is in flight at a time, so it holds at most one of
+//! the cache's two page decode slots and of the book's two renders: the
+//! pages themselves always find the other. One no longer wanted that has
+//! not started is dropped from the cache's queue; one that has started
+//! runs to its end, as the source cannot stop it, and the next waits for
+//! it. A page left behind is dropped by the source itself
+//! ([`PageSource::want`]). A page whose sharper render failed, as one too
+//! heavy to render larger within the time limit, is not asked again at
+//! any bucket until it is read again or left behind.
 //!
 //! The size asked for stays within the texture limit on each side and
 //! [`SHARP_PIXELS`] in all, the reader's own render cap; the reader then
@@ -40,10 +48,10 @@ const THRESHOLD: f32 = 1.1;
 
 /// A sharper render of one page.
 pub(super) struct Sharp {
-    /// The bucket asked for last.
+    /// The bucket wanted now.
     bucket: u32,
-    /// Whether that bucket is still loading.
-    loading: bool,
+    /// The bucket [`Sharp::shown`] was rendered for.
+    ready: Option<u32>,
     /// The sharpest image ready, drawn in place of the base one.
     shown: Option<Arc<RenderImage>>,
 }
@@ -134,8 +142,9 @@ impl ReaderView {
         }));
     }
 
-    /// Asks for the sharper renders planned, and lets go of the others.
-    fn sharpen_now(&mut self, cx: &mut Context<Self>) {
+    /// Takes the sharper renders planned as wanted, lets go of the
+    /// others, and asks for the next one.
+    pub(super) fn sharpen_now(&mut self, cx: &mut Context<Self>) {
         let planned = self.sharp_planned.clone();
         let unplanned: Vec<usize> = self
             .sharp
@@ -147,27 +156,53 @@ impl ReaderView {
             self.drop_sharp(index, cx);
         }
         for (index, b) in planned {
+            if self.sharp_failed.contains(&index) {
+                continue;
+            }
+            self.sharp
+                .entry(index)
+                .and_modify(|s| s.bucket = b)
+                .or_insert(Sharp {
+                    bucket: b,
+                    ready: None,
+                    shown: None,
+                });
+        }
+        self.sharp_next(cx);
+    }
+
+    /// Asks for the next sharper render wanted, unless one is in flight:
+    /// one at a time, so that sharper renders take at most one of the
+    /// cache's page decode slots, and of the book's renders, and the
+    /// pages themselves always find the other.
+    fn sharp_next(&mut self, cx: &mut Context<Self>) {
+        loop {
+            if let Some((index, b)) = self.sharp_flight {
+                let key = self.sharp_key(index, b);
+                let wanted = self.sharp.get(&index).is_some_and(|s| s.bucket == b);
+                if wanted || self.images.read(cx).is_running(&key) {
+                    // A render that started runs to its end: stopping it
+                    // here would not stop the source.
+                    return;
+                }
+                // Not started yet: it never will be.
+                self.images.update(cx, |cache, cx| cache.forget(&key, cx));
+                self.sharp_flight = None;
+            }
+            let next = self.sharp_planned.iter().copied().find(|(index, b)| {
+                !self.sharp_failed.contains(index)
+                    && self
+                        .sharp
+                        .get(index)
+                        .is_some_and(|s| s.bucket == *b && s.ready != Some(*b))
+            });
+            let Some((index, b)) = next else {
+                return;
+            };
             let Some(base) = self.sizes.get(&index).copied() else {
+                self.sharp.remove(&index);
                 continue;
             };
-            match self.sharp.get(&index) {
-                Some(s) if s.bucket == b => continue,
-                Some(s) if s.loading => {
-                    // Not started yet: it never will be.
-                    let key = self.sharp_key(index, s.bucket);
-                    self.images.update(cx, |cache, cx| cache.forget(&key, cx));
-                }
-                _ => {}
-            }
-            let shown = self.sharp.remove(&index).and_then(|s| s.shown);
-            self.sharp.insert(
-                index,
-                Sharp {
-                    bucket: b,
-                    loading: true,
-                    shown,
-                },
-            );
             let source = Arc::clone(&self.book.source);
             let size = target(base, b);
             let key = self.sharp_key(index, b);
@@ -182,66 +217,86 @@ impl ReaderView {
                     cx,
                 )
             });
-            self.sharp_arrived(index, state, cx);
+            if matches!(state, ImageState::Loading) {
+                self.sharp_flight = Some((index, b));
+                return;
+            }
+            self.sharp_arrived(index, b, state, cx);
         }
     }
 
-    /// Records what the cache says of page `index`'s sharper render.
-    fn sharp_arrived(&mut self, index: usize, state: ImageState, cx: &mut Context<Self>) {
-        let Some(sharp) = self.sharp.get_mut(&index) else {
-            return;
-        };
+    /// Records what the cache says of page `index`'s render for bucket
+    /// `b`, which is no longer in flight.
+    fn sharp_arrived(&mut self, index: usize, b: u32, state: ImageState, cx: &mut Context<Self>) {
         match state {
             ImageState::Loading => {}
             ImageState::Ready(image) => {
-                sharp.loading = false;
-                sharp.shown = Some(image);
-                cx.notify();
+                // Still drawn, if at another bucket now: sharper than its
+                // base all the same, until the bucket wanted is ready.
+                if let Some(sharp) = self.sharp.get_mut(&index) {
+                    sharp.ready = Some(b);
+                    sharp.shown = Some(image);
+                    cx.notify();
+                }
             }
             ImageState::Failed(err) => {
                 tracing::debug!("page {index} could not be rendered sharper: {err}");
-                sharp.loading = false;
-                let b = sharp.bucket;
-                // Asked again only for another bucket, or once the page
-                // comes back into view: a page left behind fails too.
                 let key = self.sharp_key(index, b);
                 self.images.update(cx, |cache, cx| cache.forget(&key, cx));
+                // A page too heavy to render larger in time is not asked
+                // again, at any bucket, until it is read again or left
+                // behind: each try would hold a render as long. One left
+                // behind failed for that.
+                if self.sharp.contains_key(&index) {
+                    self.sharp_failed.insert(index);
+                }
             }
         }
     }
 
-    /// The image cache changed: takes the sharper renders that arrived.
+    /// The image cache changed: takes the sharper render in flight if it
+    /// ended, and asks for the next.
     pub(super) fn sharp_changed(&mut self, cx: &mut Context<Self>) {
-        let loading: Vec<(usize, u32)> = self
-            .sharp
-            .iter()
-            .filter(|(_, s)| s.loading)
-            .map(|(i, s)| (*i, s.bucket))
-            .collect();
-        for (index, b) in loading {
-            let key = self.sharp_key(index, b);
-            let state = self.images.update(cx, |cache, cx| {
-                // Only ever asked for once it is queued, so never loaded
-                // from here: a key the cache dropped fails.
-                cache.request(
-                    key,
-                    || ImageInput::Load(Arc::new(|| Err("dropped".into()))),
-                    cx,
-                )
-            });
-            self.sharp_arrived(index, state, cx);
+        let Some((index, b)) = self.sharp_flight else {
+            return;
+        };
+        let key = self.sharp_key(index, b);
+        let state = self.images.update(cx, |cache, cx| {
+            // Only ever asked for once it is queued, so never loaded
+            // from here: a key the cache dropped fails.
+            cache.request(
+                key,
+                || ImageInput::Load(Arc::new(|| Err("dropped".into()))),
+                cx,
+            )
+        });
+        if matches!(state, ImageState::Loading) {
+            return;
+        }
+        self.sharp_flight = None;
+        self.sharp_arrived(index, b, state, cx);
+        self.sharp_next(cx);
+    }
+
+    /// Forgets the sharper render of page `index`; one in flight that has
+    /// not started is dropped.
+    pub(super) fn drop_sharp(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.sharp.remove(&index);
+        if let Some((i, b)) = self.sharp_flight
+            && i == index
+        {
+            let key = self.sharp_key(i, b);
+            if !self.images.read(cx).is_running(&key) {
+                self.images.update(cx, |cache, cx| cache.forget(&key, cx));
+                self.sharp_flight = None;
+            }
         }
     }
 
-    /// Forgets the sharper render of page `index`; one not started yet is
-    /// dropped.
-    pub(super) fn drop_sharp(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(s) = self.sharp.remove(&index)
-            && s.loading
-        {
-            let key = self.sharp_key(index, s.bucket);
-            self.images.update(cx, |cache, cx| cache.forget(&key, cx));
-        }
+    /// Lets page `index` be rendered sharper again after a failure, as
+    /// when it is read again or left behind.
+    pub(super) fn forgive_sharp(&mut self, index: usize) {
+        self.sharp_failed.remove(&index);
     }
 
     /// The sharper image to draw for page `index`, if one is ready.
@@ -249,7 +304,7 @@ impl ReaderView {
         self.sharp.get(&index).and_then(|s| s.shown.clone())
     }
 
-    /// The bucket page `index` was last asked for at, for tests.
+    /// The bucket page `index` is wanted at, for tests.
     #[cfg(test)]
     pub(crate) fn sharp_bucket(&self, index: usize) -> Option<u32> {
         self.sharp.get(&index).map(|s| s.bucket)

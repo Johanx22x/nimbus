@@ -356,6 +356,11 @@ pub struct ReaderView {
     sharp: HashMap<usize, sharp::Sharp>,
     /// The pages and buckets the last frame wanted sharper.
     sharp_planned: Vec<(usize, u32)>,
+    /// The one sharper render asked for and not yet ended: page and
+    /// bucket.
+    sharp_flight: Option<(usize, u32)>,
+    /// Pages whose sharper render failed, not asked again while held.
+    sharp_failed: HashSet<usize>,
     /// Waits for the zoom to rest before asking for them.
     sharpen: Option<Task<()>>,
 
@@ -500,6 +505,8 @@ impl ReaderView {
             texture_limit: TEXTURE_LIMIT,
             sharp: HashMap::new(),
             sharp_planned: Vec::new(),
+            sharp_flight: None,
+            sharp_failed: HashSet::new(),
             sharpen: None,
             immersive: false,
             controls: false,
@@ -1451,6 +1458,7 @@ impl ReaderView {
         for index in unsharp {
             self.drop_sharp(index, cx);
         }
+        self.sharp_failed.retain(|index| held.contains(index));
         let dropped: Vec<usize> = self
             .tiles
             .keys()
@@ -1686,6 +1694,7 @@ impl ReaderView {
     /// Forgets page `index` and reads it again.
     pub fn retry(&mut self, index: usize, cx: &mut Context<Self>) {
         self.drop_sharp(index, cx);
+        self.forgive_sharp(index);
         self.slots.remove(&index);
         self.tiles.remove(&index);
         self.decoded.remove(&index);

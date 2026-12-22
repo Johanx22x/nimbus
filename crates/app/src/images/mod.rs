@@ -1135,6 +1135,13 @@ impl ImageCache {
         }
     }
 
+    /// Whether a job for `key` has started and not ended: one
+    /// [`ImageCache::forget`] would leave running in its lane.
+    #[must_use]
+    pub fn is_running(&self, key: &SharedString) -> bool {
+        self.current.contains_key(key)
+    }
+
     /// Drops `key` from the cache, for example when its file changed. The
     /// result of a job running for it is not kept; the job still counts
     /// against its lane until it really ends.
