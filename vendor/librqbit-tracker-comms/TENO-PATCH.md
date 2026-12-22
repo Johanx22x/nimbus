@@ -34,6 +34,10 @@ engine send requests into the user's LAN or hang an announce forever.
    - `udp_tracker_to_socket_addrs` takes the session's `peer_id`, keeps only
      resolved addresses `udp_target_allowed` accepts, and refuses a numeric
      host it does not accept; its one caller passes `self.peer_id`.
+   - The interval `tracker_one_request_http` returns is at least 60 s:
+     upstream used the tracker's `min interval` or `interval` as is, so an
+     answer of 0 made it announce in a loop. (UDP announces already wait
+     at least 5 s upstream; unchanged.)
    - The now unused `reqwest_client` field gets `#[allow(dead_code)]`; it
      stays so that librqbit's call to `TrackerComms::start` is unchanged.
    - A note at the top of each changed file says it was modified, as

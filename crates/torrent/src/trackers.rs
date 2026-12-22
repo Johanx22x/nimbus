@@ -29,8 +29,10 @@
 //!   see in its handshake and the tracker in the peer id prefix of the
 //!   same request, so it tells nobody anything new.
 //!
-//! librqbit sends no scrape requests. Errors name the step, never the
-//! URL, which holds the info hash.
+//! The patch also makes an HTTP announce interval at least 60 s, so a
+//! tracker answering 0 cannot make the engine loop. librqbit sends no
+//! scrape requests. Errors name the step, never the URL, which holds the
+//! info hash.
 //!
 //! [`NetworkSettings::allow_lan`]: crate::NetworkSettings::allow_lan
 

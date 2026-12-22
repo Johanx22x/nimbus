@@ -326,8 +326,10 @@ impl TrackerComms {
         for peer in response.iter_peers() {
             self.tx.send(peer).await?;
         }
+        // Teno patch: at least a minute between announces, whatever the
+        // tracker says; an interval of 0 would announce in a loop.
         Ok(Duration::from_secs(
-            response.min_interval.unwrap_or(response.interval),
+            response.min_interval.unwrap_or(response.interval).max(60),
         ))
     }
 
