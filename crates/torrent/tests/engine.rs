@@ -1247,9 +1247,18 @@ fn the_cache_is_swept_and_moves_are_settled_on_start(kind: Kind) {
         anime.join(moving.to_string()),
     )
     .expect("rename");
+    // The journal names the kind and the folder, canonical, in hex.
+    let mut folder = String::new();
+    for b in fs::canonicalize(&anime)
+        .expect("canonical")
+        .as_os_str()
+        .as_encoded_bytes()
+    {
+        let _ = std::fmt::Write::write_fmt(&mut folder, format_args!("{b:02x}"));
+    }
     fs::write(
         cache.join(".state").join(format!("{moving}.move")),
-        "teno-engine-move 1\nanime\n",
+        format!("teno-engine-move 2\nanime\n{folder}\n"),
     )
     .expect("journal");
     let engine = open_roots(kind, &roots, false);
