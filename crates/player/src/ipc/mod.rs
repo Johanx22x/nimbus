@@ -46,6 +46,7 @@ pub use command::{
 pub use frame::{Frame, LineReader};
 pub use message::{EndReason, Event, MpvError, PlaylistEntryId};
 pub use property::{MediaTime, OptionName, Property, PropertyValue, Scalar, TrackSelection};
+pub(crate) use text::clean as clean_text;
 pub use tracks::{Chapter, ChapterList, Metadata, Track, TrackId, TrackKind, TrackList};
 
 /// The longest line read from mpv, without its newline: 1 MiB.
