@@ -585,3 +585,110 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn the_records_carry_the_matched_numbers_and_the_companions_videos() {
+    // `- 15` on the second season's page maps to its episode 3: the
+    // record says season 2, episode 3, so placement names it so.
+    let m = metainfo(
+        "Example Anime",
+        &[
+            ("Example Anime - 15.mkv", 1400),
+            ("Example Anime - 15.en.ass", 52),
+            ("Example Anime - 15.es.mka", 210),
+            ("Example Anime - 16.mkv", 1400),
+            ("Fonts/Example Sans.ttf", 7),
+            ("notes.txt", 2),
+        ],
+    );
+    let on = on(SEASON_2);
+    let have = AnimeHoldings::default();
+    let mut c = AnimeChoice::download(&m, context(&on, &have));
+    c.set(1, false);
+    let records = c.records();
+    let video = |season, n| AnimeFile {
+        role: FileRole::Video,
+        companion_of: None,
+        season: Some(Season::new(season)),
+        episodes: Some(EpisodeRange::single(ep(n))),
+    };
+    let beside = |role| AnimeFile {
+        role,
+        companion_of: Some(0),
+        season: None,
+        episodes: None,
+    };
+    assert_eq!(
+        records.into_iter().collect::<Vec<_>>(),
+        [
+            (0, video(2, 3)),
+            (1, beside(FileRole::Subtitle)),
+            (2, beside(FileRole::Audio)),
+            (
+                4,
+                AnimeFile {
+                    role: FileRole::Font,
+                    companion_of: None,
+                    season: None,
+                    episodes: None,
+                }
+            ),
+        ]
+    );
+    // Every file recorded is one fetched.
+    assert_eq!(c.files(), [0, 1, 2, 4]);
+    // Nothing chosen: nothing recorded, the fonts neither.
+    c.none();
+    assert!(c.records().is_empty());
+}
+
+#[test]
+fn a_video_read_across_entries_or_as_an_extra_keeps_its_own_season() {
+    let m = metainfo(
+        "Example Anime",
+        &[
+            ("Example Anime S01E11-S02E02.mkv", 1400),
+            ("Example Anime - NCOP.mkv", 90),
+        ],
+    );
+    let on = on(SEASON_1);
+    let have = AnimeHoldings::default();
+    let mut c = AnimeChoice::download(&m, context(&on, &have));
+    c.all();
+    let records = c.records();
+    for (i, v) in c.videos().iter().enumerate() {
+        let r = records[&v.file];
+        assert_eq!(r.role, FileRole::Video);
+        assert_eq!(r.season, v.season, "{i}");
+        let one_span = matches!(&v.reading, Some(Coverage::Episodes(s)) if s.len() == 1);
+        assert_eq!(r.episodes.is_some(), one_span, "{i}: {:?}", v.reading);
+    }
+}
+
+#[test]
+fn play_streams_the_chosen_video_with_its_companions_and_the_fonts() {
+    let on = on(SEASON_1);
+    let have = have(&[3], 4);
+    let mut c = AnimeChoice::play(&batch(), context(&on, &have), Some(ep(5)));
+    let s = c.stream_files(SEASON_1).unwrap();
+    assert_eq!(s.video, 1);
+    assert_eq!(s.episode, Some(ep(5)));
+    assert_eq!(
+        s.companions.iter().map(|c| c.file).collect::<Vec<_>>(),
+        [2, 3, 4]
+    );
+    assert_eq!(s.fonts, [7, 8]);
+    // On another entry's page the episode is none of its own.
+    assert_eq!(c.stream_files(SEASON_2).unwrap().episode, None);
+    assert!(c.set(2, true));
+    let s = c.stream_files(SEASON_1).unwrap();
+    assert_eq!((s.video, s.episode), (5, Some(ep(6))));
+    // A torrent with no fonts streams none.
+    let plain = metainfo("Example Anime", &[("Example Anime - 02.mkv", 1400)]);
+    let c = AnimeChoice::play(&plain, context(&on, &have), None);
+    assert_eq!(c.stream_files(SEASON_1).unwrap().fonts, Vec::<usize>::new());
+    // Nothing to play: nothing streams.
+    let none = metainfo("Example Anime", &[("notes.txt", 2)]);
+    let c = AnimeChoice::play(&none, context(&on, &have), None);
+    assert_eq!(c.stream_files(SEASON_1), None);
+}

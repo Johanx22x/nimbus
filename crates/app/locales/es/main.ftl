@@ -1157,6 +1157,41 @@ find-lang-portuguese = PT
 find-lang-chinese = ZH
 find-lang-korean = KO
 
+## Buscar episodios (flujos G3 y G4)
+
+work-find-episodes = Buscar episodios
+find-ep-title = Buscar episodios
+find-ep-unsure = Sin coincidencia segura
+find-ep-episode-placeholder = Episodio
+find-ep-episode = Episodio { $number }
+find-ep-episodes = Episodios { $from }–{ $to }
+find-ep-season = Temporada { $season }
+find-ep-season-episode = Temporada { $season } · Episodio { $number }
+find-ep-season-episodes = Temporada { $season } · Episodios { $from }–{ $to }
+find-ep-no-number = Sin número de episodio
+find-ep-special = Especial
+find-ep-ova = OVA
+find-ep-movie = Película
+find-ep-recap = Resumen
+find-ep-batch = Lote
+find-ep-watched = Visto
+find-ep-watching = Viendo · { $time }
+find-ep-likely = Probable
+find-ep-ambiguous = Ambiguo
+find-ep-download = Descargar
+find-ep-play = Reproducir
+find-ep-no-feeds = No hay fuentes de anime
+find-ep-feeds-off = Todas las fuentes de anime están desactivadas
+find-tag-audio = Audio { $lang }
+find-tag-dub = Doblaje { $lang }
+find-tag-sub = Sub { $lang }
+find-tag-dual-audio = Audio dual
+find-tag-multi-audio = Multiaudio
+find-tag-multi-subs = Multisubs
+find-variant-castellano = Castellano
+find-variant-latino = Latino
+find-variant-brazilian = BR
+
 download-error-root-in-use = Hay descargas que aún usan la carpeta actual. Termínalas o quítalas antes.
 
 ## Ajustes → Red y descargas
@@ -1286,6 +1321,30 @@ files-ignored = { $count ->
 files-free = { $size } libres
 files-download = Descargar
 files-unavailable = Las descargas necesitan la base de datos de la biblioteca, que no se pudo abrir.
+files-ep-title = Elegir un episodio
+files-ep-selected = { $count ->
+    [one] 1 episodio · { $size }
+   *[other] { $count } episodios · { $size }
+}
+files-ep-download = { $count ->
+    [one] Descargar 1 episodio
+   *[other] Descargar { $count } episodios
+}
+files-ep-play = Reproducir episodio { $number }
+files-ep-play-plain = Reproducir
+files-ep-chosen = Episodio { $number } · { $size }
+files-ep-subtitles = Subtítulos
+files-ep-audio = Audio
+files-ep-fonts = Fuentes tipográficas
+files-ep-font-files = { $count ->
+    [one] 1 archivo
+   *[other] { $count } archivos
+}
+files-ep-not-playable = No reproducible
+files-ep-next = Siguiente
+files-ep-creditless-opening = Opening sin créditos
+files-ep-creditless-ending = Ending sin créditos
+files-ep-preview = Avance
 notice-download-title = Antes de tu primera descarga
 notice-download-ip = Los pares y los trackers de cada torrent pueden ver tu dirección IP. { -app-name } no la oculta.
 notice-download-seed-both = Cada descarga se comparte hasta una proporción de { $ratio } o { $hours } horas, lo que llegue antes.

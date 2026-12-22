@@ -294,6 +294,7 @@ impl EventEmitter<OpenEntryDialog> for WorkView {}
 impl EventEmitter<Back> for WorkView {}
 impl EventEmitter<ReadChapter> for WorkView {}
 impl EventEmitter<super::find_volumes::OpenFindVolumes> for WorkView {}
+impl EventEmitter<super::find_episodes::OpenFindEpisodes> for WorkView {}
 
 impl WorkView {
     /// A page with nothing open.
@@ -749,6 +750,17 @@ impl WorkView {
             .track_focus(&self.find_focus)
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(open.clone())))
         });
+        let find_episodes = self.find_episodes_request(item, cx).map(|open| {
+            action_button(
+                "work-find-episodes",
+                cx.t("work-find-episodes"),
+                ButtonKind::Secondary,
+                cx,
+            )
+            .debug_selector(|| "work-find-episodes".into())
+            .track_focus(&self.find_focus)
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(open.clone())))
+        });
         div()
             .flex()
             .flex_col()
@@ -778,6 +790,7 @@ impl WorkView {
                     .mt(theme.spacing.xs)
                     .children(continue_button)
                     .children(find_button)
+                    .children(find_episodes)
                     .children(status),
             )
             .children(controls)
@@ -818,6 +831,40 @@ impl WorkView {
             titles,
             local: item.local.as_ref().map(|w| w.work.id),
             remote: item.remote,
+            from: Some(self.find_focus.clone()),
+        })
+    }
+
+    /// What "Find episodes" searches for, for an anime with an entry on
+    /// the tracker: its titles there, and the entry its releases are
+    /// placed on. A download of anime goes to a tracker entry, so a work
+    /// only on disk has none.
+    fn find_episodes_request(
+        &self,
+        item: &Item,
+        cx: &gpui::App,
+    ) -> Option<super::find_episodes::OpenFindEpisodes> {
+        use crate::services::match_titles::MatchTitles;
+        if item.tab != MediaKind::Anime {
+            return None;
+        }
+        let remote = item.remote?;
+        let titles = item
+            .entry
+            .as_ref()
+            .map(|e| MatchTitles::of(&e.media))
+            .filter(|t| !t.is_empty())
+            .or_else(|| self.services.read(cx).match_titles(remote))
+            .filter(|t| !t.is_empty())?;
+        Some(super::find_episodes::OpenFindEpisodes {
+            title: item.title.clone(),
+            titles,
+            local: item.local.as_ref().map(|w| w.work.id),
+            remote: Some(remote),
+            format: None,
+            episodes: item.entry.as_ref().and_then(|e| e.media.episodes),
+            episode: None,
+            unsure: false,
             from: Some(self.find_focus.clone()),
         })
     }

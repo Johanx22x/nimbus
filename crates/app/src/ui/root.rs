@@ -5,10 +5,12 @@
 //! notices. It owns the [`History`] and handles the navigation actions.
 
 use fluent_bundle::FluentArgs;
+use std::sync::Arc;
+
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    MouseButton, NavigationDirection, ParentElement, Render, SharedString, StyleRefinement, Styled,
-    Window, div, prelude::FluentBuilder as _,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement,
+    IntoElement, MouseButton, NavigationDirection, ParentElement, Render, SharedString,
+    StyleRefinement, Styled, Window, div, prelude::FluentBuilder as _,
 };
 
 use super::{
@@ -26,7 +28,10 @@ use super::{
         undo::{UndoBar, UndoEvent},
     },
     feeds::FeedsView,
-    file_selection::{Backend, FileSelection, FilesEvent, OpenFiles},
+    file_selection::{AnimeFiles, Backend, FileSelection, FilesEvent, OpenFiles, PlayStarted},
+    find_episodes::{
+        EpisodePick, EpisodesBackend, FindEpisodes, FindEpisodesEvent, OpenFindEpisodes,
+    },
     find_volumes::{FindEvent, FindVolumes, OpenFindVolumes},
     first_run::{Finished, FirstRunView},
     folders::FoldersView,
@@ -58,6 +63,7 @@ use crate::{
     services::{
         Services, convert,
         library::{self as lib, ListSel},
+        selection::anime::Mode,
         trending::Trending,
     },
     shell::{GoBack, GoForward, ShowAccount, ShowLibrary, ShowSettings},
@@ -90,8 +96,9 @@ pub struct AppRoot {
     conflicts: Option<Entity<ConflictDialog>>,
     /// The "Edit entry" dialog, when open, and the work it edits.
     entry_dialog: Option<(Entity<EntryDialog>, tracker::sync::WorkKey)>,
-    /// "Find volumes", when open, and the screen it was opened on.
-    find: Option<(Entity<FindVolumes>, Route)>,
+    /// "Find volumes" or "Find episodes", when open, and the screen it
+    /// was opened on.
+    find: Option<(Finder, Route)>,
     /// The control that opened "Find volumes", to take focus back.
     find_from: Option<FocusHandle>,
     /// The files of the release picked in "Find volumes", chosen in its
@@ -100,6 +107,9 @@ pub struct AppRoot {
     files: Option<(Entity<FileSelection>, Option<FocusHandle>)>,
     /// The user's feeds, which "Find volumes" searches.
     feed_service: FeedsService,
+    /// The last episode started to play from "Find episodes", for the
+    /// playback service to stream.
+    play_started: Option<PlayStarted>,
     /// The way back from the last removal, while it can be taken back.
     undo: Option<Entity<UndoBar>>,
     palette: Option<Entity<Palette>>,
@@ -115,6 +125,33 @@ pub struct AppRoot {
     /// The sync, connection and download indicator, in the sidebar.
     activity: Entity<ActivityIndicator>,
     sidebar: Entity<Sidebar>,
+}
+
+/// The finder open over a work page.
+#[derive(Clone)]
+enum Finder {
+    /// "Find volumes", for a manga.
+    Volumes(Entity<FindVolumes>),
+    /// "Find episodes", for an anime.
+    Episodes(Entity<FindEpisodes>),
+}
+
+impl Finder {
+    /// Stops its search, as leaving the page does.
+    fn stop(&self, cx: &mut App) {
+        match self {
+            Self::Volumes(p) => p.update(cx, |p, _| p.stop()),
+            Self::Episodes(p) => p.update(cx, |p, _| p.stop()),
+        }
+    }
+
+    /// Its query field's focus.
+    fn query_focus(&self, cx: &App) -> FocusHandle {
+        match self {
+            Self::Volumes(p) => p.read(cx).query_focus(cx),
+            Self::Episodes(p) => p.read(cx).query_focus(cx),
+        }
+    }
 }
 
 impl AppRoot {
@@ -189,8 +226,143 @@ impl AppRoot {
             },
         )
         .detach();
-        self.find = Some((panel, self.history.current()));
+        self.find = Some((Finder::Volumes(panel), self.history.current()));
         cx.notify();
+    }
+
+    /// Opens "Find episodes" when an anime's page asks.
+    fn follow_find_episodes<V: gpui::EventEmitter<OpenFindEpisodes>>(
+        screen: &Entity<V>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(
+            screen,
+            window,
+            |this, _, open: &OpenFindEpisodes, window, cx| {
+                this.open_find_episodes(open.clone(), window, cx);
+            },
+        )
+        .detach();
+    }
+
+    /// Opens "Find episodes" over the work page: the entry's season chain
+    /// is read, then the feeds are searched.
+    pub fn open_find_episodes(
+        &mut self,
+        open: OpenFindEpisodes,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.find.is_some() {
+            return;
+        }
+        let s = self.services.read(cx);
+        let chain = s.catalog().cloned().map(|catalog| {
+            let read: super::find_episodes::ChainReader = Arc::new(move |id| {
+                catalog
+                    .season_chain(id)
+                    .inspect_err(|e| tracing::debug!("no season chain: {e}"))
+                    .ok()
+            });
+            read
+        });
+        let backend = EpisodesBackend {
+            feeds: self.feed_service.clone(),
+            store: s.store().cloned(),
+            tracker: s.tracker_key().cloned(),
+            chain,
+            progress: s.anime_progress(),
+        };
+        self.find_from.clone_from(&open.from);
+        let panel = cx.new(|cx| FindEpisodes::new(open, backend, window, cx));
+        cx.subscribe_in(
+            &panel,
+            window,
+            move |this, _, event: &FindEpisodesEvent, window, cx| match event {
+                FindEpisodesEvent::Download(pick) => {
+                    this.open_anime_files((**pick).clone(), Mode::Download, window, cx);
+                }
+                FindEpisodesEvent::Play(pick) => {
+                    this.open_anime_files((**pick).clone(), Mode::Play, window, cx);
+                }
+                FindEpisodesEvent::AddFeed => {
+                    this.settings
+                        .update(cx, |s, cx| s.show(super::settings::Section::Feeds, cx));
+                    this.navigate(Route::Settings, cx);
+                    this.leave_find(true, window, cx);
+                }
+                FindEpisodesEvent::Close => this.leave_find(false, window, cx),
+            },
+        )
+        .detach();
+        self.find = Some((Finder::Episodes(panel), self.history.current()));
+        cx.notify();
+    }
+
+    /// Opens the files of a release picked in "Find episodes" in its
+    /// place, to download or to play one, as `mode` says.
+    fn open_anime_files(
+        &mut self,
+        pick: EpisodePick,
+        mode: Mode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((Finder::Episodes(panel), _)) = &self.find else {
+            return;
+        };
+        let (request, episodes, have) = {
+            let p = panel.read(cx);
+            (
+                p.request().clone(),
+                p.episodes().clone(),
+                p.holdings().clone(),
+            )
+        };
+        let folder = match mode {
+            Mode::Download => Prefs::settings(cx).library.anime_downloads_folder(),
+            Mode::Play => crate::settings::stream_cache_root(),
+        };
+        let backend = Backend::new(
+            self.feed_service.clone(),
+            self.services.read(cx).download_service().cloned(),
+            folder,
+        );
+        let open = OpenFiles {
+            picked: pick.picked,
+            have: parser::matching::Holdings::default(),
+            work: request.remote,
+            local: request.local,
+            title: Some(request.title.clone()).filter(|t| !t.trim().is_empty()),
+            anime: Some(Box::new(AnimeFiles {
+                mode,
+                episodes,
+                have,
+                reading: pick.reading,
+                wanted: pick.episode,
+            })),
+        };
+        self.show_files(open, backend, window, cx);
+    }
+
+    /// An episode started into the stream cache from "Find episodes":
+    /// the dialogs close, and the playback service streams it from here.
+    pub fn play_started(
+        &mut self,
+        started: PlayStarted,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_find(false, window, cx);
+        self.play_started = Some(started);
+        cx.notify();
+    }
+
+    /// The last episode started to play from "Find episodes".
+    #[must_use]
+    pub fn last_play_started(&self) -> Option<&PlayStarted> {
+        self.play_started.as_ref()
     }
 
     /// Ends "Find volumes": focus goes back on the button that opened it
@@ -207,7 +379,7 @@ impl AppRoot {
     /// Opens the file selection of `picked` in place of "Find volumes",
     /// which comes back when it closes.
     fn open_files(&mut self, picked: Picked, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((panel, _)) = &self.find else {
+        let Some((Finder::Volumes(panel), _)) = &self.find else {
             return;
         };
         let (have, request) = {
@@ -225,9 +397,21 @@ impl AppRoot {
             work: request.remote,
             local: request.local,
             title: Some(request.title.clone()).filter(|t| !t.trim().is_empty()),
+            anime: None,
         };
-        // The Download pressed in "Find volumes", before the dialog takes
-        // focus.
+        self.show_files(open, backend, window, cx);
+    }
+
+    /// Shows the file selection of `open` in place of the finder, which
+    /// comes back when it closes.
+    fn show_files(
+        &mut self,
+        open: OpenFiles,
+        backend: Backend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The button pressed in the finder, before the dialog takes focus.
         let pressed = window.focused(cx);
         let view = cx.new(|cx| FileSelection::new(open, backend, window, cx));
         cx.subscribe_in(
@@ -237,12 +421,15 @@ impl AppRoot {
                 FilesEvent::Close => {
                     let pressed = this.files.take().and_then(|(_, pressed)| pressed);
                     if let Some((panel, _)) = &this.find {
-                        let focus = pressed.unwrap_or_else(|| panel.read(cx).query_focus(cx));
+                        let focus = pressed.unwrap_or_else(|| panel.query_focus(cx));
                         window.focus(&focus, cx);
                     }
                     cx.notify();
                 }
                 FilesEvent::Started(_) => this.leave_find(false, window, cx),
+                FilesEvent::Play(started) => {
+                    this.play_started((**started).clone(), window, cx);
+                }
                 FilesEvent::NetworkSettings => {
                     this.settings
                         .update(cx, |s, cx| s.show(super::settings::Section::Network, cx));
@@ -261,7 +448,7 @@ impl AppRoot {
     fn close_find(&mut self, cx: &mut Context<Self>) {
         self.files = None;
         if let Some((panel, _)) = self.find.take() {
-            panel.update(cx, |p, _| p.stop());
+            panel.stop(cx);
             cx.notify();
         }
     }
@@ -275,7 +462,19 @@ impl AppRoot {
     /// The open "Find volumes", for tests.
     #[must_use]
     pub fn find_volumes(&self) -> Option<&Entity<FindVolumes>> {
-        self.find.as_ref().map(|(p, _)| p)
+        match &self.find {
+            Some((Finder::Volumes(p), _)) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// The open "Find episodes", for tests.
+    #[must_use]
+    pub fn find_episodes(&self) -> Option<&Entity<FindEpisodes>> {
+        match &self.find {
+            Some((Finder::Episodes(p), _)) => Some(p),
+            _ => None,
+        }
     }
 
     /// Builds the screens and focuses the root, so shortcuts work at once.
@@ -321,6 +520,7 @@ impl AppRoot {
         Self::follow_navigation(&remote_work, cx);
         Self::follow_discover_links(&remote_work, cx);
         Self::follow_find(&remote_work, window, cx);
+        Self::follow_find_episodes(&remote_work, window, cx);
         let work = cx.new(|cx| WorkView::new(services.clone(), images.clone(), cx));
         let activity = cx.new(|cx| ActivityIndicator::new(services.clone(), images.clone(), cx));
         Self::follow_navigation(&activity, cx);
@@ -410,6 +610,7 @@ impl AppRoot {
         Self::follow_navigation(&work, cx);
         Self::follow_discover_links(&work, cx);
         Self::follow_find(&work, window, cx);
+        Self::follow_find_episodes(&work, window, cx);
         cx.subscribe(&work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
         cx.subscribe_in(
@@ -471,6 +672,7 @@ impl AppRoot {
             find_from: None,
             files: None,
             feed_service,
+            play_started: None,
             undo: None,
             palette: None,
             images,
@@ -1119,9 +1321,10 @@ impl AppRoot {
                 .bg(theme.colors.backdrop)
                 .occlude();
             // The file selection takes the panel's place.
-            d.child(match files {
-                Some(files) => backdrop.child(files),
-                None => backdrop.child(panel),
+            d.child(match (files, panel) {
+                (Some(files), _) => backdrop.child(files),
+                (None, Finder::Volumes(panel)) => backdrop.child(panel),
+                (None, Finder::Episodes(panel)) => backdrop.child(panel),
             })
         })
         .when_some(self.entry_dialog.clone(), |d, (dialog, _)| {
@@ -1728,6 +1931,126 @@ mod tests {
                 r.settings_view().read(cx).section(),
                 super::super::settings::Section::Feeds
             );
+        });
+    }
+
+    /// The root on an anime's page with "Find episodes" open over it.
+    fn root_with_find_episodes<'a>(
+        feeds: &crate::feeds::find::tests::Feeds,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<AppRoot>, &'a mut gpui::VisualTestContext) {
+        init(cx);
+        cx.update(|cx| cx.set_global(feeds.service.clone()));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services(cx), window, cx));
+        cx.run_until_parked();
+        let key = tracker::sync::WorkKey {
+            kind: RKind::Anime,
+            id: tracker::RemoteId(3),
+        };
+        root.update(cx, |r, cx| {
+            r.navigate(Route::Work(WorkKey::Remote(key)), cx);
+        });
+        cx.run_until_parked();
+        let open = OpenFindEpisodes {
+            title: "Example Anime".into(),
+            titles: crate::feeds::find::tests::titles("Example Anime"),
+            local: None,
+            remote: Some(key),
+            format: None,
+            episodes: Some(12),
+            episode: None,
+            unsure: false,
+            from: None,
+        };
+        cx.update(|window, cx| root.update(cx, |r, cx| r.open_find_episodes(open, window, cx)));
+        cx.run_until_parked();
+        (root, cx)
+    }
+
+    #[gpui::test]
+    fn find_episodes_with_no_anime_feed_leads_to_settings_feeds(cx: &mut TestAppContext) {
+        let feeds = crate::feeds::find::tests::Feeds::new();
+        let (root, cx) = root_with_find_episodes(&feeds, cx);
+        assert!(root.read_with(cx, |r, _| r.find_episodes().is_some()));
+        assert!(cx.debug_bounds("find-backdrop").is_some());
+        let at = cx
+            .debug_bounds("find-ep-add-feed")
+            .expect("the way to the feeds");
+        cx.simulate_click(at.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        root.read_with(cx, |r, cx| {
+            assert!(r.find_episodes().is_none());
+            assert_eq!(r.history().current(), Route::Settings);
+            assert_eq!(
+                r.settings_view().read(cx).section(),
+                super::super::settings::Section::Feeds
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn play_and_download_in_find_episodes_open_the_files_in_its_place(cx: &mut TestAppContext) {
+        use crate::{
+            feeds::{
+                FeedMedia,
+                find::tests::{Feeds, PLAIN},
+            },
+            services::selection::anime::{Mode, StreamFiles},
+            ui::file_selection::FilesEvent,
+        };
+        let feeds = Feeds::new();
+        let (_, a) = feeds.add_for("Anime Feed", PLAIN, &[FeedMedia::Anime]);
+        a.put([sources::fake::release(
+            "x",
+            "[Example Subs] Example Anime - 04 [1080p]",
+            1,
+        )]);
+        let (root, cx) = root_with_find_episodes(&feeds, cx);
+        let press = |selector: &'static str, cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds(selector).expect(selector);
+            cx.simulate_click(at.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            root.read_with(cx, |r, _| r.file_selection().cloned())
+                .expect("the file selection opened")
+        };
+        let files = press("find-ep-download-0", cx);
+        let mode = files.read_with(cx, |f, _| f.anime_files().map(|a| a.mode));
+        assert_eq!(mode, Some(Mode::Download));
+        assert!(cx.debug_bounds("find-episodes").is_none(), "in its place");
+        // This root has no library database: Back leads to the dialog.
+        let back = cx.debug_bounds("files-back").expect("why it cannot go on");
+        cx.simulate_click(back.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("find-episodes").is_some());
+
+        let files = press("find-ep-play-0", cx);
+        let (mode, wanted) = files.read_with(cx, |f, _| {
+            let a = f.anime_files().unwrap();
+            (a.mode, a.wanted)
+        });
+        assert_eq!(mode, Mode::Play);
+        assert_eq!(wanted, domain::episode::EpisodeNumber::whole(4));
+        // An episode started to play closes both, and waits for the
+        // player.
+        let started = PlayStarted {
+            download: domain::ids::DownloadId::from_raw(1),
+            files: StreamFiles {
+                video: 0,
+                episode: domain::episode::EpisodeNumber::whole(4),
+                companions: Vec::new(),
+                fonts: Vec::new(),
+            },
+            work_title: Some("Example Anime".into()),
+            release_title: "[Example Subs] Example Anime - 04 [1080p]".into(),
+        };
+        let sent = started.clone();
+        files.update(cx, |_, cx| cx.emit(FilesEvent::Play(Box::new(sent))));
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert!(r.file_selection().is_none() && r.find_episodes().is_none());
+            assert_eq!(r.last_play_started(), Some(&started));
         });
     }
 

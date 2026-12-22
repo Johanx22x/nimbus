@@ -39,7 +39,7 @@
 //! [`run`] blocks on the keyring and the network: run it off the UI
 //! thread. Everything else is pure.
 
-use domain::episode::{EpisodeRange, PlaybackPosition, Season};
+use domain::episode::{EpisodeNumber, EpisodeRange, PlaybackPosition, Season};
 use parser::{
     anime::{self, AnimeRelease, AudioTracks, BitDepth, Resolution, Source, Subtitles, VideoCodec},
     episode_match::{
@@ -329,6 +329,24 @@ pub enum Covers {
     },
 }
 
+impl Covers {
+    /// Whether it holds episode `episode` of entry `entry`: placed on
+    /// that entry, as regular episodes or numbered extras, or raw numbers
+    /// that hold it.
+    #[must_use]
+    pub fn holds(&self, entry: RemoteId, episode: EpisodeNumber) -> bool {
+        match self {
+            Self::Placed(Coverage::Episodes(spans)) => spans
+                .iter()
+                .any(|s| s.entry == entry && s.episodes.contains(episode)),
+            Self::Placed(Coverage::Extra(e)) => {
+                e.entry == entry && e.episodes.is_some_and(|r| r.contains(episode))
+            }
+            Self::Raw { episodes, .. } => episodes.is_some_and(|r| r.contains(episode)),
+        }
+    }
+}
+
 /// The coverage tag of a group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoverageTag {
@@ -555,6 +573,38 @@ impl AnimeResults {
                 .then_with(|| order(&a.covers, on).cmp(&order(&b.covers, on)))
         });
         groups
+    }
+
+    /// [`Self::groups`], narrowed to the groups holding episode
+    /// `episode` of the page's entry when one is given: the episode
+    /// field of the drawer.
+    #[must_use]
+    pub fn groups_for(
+        &self,
+        with_weak: bool,
+        have: &AnimeHoldings,
+        on: &Episodes,
+        episode: Option<EpisodeNumber>,
+    ) -> Vec<EpisodeGroup> {
+        let mut groups = self.groups(with_weak, have, on);
+        if let Some(e) = episode {
+            groups.retain(|g| g.covers.holds(on.target.id, e));
+        }
+        groups
+    }
+
+    /// How many weak matches hold episode `episode` of the page's entry
+    /// by their chosen reading, or how many there are with no episode:
+    /// the count of the "Show N weak matches" chip.
+    #[must_use]
+    pub fn weak_for(&self, on: &Episodes, episode: Option<EpisodeNumber>) -> usize {
+        let Some(e) = episode else {
+            return self.weak();
+        };
+        (0..self.found.len())
+            .filter(|&i| self.found[i].strength == Strength::Weak)
+            .filter(|&i| self.covers(i).is_some_and(|c| c.holds(on.target.id, e)))
+            .count()
     }
 
     fn rank(&self, ix: usize) -> (u8, Confidence) {

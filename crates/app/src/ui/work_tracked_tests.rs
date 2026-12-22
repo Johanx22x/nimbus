@@ -210,6 +210,18 @@ fn at_the_minimum_window_nothing_runs_past_the_screen(cx: &mut TestAppContext) {
             "{part}: {b:?}"
         );
     }
+    // The tabs sit under the header's actions: scrolled to.
+    let top = rig.bounds("work-top").unwrap();
+    rig.cx.simulate_event(gpui::ScrollEvent {
+        position: top.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-300.0))),
+        ..Default::default()
+    });
+    rig.draw();
+    rig.cx
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    rig.draw();
     rig.click("work-tab-episodes");
     let groups = rig.bounds("work-groups").expect("the list");
     assert!(groups.left() >= left - px(0.5) && groups.right() <= right + px(0.5));

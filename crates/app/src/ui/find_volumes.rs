@@ -66,7 +66,7 @@ use super::{
 use crate::{
     feeds::{
         FeedMedia, KeyError,
-        find::{self, FeedFailure, FeedState, Found, Group, Picked, Results},
+        find::{self, FeedFailure, FeedRow, FeedState, Found, Group, Picked, Results},
         service::{FeedsService, OpenError},
     },
     i18n::Translate as _,
@@ -630,53 +630,7 @@ impl FindVolumes {
 
     /// Each feed and how it went.
     fn feed_rows(&self, cx: &App) -> Vec<AnyElement> {
-        let theme = Theme::get(cx);
-        let c = theme.colors;
-        let Some(rows) = &self.results.feeds else {
-            return vec![
-                div()
-                    .debug_selector(|| "find-listing".into())
-                    .text_size(theme.text.small)
-                    .text_color(c.text_muted)
-                    .child(cx.t("find-searching"))
-                    .into_any_element(),
-            ];
-        };
-        rows.iter()
-            .enumerate()
-            .map(|(i, row)| {
-                let line = div()
-                    .debug_selector(move || format!("find-feed-{i}"))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(theme.spacing.sm)
-                    .text_size(theme.text.small)
-                    .child(
-                        div()
-                            .font_weight(theme.weights.semibold)
-                            .text_color(c.text)
-                            .child(SharedString::from(row.name.clone())),
-                    );
-                match &row.state {
-                    FeedState::Searching => line
-                        .child(tag(cx.t("find-searching"), c.text_muted, cx))
-                        .into_any_element(),
-                    FeedState::Done(n) => {
-                        let mut a = FluentArgs::new();
-                        a.set("count", *n);
-                        line.child(tag(cx.t_args("find-feed-found", &a), c.text_sub, cx))
-                            .into_any_element()
-                    }
-                    FeedState::Failed(why) => line
-                        .debug_selector(move || format!("find-feed-error-{i}"))
-                        .text_color(c.error)
-                        .child(icon(Icon::Alert, 14.0, c.error))
-                        .child(failure_text(why, cx))
-                        .into_any_element(),
-                }
-            })
-            .collect()
+        feed_lines(self.results.feeds.as_deref(), cx)
     }
 
     /// The weak matches toggle, with their count, when there are any.
@@ -949,6 +903,58 @@ impl FindVolumes {
         }
         out
     }
+}
+
+/// Each feed of a search and how it went: searching, how many items it
+/// returned, or why it failed; "Searching…" until they are listed.
+pub(super) fn feed_lines(feeds: Option<&[FeedRow]>, cx: &App) -> Vec<AnyElement> {
+    let theme = Theme::get(cx);
+    let c = theme.colors;
+    let Some(rows) = feeds else {
+        return vec![
+            div()
+                .debug_selector(|| "find-listing".into())
+                .text_size(theme.text.small)
+                .text_color(c.text_muted)
+                .child(cx.t("find-searching"))
+                .into_any_element(),
+        ];
+    };
+    rows.iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let line = div()
+                .debug_selector(move || format!("find-feed-{i}"))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(theme.spacing.sm)
+                .text_size(theme.text.small)
+                .child(
+                    div()
+                        .font_weight(theme.weights.semibold)
+                        .text_color(c.text)
+                        .child(SharedString::from(row.name.clone())),
+                );
+            match &row.state {
+                FeedState::Searching => line
+                    .child(tag(cx.t("find-searching"), c.text_muted, cx))
+                    .into_any_element(),
+                FeedState::Done(n) => {
+                    let mut a = FluentArgs::new();
+                    a.set("count", *n);
+                    line.child(tag(cx.t_args("find-feed-found", &a), c.text_sub, cx))
+                        .into_any_element()
+                }
+                FeedState::Failed(why) => line
+                    .debug_selector(move || format!("find-feed-error-{i}"))
+                    .text_color(c.error)
+                    .child(icon(Icon::Alert, 14.0, c.error))
+                    .child(failure_text(why, cx))
+                    .into_any_element(),
+            }
+        })
+        .collect()
 }
 
 /// A group's first line: what it covers, what the library has of it, its
