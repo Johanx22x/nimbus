@@ -7,7 +7,9 @@
 //! cost by the edges of every level, so the walk goes one work at a
 //! time, each request paced by the client's rate limiter like any other.
 //! What was read is kept for the session, so a chain asked for again
-//! from any of its works is read from memory.
+//! from any of its works is read from memory. The cache holds what the
+//! tracker answered, adult works included, and every chain built from it
+//! leaves them out again by its own call's setting.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,7 +19,7 @@ use super::{
     catalog::{FORMATS, RELEASE_STATUSES, SEASONS, decode_items, from_value, parse_in},
 };
 use crate::{
-    AccessToken, Error, RemoteId,
+    AccessToken, AdultContent, Error, RemoteId,
     chain::{ChainNode, ChainWork, MAX_NEIGHBOURS, SeasonChain},
 };
 
@@ -25,9 +27,9 @@ use crate::{
 /// no titles, images or text.
 pub const SEASON_CHAIN: &str = concat!(
     "query SeasonChain($id: Int!) { Media(id: $id, type: ANIME) { ",
-    "id format episodes status season seasonYear ",
+    "id isAdult format episodes status season seasonYear ",
     "relations { edges { relationType(version: 2) node { ",
-    "id type format episodes status season seasonYear } } } } }"
+    "id type isAdult format episodes status season seasonYear } } } } }"
 );
 
 /// Every operation of this file, with its name, for the schema check.
@@ -45,6 +47,7 @@ struct WireWork {
     id: Option<u64>,
     #[serde(rename = "type")]
     kind: Option<String>,
+    is_adult: Option<bool>,
     format: Option<String>,
     episodes: Option<i64>,
     status: Option<String>,
@@ -61,6 +64,7 @@ impl WireWork {
             episodes: self.episodes.and_then(|n| u32::try_from(n).ok()),
             season: parse_in(&SEASONS, self.season.as_deref()),
             season_year: self.season_year.and_then(|y| u16::try_from(y).ok()),
+            adult: self.is_adult,
         }
     }
 }
@@ -172,7 +176,8 @@ impl Client {
         &self,
         token: Option<&AccessToken>,
         id: RemoteId,
+        adult: AdultContent,
     ) -> Result<SeasonChain, Error> {
-        crate::chain::build(id, |id| self.chain_node(token, id))
+        crate::chain::build(id, adult, |id| self.chain_node(token, id))
     }
 }

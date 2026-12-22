@@ -886,8 +886,9 @@ impl Tracker for Client {
         &self,
         token: Option<&AccessToken>,
         id: RemoteId,
+        adult: crate::AdultContent,
     ) -> Result<crate::SeasonChain, Error> {
-        self.read_season_chain(token, id)
+        self.read_season_chain(token, id, adult)
     }
 
     fn capabilities(&self) -> Capabilities {

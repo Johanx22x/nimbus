@@ -329,18 +329,21 @@ pub trait Tracker: Send + Sync {
 
     /// The season chain of an anime: its seasons in order by prequel and
     /// sequel, with their episode counts and the films and specials
-    /// around them, built by the rules of [`chain`]. At most
-    /// [`chain::MAX_CHAIN_READS`] requests; an adapter may keep what it
-    /// read for the session, so asking again for any work of the same
-    /// chain is cheap.
+    /// around them, built by the rules of [`chain`], adult works left out
+    /// unless `adult` allows them. At most [`chain::MAX_CHAIN_READS`]
+    /// requests; an adapter may keep what it read for the session, so
+    /// asking again for any work of the same chain is cheap, but filters
+    /// it again for each call.
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`] when there is no such anime; see [`Error`].
+    /// [`Error::NotFound`] when there is no such anime, or it is left out
+    /// as adult; see [`Error`].
     fn season_chain(
         &self,
         _token: Option<&AccessToken>,
         _id: RemoteId,
+        _adult: AdultContent,
     ) -> Result<SeasonChain, Error> {
         Err(Error::Unsupported("season chains"))
     }

@@ -2,6 +2,7 @@
   "data": {
     "Media": {
       "id": 101,
+      "isAdult": false,
       "format": "TV",
       "episodes": 24,
       "status": "FINISHED",
@@ -15,15 +16,15 @@
           },
           {
             "relationType": "SEQUEL",
-            "node": { "id": 102, "type": "ANIME", "format": "TV", "episodes": 12, "status": "RELEASING", "season": "FALL", "seasonYear": 2032 }
+            "node": { "id": 102, "type": "ANIME", "isAdult": false, "format": "TV", "episodes": 12, "status": "RELEASING", "season": "FALL", "seasonYear": 2032 }
           },
           {
             "relationType": "SEQUEL",
-            "node": { "id": 150, "type": "ANIME", "format": "OVA", "episodes": 2, "status": "FINISHED", "season": null, "seasonYear": 2031 }
+            "node": { "id": 150, "type": "ANIME", "isAdult": false, "format": "OVA", "episodes": 2, "status": "FINISHED", "season": null, "seasonYear": 2031 }
           },
           {
             "relationType": "SIDE_STORY",
-            "node": { "id": 151, "type": "ANIME", "format": "SPECIAL", "episodes": 1, "status": "FINISHED", "season": null, "seasonYear": 2031 }
+            "node": { "id": 151, "type": "ANIME", "isAdult": false, "format": "SPECIAL", "episodes": 1, "status": "FINISHED", "season": null, "seasonYear": 2031 }
           },
           {
             "relationType": "PREQUEL",
@@ -31,15 +32,15 @@
           },
           {
             "relationType": "SEQUEL",
-            "node": { "id": 101, "type": "ANIME", "format": "TV", "episodes": 24, "status": "FINISHED", "season": "SPRING", "seasonYear": 2031 }
+            "node": { "id": 101, "type": "ANIME", "isAdult": false, "format": "TV", "episodes": 24, "status": "FINISHED", "season": "SPRING", "seasonYear": 2031 }
           },
           {
             "relationType": "SEQUEL",
-            "node": { "id": null, "type": "ANIME", "format": "TV", "episodes": 12, "status": "FINISHED", "season": null, "seasonYear": null }
+            "node": { "id": null, "type": "ANIME", "isAdult": false, "format": "TV", "episodes": 12, "status": "FINISHED", "season": null, "seasonYear": null }
           },
           {
             "relationType": "SEQUEL",
-            "node": { "id": 152, "type": "ANIME", "format": "HOLOGRAM", "episodes": -3, "status": "SOMEDAY", "season": "MONSOON", "seasonYear": 99999 }
+            "node": { "id": 152, "type": "ANIME", "isAdult": false, "format": "HOLOGRAM", "episodes": -3, "status": "SOMEDAY", "season": "MONSOON", "seasonYear": 99999 }
           },
           { "relationType": "SEQUEL", "node": null },
           { "relationType": "SEQUEL", "node": "not a work" },

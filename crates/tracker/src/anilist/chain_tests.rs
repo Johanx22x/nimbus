@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{chain::*, *};
 use crate::{
-    MediaFormat, ReleaseStatus, Season,
+    AdultContent, MediaFormat, ReleaseStatus, Season, SeasonChain,
     chain::MAX_CHAIN_READS,
     http::tests::{FakeClock, test_settings},
     test_server::{Canned, FakeServer},
@@ -33,7 +33,7 @@ fn asked_id(body: &str) -> u64 {
 /// A TV season of `episodes`, finished, as the tracker writes it.
 fn tv(id: u64, episodes: u32) -> Value {
     json!({
-        "id": id, "type": "ANIME", "format": "TV", "episodes": episodes,
+        "id": id, "type": "ANIME", "isAdult": false, "format": "TV", "episodes": episodes,
         "status": "FINISHED", "season": "WINTER", "seasonYear": 2030 + id,
     })
 }
@@ -64,7 +64,10 @@ fn line_server(last: u64) -> FakeServer {
 fn the_query_reads_one_anime_and_its_relations_only() {
     let server = FakeServer::start(vec![Canned::json(200, NOT_FOUND)]);
     let c = client_for(&server);
-    assert_eq!(c.season_chain(None, RemoteId(7)), Err(Error::NotFound));
+    assert_eq!(
+        c.season_chain(None, RemoteId(7), AdultContent::Exclude),
+        Err(Error::NotFound)
+    );
     let body: Value = serde_json::from_str(&server.requests()[0].body).unwrap();
     assert_eq!(body["query"], SEASON_CHAIN);
     assert_eq!(body["variables"], json!({ "id": 7 }));
@@ -89,7 +92,9 @@ fn the_recorded_answer_keeps_only_anime_prequels_and_sequels() {
         _ => Canned::json(200, NOT_FOUND),
     });
     let c = client_for(&server);
-    let chain = c.season_chain(None, RemoteId(101)).unwrap();
+    let chain = c
+        .season_chain(None, RemoteId(101), AdultContent::Exclude)
+        .unwrap();
     // The start, then its TV sequel; the OVA and the sequel of an unknown
     // format beside them, unread. The manga, the side story, the work
     // itself, the edges without an id or a node, and the broken edge are
@@ -130,10 +135,14 @@ fn the_recorded_answer_keeps_only_anime_prequels_and_sequels() {
 fn a_chain_is_read_once_per_session_from_any_of_its_works() {
     let server = line_server(3);
     let c = client_for(&server);
-    let first = c.season_chain(None, RemoteId(2)).unwrap();
+    let first = c
+        .season_chain(None, RemoteId(2), AdultContent::Exclude)
+        .unwrap();
     assert_eq!(server.requests().len(), 3);
     for start in [1, 2, 3] {
-        let again = c.season_chain(None, RemoteId(start)).unwrap();
+        let again = c
+            .season_chain(None, RemoteId(start), AdultContent::Exclude)
+            .unwrap();
         assert_eq!(again.entries, first.entries);
     }
     assert_eq!(server.requests().len(), 3);
@@ -143,7 +152,9 @@ fn a_chain_is_read_once_per_session_from_any_of_its_works() {
 fn a_long_chain_takes_at_most_the_read_limit() {
     let server = line_server(40);
     let c = client_for(&server);
-    let chain = c.season_chain(None, RemoteId(20)).unwrap();
+    let chain = c
+        .season_chain(None, RemoteId(20), AdultContent::Exclude)
+        .unwrap();
     assert_eq!(server.requests().len(), MAX_CHAIN_READS);
     assert!(chain.cut_before);
     assert_eq!(chain.map_absolute(1), None);
@@ -163,9 +174,14 @@ fn a_failed_read_is_not_kept_and_is_asked_again() {
         }
     });
     let c = client_for(&server);
-    assert!(c.season_chain(None, RemoteId(1)).is_err());
+    assert!(
+        c.season_chain(None, RemoteId(1), AdultContent::Exclude)
+            .is_err()
+    );
     // Work 1 was kept; work 2 failed and is read again.
-    let chain = c.season_chain(None, RemoteId(1)).unwrap();
+    let chain = c
+        .season_chain(None, RemoteId(1), AdultContent::Exclude)
+        .unwrap();
     assert_eq!(chain.entries.len(), 2);
     assert_eq!(*calls.lock().unwrap(), 3);
 }
@@ -185,13 +201,15 @@ fn the_cache_starts_over_when_full() {
                     episodes: None,
                     season: None,
                     season_year: None,
+                    adult: None,
                 },
                 prequels: Vec::new(),
                 sequels: Vec::new(),
             },
         );
     }
-    c.season_chain(None, RemoteId(1)).unwrap();
+    c.season_chain(None, RemoteId(1), AdultContent::Exclude)
+        .unwrap();
     let cache = c.chain_cache.lock().unwrap();
     assert_eq!(cache.len(), 1);
     assert!(cache.contains_key(&RemoteId(1)));
@@ -210,11 +228,61 @@ fn an_id_the_query_cannot_take_is_not_read_and_cuts_that_side() {
         _ => Canned::json(400, r#"{"errors":[{"message":"bad id","status":400}]}"#),
     });
     let c = client_for(&server);
-    let chain = c.season_chain(None, RemoteId(1)).unwrap();
+    let chain = c
+        .season_chain(None, RemoteId(1), AdultContent::Exclude)
+        .unwrap();
     let path: Vec<u64> = chain.entries.iter().map(|e| e.work.id.0).collect();
     assert_eq!(path, vec![1, huge]);
     assert!(chain.cut_after);
     assert_eq!(server.requests().len(), 1);
-    assert_eq!(c.season_chain(None, RemoteId(huge)), Err(Error::NotFound));
+    assert_eq!(
+        c.season_chain(None, RemoteId(huge), AdultContent::Exclude),
+        Err(Error::NotFound)
+    );
     assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn the_cache_never_shows_an_adult_work_to_a_call_that_leaves_them_out() {
+    let adult = |id: u64| {
+        let mut w = tv(id, 12);
+        w["isAdult"] = json!(true);
+        w
+    };
+    let server = FakeServer::respond_with(move |req| {
+        let (mut media, edge) = match asked_id(&req.body) {
+            1 => (
+                tv(1, 12),
+                json!({ "relationType": "SEQUEL", "node": adult(2) }),
+            ),
+            2 => (
+                adult(2),
+                json!({ "relationType": "PREQUEL", "node": tv(1, 12) }),
+            ),
+            _ => return Canned::json(200, NOT_FOUND),
+        };
+        media["relations"] = json!({ "edges": [edge] });
+        Canned::json(200, &json!({ "data": { "Media": media } }).to_string())
+    });
+    let c = client_for(&server);
+    let ids =
+        |chain: &SeasonChain| -> Vec<u64> { chain.entries.iter().map(|e| e.work.id.0).collect() };
+    let shown = c
+        .season_chain(None, RemoteId(1), AdultContent::Include)
+        .unwrap();
+    assert_eq!(ids(&shown), vec![1, 2]);
+    assert_eq!(shown.entries[1].work.adult, Some(true));
+    assert_eq!(server.requests().len(), 2);
+    // From the cache, for a session that leaves adult works out.
+    let hidden = c
+        .season_chain(None, RemoteId(1), AdultContent::Exclude)
+        .unwrap();
+    assert_eq!(ids(&hidden), vec![1]);
+    assert_eq!(hidden.extras, Vec::new());
+    assert!(hidden.cut_after);
+    assert_eq!(
+        c.season_chain(None, RemoteId(2), AdultContent::Exclude),
+        Err(Error::NotFound)
+    );
+    assert_eq!(server.requests().len(), 2);
 }

@@ -34,10 +34,14 @@
 //!   ([`ChainWork::final_episodes`]): a season still airing, paused or
 //!   not out yet has none, and takes every number after the seasons
 //!   before it (see [`domain::absolute`]).
+//! - **Adult works.** With [`AdultContent::Exclude`], a work not known
+//!   to be safe is left out of the chain: never on the path or among
+//!   the extras. The start is then not found. A walk that ends where it
+//!   left one out is marked cut, as the numbers past it are not known.
 
 use std::collections::HashSet;
 
-use crate::{Error, MediaFormat, ReleaseStatus, RemoteId, Season};
+use crate::{AdultContent, Error, MediaFormat, ReleaseStatus, RemoteId, Season};
 
 /// Most reads one chain takes, the start's included.
 pub const MAX_CHAIN_READS: usize = 12;
@@ -62,6 +66,8 @@ pub struct ChainWork {
     pub season: Option<Season>,
     /// The year of that season, if known.
     pub season_year: Option<u16>,
+    /// It is an adult work, if the tracker says.
+    pub adult: Option<bool>,
 }
 
 impl ChainWork {
@@ -176,6 +182,7 @@ struct Walk<'a, F> {
     budget: usize,
     /// Web series count.
     online: bool,
+    adult: AdultContent,
     /// Works on the path or read as a bridge.
     seen: HashSet<RemoteId>,
     extras: Vec<ChainWork>,
@@ -190,12 +197,26 @@ impl<F: FnMut(RemoteId) -> Result<ChainNode, Error>> Walk<'_, F> {
         }
     }
 
-    /// `node`'s works one way that are not taken yet, each once, in the
-    /// order the next one is chosen.
+    /// The work may be shown, by the adult setting.
+    fn shown(&self, w: &ChainWork) -> bool {
+        self.adult == AdultContent::Include || w.adult == Some(false)
+    }
+
+    /// `node` names, one way, a work left out as adult (never one
+    /// taken, as only works shown are).
+    fn hides(&self, node: &ChainNode, way: Way) -> bool {
+        way.of(node)
+            .iter()
+            .take(MAX_NEIGHBOURS)
+            .any(|w| !self.shown(w))
+    }
+
+    /// `node`'s works one way that are not taken yet and may be shown,
+    /// each once, in the order the next one is chosen.
     fn open(&self, node: &ChainNode, way: Way) -> Vec<ChainWork> {
         let mut out: Vec<ChainWork> = Vec::new();
         for w in way.of(node).iter().take(MAX_NEIGHBOURS) {
-            if !self.seen.contains(&w.id) && !out.iter().any(|o| o.id == w.id) {
+            if !self.seen.contains(&w.id) && self.shown(w) && !out.iter().any(|o| o.id == w.id) {
                 out.push(w.clone());
             }
         }
@@ -289,7 +310,7 @@ impl<F: FnMut(RemoteId) -> Result<ChainNode, Error>> Walk<'_, F> {
                     });
                     node = n;
                 }
-                None => return Ok((out, cut)),
+                None => return Ok((out, cut || self.hides(&node, way))),
             }
         }
     }
@@ -306,14 +327,17 @@ fn season_order(s: Season) -> u8 {
 
 /// Builds the season chain of `start` with `read`, which reads one work
 /// and its direct prequels and sequels (an adapter's request, or a
-/// cache). See the [module](self) for the rules.
+/// cache), showing adult works only as `adult` allows. See the
+/// [module](self) for the rules.
 ///
 /// # Errors
 ///
-/// [`Error::NotFound`] when there is no such anime; any other error of
-/// `read`, which ends the walk (nothing partial is returned).
+/// [`Error::NotFound`] when there is no such anime, or it is left out as
+/// adult; any other error of `read`, which ends the walk (nothing
+/// partial is returned).
 pub fn build(
     start: RemoteId,
+    adult: AdultContent,
     mut read: impl FnMut(RemoteId) -> Result<ChainNode, Error>,
 ) -> Result<SeasonChain, Error> {
     let first = read(start)?;
@@ -322,9 +346,13 @@ pub fn build(
         read: &mut read,
         budget: MAX_CHAIN_READS - 1,
         online,
+        adult,
         seen: HashSet::from([start]),
         extras: Vec::new(),
     };
+    if !walk.shown(&first.work) {
+        return Err(Error::NotFound);
+    }
     let start_counts = walk.counts(&first.work);
     let (before, cut_before) = walk.walk(&first, Way::Back)?;
     let (after, cut_after) = walk.walk(&first, Way::On)?;
@@ -384,6 +412,7 @@ mod tests {
                     episodes,
                     season: Some(Season::Spring),
                     season_year: Some(year),
+                    adult: Some(false),
                 },
             );
             self
@@ -442,7 +471,7 @@ mod tests {
         }
 
         fn chain(&mut self, start: u64) -> SeasonChain {
-            build(RemoteId(start), |id| self.node(id.0)).unwrap()
+            build(RemoteId(start), AdultContent::Exclude, |id| self.node(id.0)).unwrap()
         }
     }
 
@@ -753,10 +782,11 @@ mod tests {
                 episodes: None,
                 season: None,
                 season_year: None,
+                adult: Some(false),
             },
         );
         let mut reads = 0;
-        let c = build(RemoteId(1), |id| {
+        let c = build(RemoteId(1), AdultContent::Exclude, |id| {
             reads += 1;
             if id == RemoteId(3) {
                 Err(Error::NotFound)
@@ -773,11 +803,14 @@ mod tests {
     #[test]
     fn an_unknown_start_is_not_found_and_other_errors_end_the_walk() {
         let mut g = Graph::default();
-        assert_eq!(build(RemoteId(9), |id| g.node(id.0)), Err(Error::NotFound));
+        assert_eq!(
+            build(RemoteId(9), AdultContent::Exclude, |id| g.node(id.0)),
+            Err(Error::NotFound)
+        );
         let mut g = Graph::default();
         g.tv(1, 12, 2030).tv(2, 12, 2031);
         g.link(1, 2);
-        let got = build(RemoteId(1), |id| {
+        let got = build(RemoteId(1), AdultContent::Exclude, |id| {
             if id == RemoteId(2) {
                 Err(Error::Transport("offline".into()))
             } else {
@@ -819,7 +852,7 @@ mod tests {
         g.link(1, 10).link(10, 2);
         // The film between the seasons cannot be read: season 2 might not
         // be the first, so nothing maps.
-        let c = build(RemoteId(2), |id| {
+        let c = build(RemoteId(2), AdultContent::Exclude, |id| {
             if id == RemoteId(10) {
                 Err(Error::NotFound)
             } else {
@@ -973,5 +1006,50 @@ mod tests {
         let c = g.chain(1);
         assert_eq!(path(&c), vec![(1, true), (2, true)]);
         assert_eq!(c.map_absolute(13), Some((RemoteId(2), 1)));
+    }
+
+    #[test]
+    fn adult_works_are_left_out_unless_allowed() {
+        let mut g = Graph::default();
+        g.tv(1, 12, 2030)
+            .tv(2, 12, 2031)
+            .tv(3, 12, 2032)
+            .special(10, 2031);
+        g.link(1, 2).link(2, 3).link(1, 10);
+        g.works.get_mut(&2).unwrap().adult = Some(true);
+        g.works.get_mut(&10).unwrap().adult = None;
+        let c = g.chain(1);
+        // Season 2 and the special, whose flag is unknown, are not shown,
+        // and the walk ends there, cut.
+        assert_eq!(path(&c), vec![(1, true)]);
+        assert_eq!(extras(&c), Vec::<u64>::new());
+        assert!(c.cut_after && !c.cut_before);
+        // Going back from season 3, earlier seasons are unknown.
+        let c = g.chain(3);
+        assert_eq!(path(&c), vec![(3, true)]);
+        assert!(c.cut_before);
+        assert_eq!(c.map_absolute(1), None);
+        // An adult start is not there.
+        assert_eq!(
+            build(RemoteId(2), AdultContent::Exclude, |id| g.node(id.0)),
+            Err(Error::NotFound)
+        );
+        // Allowed, all of it is.
+        let c = build(RemoteId(1), AdultContent::Include, |id| g.node(id.0)).unwrap();
+        assert_eq!(path(&c), vec![(1, true), (2, true), (3, true)]);
+        assert_eq!(extras(&c), vec![10]);
+        assert!(!c.cut_after);
+    }
+
+    #[test]
+    fn an_adult_work_beside_a_season_does_not_cut() {
+        let mut g = Graph::default();
+        g.tv(1, 12, 2030).tv(2, 12, 2031).special(10, 2031);
+        g.link(1, 2).link(1, 10);
+        g.works.get_mut(&10).unwrap().adult = Some(true);
+        let c = g.chain(1);
+        assert_eq!(path(&c), vec![(1, true), (2, true)]);
+        assert_eq!(extras(&c), Vec::<u64>::new());
+        assert!(!c.cut_after);
     }
 }

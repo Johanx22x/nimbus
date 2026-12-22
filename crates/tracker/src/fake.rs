@@ -589,8 +589,9 @@ impl Tracker for FakeTracker {
         &self,
         _token: Option<&AccessToken>,
         id: RemoteId,
+        adult: AdultContent,
     ) -> Result<SeasonChain, Error> {
-        crate::chain::build(id, |id| {
+        crate::chain::build(id, adult, |id| {
             self.call()?.chains.get(&id).cloned().ok_or(Error::NotFound)
         })
     }
@@ -1025,13 +1026,22 @@ mod tests {
             episodes: Some(episodes),
             season: None,
             season_year: None,
+            adult: Some(false),
         };
         fake.put_seasons(&[tv(1, 24), tv(2, 12)]);
-        let chain = fake.season_chain(None, RemoteId(2)).unwrap();
+        let chain = fake
+            .season_chain(None, RemoteId(2), AdultContent::Exclude)
+            .unwrap();
         assert_eq!(fake.calls(), 2);
         assert_eq!(chain.map_absolute(27), Some((RemoteId(2), 3)));
-        assert_eq!(fake.season_chain(None, RemoteId(3)), Err(Error::NotFound));
+        assert_eq!(
+            fake.season_chain(None, RemoteId(3), AdultContent::Exclude),
+            Err(Error::NotFound)
+        );
         fake.fail_next(Error::Transport("offline".into()));
-        assert!(fake.season_chain(None, RemoteId(1)).is_err());
+        assert!(
+            fake.season_chain(None, RemoteId(1), AdultContent::Exclude)
+                .is_err()
+        );
     }
 }
