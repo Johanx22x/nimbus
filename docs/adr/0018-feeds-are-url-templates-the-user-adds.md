@@ -136,3 +136,10 @@ ADR 0017; this ADR is about what a feed is.
   it is typed (`crates/app/src/feeds/template.rs`), and "Test" runs one
   query, typed by the user, through the same fetcher a search uses; a
   Torznab feed's test also reads `t=caps` for its categories.
+- 2026-12-22 (M3): each feed has a `media` list, `manga`, `anime` or
+  both, never empty. A feed of a file written before M3 has none and
+  reads as `["manga"]`, how it was used; the next save writes it. A
+  media value this build does not know is kept and written back; a feed
+  left with no known media is reported like any other failed check.
+  Searches use only the enabled feeds whose media includes the work's
+  kind (`FeedsService::searchable`).

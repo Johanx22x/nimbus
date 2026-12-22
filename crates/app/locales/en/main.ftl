@@ -970,7 +970,7 @@ feeds-name = Name
 feeds-name-placeholder = My feed
 feeds-kind = Type
 feeds-url = Address
-feeds-url-placeholder = https://feed.example.test/rss?q={"{"}query{"}"}
+feeds-url-placeholder = https://feeds.example/search?q={"{"}query{"}"}
 feeds-url-plain-http = Plain http: anyone on your network can read these requests, key included.
 feeds-key = API key
 feeds-key-placeholder = Paste the key
@@ -981,6 +981,7 @@ feeds-key-keep = Keep saved key
 feeds-key-memory-only = No keyring: the key is kept until { -app-name } closes.
 feeds-key-memory-locked = The keyring stayed locked: the key is kept until { -app-name } closes.
 feeds-categories = Categories
+feeds-media = Media
 feeds-enabled = Use in searches
 feeds-query-placeholder = Search text
 feeds-save = Save

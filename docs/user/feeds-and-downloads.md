@@ -20,6 +20,10 @@ Open **Settings → Feeds** and choose **Add feed**.
 - **Name**: your own label for the feed.
 - **Type**: RSS, Atom or Torznab.
 - **Address**: the feed's URL, written as a template (see below).
+- **Media**: Manga, Anime or both. A search for a manga volume uses
+  only the feeds marked Manga, and a search for anime episodes only
+  those marked Anime. At least one stays on; feeds added before this
+  choice existed are marked Manga.
 - **API key**: only if the feed needs one.
 - **Categories**: Torznab only. Teno reads the categories from the
   indexer and lets you pick. It never presets any.
