@@ -996,6 +996,38 @@ mod tests {
         assert_eq!(store.sync_conflicts(&key).unwrap(), []);
     }
 
+    /// A conflict held for another account was found against that
+    /// account's link, which a switch reset: the account signed in now
+    /// moving or unlinking its own link does not touch it.
+    #[test]
+    fn moving_a_link_keeps_another_accounts_conflict() {
+        let (_dir, store, key, work) = setup();
+        store
+            .set_sync_conflicts(&key, &account("7"), vec![conflict(work)])
+            .unwrap();
+        store
+            .claim_tracker(&key, &account("8"), Timestamp::from_millis(9))
+            .unwrap();
+        for remote in ["10", "20"] {
+            store
+                .set_link(TrackerLink {
+                    work,
+                    tracker: key.clone(),
+                    remote_id: RemoteId::new(remote).unwrap(),
+                    status: None,
+                    score: None,
+                    remote_progress: None,
+                    synced_at: None,
+                })
+                .unwrap();
+        }
+        assert!(store.unlink_by_user(work, &key).unwrap());
+        store
+            .claim_tracker(&key, &account("7"), Timestamp::from_millis(11))
+            .unwrap();
+        assert_eq!(store.sync_conflicts(&key).unwrap(), [conflict(work)]);
+    }
+
     #[test]
     fn keeping_a_lower_tracker_value_starts_a_rewatch() {
         let (_dir, store, key, work) = setup();

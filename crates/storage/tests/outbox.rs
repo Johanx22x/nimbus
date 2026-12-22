@@ -807,3 +807,43 @@ fn moving_a_link_to_another_entry_drops_what_was_queued_for_the_old_one() {
         "another tracker's link is its own"
     );
 }
+
+/// Moving a link drops only what the account that owns the state now
+/// queued for the old entry. Another account's changes are held for it
+/// and were never about this account's link (a switch resets the links):
+/// when it signs in again they are all that is left of its reading.
+#[test]
+fn moving_a_link_keeps_another_accounts_held_changes() {
+    let (f, a, _, tracker) = setup();
+    f.store
+        .claim_tracker(&tracker, &account("1"), at(5))
+        .unwrap();
+    f.store.set_link(link_to(a, &tracker)).unwrap();
+    f.store
+        .outbox_enqueue(a, &tracker, update(50), at(10))
+        .unwrap();
+    f.store
+        .claim_tracker(&tracker, &account("2"), at(20))
+        .unwrap();
+    f.store.set_link(link_to(a, &tracker)).unwrap();
+    f.store
+        .outbox_enqueue(a, &tracker, update(2), at(30))
+        .unwrap();
+
+    f.store
+        .set_link(TrackerLink {
+            remote_id: RemoteId::new("202").unwrap(),
+            ..link_to(a, &tracker)
+        })
+        .unwrap();
+    assert_eq!(pending(&f, &tracker), Vec::<u32>::new(), "its own row went");
+    assert_eq!(
+        f.store.outbox_held(&tracker).unwrap(),
+        1,
+        "the other's stays"
+    );
+    f.store
+        .claim_tracker(&tracker, &account("1"), at(40))
+        .unwrap();
+    assert_eq!(pending(&f, &tracker), [50]);
+}

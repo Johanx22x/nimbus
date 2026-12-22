@@ -17,6 +17,10 @@ use crate::store::Store;
 
 const COLUMNS: &str = "work_id, tracker, remote_id, status, score, remote_progress, synced_at";
 
+/// Rows (of `outbox` or `sync_conflicts`) of the account that owns the
+/// state of the tracker `?2` now; before any account, the rows nobody owns.
+const OWNER_NOW: &str = "owner IS (SELECT owner FROM tracker_state WHERE tracker = ?2)";
+
 type RawLink = (
     i64,
     String,
@@ -292,7 +296,8 @@ impl Store {
     /// A work has at most one link per tracker. Moved to another entry,
     /// the link keeps nothing of the old one: no cover, device base,
     /// rewatch, held sync conflict or queued tracker change of the work
-    /// (any account's), which were all about that entry; the next sync
+    /// (the owner's on record: another account's are about its own links),
+    /// which were all about that entry; the next sync
     /// treats the work as linked just now (ADR 0016). A user's earlier
     /// unlink ([`Store::unlink_by_user`]) no longer holds once the work is
     /// linked again.
@@ -304,11 +309,13 @@ impl Store {
         self.write(move |tx| {
             require_work(tx, link.work)?;
             // A conflict held for the old entry does not apply to the new,
-            // and neither do the changes queued for it.
+            // and neither do the changes queued for it. Only the owner's
+            // now: the links are its own (a switch resets them), and
+            // another account's are held for it, about its own links.
             for table in ["sync_conflicts", "outbox"] {
                 tx.execute(
                     &format!(
-                        "DELETE FROM {table} WHERE tracker = ?2 AND work_id = ?1
+                        "DELETE FROM {table} WHERE tracker = ?2 AND work_id = ?1 AND {OWNER_NOW}
                            AND EXISTS (SELECT 1 FROM tracker_links
                                        WHERE work_id = ?1 AND tracker = ?2 AND remote_id != ?3)"
                     ),
@@ -439,7 +446,9 @@ impl Store {
                 params![work.raw(), tracker.as_str()],
             )?;
             tx.execute(
-                "DELETE FROM sync_conflicts WHERE work_id = ?1 AND tracker = ?2",
+                &format!(
+                    "DELETE FROM sync_conflicts WHERE work_id = ?1 AND tracker = ?2 AND {OWNER_NOW}"
+                ),
                 params![work.raw(), tracker.as_str()],
             )?;
             tx.execute(

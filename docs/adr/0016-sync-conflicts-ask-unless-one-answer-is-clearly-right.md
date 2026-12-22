@@ -83,7 +83,8 @@ by itself only over an entry with no progress that is still planned.
 At or below the tracker it is only linked; above any other tracker value
 it is asked about, since the tracker may have been reset on purpose. A
 link the user moves to another entry, or one placing a download makes,
-goes the same way: moving drops what was queued for the old entry, and
+goes the same way: moving drops what was queued for the old entry (the
+owner's on record; another account's is held for its own links), and
 the first pass that finds the new entry treats the work as linked just
 then. A change queued after the link moved and before that pass is
 weighed against no base, never against the lists last seen.
