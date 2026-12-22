@@ -992,6 +992,7 @@ fn an_engine_done_seeding_maps_by_how_far_the_download_got() {
 pub(crate) fn seeding_download(fx: Fixture, seed: u8) -> (Fixture, DownloadId) {
     let id = complete_download(&fx, seed);
     fx.service.shutdown();
+    fx.store.download_set_library_root(id, &fx.manga()).unwrap();
     fx.store
         .download_set_state(id, DownloadState::Seeding, None, Timestamp::from_millis(2))
         .unwrap();

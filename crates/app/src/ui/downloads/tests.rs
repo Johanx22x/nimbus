@@ -476,6 +476,11 @@ fn remove_asks_first_and_keeps_the_library_copy_unless_ticked(cx: &mut TestAppCo
     s.click(sel("remove", st.seeding));
     let dialog = s.view.read_with(s.cx, |v, _| v.dialog().cloned()).unwrap();
     assert!(dialog.read_with(s.cx, |d, _| d.asks_library_copy()));
+    assert_eq!(
+        dialog.read_with(s.cx, |d, _| d.facts()),
+        "downloads-remove-facts-keep",
+        "the engine's copy goes, the library's stays"
+    );
     assert!(
         !dialog.read_with(s.cx, |d, _| d.deletes_library_copy()),
         "off by default"
@@ -489,11 +494,46 @@ fn remove_asks_first_and_keeps_the_library_copy_unless_ticked(cx: &mut TestAppCo
     );
 
     s.click(sel("remove", st.done));
-    s.click("downloads-remove-library");
     let dialog = s.view.read_with(s.cx, |v, _| v.dialog().cloned()).unwrap();
+    assert_eq!(
+        dialog.read_with(s.cx, |d, _| d.facts()),
+        "downloads-remove-facts-done-keep",
+        "a done download has no engine copy left to delete"
+    );
+    s.click("downloads-remove-library");
     assert!(dialog.read_with(s.cx, |d, _| d.deletes_library_copy()));
+    assert_eq!(
+        dialog.read_with(s.cx, |d, _| d.facts()),
+        "downloads-remove-facts-done-delete"
+    );
     s.click("downloads-remove-confirm");
     assert_eq!(s.calls()[1], format!("remove {} true", st.done));
+}
+
+/// Whether there is a library copy to ask about is the download's
+/// record, not its state: a failed one may have placed files, and one
+/// waiting on its folder has none yet.
+#[gpui::test]
+fn the_library_copy_is_asked_about_when_files_went_there(cx: &mut TestAppContext) {
+    let mut lost = placed(1, DownloadState::Failed);
+    lost.download.error = Some("lost".into());
+    let waiting = row(2, DownloadState::Placing);
+    let rows = vec![lost, waiting];
+    let mut s = open(Counting::of_rows(rows, None), 1280.0, cx);
+    s.click(sel("remove", DownloadId::from_raw(1)));
+    let dialog = s.view.read_with(s.cx, |v, _| v.dialog().cloned()).unwrap();
+    assert!(dialog.read_with(s.cx, |d, _| d.asks_library_copy()));
+    s.press("escape");
+    s.click(sel("remove", DownloadId::from_raw(2)));
+    let dialog = s.view.read_with(s.cx, |v, _| v.dialog().cloned()).unwrap();
+    assert!(
+        !dialog.read_with(s.cx, |d, _| d.asks_library_copy()),
+        "nothing placed yet"
+    );
+    assert_eq!(
+        dialog.read_with(s.cx, |d, _| d.facts()),
+        "downloads-remove-facts"
+    );
 }
 
 #[gpui::test]
@@ -587,6 +627,13 @@ fn row(raw: i64, state: DownloadState) -> DownloadRow {
         live: None,
         held: None,
     }
+}
+
+/// A download in `state` whose placement started.
+fn placed(raw: i64, state: DownloadState) -> DownloadRow {
+    let mut r = row(raw, state);
+    r.download.library_root = Some(PathBuf::from("/srv/example/Manga"));
+    r
 }
 
 fn many(n: i64) -> Vec<DownloadRow> {
@@ -701,7 +748,10 @@ fn tab_walks_past_the_rows_in_view_and_enter_presses(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_dialog_holds_tab_closes_on_escape_and_gives_focus_back(cx: &mut TestAppContext) {
-    let rows = vec![row(1, DownloadState::Done), row(2, DownloadState::Done)];
+    let rows = vec![
+        placed(1, DownloadState::Done),
+        placed(2, DownloadState::Done),
+    ];
     let mut s = open(Counting::of_rows(rows, None), 1280.0, cx);
     let id = DownloadId::from_raw(1);
     s.click_now(sel("open-folder", id));

@@ -227,6 +227,9 @@ pub struct Item {
     pub note: Option<Note>,
     /// The work's page.
     pub work: Option<Route>,
+    /// Whether placement started, so files of it may be in the library
+    /// ([`domain::download::Download::library_root`]).
+    pub in_library: bool,
 }
 
 impl Item {
@@ -277,15 +280,8 @@ impl Item {
             live: row.live,
             note,
             work,
+            in_library: d.library_root.is_some(),
         })
-    }
-
-    /// Whether files of it may be in the library.
-    fn placed(&self) -> bool {
-        matches!(
-            self.state,
-            DownloadState::Placing | DownloadState::Seeding | DownloadState::Done
-        )
     }
 
     /// The buttons it offers, in order.
@@ -462,6 +458,8 @@ pub struct RemoveDialog {
     /// Whether files of it may be in the library: only then is there a
     /// library copy to ask about.
     placed: bool,
+    /// Whether the engine still holds a copy: not once it is done.
+    engine_copy: bool,
     delete: bool,
     trap: FocusHandle,
     check: FocusHandle,
@@ -481,7 +479,8 @@ impl RemoveDialog {
             id: item.id,
             title: item.title.clone(),
             release: item.release.clone(),
-            placed: item.placed(),
+            placed: item.in_library,
+            engine_copy: item.state != DownloadState::Done,
             delete: false,
             trap,
             check: cx.focus_handle().tab_stop(true),
@@ -514,11 +513,14 @@ impl RemoveDialog {
         });
     }
 
+    /// What goes, in one line, as the download is now.
     fn facts(&self) -> &'static str {
-        match (self.placed, self.delete) {
-            (false, _) => "downloads-remove-facts",
-            (true, false) => "downloads-remove-facts-keep",
-            (true, true) => "downloads-remove-facts-delete",
+        match (self.engine_copy, self.placed, self.delete) {
+            (true, false, _) => "downloads-remove-facts",
+            (true, true, false) => "downloads-remove-facts-keep",
+            (true, true, true) => "downloads-remove-facts-delete",
+            (false, _, false) => "downloads-remove-facts-done-keep",
+            (false, _, true) => "downloads-remove-facts-done-delete",
         }
     }
 
