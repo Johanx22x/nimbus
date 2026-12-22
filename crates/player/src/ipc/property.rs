@@ -5,7 +5,7 @@
 
 use serde_json::Value;
 
-use super::text::clean;
+use super::text::{Hidden, clean, hidden};
 use super::tracks::{ChapterList, Metadata, TrackId, TrackList};
 use super::{MAX_MEDIA_SECONDS, MAX_TEXT_BYTES};
 
@@ -43,42 +43,112 @@ impl MediaTime {
     }
 }
 
-/// The name of an mpv option read back as a property (`--name` is
-/// readable as `name`): lowercase ASCII letters, digits, `-` and `/`,
-/// at most 64 bytes. Checked when the constant is built, so a bad name
-/// fails to compile.
+/// The name of an mpv option read back as a property, in mpv's
+/// `options/` namespace (`--name` is readable as `options/name`).
+///
+/// Only the namespace can be named, so a property that holds the
+/// current file's path or URL (`path`, `stream-open-filename`,
+/// `filename`) never can. Options that may hold credentials, headers or
+/// other files to open are refused too ([`OptionName::DENIED`]): the
+/// user's own configuration may set them. After the prefix: lowercase
+/// ASCII letters, digits and `-`, 1 to 56 bytes. Checked when the
+/// constant is built, so a bad name fails to compile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OptionName(&'static str);
 
+/// The namespace every [`OptionName`] starts with.
+const OPTIONS_PREFIX: &[u8] = b"options/";
+
 impl OptionName {
+    /// Options never read back: they may hold credentials or headers
+    /// (`http-header-fields`, `http-proxy`, `referrer`, the raw `*-o`
+    /// option lists, `script-opts`) or name other files and URLs to
+    /// open (`playlist`, `external-files`, `sub-files`, `audio-files`,
+    /// `cover-art-files`, `stream-record`).
+    pub const DENIED: [&'static str; 13] = [
+        "http-header-fields",
+        "http-proxy",
+        "referrer",
+        "ytdl-raw-options",
+        "stream-lavf-o",
+        "demuxer-lavf-o",
+        "script-opts",
+        "playlist",
+        "external-files",
+        "sub-files",
+        "audio-files",
+        "cover-art-files",
+        "stream-record",
+    ];
+
     /// `name` as an option name.
     ///
     /// # Panics
     ///
-    /// When `name` is empty, longer than 64 bytes, or holds a character
-    /// outside `a-z`, `0-9`, `-` and `/`. In a `const` this is a compile
-    /// error.
+    /// When `name` does not start with `options/`, the rest is empty,
+    /// longer than 56 bytes or holds a character outside `a-z`, `0-9`
+    /// and `-`, or it names an option in [`OptionName::DENIED`]. In a
+    /// `const` this is a compile error.
     #[must_use]
     pub const fn new(name: &'static str) -> Self {
         let bytes = name.as_bytes();
-        assert!(!bytes.is_empty() && bytes.len() <= 64, "option name length");
-        let mut i = 0;
+        assert!(starts_with(bytes, OPTIONS_PREFIX), "option name prefix");
+        let rest = bytes.len() - OPTIONS_PREFIX.len();
+        assert!(rest > 0 && rest <= 56, "option name length");
+        let mut i = OPTIONS_PREFIX.len();
         while i < bytes.len() {
             let b = bytes[i];
             assert!(
-                b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'/',
+                b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-',
                 "option name character"
             );
             i += 1;
         }
+        let mut d = 0;
+        while d < Self::DENIED.len() {
+            assert!(
+                !ends_as(bytes, OPTIONS_PREFIX.len(), Self::DENIED[d].as_bytes()),
+                "option name denied"
+            );
+            d += 1;
+        }
         Self(name)
     }
 
-    /// The name as mpv spells it.
+    /// The name as mpv spells it, with its `options/` prefix.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         self.0
     }
+}
+
+const fn starts_with(bytes: &[u8], prefix: &[u8]) -> bool {
+    if bytes.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if bytes[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `bytes[from..]` is exactly `want`.
+const fn ends_as(bytes: &[u8], from: usize, want: &[u8]) -> bool {
+    if bytes.len() - from != want.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < want.len() {
+        if bytes[from + i] != want[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// A property this crate can read or observe. Each has one decoder that
@@ -200,8 +270,9 @@ fn chapter(v: &Value) -> Option<PropertyValue> {
     (usize::from(n) < super::MAX_LIST_ENTRIES).then_some(PropertyValue::Chapter(Some(n)))
 }
 
-/// A checked property value.
-#[derive(Clone, Debug, PartialEq)]
+/// A checked property value. `Debug` never shows text from mpv, only
+/// its length.
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub enum PropertyValue {
     /// `time-pos`, `duration`.
@@ -228,8 +299,26 @@ pub enum PropertyValue {
     Scalar(Scalar),
 }
 
-/// A scalar option value.
-#[derive(Clone, Debug, PartialEq)]
+impl std::fmt::Debug for PropertyValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Time(t) => f.debug_tuple("Time").field(t).finish(),
+            Self::Flag(b) => f.debug_tuple("Flag").field(b).finish(),
+            Self::Number(n) => f.debug_tuple("Number").field(n).finish(),
+            Self::Percent(p) => f.debug_tuple("Percent").field(p).finish(),
+            Self::Chapter(c) => f.debug_tuple("Chapter").field(c).finish(),
+            Self::Track(t) => f.debug_tuple("Track").field(t).finish(),
+            Self::Tracks(t) => f.debug_tuple("Tracks").field(t).finish(),
+            Self::Chapters(c) => f.debug_tuple("Chapters").field(c).finish(),
+            Self::Text(t) => f.debug_tuple("Text").field(&hidden(t.as_ref())).finish(),
+            Self::Metadata(m) => f.debug_tuple("Metadata").field(m).finish(),
+            Self::Scalar(s) => f.debug_tuple("Scalar").field(s).finish(),
+        }
+    }
+}
+
+/// A scalar option value. `Debug` shows a text value's length only.
+#[derive(Clone, PartialEq)]
 pub enum Scalar {
     /// A flag.
     Bool(bool),
@@ -239,6 +328,17 @@ pub enum Scalar {
     Float(f64),
     /// Text, cleaned and capped; empty when nothing visible is left.
     Text(String),
+}
+
+impl std::fmt::Debug for Scalar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bool(b) => f.debug_tuple("Bool").field(b).finish(),
+            Self::Int(i) => f.debug_tuple("Int").field(i).finish(),
+            Self::Float(x) => f.debug_tuple("Float").field(x).finish(),
+            Self::Text(t) => f.debug_tuple("Text").field(&Hidden(t)).finish(),
+        }
+    }
 }
 
 impl Scalar {

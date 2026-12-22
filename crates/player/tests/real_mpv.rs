@@ -198,7 +198,7 @@ fn real_mpv_speaks_the_protocol() {
         PropertyValue::Flag(true)
     );
     assert_eq!(
-        get(&client, Property::Option(OptionName::new("ytdl"))),
+        get(&client, Property::Option(OptionName::new("options/ytdl"))),
         PropertyValue::Scalar(Scalar::Bool(false))
     );
     let (time_pos, ticket) = client.observe(Property::TimePos).unwrap();
@@ -228,11 +228,13 @@ fn real_mpv_speaks_the_protocol() {
         _ => false,
     });
 
-    let missing = dir.path().join("missing.mkv");
+    // Not media: mpv fails to load it.
+    let broken = dir.path().join("Example Show - 02.mkv");
+    std::fs::write(&broken, [0u8; 512]).unwrap();
     client
         .run(
             &Command::LoadFile {
-                target: Target::file(&missing).unwrap(),
+                target: Target::file(&broken).unwrap(),
                 mode: LoadMode::Replace,
             },
             WAIT,
@@ -249,7 +251,10 @@ fn real_mpv_speaks_the_protocol() {
     });
 
     assert!(matches!(
-        client.get(Property::Option(OptionName::new("no-such-option")), WAIT),
+        client.get(
+            Property::Option(OptionName::new("options/no-such-option")),
+            WAIT
+        ),
         Err(player::ipc::Error::Mpv(_))
     ));
 

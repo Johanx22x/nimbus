@@ -31,7 +31,7 @@ const PROPERTIES: [Property; 13] = [
     Property::ChapterList,
     Property::MediaTitle,
     Property::Metadata,
-    Property::Option(OptionName::new("vo")),
+    Property::Option(OptionName::new("options/vo")),
 ];
 
 fn shown(s: &str, max: usize) {

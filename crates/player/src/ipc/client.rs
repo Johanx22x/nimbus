@@ -120,6 +120,10 @@ struct State {
     pending: HashMap<u64, Waiting>,
     next_observer: u64,
     observers: HashMap<ObserverId, Property>,
+    /// `observe_property` requests whose ticket was dropped before mpv
+    /// answered, by request id: a refusal that comes later still has to
+    /// free the observer's slot. At most one per observer.
+    orphaned: HashMap<u64, ObserverId>,
 }
 
 /// The writing half, and whether a failed write may have left part of
@@ -151,6 +155,7 @@ impl Shared {
         state.closed = true;
         // Dropping the senders wakes every waiter with `Closed`.
         state.pending.clear();
+        state.orphaned.clear();
     }
 }
 
@@ -172,6 +177,7 @@ pub fn connect<R: Read, W: Write + Send + 'static>(reader: R, writer: W) -> (Cli
             pending: HashMap::new(),
             next_observer: 1,
             observers: HashMap::new(),
+            orphaned: HashMap::new(),
         }),
         counters: Counters::default(),
     });
@@ -280,7 +286,11 @@ impl Client {
     ///
     /// As [`Client::send`].
     pub fn unobserve(&self, id: ObserverId) -> Result<Ticket, Error> {
-        self.shared.state().observers.remove(&id);
+        {
+            let mut state = self.shared.state();
+            state.observers.remove(&id);
+            state.orphaned.retain(|_, observer| *observer != id);
+        }
         self.request(&[json!("unobserve_property"), json!(id.0)], Expect::Done)
     }
 
@@ -300,6 +310,12 @@ impl Client {
     #[must_use]
     pub fn pending(&self) -> usize {
         self.shared.state().pending.len()
+    }
+
+    /// How many observers hold a slot.
+    #[cfg(test)]
+    pub(crate) fn observers(&self) -> usize {
+        self.shared.state().observers.len()
     }
 
     fn request(&self, args: &[Value], expect: Expect) -> Result<Ticket, Error> {
@@ -384,7 +400,14 @@ impl Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        self.shared.state().pending.remove(&self.id);
+        let mut state = self.shared.state();
+        if let Some(Waiting {
+            expect: Expect::Observe(observer),
+            ..
+        }) = state.pending.remove(&self.id)
+        {
+            state.orphaned.insert(self.id, observer);
+        }
     }
 }
 
@@ -462,6 +485,12 @@ impl<R: Read> EventLoop<R> {
     /// Calls `on_event` for every event until the stream ends. Replies
     /// are answered between events, so `on_event` should return quickly
     /// (hand the event to a channel).
+    ///
+    /// Never wait for a reply from inside `on_event` ([`Client::run`],
+    /// [`Client::get`], [`Ticket::wait`]): the reply can only be read by
+    /// this loop, which is busy calling `on_event`, so the wait always
+    /// ends in [`Error::Timeout`]. Sending without waiting
+    /// ([`Client::send`]) is fine.
     pub fn run(mut self, mut on_event: impl FnMut(Event)) -> Ended {
         loop {
             match self.next_event() {
@@ -486,7 +515,16 @@ impl<R: Read> EventLoop<R> {
         let waiting = {
             let mut state = self.shared.state();
             let Some(waiting) = state.pending.remove(&id) else {
-                bump(&counters.unmatched);
+                match state.orphaned.remove(&id) {
+                    // Nobody waits any more, but a refused observer
+                    // must not keep its slot.
+                    Some(observer) => {
+                        if outcome.is_err() {
+                            state.observers.remove(&observer);
+                        }
+                    }
+                    None => bump(&counters.unmatched),
+                }
                 return;
             };
             if let (Expect::Observe(observer), Err(_)) = (waiting.expect, &outcome) {
