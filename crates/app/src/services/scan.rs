@@ -7,8 +7,8 @@
 //! Layout it understands:
 //!
 //! - Each folder directly inside the library folder is a **series**. Its
-//!   readable items are archives (`.cbz`, `.zip`, `.epub`) and folders of
-//!   images; each item is one chapter (or one volume, when only a volume
+//!   readable items are books (`.cbz`, `.zip`, `.epub`, `.pdf`) and
+//!   folders of images; each item is one chapter (or one volume, when only a volume
 //!   number is found).
 //! - Archives directly inside the library folder are grouped into series
 //!   by the title the parser reads from their names. Such a series has no
@@ -49,8 +49,8 @@ pub const MAX_DIR_ENTRIES: usize = 20_000;
 /// Largest file hashed, in bytes; larger ones are skipped and logged.
 pub const MAX_FILE_BYTES: u64 = 8 << 30;
 
-/// Archive extensions read as chapters, in lowercase.
-pub(crate) const ARCHIVES: &[&str] = &["cbz", "zip", "epub"];
+/// Book extensions read as chapters, in lowercase: archives and PDFs.
+pub(crate) const ARCHIVES: &[&str] = &["cbz", "zip", "epub", "pdf"];
 /// Image extensions that make a folder a chapter, in lowercase.
 pub(crate) const IMAGES: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
 
@@ -479,12 +479,36 @@ mod tests {
         write(&root.join("Lantern Atlas/Lantern Atlas v01.cbz"), b"one");
         write(&root.join("Lantern Atlas/notes.txt"), b"not a chapter");
         write(&root.join("Lantern Atlas/extras/readme.txt"), b"no images");
-        write(&root.join("cover.pdf"), b"loose, not an archive");
+        write(&root.join("cover.psd"), b"loose, not a book");
         write(&root.join(".hidden/Secret v01.cbz"), b"hidden on purpose");
         write(&root.join("Lantern Atlas/.cache"), b"hidden on purpose");
         let (library, skipped) = scan_counted(root, &KnownFiles::new()).unwrap();
         assert_eq!(library.works.len(), 1);
-        assert_eq!(skipped, 3, "notes.txt, extras/ and cover.pdf");
+        assert_eq!(skipped, 3, "notes.txt, extras/ and cover.psd");
+    }
+
+    #[test]
+    fn pdf_volumes_are_chapters() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            &dir.path().join("Lantern Atlas/Lantern Atlas v01.pdf"),
+            b"one",
+        );
+        write(&dir.path().join("Salt Road v02.PDF"), b"two");
+        let scan = scan(dir.path(), &KnownFiles::new()).unwrap();
+        let mut found: Vec<_> = scan
+            .works
+            .iter()
+            .flat_map(|w| w.chapters.iter().map(|c| c.file.path.clone()))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                Path::new("Lantern Atlas/Lantern Atlas v01.pdf"),
+                Path::new("Salt Road v02.PDF")
+            ]
+        );
     }
 
     #[test]

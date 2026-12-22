@@ -10,9 +10,9 @@
 //! only ever creates, and removal only ever deletes, what the database
 //! records as Teno's:
 //!
-//! - **Checked first.** A `.cbz`, `.zip` or `.epub` is opened with the
-//!   reader's [`BookLimits`] (its directory read and its pages counted,
-//!   nothing extracted); images are grouped by their folder in the
+//! - **Checked first.** A `.cbz`, `.zip`, `.epub` or `.pdf` is opened with
+//!   the reader's [`BookLimits`] (its directory or page tree read and its
+//!   pages counted, nothing extracted); images are grouped by their folder in the
 //!   torrent, and each is held to [`BookLimits::max_entry_size`] and, by
 //!   its header, to [`ImageLimits`]. Anything else, or anything that
 //!   fails, is marked unreadable and stays in the engine's copy only,
@@ -93,7 +93,7 @@ use super::downloads::{DownloadService, FailureReason, Hooks, LibraryCopy};
 use super::worker;
 
 /// Book extensions placed as files, in lowercase.
-const BOOKS: &[&str] = &["cbz", "zip", "epub"];
+const BOOKS: &[&str] = &["cbz", "zip", "epub", "pdf"];
 /// Image extensions placed as pages of a folder, in lowercase: the
 /// scanner's list, less what the image checks cannot read.
 const IMAGES: &[&str] = &["jpg", "jpeg", "png", "webp"];

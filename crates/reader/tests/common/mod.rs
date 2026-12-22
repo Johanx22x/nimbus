@@ -6,6 +6,8 @@
 
 #![allow(dead_code)]
 
+pub mod pdf;
+
 use std::fmt::Write as _;
 use std::io::{Cursor, Write};
 
