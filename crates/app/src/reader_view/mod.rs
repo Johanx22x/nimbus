@@ -39,6 +39,7 @@
 mod layout;
 mod pages;
 mod render;
+mod sharp;
 mod strip;
 #[cfg(test)]
 mod tests;
@@ -350,6 +351,13 @@ pub struct ReaderView {
     /// far pages are let go.
     sizes: HashMap<usize, Extent>,
     texture_limit: u32,
+    /// Sharper renders of zoomed pages the book draws itself
+    /// ([`sharp`]).
+    sharp: HashMap<usize, sharp::Sharp>,
+    /// The pages and buckets the last frame wanted sharper.
+    sharp_planned: Vec<(usize, u32)>,
+    /// Waits for the zoom to rest before asking for them.
+    sharpen: Option<Task<()>>,
 
     /// The bars are hidden, and the page has the whole reader.
     immersive: bool,
@@ -490,6 +498,9 @@ impl ReaderView {
             waiting: HashSet::new(),
             sizes: HashMap::new(),
             texture_limit: TEXTURE_LIMIT,
+            sharp: HashMap::new(),
+            sharp_planned: Vec::new(),
+            sharpen: None,
             immersive: false,
             controls: false,
             revealed: Edge::Top,
@@ -1431,6 +1442,15 @@ impl ReaderView {
     fn release_unheld(&mut self, cx: &mut Context<Self>) {
         let held = self.held();
         self.decoded.retain(|index, _| held.contains(index));
+        let unsharp: Vec<usize> = self
+            .sharp
+            .keys()
+            .copied()
+            .filter(|i| !held.contains(i))
+            .collect();
+        for index in unsharp {
+            self.drop_sharp(index, cx);
+        }
         let dropped: Vec<usize> = self
             .tiles
             .keys()
@@ -1549,6 +1569,7 @@ impl ReaderView {
         if arrived {
             cx.notify();
         }
+        self.sharp_changed(cx);
     }
 
     /// What there is to draw for page `index`, starting its load if needed.
@@ -1608,6 +1629,13 @@ impl ReaderView {
                 self.decoded.remove(&index);
                 self.cut(index, image, cx);
                 PageState::Loading
+            } else if let Some(sharp) = self.sharp_image(index) {
+                // Laid out at the base's size, drawn from more pixels.
+                let size = pages::size_of(&sharp);
+                PageState::Ready(PageImage {
+                    tiles: vec![sharp],
+                    size,
+                })
             } else {
                 PageState::Ready(PageImage {
                     tiles: vec![image],
@@ -1657,6 +1685,7 @@ impl ReaderView {
 
     /// Forgets page `index` and reads it again.
     pub fn retry(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.drop_sharp(index, cx);
         self.slots.remove(&index);
         self.tiles.remove(&index);
         self.decoded.remove(&index);
