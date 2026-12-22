@@ -195,6 +195,10 @@ pub trait NetworkControl: Send + Sync {
     ///
     /// As [`DownloadService::set_anime_engine_root`].
     fn set_anime_engine_root(&self, root: PathBuf) -> Result<(), DownloadError>;
+
+    /// The stream cache's root, if there is one: no library folder may
+    /// hold it or sit in it, or the engine refuses to start.
+    fn cache_root(&self) -> Option<PathBuf>;
 }
 
 impl NetworkControl for DownloadService {
@@ -220,6 +224,10 @@ impl NetworkControl for DownloadService {
 
     fn set_anime_engine_root(&self, root: PathBuf) -> Result<(), DownloadError> {
         Self::set_anime_engine_root(self, root)
+    }
+
+    fn cache_root(&self) -> Option<PathBuf> {
+        self.cache_root.clone()
     }
 }
 

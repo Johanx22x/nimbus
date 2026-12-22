@@ -38,6 +38,7 @@ struct FakeControl {
     calls: Mutex<Vec<NetworkSettings>>,
     root: Mutex<PathBuf>,
     anime_root: Mutex<Option<PathBuf>>,
+    cache_root: Option<PathBuf>,
     in_use: Mutex<bool>,
     /// The engine refuses every change.
     refuse: Mutex<bool>,
@@ -79,6 +80,10 @@ impl NetworkControl for FakeControl {
         *self.anime_root.lock().unwrap() = Some(root);
         Ok(())
     }
+
+    fn cache_root(&self) -> Option<PathBuf> {
+        self.cache_root.clone()
+    }
 }
 
 /// The window's root, as the app's: it holds focus when no control
@@ -117,6 +122,7 @@ fn open(cx: &mut TestAppContext) -> Screen<'_> {
         calls: Mutex::new(Vec::new()),
         root: Mutex::new(dir.path().join("Manga").join(".engine")),
         anime_root: Mutex::new(Some(dir.path().join("Anime").join(".engine"))),
+        cache_root: Some(dir.path().join("cache").join("stream")),
         in_use: Mutex::new(false),
         refuse: Mutex::new(false),
     });
@@ -389,6 +395,7 @@ fn a_number_still_waiting_is_kept_when_the_section_goes(cx: &mut TestAppContext)
         calls: Mutex::new(Vec::new()),
         root: Mutex::new(dir.path().join(".engine")),
         anime_root: Mutex::new(None),
+        cache_root: None,
         in_use: Mutex::new(false),
         refuse: Mutex::new(false),
     });
@@ -725,6 +732,64 @@ fn the_anime_folder_has_its_own_row(cx: &mut TestAppContext) {
     );
     assert_eq!(s.saved().library.anime_downloads_folder, Some(shows));
     assert_eq!(s.saved().library.downloads_folder, Some(books));
+}
+
+/// The engine refuses to start on a library folder that holds the
+/// stream cache or sits in it (`torrent`'s root check), and then no
+/// download runs at all: neither folder may be one.
+#[gpui::test]
+fn no_folder_holds_the_stream_cache_or_sits_in_it(cx: &mut TestAppContext) {
+    let s = open(cx);
+    let cache = s.dir.path().join("cache");
+    std::fs::create_dir(&cache).unwrap();
+    let cache = cache.canonicalize().unwrap();
+    let inside = cache.join("stream").join("inside");
+    for which in Folder::ALL {
+        // The cache root need not exist yet to be held.
+        let _ = std::fs::remove_dir_all(cache.join("stream"));
+        let held = cache.clone();
+        s.network
+            .update(s.cx, |n, cx| n.use_folder(which, &held, cx));
+        s.cx.run_until_parked();
+        assert_eq!(
+            s.network.read_with(s.cx, |n, _| n.folder_error(which)),
+            Some(FolderProblem::OverlapsCache),
+            "{which:?} holding the cache"
+        );
+        std::fs::create_dir_all(&inside).unwrap();
+        for path in [cache.join("stream"), inside.clone()] {
+            s.network
+                .update(s.cx, |n, cx| n.use_folder(which, &path, cx));
+            s.cx.run_until_parked();
+            assert_eq!(
+                s.network.read_with(s.cx, |n, _| n.folder_error(which)),
+                Some(FolderProblem::OverlapsCache),
+                "{which:?} {path:?}"
+            );
+        }
+    }
+    assert_eq!(s.saved().library.downloads_folder, None);
+    assert_eq!(s.saved().library.anime_downloads_folder, None);
+    assert_eq!(
+        s.control.anime_engine_root(),
+        Some(s.dir.path().join("Anime").join(".engine")),
+        "the engine root did not move"
+    );
+    assert_eq!(
+        s.control.engine_root(),
+        s.dir.path().join("Manga").join(".engine")
+    );
+    // A folder beside the cache is fine.
+    let beside = s.dir.path().join("Shows");
+    std::fs::create_dir(&beside).unwrap();
+    s.network
+        .update(s.cx, |n, cx| n.use_folder(Folder::Anime, &beside, cx));
+    s.cx.run_until_parked();
+    assert_eq!(
+        s.network
+            .read_with(s.cx, |n, _| n.folder_error(Folder::Anime)),
+        None
+    );
 }
 
 #[gpui::test]

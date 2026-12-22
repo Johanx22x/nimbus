@@ -24,7 +24,8 @@
 //! ([`crate::services::downloads::DownloadService::set_engine_root`],
 //! [`crate::services::downloads::DownloadService::set_anime_engine_root`]),
 //! so an existing download never loses its folder. The two folders never
-//! hold one another, and a new anime folder is scanned with the library.
+//! hold one another nor the stream cache, and a new anime folder is
+//! scanned with the library.
 
 #[cfg(test)]
 mod tests;
@@ -397,6 +398,8 @@ pub enum FolderProblem {
     OverlapsAnime,
     /// It holds the manga folder, or is inside it.
     OverlapsManga,
+    /// It holds the stream cache, or is inside it.
+    OverlapsCache,
     /// The system has no folder picker; type the path instead.
     NoPicker,
     /// The engine could not take it.
@@ -417,6 +420,7 @@ impl FolderProblem {
             Self::InUse => "network-folder-error-in-use",
             Self::OverlapsAnime => "network-folder-error-overlaps-anime",
             Self::OverlapsManga => "network-folder-error-overlaps-manga",
+            Self::OverlapsCache => "network-folder-error-overlaps-cache",
             Self::NoPicker => "folders-error-no-picker",
             Self::Failed => "network-folder-error-failed",
         }
@@ -609,6 +613,27 @@ pub fn check_folder(
         return Err(FolderProblem::NotWritable);
     }
     Ok(path)
+}
+
+/// `path` with the links of its longest existing part resolved, as the
+/// engine resolves a root before comparing it: a folder not made yet
+/// compares by where it will be.
+fn resolve_existing(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(mut found) = existing.canonicalize() {
+            found.extend(rest.iter().rev());
+            return found;
+        }
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 /// The section.
@@ -1048,14 +1073,23 @@ impl NetworkView {
         let (other, _) = self.current(which.other(), cx);
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let volatile = self.volatile.clone().unwrap_or_else(Volatile::system);
+        let cache = control
+            .as_ref()
+            .map_or_else(crate::settings::stream_cache_root, |c| c.cache_root())
+            .map(|c| resolve_existing(&c));
         let checked = check_folder(path, current_root.as_deref(), home.as_deref(), &volatile)
             .and_then(|folder| {
                 let other = other.map(|o| o.canonicalize().unwrap_or(o));
-                if other.is_some_and(|o| folder.starts_with(&o) || o.starts_with(&folder)) {
+                let overlaps = |o: &Path| folder.starts_with(o) || o.starts_with(&folder);
+                if other.as_deref().is_some_and(overlaps) {
                     Err(match which {
                         Folder::Manga => FolderProblem::OverlapsAnime,
                         Folder::Anime => FolderProblem::OverlapsManga,
                     })
+                } else if cache.as_deref().is_some_and(overlaps) {
+                    // The engine would refuse every root (`torrent`'s
+                    // root check), and no download would run.
+                    Err(FolderProblem::OverlapsCache)
                 } else {
                     Ok(folder)
                 }

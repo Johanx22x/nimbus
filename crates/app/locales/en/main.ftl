@@ -1160,6 +1160,7 @@ network-folder = Manga folder
 network-anime-folder = Anime folder
 network-folder-error-overlaps-anime = That folder holds the anime folder, or is inside it. Choose another.
 network-folder-error-overlaps-manga = That folder holds the manga folder, or is inside it. Choose another.
+network-folder-error-overlaps-cache = That folder holds the stream cache, or is inside it. Choose another.
 network-folder-change = Change…
 network-folder-use = Use
 network-folder-picker-accept = Choose

@@ -1168,6 +1168,7 @@ network-folder = Carpeta de manga
 network-anime-folder = Carpeta de anime
 network-folder-error-overlaps-anime = Esa carpeta contiene la carpeta de anime, o está dentro de ella. Elige otra.
 network-folder-error-overlaps-manga = Esa carpeta contiene la carpeta de manga, o está dentro de ella. Elige otra.
+network-folder-error-overlaps-cache = Esa carpeta contiene la caché de reproducción, o está dentro de ella. Elige otra.
 network-folder-change = Cambiar…
 network-folder-use = Usar
 network-folder-picker-accept = Elegir
