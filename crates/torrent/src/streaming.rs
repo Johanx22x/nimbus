@@ -233,6 +233,9 @@ impl StreamHandle {
         if want == 0 {
             return Err(EngineError::NotPlayable);
         }
+        if !self.is_open() {
+            return Err(EngineError::StreamClosed);
+        }
         let feed = self.feed.clone();
         let read = async move {
             let mut reader = feed.reader(0);
