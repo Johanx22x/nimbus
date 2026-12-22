@@ -2571,6 +2571,20 @@ fn a_relinked_work_catches_up_an_untouched_planned_entry() {
     assert_eq!(report.status.pending, 0);
 }
 
+/// A planned entry that has some progress is not untouched: reading
+/// above it is asked about, never caught up by itself.
+#[test]
+fn a_relinked_work_asks_over_a_planned_entry_with_progress() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    relinked_with_reading_queued(&f, &mut e, ListStatus::Planning, 1);
+    let report = e.cycle(now());
+    assert_eq!(counts_sent_to(&f, 20), Vec::<u32>::new(), "nothing sent");
+    let c = &report.status.conflicts;
+    assert_eq!(c.len(), 1, "{c:?}");
+    assert_eq!((c[0].device.progress, c[0].tracker.progress), (3, 1));
+}
+
 /// At or below the new entry's progress the work is only linked.
 #[test]
 fn a_relinked_work_at_or_below_the_new_entry_is_only_linked() {
