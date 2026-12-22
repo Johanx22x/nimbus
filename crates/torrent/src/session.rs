@@ -605,20 +605,33 @@ impl Engine for Session {
     }
 
     fn subscribe(&self) -> async_channel::Receiver<Vec<Stats>> {
-        let rx = self
-            .shared
-            .subscribers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .add();
-        // The first snapshot at once, not at the next tick.
-        let stats = self.stats();
-        self.shared
-            .subscribers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .publish(&stats);
-        rx
+        // The first snapshot at once, not at the next tick. Taken, and
+        // the receiver added, under the engine's lock, as every tick
+        // publishes: a tick's older snapshot cannot reach the new
+        // receiver after this one.
+        let added = self.with_session(|shared| async move {
+            let mut inner = shared.inner.lock().await;
+            let stats = if inner.stopped {
+                Vec::new()
+            } else {
+                tick(&shared, &mut inner).await;
+                snapshot(&inner)
+            };
+            let mut subscribers = shared
+                .subscribers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let rx = subscribers.add();
+            subscribers.publish(&stats);
+            Ok(rx)
+        });
+        added.unwrap_or_else(|_| {
+            self.shared
+                .subscribers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .add()
+        })
     }
 
     fn network(&self) -> NetworkSettings {
@@ -1366,7 +1379,7 @@ async fn tick_loop(shared: Arc<Shared>, every: Duration) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        let stats = {
+        {
             let mut inner = shared.inner.lock().await;
             if inner.stopped {
                 return;
@@ -1379,21 +1392,17 @@ async fn tick_loop(shared: Arc<Shared>, every: Duration) {
                 panic!("a tick panicked, as the test asked");
             }
             tick(&shared, &mut inner).await;
-            let wanted = !shared
+            // Published under the engine's lock, as `subscribe` publishes
+            // its first snapshot: readers get snapshots in the order they
+            // were taken, never an older one last.
+            let mut subscribers = shared
                 .subscribers
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty();
-            if !wanted {
-                continue;
+                .unwrap_or_else(PoisonError::into_inner);
+            if !subscribers.is_empty() {
+                subscribers.publish(&snapshot(&inner));
             }
-            snapshot(&inner)
-        };
-        shared
-            .subscribers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .publish(&stats);
+        }
     }
 }
 

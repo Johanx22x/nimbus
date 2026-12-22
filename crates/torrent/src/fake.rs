@@ -245,12 +245,58 @@ impl FakeEngine {
         Ok(inner)
     }
 
+    /// Publishes a snapshot. It is taken and sent under the engine's
+    /// lock, so two calls on two threads reach a reader in the order
+    /// their snapshots were taken, never an older one last.
     fn notify(&self) {
-        let stats = self.stats();
+        let mut inner = self.lock();
+        let stats = Self::snapshot(&mut inner);
         self.subscribers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .publish(&stats);
+    }
+
+    /// The numbers now, as [`Engine::stats`] gives them.
+    fn snapshot(inner: &mut Inner) -> Vec<Stats> {
+        if inner.stopped {
+            return Vec::new();
+        }
+        inner.tick();
+        let caps = inner.network.rate_limits;
+        let cap = |rate: u64, cap: Option<std::num::NonZeroU32>| {
+            cap.map_or(rate, |c| rate.min(u64::from(c.get())))
+        };
+        inner
+            .torrents
+            .iter()
+            .map(|(hash, t)| {
+                let state = t.state();
+                let (down, up) = match state {
+                    TorrentState::Downloading => (t.rates.0, t.rates.1),
+                    TorrentState::Seeding => (0, t.rates.1),
+                    _ => (0, 0),
+                };
+                Stats {
+                    info_hash: *hash,
+                    state,
+                    selected_bytes: t.selected_bytes(),
+                    have_bytes: t.have,
+                    uploaded_bytes: t.saved.as_ref().map_or(0, |s| s.uploaded),
+                    download_rate: cap(down, caps.download),
+                    upload_rate: cap(up, caps.upload),
+                    peers: 0,
+                    seeders: 0,
+                    seeding_time: t.saved.as_ref().map_or(Duration::ZERO, |s| s.seeding),
+                    seed_limits: inner.limits_of(t),
+                    private: t.saved.as_ref().is_some_and(|s| s.metainfo.private),
+                    ratio_waived: t
+                        .saved
+                        .as_ref()
+                        .is_some_and(|s| s.ratio_waived(inner.network.seeding)),
+                }
+            })
+            .collect()
     }
 
     fn save(inner: &Inner, saved: &Saved) -> Result<(), EngineError> {
@@ -542,45 +588,7 @@ impl Engine for FakeEngine {
     }
 
     fn stats(&self) -> Vec<Stats> {
-        let mut inner = self.lock();
-        if inner.stopped {
-            return Vec::new();
-        }
-        inner.tick();
-        let caps = inner.network.rate_limits;
-        let cap = |rate: u64, cap: Option<std::num::NonZeroU32>| {
-            cap.map_or(rate, |c| rate.min(u64::from(c.get())))
-        };
-        inner
-            .torrents
-            .iter()
-            .map(|(hash, t)| {
-                let state = t.state();
-                let (down, up) = match state {
-                    TorrentState::Downloading => (t.rates.0, t.rates.1),
-                    TorrentState::Seeding => (0, t.rates.1),
-                    _ => (0, 0),
-                };
-                Stats {
-                    info_hash: *hash,
-                    state,
-                    selected_bytes: t.selected_bytes(),
-                    have_bytes: t.have,
-                    uploaded_bytes: t.saved.as_ref().map_or(0, |s| s.uploaded),
-                    download_rate: cap(down, caps.download),
-                    upload_rate: cap(up, caps.upload),
-                    peers: 0,
-                    seeders: 0,
-                    seeding_time: t.saved.as_ref().map_or(Duration::ZERO, |s| s.seeding),
-                    seed_limits: inner.limits_of(t),
-                    private: t.saved.as_ref().is_some_and(|s| s.metainfo.private),
-                    ratio_waived: t
-                        .saved
-                        .as_ref()
-                        .is_some_and(|s| s.ratio_waived(inner.network.seeding)),
-                }
-            })
-            .collect()
+        Self::snapshot(&mut self.lock())
     }
 
     fn subscribe(&self) -> async_channel::Receiver<Vec<Stats>> {
