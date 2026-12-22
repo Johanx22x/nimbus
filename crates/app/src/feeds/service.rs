@@ -23,8 +23,8 @@ use sources::{
 use tracker::secret::StoreStatus;
 
 use super::{
-    ApiKey, DeleteError, Feed, FeedDraft, FeedError, FeedId, FeedKeys, FeedKind, FeedsStore,
-    FileState, KeyError, SaveError, delete_feed,
+    ApiKey, DeleteError, Feed, FeedDraft, FeedError, FeedId, FeedKeys, FeedKind, FeedMedia,
+    FeedsStore, FileState, KeyError, SaveError, delete_feed,
 };
 
 /// Opens a feed for the fetcher from its configuration: [`HttpOpener`]
@@ -442,10 +442,25 @@ impl FeedsService {
     /// how many the file has in all, enabled or not.
     #[must_use]
     pub fn searchable(&self) -> Searchable {
+        self.searchable_where(|_| true)
+    }
+
+    /// As [`Self::searchable`], for the feeds searched for `media` only:
+    /// the enabled ones of them, and how many the file has in all.
+    #[must_use]
+    pub fn searchable_for(&self, media: FeedMedia) -> Searchable {
+        self.searchable_where(|f| f.media().contains(&media))
+    }
+
+    fn searchable_where(&self, keep: impl Fn(&Feed) -> bool) -> Searchable {
         let (feeds, total): (Vec<Feed>, usize) = self.with_store(|s| {
             (
-                s.feeds().iter().filter(|f| f.enabled()).cloned().collect(),
-                s.feeds().len(),
+                s.feeds()
+                    .iter()
+                    .filter(|f| keep(f) && f.enabled())
+                    .cloned()
+                    .collect(),
+                s.feeds().iter().filter(|f| keep(f)).count(),
             )
         });
         let feeds = feeds
@@ -573,7 +588,7 @@ pub(crate) mod tests {
     use tracker::secret::{Unavailable, fake::Fake};
 
     use super::*;
-    use crate::feeds::{FeedMedia, keys::tests::keys};
+    use crate::feeds::keys::tests::keys;
 
     pub(crate) const KEY: &str = "FICTIONAL-feed-key/0001+x";
 

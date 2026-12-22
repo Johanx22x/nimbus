@@ -59,13 +59,23 @@ impl Feeds {
     /// Adds a feed named `name` at `url` (with a key when it takes one),
     /// and returns its fake.
     pub(crate) fn add(&self, name: &str, url: &str) -> (FeedId, Arc<FakeFeed>) {
+        self.add_for(name, url, &[FeedMedia::Manga])
+    }
+
+    /// As [`Self::add`], for a feed searched for `media`.
+    pub(crate) fn add_for(
+        &self,
+        name: &str,
+        url: &str,
+        media: &[FeedMedia],
+    ) -> (FeedId, Arc<FakeFeed>) {
         let draft = FeedDraft {
             name: name.into(),
             kind: FeedKind::Torznab,
             url: url.into(),
             categories: Vec::new(),
             enabled: true,
-            media: vec![FeedMedia::Manga],
+            media: media.to_vec(),
         };
         let edit = if url.contains("{apikey}") {
             KeyEdit::Set(key())
