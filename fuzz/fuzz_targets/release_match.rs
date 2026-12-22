@@ -5,6 +5,8 @@
 //! separated by tabs (romaji, English, native, then synonyms), the second
 //! the volumes the library has as bytes, and every further line is one
 //! release name, parsed, scored, grouped and compared with the library.
+//! Each line is also parsed as an anime name and scored against the same
+//! titles as an anime work.
 
 #![no_main]
 
@@ -32,6 +34,15 @@ fuzz_target!(|data: &[u8]| {
             synonyms: &synonyms,
         },
     );
+    let anime = Work::new(
+        MediaKind::Anime,
+        Titles {
+            romaji: titles.first().copied(),
+            english: titles.get(1).copied(),
+            native: titles.get(2).copied(),
+            synonyms: &synonyms,
+        },
+    );
     let volumes: BTreeSet<Number> = lines
         .next()
         .unwrap_or_default()
@@ -43,10 +54,22 @@ fuzz_target!(|data: &[u8]| {
         volumes,
     };
 
-    let matches: Vec<_> = lines
-        .take(64)
-        .map(|name| work.score(&parse(name)))
-        .collect();
+    let names: Vec<&str> = lines.take(64).collect();
+    for name in &names {
+        let m = anime.score_anime(&parser::anime::parse(name));
+        assert!((0.0..=1.0).contains(&m.score), "anime score out of range");
+        assert_eq!(m.strength, Strength::of(m.score));
+        // A fixed point within the matcher's input cap (`&` grows).
+        let once = parser::matching::romanise(name);
+        if once.len() <= parser::release::MAX_INPUT {
+            assert_eq!(
+                parser::matching::romanise(&once),
+                once,
+                "respelling is not a fixed point"
+            );
+        }
+    }
+    let matches: Vec<_> = names.iter().map(|name| work.score(&parse(name))).collect();
     for m in &matches {
         assert!((0.0..=1.0).contains(&m.score), "score out of range");
         assert_eq!(m.strength, Strength::of(m.score));
