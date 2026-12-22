@@ -1141,3 +1141,55 @@ network-error-hours-high = Como mucho 8760 horas, un año.
 network-error-port = Escribe un puerto del 1024 al 65535.
 network-error-port-order = El último puerto no puede ser menor que el primero.
 network-error-apply = El motor de descargas no aceptó los ajustes nuevos.
+
+## Downloads screen
+
+nav-downloads = Descargas
+downloads-title = Descargas
+downloads-empty = No hay descargas
+downloads-filter-all = Todas { $count }
+downloads-filter-active = En curso { $count }
+downloads-filter-seeding = Compartiendo { $count }
+downloads-filter-done = Terminadas { $count }
+downloads-filter-attention = Requieren atención { $count }
+downloads-state-metadata = Obteniendo metadatos
+downloads-state-queued = En cola
+downloads-state-downloading = Descargando
+downloads-state-verifying = Comprobando
+downloads-state-placing = Añadiendo a la biblioteca
+downloads-state-seeding = Compartiendo
+downloads-state-done = Terminada
+downloads-state-paused = En pausa
+downloads-state-failed = Fallida
+downloads-state-removed = Quitada
+downloads-percent = { $percent } %
+downloads-of = { $have } de { $total }
+downloads-down = ↓ { $rate }
+downloads-up = ↑ { $rate }
+downloads-peers = { $count ->
+    [one] 1 par
+   *[other] { $count } pares
+}
+downloads-eta-minutes = quedan { $minutes } min
+downloads-eta-hours = quedan { $hours } h
+downloads-ratio = Ratio { $ratio }
+downloads-ratio-limit = Ratio { $ratio } de { $limit }
+downloads-seeding-time = { $hours } h compartida
+downloads-seeding-time-limit = { $hours } h de { $limit } h
+downloads-conflict = Su obra está vinculada a otra entrada del tracker, y el vínculo se dejó como estaba.
+downloads-pause = Pausar
+downloads-resume = Reanudar
+downloads-stop-seeding = Dejar de compartir
+downloads-retry = Reintentar
+downloads-open-folder = Abrir carpeta
+downloads-open-work = Abrir obra
+downloads-keep-link = Mantener el vínculo
+downloads-remove = Quitar
+downloads-remove-title = ¿Quitar esta descarga?
+downloads-remove-library = Borrar también la copia de la biblioteca
+downloads-remove-facts = Se borra lo descargado hasta ahora.
+downloads-remove-facts-keep = Se borra la copia del motor de descargas; los archivos de la biblioteca se quedan.
+downloads-remove-facts-delete = Se borran la copia del motor de descargas y los archivos que añadió a la biblioteca, salvo los cambiados desde entonces.
+downloads-cancel = Cancelar
+downloads-remove-confirm = Quitar
+downloads-engine-failed = El motor de descargas no arrancó, así que las descargas no avanzan.

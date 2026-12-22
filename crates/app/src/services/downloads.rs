@@ -76,6 +76,9 @@
 //!   ([`DownloadService::set_engine_root`]): the engine root moves only
 //!   while the engine is stopped and every download is done, so no
 //!   download is ever looked for in a folder it was not started in.
+//!   Placement moves with it ([`Hooks::root_moved`]): new downloads are
+//!   placed in the new folder, and placed ones stay read against the
+//!   folder they were placed into.
 //!
 //! Every method blocks on the database or the engine: call them off the
 //! UI thread. The engine's numbers arrive on a thread of the service's
@@ -103,7 +106,7 @@ use storage::Store;
 use torrent::metainfo::Metainfo;
 use torrent::{
     AddRequest, Engine, EngineError, FREE_SPACE_MARGIN, Failure, NetworkSettings, RemoveData,
-    Session, SessionConfig, Source, Stats, TorrentState,
+    SeedLimits, Session, SessionConfig, Source, Stats, TorrentState,
 };
 use tracker::sync::WorkKey;
 
@@ -111,7 +114,7 @@ use super::{activity, convert};
 use crate::i18n::I18n;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The shortest time between two writes of one download's byte counts,
 /// and between two updates of the UI that are not a change of state (M2
@@ -193,6 +196,106 @@ impl NetworkControl for DownloadService {
     }
 }
 
+/// What the Downloads screen reads and asks of the downloads (flow F4).
+/// [`DownloadService`] is the real one; the screen's tests wrap it to
+/// count calls, or give rows of their own. Every method may block: call
+/// them off the UI thread.
+pub trait DownloadControl: Send + Sync {
+    /// As [`DownloadService::rows`].
+    fn rows(&self) -> Vec<DownloadRow>;
+
+    /// As [`DownloadService::engine_error`]: whether the engine last
+    /// failed to start.
+    fn engine_failed(&self) -> bool;
+
+    /// As [`DownloadService::pause`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::pause`].
+    fn pause(&self, id: DownloadId) -> Result<(), DownloadError>;
+
+    /// As [`DownloadService::resume`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::resume`].
+    fn resume(&self, id: DownloadId) -> Result<(), DownloadError>;
+
+    /// As [`DownloadService::stop_seeding`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::stop_seeding`].
+    fn stop_seeding(&self, id: DownloadId) -> Result<(), DownloadError>;
+
+    /// As [`DownloadService::retry_placement`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::retry_placement`].
+    fn retry_placement(&self, id: DownloadId) -> Result<(), DownloadError>;
+
+    /// As [`DownloadService::remove`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::remove`].
+    fn remove(&self, id: DownloadId, delete_library_copy: bool) -> Result<(), DownloadError>;
+
+    /// As [`DownloadService::keep_link`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::keep_link`].
+    fn keep_link(&self, id: DownloadId) -> Result<(), DownloadError>;
+
+    /// As [`DownloadService::library_folder`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::library_folder`].
+    fn library_folder(&self, id: DownloadId) -> Result<Option<PathBuf>, DownloadError>;
+}
+
+impl DownloadControl for DownloadService {
+    fn rows(&self) -> Vec<DownloadRow> {
+        Self::rows(self)
+    }
+
+    fn engine_failed(&self) -> bool {
+        self.engine_error().is_some()
+    }
+
+    fn pause(&self, id: DownloadId) -> Result<(), DownloadError> {
+        Self::pause(self, id)
+    }
+
+    fn resume(&self, id: DownloadId) -> Result<(), DownloadError> {
+        Self::resume(self, id)
+    }
+
+    fn stop_seeding(&self, id: DownloadId) -> Result<(), DownloadError> {
+        Self::stop_seeding(self, id)
+    }
+
+    fn retry_placement(&self, id: DownloadId) -> Result<(), DownloadError> {
+        Self::retry_placement(self, id)
+    }
+
+    fn remove(&self, id: DownloadId, delete_library_copy: bool) -> Result<(), DownloadError> {
+        Self::remove(self, id, delete_library_copy)
+    }
+
+    fn keep_link(&self, id: DownloadId) -> Result<(), DownloadError> {
+        Self::keep_link(self, id)
+    }
+
+    fn library_folder(&self, id: DownloadId) -> Result<Option<PathBuf>, DownloadError> {
+        Self::library_folder(self, id)
+    }
+}
+
 /// What the rest of the app does when a download reaches a step.
 pub trait Hooks: Send + Sync {
     /// Every selected file of `download` was received and checked, and it
@@ -201,6 +304,13 @@ pub trait Hooks: Send + Sync {
     /// completion and once per start while it stays there; it must
     /// return quickly and do its work elsewhere.
     fn files_complete(&self, download: DownloadId);
+
+    /// The engine root moved to `engine_root`
+    /// ([`DownloadService::set_engine_root`]), so the downloads folder
+    /// is now the one it sits in (ADR 0020: `<downloads>/.engine`).
+    /// Called with the service's lock held, before any download can start
+    /// in the new root; it must return quickly.
+    fn root_moved(&self, _engine_root: &Path) {}
 }
 
 /// Hooks that do nothing, as when there is no placement.
@@ -647,6 +757,10 @@ pub struct Live {
     pub peers: u32,
     /// Of those, peers that have everything.
     pub seeders: u32,
+    /// How long it has seeded, over every run (ADR 0019).
+    pub seeding_time: Duration,
+    /// The seeding limits it follows.
+    pub seed_limits: SeedLimits,
 }
 
 impl From<&Stats> for Live {
@@ -657,6 +771,8 @@ impl From<&Stats> for Live {
             upload_rate: s.upload_rate,
             peers: s.peers,
             seeders: s.seeders,
+            seeding_time: s.seeding_time,
+            seed_limits: s.seed_limits,
         }
     }
 }
@@ -673,6 +789,12 @@ pub struct DownloadRow {
     /// downloads folder is unavailable on a download that needs the
     /// engine, cleared once the engine starts.
     pub held: Option<FailureReason>,
+    /// Placement found its work linked to another entry of the tracker
+    /// it was picked for ([`super::placement::Link::Conflict`]), and the
+    /// link was left as it is: shown until the user keeps it
+    /// ([`DownloadService::keep_link`]). Not stored: placement does not
+    /// run again for a placed download, so it is gone after a restart.
+    pub conflict: bool,
 }
 
 impl DownloadRow {
@@ -803,6 +925,7 @@ impl Tracked {
                 download,
                 live: None,
                 held: None,
+                conflict: false,
             },
             written: counts,
             latest: counts,
@@ -1273,6 +1396,65 @@ impl DownloadService {
         })
     }
 
+    /// Stops a seeding download's seeding now (ADR 0019: the user may
+    /// stop it at any time): it is done, and the engine's copy goes, as
+    /// when its limits are reached. Its library copy stays.
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::NotFound`], [`DownloadError::NotPausable`] when it
+    /// is not seeding, [`DownloadError::FolderUnavailable`], or what the
+    /// engine or the database failed with.
+    pub fn stop_seeding(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.act(|this, inner, after| {
+            let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
+            if tracked.state() != DownloadState::Seeding {
+                return Err(DownloadError::NotPausable);
+            }
+            let hash = tracked.hash();
+            let engine = this.ensure_engine(inner, after)?;
+            match engine.stop_seeding(hash) {
+                Ok(()) => {}
+                Err(EngineError::NotFound) => {
+                    this.fail(inner, id, &FailureReason::Lost);
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            }
+            this.set_state(inner, id, DownloadState::Done, None)?;
+            if let Some(tracked) = inner.rows.get_mut(&id) {
+                tracked.row.live = None;
+            }
+            remove_engine_copy(inner, engine.as_ref(), id, hash);
+            Ok(())
+        })
+    }
+
+    /// Placement left the work of `id` linked to another tracker entry
+    /// ([`DownloadRow::conflict`]).
+    pub fn note_conflict(&self, id: DownloadId) {
+        let _ = self.act(|_, inner, _| {
+            if let Some(tracked) = inner.rows.get_mut(&id) {
+                tracked.row.conflict = true;
+            }
+            Ok(())
+        });
+    }
+
+    /// The user keeps the work's link as it is: the conflict of `id` is
+    /// no longer shown.
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::NotFound`].
+    pub fn keep_link(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.act(|_, inner, _| {
+            let tracked = inner.rows.get_mut(&id).ok_or(DownloadError::NotFound)?;
+            tracked.row.conflict = false;
+            Ok(())
+        })
+    }
+
     /// Removes a download: recorded as removed, its engine folder
     /// deleted, and its row dropped. With `delete_library_copy`, the
     /// files placement put in the library go too, as far as they are
@@ -1345,6 +1527,30 @@ impl DownloadService {
         }
         self.store.download_purge(download.id)?;
         Ok(())
+    }
+
+    /// The library folder of `id`'s work: the folder its first placed
+    /// file is in, under the managed folder it was placed into; `None`
+    /// while nothing is placed, or when that folder is gone. Built from
+    /// our own records, never from the torrent's names (ADR 0020).
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::NotFound`], or the database failing.
+    pub fn library_folder(&self, id: DownloadId) -> Result<Option<PathBuf>, DownloadError> {
+        let download = self.store.download(id)?.ok_or(DownloadError::NotFound)?;
+        let Some(root) = download.library_root else {
+            return Ok(None);
+        };
+        let folder = self
+            .store
+            .download_files(id)?
+            .into_iter()
+            .filter(|f| f.status == FileStatus::Placed)
+            .find_map(|f| f.placed)
+            .and_then(|p| p.path.parent().map(|parent| root.join(parent)))
+            .filter(|folder| folder.is_dir());
+        Ok(folder)
     }
 
     /// The downloads, removed ones left out, oldest first.
@@ -1950,6 +2156,7 @@ impl DownloadService {
         if in_use {
             return Err(DownloadError::RootInUse);
         }
+        self.hooks.root_moved(&root);
         *self
             .engine_root
             .write()
@@ -1978,7 +2185,7 @@ impl DownloadService {
     /// Takes the engine's numbers now, as the stats thread does, so a
     /// test need not wait for it.
     #[cfg(test)]
-    fn pump_now(&self) {
+    pub(crate) fn pump_now(&self) {
         let running = {
             let inner = self.lock();
             inner

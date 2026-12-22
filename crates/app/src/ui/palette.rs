@@ -94,11 +94,12 @@ enum RowId {
 }
 
 /// The screens "Go to" lists, with their labels.
-const COMMANDS: [(Route, &str); 6] = [
+const COMMANDS: [(Route, &str); 7] = [
     (Route::Home, "nav-home"),
     (Route::Library, "nav-library"),
     (Route::Discover, "nav-discover"),
     (Route::Schedule, "nav-schedule"),
+    (Route::Downloads, "nav-downloads"),
     (Route::Settings, "nav-settings"),
     (Route::Login, "nav-account"),
 ];
@@ -619,6 +620,7 @@ fn route_icon(route: Route) -> Icon {
         Route::Library | Route::Work(_) | Route::Reader(_) => Icon::Library,
         Route::Discover => Icon::Discover,
         Route::Schedule => Icon::Schedule,
+        Route::Downloads => Icon::Download,
         Route::Settings => Icon::Settings,
         Route::Login => Icon::SignIn,
     }
@@ -866,13 +868,13 @@ mod tests {
     fn arrow_keys_scroll_the_highlighted_row_into_view(cx: &mut TestAppContext) {
         let (palette, _, cx) = open(cx);
         let last = palette.read_with(cx, |p, _| p.rows().len() - 1);
-        assert_eq!(last, 11);
-        assert!(!shows(cx, "palette-row-11"), "the last row starts hidden");
+        assert_eq!(last, 12);
+        assert!(!shows(cx, "palette-row-12"), "the last row starts hidden");
         for _ in 0..last {
             cx.simulate_keystrokes("down");
         }
         assert_eq!(palette.read_with(cx, |p, _| p.selected()), last);
-        assert!(shows(cx, "palette-row-11"), "down reaches the last row");
+        assert!(shows(cx, "palette-row-12"), "down reaches the last row");
         assert!(!shows(cx, "palette-row-0"));
         for _ in 0..last {
             cx.simulate_keystrokes("up");

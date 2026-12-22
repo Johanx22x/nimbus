@@ -1,0 +1,742 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The Downloads screen on the download service with the in-memory
+//! engine and a temporary database, or on rows made here. Fictional
+//! names only; no network, no real window.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use domain::download::{Download, InfoHash};
+use domain::library::MediaKind;
+use domain::time::Timestamp;
+use gpui::{Bounds, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, size};
+use torrent::Failure;
+
+use super::*;
+use crate::{
+    prefs::Prefs,
+    services::downloads::{
+        DownloadError, DownloadService,
+        tests::{Fixture, complete_download, seeding_download},
+    },
+    settings::SettingsStore,
+    ui::with_focus_keys,
+};
+
+/// The download service, each call written down before it is passed on;
+/// or rows of its own, with no service behind them.
+struct Counting {
+    service: Option<Arc<DownloadService>>,
+    rows: Mutex<Vec<DownloadRow>>,
+    folder: Option<PathBuf>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl Counting {
+    fn over(service: &Arc<DownloadService>) -> Arc<Self> {
+        Arc::new(Self {
+            service: Some(Arc::clone(service)),
+            rows: Mutex::default(),
+            folder: None,
+            calls: Mutex::default(),
+        })
+    }
+
+    fn of_rows(rows: Vec<DownloadRow>, folder: Option<PathBuf>) -> Arc<Self> {
+        Arc::new(Self {
+            service: None,
+            rows: Mutex::new(rows),
+            folder,
+            calls: Mutex::default(),
+        })
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn call(
+        &self,
+        what: String,
+        f: impl FnOnce(&DownloadService) -> Result<(), DownloadError>,
+    ) -> Result<(), DownloadError> {
+        self.calls.lock().unwrap().push(what);
+        self.service.as_deref().map_or(Ok(()), f)
+    }
+}
+
+impl DownloadControl for Counting {
+    fn rows(&self) -> Vec<DownloadRow> {
+        self.service
+            .as_ref()
+            .map_or_else(|| self.rows.lock().unwrap().clone(), |s| s.rows())
+    }
+
+    fn engine_failed(&self) -> bool {
+        false
+    }
+
+    fn pause(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.call(format!("pause {id}"), |s| s.pause(id))
+    }
+
+    fn resume(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.call(format!("resume {id}"), |s| s.resume(id))
+    }
+
+    fn stop_seeding(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.call(format!("stop seeding {id}"), |s| s.stop_seeding(id))
+    }
+
+    fn retry_placement(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.call(format!("retry {id}"), |s| s.retry_placement(id))
+    }
+
+    fn remove(&self, id: DownloadId, delete: bool) -> Result<(), DownloadError> {
+        self.call(format!("remove {id} {delete}"), |s| s.remove(id, delete))
+    }
+
+    fn keep_link(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.call(format!("keep link {id}"), |s| s.keep_link(id))
+    }
+
+    fn library_folder(&self, id: DownloadId) -> Result<Option<PathBuf>, DownloadError> {
+        self.calls.lock().unwrap().push(format!("folder {id}"));
+        match &self.service {
+            Some(s) => s.library_folder(id),
+            None => Ok(self.folder.clone()),
+        }
+    }
+}
+
+/// The window's root, as the app's: it holds focus when no control does,
+/// and takes Tab.
+struct Host {
+    view: Entity<DownloadsView>,
+    focus: FocusHandle,
+}
+
+impl Render for Host {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        with_focus_keys(div().track_focus(&self.focus))
+            .size_full()
+            .child(self.view.clone())
+    }
+}
+
+struct Screen<'a> {
+    view: Entity<DownloadsView>,
+    services: Entity<Services>,
+    control: Arc<Counting>,
+    went: std::rc::Rc<RefCell<Vec<Route>>>,
+    cx: &'a mut VisualTestContext,
+}
+
+fn globals(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(Prefs::new(SettingsStore::memory()));
+        cx.set_global(I18n::new("en"));
+        cx.set_global(Theme::shelf_dark("sans-serif".into()));
+        cx.bind_keys(crate::shell::key_bindings());
+    });
+}
+
+fn open(control: Arc<Counting>, width: f32, cx: &mut TestAppContext) -> Screen<'_> {
+    globals(cx);
+    let went: std::rc::Rc<RefCell<Vec<Route>>> = std::rc::Rc::default();
+    let seen = went.clone();
+    let given = Arc::clone(&control) as Arc<dyn DownloadControl>;
+    let (host, cx) = cx.add_window_view(move |window, cx| {
+        let services = cx.new(|_| Services::detached());
+        let view = cx.new(|cx| DownloadsView::with_control(services, given, cx));
+        cx.subscribe(&view, move |_, _, Navigate(route), _| {
+            seen.borrow_mut().push(*route);
+        })
+        .detach();
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        Host { view, focus }
+    });
+    cx.simulate_resize(size(px(width), px(900.0)));
+    let view = host.read_with(cx, |h, _| h.view.clone());
+    let services = view.read_with(cx, |v, _| v.services.clone());
+    view.update(cx, |v, cx| v.set_visible(true, cx));
+    cx.run_until_parked();
+    Screen {
+        view,
+        services,
+        control,
+        went,
+        cx,
+    }
+}
+
+/// Selectors made at run time, for the window's lookup.
+fn leak(selector: String) -> &'static str {
+    Box::leak(selector.into_boxed_str())
+}
+
+fn sel(what: &str, id: DownloadId) -> &'static str {
+    leak(format!("download-{what}-{}", id.raw()))
+}
+
+impl Screen<'_> {
+    fn drawn(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
+        self.cx.debug_bounds(selector)
+    }
+
+    fn bounds(&mut self, selector: &'static str) -> Bounds<Pixels> {
+        self.drawn(selector)
+            .unwrap_or_else(|| panic!("{selector} is not drawn"))
+    }
+
+    /// A click, without waiting for what it starts.
+    fn click_now(&mut self, selector: &'static str) {
+        let at = self.bounds(selector).center();
+        self.cx.simulate_mouse_move(at, None, Modifiers::none());
+        self.cx.simulate_click(at, Modifiers::none());
+    }
+
+    fn click(&mut self, selector: &'static str) {
+        self.click_now(selector);
+        self.cx.run_until_parked();
+    }
+
+    fn press(&mut self, key: &'static str) {
+        self.cx.simulate_keystrokes(key);
+        self.cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse(key).unwrap(),
+        });
+        self.cx.run_until_parked();
+    }
+
+    /// The services say something changed, as the downloads' numbers do.
+    fn changed(&mut self) {
+        self.services
+            .update(self.cx, |_, cx| cx.emit(Changed::Status));
+        self.cx.run_until_parked();
+    }
+
+    fn frames(&mut self) -> usize {
+        self.view.read_with(self.cx, |v, _| v.frames())
+    }
+
+    fn item(&mut self, id: DownloadId) -> Item {
+        self.view.read_with(self.cx, |v, _| {
+            v.items()
+                .iter()
+                .find(|i| i.id == id)
+                .cloned()
+                .expect("listed")
+        })
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.control.calls()
+    }
+
+    /// Whether the row control `control` has focus.
+    fn on_row(&mut self, control: Control) -> bool {
+        let handle = self
+            .view
+            .read_with(self.cx, |v, _| v.controls.get(&control).cloned());
+        handle.is_some_and(|h| self.cx.update(|window, _| h.is_focused(window)))
+    }
+
+    /// Which control of the open dialog has focus: "check", "cancel" or
+    /// "confirm".
+    fn in_dialog(&mut self) -> Option<&'static str> {
+        let dialog = self.view.read_with(self.cx, |v, _| v.dialog().cloned())?;
+        let handles = dialog.read_with(self.cx, |d, _| {
+            [
+                ("check", d.check.clone()),
+                ("cancel", d.cancel.clone()),
+                ("confirm", d.confirm.clone()),
+            ]
+        });
+        self.cx.update(|window, _| {
+            handles
+                .into_iter()
+                .find(|(_, h)| h.is_focused(window))
+                .map(|(name, _)| name)
+        })
+    }
+}
+
+/// The fixture with one download in each state, and their ids.
+struct States {
+    fx: Fixture,
+    downloading: DownloadId,
+    paused: DownloadId,
+    held: DownloadId,
+    seeding: DownloadId,
+    done: DownloadId,
+    failed: DownloadId,
+}
+
+fn states() -> States {
+    let (fx, seeding) = seeding_download(Fixture::new(), 10);
+    let (fx, done) = seeding_download(fx, 11);
+    let s = &fx.service;
+    s.stop_seeding(done).unwrap();
+    let downloading = fx.start(12);
+    let engine = fx.launcher.engine();
+    let hash = fx.hash(downloading);
+    engine.set_have(hash, 16 * 1024).unwrap();
+    engine.set_rates(hash, 2_000_000, 50_000).unwrap();
+    let paused = fx.start(13);
+    s.pause(paused).unwrap();
+    let held = complete_download(&fx, 14);
+    s.hold(held, FailureReason::NoSpaceToPlace);
+    let failed = fx.start(15);
+    engine
+        .fail(fx.hash(failed), Failure::FolderMissing)
+        .unwrap();
+    s.pump_now();
+    States {
+        fx,
+        downloading,
+        paused,
+        held,
+        seeding,
+        done,
+        failed,
+    }
+}
+
+#[gpui::test]
+fn each_state_has_its_words_numbers_and_buttons(cx: &mut TestAppContext) {
+    let st = states();
+    let mut s = open(Counting::over(&st.fx.service), 1280.0, cx);
+    let item = s.item(st.downloading);
+    assert_eq!(item.group, Group::Active);
+    assert_eq!(
+        item.title.as_ref(),
+        "Example Manga",
+        "the stored work title"
+    );
+    assert_eq!(item.release.as_ref(), "Example Manga v01-02");
+    assert!(item.progress > 0.0 && item.progress < 1.0);
+    assert_eq!(item.acts(), [Act::Pause, Act::Remove]);
+    assert_eq!(s.item(st.paused).acts(), [Act::Resume, Act::Remove]);
+    let held = s.item(st.held);
+    assert_eq!(held.group, Group::Attention);
+    assert_eq!(held.note, Some(Note::Held(FailureReason::NoSpaceToPlace)));
+    assert_eq!(held.acts(), [Act::Retry, Act::Remove]);
+    let seeding = s.item(st.seeding);
+    assert_eq!(seeding.group, Group::Seeding);
+    assert_eq!(
+        seeding.acts(),
+        [Act::StopSeeding, Act::OpenFolder, Act::Remove]
+    );
+    assert_eq!(s.item(st.done).acts(), [Act::OpenFolder, Act::Remove]);
+    let failed = s.item(st.failed);
+    assert_eq!(
+        failed.note,
+        Some(Note::Failed(FailureReason::FolderMissing))
+    );
+    assert_eq!(failed.acts(), [Act::Remove]);
+    // Attention first, then active, seeding and done.
+    let groups: Vec<Group> = s
+        .view
+        .read_with(s.cx, |v, _| v.shown().iter().map(|i| i.group).collect());
+    assert!(groups.is_sorted(), "{groups:?}");
+    for (id, act) in [
+        (st.downloading, "pause"),
+        (st.paused, "resume"),
+        (st.held, "retry"),
+        (st.seeding, "stop-seeding"),
+        (st.done, "open-folder"),
+        (st.failed, "remove"),
+    ] {
+        assert!(s.drawn(sel(act, id)).is_some(), "{act} on {id}");
+        assert!(s.drawn(sel("state", id)).is_some());
+        assert!(s.drawn(sel("info", id)).is_some());
+    }
+    assert!(s.drawn(sel("pause", st.paused)).is_none());
+    assert!(s.drawn("downloads-totals").is_some(), "rates while it runs");
+}
+
+#[gpui::test]
+fn numbers_and_reasons_are_said_in_our_words(cx: &mut TestAppContext) {
+    let st = states();
+    let s = open(Counting::over(&st.fx.service), 1280.0, cx);
+    let text = |id: DownloadId, s: &mut Screen<'_>| {
+        let item = s.item(id);
+        s.cx.update(|_, cx| {
+            numbers(&item, cx)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        })
+    };
+    let mut s = s;
+    let downloading = text(st.downloading, &mut s);
+    assert!(downloading[0].ends_with('%'), "{downloading:?}");
+    assert!(
+        downloading.iter().any(|t| t == "↓ 2.0 MB/s"),
+        "{downloading:?}"
+    );
+    assert!(
+        downloading.iter().any(|t| t == "↑ 50 KB/s"),
+        "{downloading:?}"
+    );
+    assert!(downloading.iter().any(|t| t.ends_with("min left")));
+    let paused = text(st.paused, &mut s);
+    assert!(
+        !paused.iter().any(|t| t.starts_with('↓')),
+        "no rates while paused: {paused:?}"
+    );
+    let seeding = text(st.seeding, &mut s);
+    assert!(
+        seeding.iter().any(|t| t == "Ratio 0.00 of 1.00"),
+        "{seeding:?}"
+    );
+    assert!(seeding.iter().any(|t| t == "0 h of 72 h"), "{seeding:?}");
+    let failed = s.item(st.failed);
+    let words = s.cx.update(|_, cx| match failed.note {
+        Some(Note::Failed(r)) => r.message(cx.global::<I18n>()),
+        _ => String::new(),
+    });
+    assert!(words.starts_with("Its folder was deleted"), "{words}");
+}
+
+#[gpui::test]
+fn each_button_calls_the_service_once(cx: &mut TestAppContext) {
+    let st = states();
+    let mut s = open(Counting::over(&st.fx.service), 1280.0, cx);
+    // A second press before the first is answered does nothing.
+    let view = s.view.clone();
+    let id = st.downloading;
+    s.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.act(id, Act::Pause, window, cx);
+            v.act(id, Act::Pause, window, cx);
+        });
+    });
+    s.cx.run_until_parked();
+    assert_eq!(s.calls(), [format!("pause {}", st.downloading)]);
+    s.click(sel("resume", st.downloading));
+    assert_eq!(s.calls().len(), 2, "the button pressed once");
+    assert_eq!(s.item(st.downloading).state, DownloadState::Downloading);
+    s.click(sel("pause", st.downloading));
+    assert_eq!(s.item(st.downloading).state, DownloadState::Paused);
+    s.click(sel("resume", st.paused));
+    s.click(sel("retry", st.held));
+    s.click(sel("stop-seeding", st.seeding));
+    assert_eq!(
+        s.calls()[3..],
+        [
+            format!("resume {}", st.paused),
+            format!("retry {}", st.held),
+            format!("stop seeding {}", st.seeding),
+        ]
+    );
+    assert_eq!(s.item(st.seeding).state, DownloadState::Done);
+    assert!(s.view.read_with(s.cx, |v, _| v.error().is_none()));
+}
+
+#[gpui::test]
+fn a_refused_action_is_said_above_the_list(cx: &mut TestAppContext) {
+    let st = states();
+    let mut s = open(Counting::over(&st.fx.service), 1280.0, cx);
+    // Paused behind the screen's back: the button it shows is stale.
+    st.fx.service.pause(st.downloading).unwrap();
+    s.click(sel("pause", st.downloading));
+    let error = s.view.read_with(s.cx, |v, _| v.error().cloned());
+    assert_eq!(
+        error.as_deref(),
+        Some("That cannot be done with the download as it is now.")
+    );
+    assert!(s.drawn("downloads-error").is_some());
+    assert!(
+        s.drawn(sel("resume", st.downloading)).is_some(),
+        "read again"
+    );
+}
+
+#[gpui::test]
+fn remove_asks_first_and_keeps_the_library_copy_unless_ticked(cx: &mut TestAppContext) {
+    let st = states();
+    let mut s = open(Counting::over(&st.fx.service), 1280.0, cx);
+    s.click(sel("remove", st.downloading));
+    let dialog = s.view.read_with(s.cx, |v, _| v.dialog().cloned()).unwrap();
+    assert!(
+        !dialog.read_with(s.cx, |d, _| d.asks_library_copy()),
+        "nothing in the library yet"
+    );
+    assert!(s.drawn("downloads-remove-library").is_none());
+    s.click("downloads-remove-cancel");
+    assert!(s.view.read_with(s.cx, |v, _| v.dialog().is_none()));
+    assert!(s.calls().is_empty(), "cancel removes nothing");
+
+    s.click(sel("remove", st.seeding));
+    let dialog = s.view.read_with(s.cx, |v, _| v.dialog().cloned()).unwrap();
+    assert!(dialog.read_with(s.cx, |d, _| d.asks_library_copy()));
+    assert!(
+        !dialog.read_with(s.cx, |d, _| d.deletes_library_copy()),
+        "off by default"
+    );
+    s.click("downloads-remove-confirm");
+    assert_eq!(s.calls(), [format!("remove {} false", st.seeding)]);
+    assert!(
+        s.view
+            .read_with(s.cx, |v, _| v.items().iter().all(|i| i.id != st.seeding)),
+        "its row is gone"
+    );
+
+    s.click(sel("remove", st.done));
+    s.click("downloads-remove-library");
+    let dialog = s.view.read_with(s.cx, |v, _| v.dialog().cloned()).unwrap();
+    assert!(dialog.read_with(s.cx, |d, _| d.deletes_library_copy()));
+    s.click("downloads-remove-confirm");
+    assert_eq!(s.calls()[1], format!("remove {} true", st.done));
+}
+
+#[gpui::test]
+fn a_link_conflict_offers_the_work_and_keeping_the_link(cx: &mut TestAppContext) {
+    let st = states();
+    st.fx.service.note_conflict(st.done);
+    let mut s = open(Counting::over(&st.fx.service), 1280.0, cx);
+    let item = s.item(st.done);
+    assert_eq!(item.note, Some(Note::Conflict));
+    assert_eq!(item.group, Group::Attention);
+    assert_eq!(item.acts(), [Act::OpenWork, Act::KeepLink, Act::Remove]);
+    let route = item.work.expect("the tracker entry it was picked for");
+    s.click(sel("open-work", st.done));
+    assert_eq!(*s.went.borrow(), [route]);
+    assert!(
+        s.calls().is_empty(),
+        "opening a page asks the service nothing"
+    );
+    s.click(sel("keep-link", st.done));
+    assert_eq!(s.calls(), [format!("keep link {}", st.done)]);
+    assert_eq!(s.item(st.done).note, None);
+    assert_eq!(s.item(st.done).group, Group::Done);
+}
+
+#[gpui::test]
+fn the_title_opens_the_work_page(cx: &mut TestAppContext) {
+    let st = states();
+    let mut s = open(Counting::over(&st.fx.service), 1280.0, cx);
+    let route = s.item(st.downloading).work.unwrap();
+    s.click(sel("title", st.downloading));
+    assert_eq!(*s.went.borrow(), [route]);
+}
+
+#[gpui::test]
+fn idle_frames_draw_nothing_and_new_numbers_draw_once(cx: &mut TestAppContext) {
+    let st = states();
+    let mut s = open(Counting::over(&st.fx.service), 1280.0, cx);
+    let before = s.frames();
+    s.cx.executor().advance_clock(Duration::from_secs(10));
+    s.cx.run_until_parked();
+    s.changed();
+    s.changed();
+    assert_eq!(s.frames(), before, "the same rows draw nothing");
+    let engine = st.fx.launcher.engine();
+    engine
+        .set_rates(st.fx.hash(st.downloading), 3_000_000, 50_000)
+        .unwrap();
+    st.fx.service.pump_now();
+    s.changed();
+    assert_eq!(s.frames(), before + 1, "new numbers, one frame");
+    // Hidden, it reads nothing.
+    s.view.update(s.cx, |v, cx| v.set_visible(false, cx));
+    engine
+        .set_rates(st.fx.hash(st.downloading), 4_000_000, 50_000)
+        .unwrap();
+    st.fx.service.pump_now();
+    s.changed();
+    assert_eq!(s.frames(), before + 1);
+}
+
+/// A download in `state`, made here.
+fn row(raw: i64, state: DownloadState) -> DownloadRow {
+    let byte = u8::try_from(raw % 251).unwrap();
+    let mut hash = [byte; 20];
+    hash[..8].copy_from_slice(&raw.to_be_bytes());
+    DownloadRow {
+        download: Download {
+            id: DownloadId::from_raw(raw),
+            info_hash: InfoHash::V1(hash),
+            kind: MediaKind::Manga,
+            name: format!("Example Manga {raw}"),
+            magnet: None,
+            has_torrent: true,
+            feed: None,
+            release_title: format!("Example Manga v{raw:02}\u{202e}\n(Group A)"),
+            target: None,
+            work: None,
+            work_title: Some("Example Manga".into()),
+            library_root: None,
+            state,
+            error: None,
+            selected_bytes: 300 << 20,
+            downloaded: 100 << 20,
+            uploaded: 0,
+            added_at: Timestamp::from_millis(raw),
+            completed_at: None,
+            seed_until: None,
+            delete_library_copy: false,
+        },
+        live: None,
+        held: None,
+        conflict: false,
+    }
+}
+
+fn many(n: i64) -> Vec<DownloadRow> {
+    (1..=n).map(|i| row(i, DownloadState::Paused)).collect()
+}
+
+#[gpui::test]
+fn a_release_title_is_shown_on_one_clean_line(cx: &mut TestAppContext) {
+    let mut s = open(Counting::of_rows(many(1), None), 1280.0, cx);
+    let item = s.item(DownloadId::from_raw(1));
+    assert_eq!(item.release.as_ref(), "Example Manga v01 (Group A)");
+}
+
+#[gpui::test]
+fn a_thousand_downloads_draw_only_the_rows_in_view(cx: &mut TestAppContext) {
+    let mut s = open(Counting::of_rows(many(1000), None), 1280.0, cx);
+    assert_eq!(s.view.read_with(s.cx, |v, _| v.shown().len()), 1000);
+    assert!(s.drawn(sel("row", DownloadId::from_raw(1))).is_some());
+    assert!(s.drawn(sel("row", DownloadId::from_raw(40))).is_none());
+    assert!(s.drawn(sel("row", DownloadId::from_raw(1000))).is_none());
+    let list = s.bounds("downloads-list");
+    let window = s.cx.update(|window, _| window.viewport_size());
+    assert!(list.bottom() <= window.height, "the list scrolls inside");
+}
+
+#[gpui::test]
+fn the_filters_show_their_rows_with_counts(cx: &mut TestAppContext) {
+    let mut rows = many(3);
+    rows.push(row(4, DownloadState::Seeding));
+    rows.push(row(5, DownloadState::Done));
+    let mut s = open(Counting::of_rows(rows, None), 1280.0, cx);
+    assert!(
+        s.drawn("downloads-filter-attention").is_none(),
+        "no tab with nothing in it"
+    );
+    s.click("downloads-filter-seeding");
+    let shown: Vec<i64> = s
+        .view
+        .read_with(s.cx, |v, _| v.shown().iter().map(|i| i.id.raw()).collect());
+    assert_eq!(shown, [4]);
+    s.click("downloads-filter-active");
+    assert_eq!(s.view.read_with(s.cx, |v, _| v.shown().len()), 3);
+}
+
+#[gpui::test]
+fn open_folder_opens_the_works_library_folder(cx: &mut TestAppContext) {
+    let folder = PathBuf::from("/srv/example/Manga/Example Manga");
+    let rows = vec![row(1, DownloadState::Done)];
+    let mut s = open(Counting::of_rows(rows, Some(folder.clone())), 1280.0, cx);
+    s.click(sel("open-folder", DownloadId::from_raw(1)));
+    assert_eq!(s.calls(), [format!("folder {}", DownloadId::from_raw(1))]);
+    assert_eq!(s.cx.opened_path(), Some(folder));
+}
+
+#[gpui::test]
+fn with_no_download_it_says_so(cx: &mut TestAppContext) {
+    let mut s = open(Counting::of_rows(Vec::new(), None), 1280.0, cx);
+    assert!(s.drawn("downloads-empty").is_some());
+    assert!(s.drawn("downloads-filter-all").is_none());
+}
+
+#[gpui::test]
+fn at_2560_px_the_list_keeps_its_width_in_the_middle(cx: &mut TestAppContext) {
+    let mut s = open(Counting::of_rows(many(5), None), 2560.0, cx);
+    let list = s.bounds("downloads-list");
+    assert_eq!(list.size.width, LIST_MAX);
+    let left = list.left();
+    let right = px(2560.0) - list.right();
+    assert!((left - right).abs() < px(1.0), "{left:?} {right:?}");
+    let id = DownloadId::from_raw(1);
+    let text = s.bounds(sel("release", id));
+    let actions = s.bounds(sel("actions", id));
+    assert!(actions.left() >= text.right(), "buttons beside the text");
+}
+
+#[gpui::test]
+fn at_360_px_the_buttons_go_under_the_text(cx: &mut TestAppContext) {
+    let mut rows = many(2);
+    rows.push(row(3, DownloadState::Seeding));
+    let mut s = open(Counting::of_rows(rows, None), 360.0, cx);
+    let list = s.bounds("downloads-list");
+    assert!(list.right() <= px(360.0));
+    for raw in [1, 3] {
+        let id = DownloadId::from_raw(raw);
+        let row = s.bounds(sel("row", id));
+        let info = s.bounds(sel("info", id));
+        let actions = s.bounds(sel("actions", id));
+        assert!(actions.top() >= info.bottom(), "under the text");
+        assert!(actions.bottom() <= row.bottom(), "inside its row");
+        assert!(row.right() <= list.right() + px(1.0));
+        let remove = s.bounds(sel("remove", id));
+        assert!(remove.right() <= list.right(), "no button past the edge");
+    }
+}
+
+#[gpui::test]
+fn tab_walks_past_the_rows_in_view_and_enter_presses(cx: &mut TestAppContext) {
+    let mut s = open(Counting::of_rows(many(200), None), 1280.0, cx);
+    s.click_now(sel("resume", DownloadId::from_raw(1)));
+    s.cx.run_until_parked();
+    // Two stops a row: resume, then remove.
+    for _ in 0..(2 * 59) {
+        s.cx.simulate_keystrokes("tab");
+    }
+    s.cx.run_until_parked();
+    let far = DownloadId::from_raw(60);
+    assert!(s.drawn(sel("row", far)).is_some(), "scrolled into view");
+    assert!(s.on_row(Control::Button(far, Act::Resume)));
+    s.press("enter");
+    assert_eq!(s.calls().last(), Some(&format!("resume {far}")));
+}
+
+#[gpui::test]
+fn the_dialog_holds_tab_closes_on_escape_and_gives_focus_back(cx: &mut TestAppContext) {
+    let rows = vec![row(1, DownloadState::Done), row(2, DownloadState::Done)];
+    let mut s = open(Counting::of_rows(rows, None), 1280.0, cx);
+    let id = DownloadId::from_raw(1);
+    s.click_now(sel("open-folder", id));
+    s.cx.simulate_keystrokes("tab");
+    assert!(s.on_row(Control::Button(id, Act::Remove)));
+    s.press("enter");
+    assert!(s.drawn("downloads-remove-dialog").is_some());
+    assert_eq!(s.in_dialog(), Some("cancel"), "Cancel first");
+    // Tab stays in the dialog: the box, Cancel, Remove, round again.
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        s.cx.simulate_keystrokes("tab");
+        seen.push(s.in_dialog().expect("focus stays in the dialog"));
+    }
+    assert_eq!(
+        seen,
+        ["confirm", "check", "cancel", "confirm", "check", "cancel"]
+    );
+    s.press("escape");
+    assert!(s.drawn("downloads-remove-dialog").is_none());
+    assert!(s.calls().iter().all(|c| !c.starts_with("remove")));
+    assert!(
+        s.on_row(Control::Button(id, Act::Remove)),
+        "back on its button"
+    );
+    // Enter on the box ticks it; Enter on Remove removes with it.
+    s.press("enter");
+    s.cx.simulate_keystrokes("shift-tab");
+    assert_eq!(s.in_dialog(), Some("check"));
+    s.press("enter");
+    let dialog = s.view.read_with(s.cx, |v, _| v.dialog().cloned()).unwrap();
+    assert!(dialog.read_with(s.cx, |d, _| d.deletes_library_copy()));
+    s.cx.simulate_keystrokes("tab tab");
+    assert_eq!(s.in_dialog(), Some("confirm"));
+    s.press("enter");
+    assert_eq!(s.calls().last(), Some(&format!("remove {id} true")));
+    assert!(s.drawn("downloads-remove-dialog").is_none());
+}

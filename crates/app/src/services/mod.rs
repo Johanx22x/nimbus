@@ -162,9 +162,10 @@ pub struct Services {
     downloads: Vec<Download>,
     /// The download service, once [`Services::start_downloads`] ran.
     download_service: Option<Arc<downloads::DownloadService>>,
-    /// The managed downloads folder, scanned with the library folders
-    /// once [`Services::start_downloads`] ran (ADR 0020).
-    downloads_folder: Option<PathBuf>,
+    /// Placement into the managed downloads folder, which is scanned
+    /// with the library folders once [`Services::start_downloads`] ran
+    /// (ADR 0020). It follows the folder when it moves.
+    placement: Option<Arc<placement::Placement>>,
     /// The library folders of the last scan asked for.
     scan_folders: std::cell::RefCell<Vec<PathBuf>>,
     /// Shuts the download engine down when the app quits.
@@ -276,7 +277,7 @@ impl Services {
             connectivity: Arc::default(),
             downloads: Vec::new(),
             download_service: None,
-            downloads_folder: None,
+            placement: None,
             scan_folders: std::cell::RefCell::default(),
             download_quit: None,
             probing: Arc::default(),
@@ -708,6 +709,15 @@ impl Services {
         &self.downloads
     }
 
+    /// The managed downloads folder as it is now: the one new downloads
+    /// are placed into, which moves with
+    /// [`downloads::DownloadService::set_engine_root`]. `None` before
+    /// [`Services::start_downloads`].
+    #[must_use]
+    pub fn downloads_folder(&self) -> Option<PathBuf> {
+        self.placement.as_ref().map(|p| p.downloads_folder())
+    }
+
     /// The download service, for the screens' actions, which run off
     /// the UI thread. `None` without a library database.
     #[must_use]
@@ -756,7 +766,7 @@ impl Services {
         };
         let placement = placement::Placement::new(placement::PlacementSetup {
             store: store.clone(),
-            downloads_folder: downloads_folder.clone(),
+            downloads_folder,
             engine_root: engine_root.clone(),
             disk: Arc::new(placement::SystemDisk),
             scanned,
@@ -769,7 +779,7 @@ impl Services {
         let service = downloads::DownloadService::new(setup);
         placement.attach(&service);
         self.download_service = Some(Arc::clone(&service));
-        self.downloads_folder = Some(downloads_folder);
+        self.placement = Some(placement);
         let folders = self.scan_folders.borrow().clone();
         self.rescan(folders);
         // Stopping the engine can take seconds, and a quit handler runs
@@ -1031,11 +1041,11 @@ impl Services {
         // The downloads folder is a library folder of its own (ADR 0020),
         // whether or not the user listed it; until its first download it
         // may not be there.
-        if let Some(folder) = &self.downloads_folder
+        if let Some(folder) = self.downloads_folder()
             && folder.is_dir()
-            && !scan.folders.contains(folder)
+            && !scan.folders.contains(&folder)
         {
-            scan.folders.push(folder.clone());
+            scan.folders.push(folder);
         }
         if !self.threaded {
             worker::run_scan(

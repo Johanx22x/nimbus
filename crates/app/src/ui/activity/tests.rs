@@ -627,8 +627,8 @@ fn the_keyboard_reaches_opens_and_closes_the_popover(cx: &mut TestAppContext) {
     let services = cx.new(|_| Services::detached());
     let (root, cx) = root(&services, cx);
     let activity = indicator(&root, cx);
-    // After the sidebar's toggle, Search and its five entries.
-    for _ in 0..8 {
+    // After the sidebar's toggle, Search and its six entries.
+    for _ in 0..9 {
         cx.simulate_keystrokes("tab");
     }
     let focused = cx.update(|window, cx| {
@@ -659,7 +659,8 @@ fn a_long_downloads_list_scrolls_in_a_short_window(cx: &mut TestAppContext) {
     init(cx);
     let services = cx.new(|_| Services::detached());
     let (root, cx) = root(&services, cx);
-    cx.simulate_resize(size(px(1000.0), px(420.0)));
+    // Short, but tall enough for the sidebar's six entries and the chip.
+    cx.simulate_resize(size(px(1000.0), px(470.0)));
     let downloads = (0..12)
         .map(|i| Download {
             id: i,

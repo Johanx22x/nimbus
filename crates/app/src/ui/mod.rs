@@ -11,6 +11,7 @@ pub mod conflicts;
 pub mod cover;
 pub mod cover_row;
 pub mod discover;
+pub mod downloads;
 pub mod entry;
 pub mod episode_list;
 pub mod feeds;
