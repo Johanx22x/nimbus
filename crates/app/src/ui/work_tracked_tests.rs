@@ -1143,6 +1143,15 @@ impl Rig<'_> {
             from <= first && to >= last,
             "the frame drew rows {from}..{to} of {len}, with {first}..{last} in view"
         );
+        // Near the viewport only: a viewport's worth each way, and the
+        // end's two when past it.
+        let per_view = (view.size.height.as_f32() / episode_list::ROW_H).ceil();
+        #[expect(clippy::cast_precision_loss, reason = "a few hundred rows")]
+        let drawn = (to - from) as f32;
+        assert!(
+            drawn <= 3.0 * per_view + 2.0,
+            "the frame drew {drawn} rows, {per_view} to a viewport"
+        );
     }
 
     /// The numbers of the chapters on disk whose rows the window shows.
@@ -1248,11 +1257,11 @@ fn the_empty_chapters_tab_turns_into_the_list_placed(cx: &mut TestAppContext) {
     assert_eq!(rig.chapters_shown(), vec![1, 2]);
 }
 
-/// A page opened on a work on disk, linked to an entry, with its
-/// Chapters tab open: a rescan that finds more chapters, and a deep
-/// scroll down the list, shows them.
-#[gpui::test]
-fn a_rescan_adds_chapters_to_a_local_works_open_tab(cx: &mut TestAppContext) {
+/// A page opened on a work on disk of 150 chapters, linked to an entry,
+/// its Chapters tab open and scrolled to the end of the list, when a
+/// rescan finds `after` instead: the frame that follows shows the end of
+/// the shorter list: the chapters it shows.
+fn shorten_a_list_scrolled_to_its_end(cx: &mut TestAppContext, after: &[u32]) -> Vec<u32> {
     let fake = fixtures::fake();
     let lists = manga_read_to(&fake, 0, Some(200));
     let disk = Disk::new();
@@ -1265,16 +1274,77 @@ fn a_rescan_adds_chapters_to_a_local_works_open_tab(cx: &mut TestAppContext) {
         Tab::Episodes,
         "a work on disk opens on its chapters"
     );
-    // Scrolled to the end of the list.
     let scroll = rig.view.read_with(rig.cx, |v, _| v.scroll.clone());
     let max = scroll.handle().max_offset().y;
     scroll.handle().set_offset(gpui::point(px(0.0), -max));
     rig.view.update(rig.cx, |_, cx| cx.notify());
     rig.draw();
     assert!(rig.chapters_shown().contains(&150));
-    // The rescan drops most of them and adds a few: the list is short
-    // now, and the page's offset beyond it.
-    disk.place("Ember Library", &[(None, 1), (None, 2), (None, 151)]);
+    let after: Vec<_> = after.iter().map(|&n| (None, n)).collect();
+    disk.place("Ember Library", &after);
     rig.library_changed(&disk);
-    assert_eq!(rig.chapters_shown(), vec![1, 2, 151]);
+    rig.chapters_shown()
+}
+
+/// A rescan leaves three of the chapters: the whole list is in view.
+#[gpui::test]
+fn a_rescan_down_to_a_few_chapters_shows_them_all(cx: &mut TestAppContext) {
+    let shown = shorten_a_list_scrolled_to_its_end(cx, &[1, 2, 151]);
+    assert_eq!(shown, vec![1, 2, 151]);
+}
+
+/// A rescan leaves sixty, still more than two viewports: the page is
+/// still past their end, and shows the last of them.
+#[gpui::test]
+fn a_rescan_down_to_a_shorter_long_list_shows_its_end(cx: &mut TestAppContext) {
+    let after: Vec<u32> = (1..=60).collect();
+    let shown = shorten_a_list_scrolled_to_its_end(cx, &after);
+    assert_eq!(shown.last(), Some(&60), "the end: {shown:?}");
+    assert!(shown.len() > 10, "a viewport of them: {shown:?}");
+    assert!(shown.windows(2).all(|w| w[1] == w[0] + 1), "{shown:?}");
+}
+
+/// The page's offset moved after the rows were picked, as an eased
+/// scroll or the page's clamping of a list that shrank moves it: the
+/// frame shows rows it did not draw. It asks for the next frame, which
+/// draws them: nothing else may.
+#[gpui::test]
+fn a_frame_that_shows_rows_it_did_not_draw_asks_for_the_next(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    let lists = manga_read_to(&fake, 0, Some(200));
+    let disk = Disk::new();
+    let all: Vec<_> = (1..=150).map(|n| (None, n)).collect();
+    let work = disk.place("Ember Library", &all);
+    disk.link(work, 2);
+    let mut rig = rig_on_disk(cx, &fake, &disk, lists, WorkKey::Local(work));
+    let scroll = rig.view.read_with(rig.cx, |v, _| v.scroll.clone());
+    let y = -scroll.handle().max_offset().y;
+    scroll.before_prepaint(move |handle, _, _| handle.set_offset(gpui::point(px(0.0), y)));
+    let before = rig
+        .view
+        .read_with(rig.cx, |v, _| v.tracked.nav().frames().len());
+    // One frame, and the frames it asked for, with nothing between.
+    let view = rig.view.clone();
+    let asked = rig.cx.update(|window, cx| {
+        view.update(cx, |_, cx| cx.notify());
+        let _ = window.draw(cx);
+        window.simulate_next_frame(cx)
+    });
+    let frames = rig.view.read_with(rig.cx, |v, _| v.tracked.nav().frames());
+    assert!(
+        asked > 0,
+        "the frame asked for the next: {:?}",
+        &frames[before..]
+    );
+    let len = rig
+        .view
+        .read_with(rig.cx, |v, _| v.tracked.nav().items().len());
+    let (_, _, to) = frames[before];
+    assert!(
+        to < len,
+        "the frame drew the top rows, not the end: {frames:?}"
+    );
+    rig.cx.run_until_parked();
+    rig.assert_frame_drew_the_rows_in_view(before + 1);
+    assert!(rig.chapters_shown().contains(&150));
 }
