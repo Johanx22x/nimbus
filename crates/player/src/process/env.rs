@@ -1,0 +1,89 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The environment mpv gets: cleared, then an allowlist.
+//!
+//! What passes is what mpv needs to open a window, play sound, find
+//! fonts and pick a GPU driver: names that select a server, a socket, a
+//! locale or a driver. What never passes, whatever the list below says:
+//!
+//! - `MPV_HOME`: another configuration folder;
+//! - `LD_*`: libraries loaded into mpv;
+//! - proxy variables (`http_proxy`, `ALL_PROXY` ...): the stream is on
+//!   loopback, and nothing else should be fetched;
+//! - `PATH`: mpv runs no helper programs with `--ytdl=no` and no
+//!   scripts, so it needs none;
+//! - search paths that load code from any folder (`LIBVA_DRIVERS_PATH`,
+//!   `VK_LAYER_PATH`, `VK_INSTANCE_LAYERS`, `GST_PLUGIN_PATH`);
+//! - everything else Teno's own process holds (keys, tokens, session
+//!   bus addresses).
+//!
+//! The GPU list follows the drivers hwdec is checked on (Mesa, NVIDIA
+//! with PRIME offload, VA-API and VDPAU); a variable a driver needs and
+//! this list lacks shows up as software decoding, never as a leak.
+
+use std::ffi::{OsStr, OsString};
+
+/// Variables passed by exact name.
+pub(crate) const ALLOWED: &[&str] = &[
+    // The window: Wayland, and X11 for sessions without it.
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "XAUTHORITY",
+    // Base folders: fonts and font caches (fontconfig), and the user's
+    // own mpv configuration when that is on.
+    "XDG_RUNTIME_DIR",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_DATA_DIRS",
+    "XDG_CACHE_HOME",
+    // Locale.
+    "LANG",
+    // The audio server's sockets.
+    "PULSE_SERVER",
+    "PULSE_RUNTIME_PATH",
+    "PULSE_COOKIE",
+    "PIPEWIRE_REMOTE",
+    "PIPEWIRE_RUNTIME_DIR",
+    // GPU driver selection: GLVND vendors, PRIME offload, and the
+    // VA-API, VDPAU and Vulkan driver choice.
+    "__GLX_VENDOR_LIBRARY_NAME",
+    "__EGL_VENDOR_LIBRARY_FILENAMES",
+    "__NV_PRIME_RENDER_OFFLOAD",
+    "__NV_PRIME_RENDER_OFFLOAD_PROVIDER",
+    "__VK_LAYER_NV_optimus",
+    "__NV_DISABLE_EXPLICIT_SYNC",
+    "DRI_PRIME",
+    "LIBVA_DRIVER_NAME",
+    "NVD_BACKEND",
+    "VDPAU_DRIVER",
+    "VK_DRIVER_FILES",
+    "VK_ICD_FILENAMES",
+];
+
+/// Variables passed by prefix: locale categories and Mesa's settings.
+pub(crate) const ALLOWED_PREFIXES: &[&str] = &["LC_", "MESA_"];
+
+/// The variables of `vars` that pass, in their order. A name that is
+/// not UTF-8 never matches.
+pub(crate) fn allowed(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    vars.into_iter().filter(|(name, _)| passes(name)).collect()
+}
+
+fn passes(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    ALLOWED.contains(&name)
+        || ALLOWED_PREFIXES.iter().any(|prefix| {
+            name.strip_prefix(prefix).is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            })
+        })
+}

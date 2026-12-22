@@ -1,0 +1,309 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Finding the mpv binary, checking who may change it, and reading its
+//! version.
+
+use std::ffi::OsStr;
+use std::fmt;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// The oldest mpv this crate starts.
+///
+/// Every flag in the launch set exists in it, checked against
+/// `mpv --list-options` of 0.42.0. Some of them are much older, but
+/// `--load-console`, `--load-select`, `--load-positioning`,
+/// `--load-commands`, `--load-context-menu`, `--autoload-files`,
+/// `--save-watch-history` and `--watch-history-path` arrived in recent
+/// releases and could not be dated from this machine, so 0.42.0, the
+/// one verified, is the floor. An mpv that does not know a flag refuses
+/// to start, so a lower floor would fail closed, not open; lowering it
+/// needs each flag checked against that release's option list.
+pub const MIN_VERSION: Version = Version::new(0, 42, 0);
+
+/// The executable's name looked up on `PATH`.
+const NAME: &str = "mpv";
+
+/// How long `mpv --version` may take.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The most output read from `mpv --version`.
+const MAX_VERSION_OUTPUT: u64 = 64 * 1024;
+
+/// An mpv release number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Version {
+    /// The major number.
+    pub major: u16,
+    /// The minor number.
+    pub minor: u16,
+    /// The patch number.
+    pub patch: u16,
+}
+
+impl Version {
+    /// `major.minor.patch`.
+    #[must_use]
+    pub const fn new(major: u16, minor: u16, patch: u16) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+        }
+    }
+
+    /// The version in the first line of `mpv --version`: `mpv v0.42.0`,
+    /// `mpv 0.42.0`, or either with a suffix such as `-dirty` or a git
+    /// description (`v0.42.0-12-gabcdef`). A missing patch number reads
+    /// as 0.
+    #[must_use]
+    pub fn parse(output: &str) -> Option<Self> {
+        let line = output.lines().next()?;
+        let mut words = line.split_ascii_whitespace();
+        if words.next()? != NAME {
+            return None;
+        }
+        let word = words.next()?;
+        let word = word.strip_prefix('v').unwrap_or(word);
+        let end = word
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(word.len());
+        let mut numbers = word[..end].split('.');
+        let major = number(numbers.next()?)?;
+        let minor = number(numbers.next()?)?;
+        let patch = match numbers.next() {
+            None => 0,
+            Some(n) => number(n)?,
+        };
+        if numbers.next().is_some() {
+            return None;
+        }
+        Some(Self::new(major, minor, patch))
+    }
+}
+
+fn number(s: &str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5 {
+        return None;
+    }
+    s.parse().ok()
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// What is checked: the binary or the folder it is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checked {
+    /// The binary itself.
+    Binary,
+    /// The folder that holds it.
+    Folder,
+}
+
+impl fmt::Display for Checked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Binary => "the mpv binary",
+            Self::Folder => "the folder of the mpv binary",
+        })
+    }
+}
+
+/// Why no usable mpv was found. Paths are not repeated: the caller
+/// knows what it asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum FindError {
+    /// Nothing at the configured path, or no `mpv` on `PATH`.
+    #[error("mpv was not found")]
+    NotFound,
+    /// The configured path is relative.
+    #[error("the mpv path is not absolute")]
+    NotAbsolute,
+    /// The path is not a regular file.
+    #[error("the mpv path is not a file")]
+    NotAFile,
+    /// The file has no execute bit.
+    #[error("the mpv binary is not executable")]
+    NotExecutable,
+    /// Group or others may write to it: anyone in that group could
+    /// replace the player.
+    #[error("{0} can be changed by other users")]
+    Writable(Checked),
+    /// Owned by someone other than root or this user.
+    #[error("{0} belongs to another user")]
+    Owner(Checked),
+    /// `mpv --version` failed, timed out, or printed no version.
+    #[error("the mpv version could not be read")]
+    NoVersion,
+    /// Older than [`MIN_VERSION`].
+    #[error("mpv {0} is older than {MIN_VERSION}")]
+    TooOld(Version),
+}
+
+/// An mpv binary that passed the checks: an absolute canonical path,
+/// owned by root or this user, not writable by group or others (nor its
+/// folder), and at least [`MIN_VERSION`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MpvBinary {
+    path: PathBuf,
+    version: Version,
+}
+
+impl MpvBinary {
+    /// The configured binary, or the first `mpv` on this process's
+    /// `PATH` when `configured` is `None` or empty.
+    ///
+    /// # Errors
+    ///
+    /// As [`MpvBinary::find_in`].
+    pub fn find(configured: Option<&Path>) -> Result<Self, FindError> {
+        Self::find_in(configured, std::env::var_os("PATH").as_deref())
+    }
+
+    /// As [`MpvBinary::find`], with `search_path` as `PATH`. Only
+    /// absolute entries of it are searched, once, in order; the first
+    /// executable `mpv` found is the one checked, and a failed check
+    /// does not move on to the next entry.
+    ///
+    /// # Errors
+    ///
+    /// The first check that fails ([`FindError`]).
+    pub fn find_in(
+        configured: Option<&Path>,
+        search_path: Option<&OsStr>,
+    ) -> Result<Self, FindError> {
+        let candidate = match configured.filter(|p| !p.as_os_str().is_empty()) {
+            Some(path) if !path.is_absolute() => return Err(FindError::NotAbsolute),
+            Some(path) => path.to_path_buf(),
+            None => search_path.and_then(look_up).ok_or(FindError::NotFound)?,
+        };
+        let path = std::fs::canonicalize(&candidate).map_err(|_| FindError::NotFound)?;
+        check_binary(&path)?;
+        let version = read_version(&path)?;
+        if version < MIN_VERSION {
+            return Err(FindError::TooOld(version));
+        }
+        Ok(Self { path, version })
+    }
+
+    /// The absolute, canonical path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The version it reported.
+    #[must_use]
+    pub fn version(&self) -> Version {
+        self.version
+    }
+}
+
+/// The first absolute `PATH` entry holding an executable `mpv` file.
+fn look_up(search_path: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(search_path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(NAME))
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
+/// The checks on a canonical path and its folder.
+fn check_binary(path: &Path) -> Result<(), FindError> {
+    let me = rustix::process::getuid().as_raw();
+    let meta = std::fs::metadata(path).map_err(|_| FindError::NotFound)?;
+    if !meta.is_file() {
+        return Err(FindError::NotAFile);
+    }
+    if meta.mode() & 0o111 == 0 {
+        return Err(FindError::NotExecutable);
+    }
+    check_owner_and_mode(Checked::Binary, meta.uid(), meta.mode(), me)?;
+    // A canonical absolute path to a file always has a parent.
+    let folder = path.parent().ok_or(FindError::NotAFile)?;
+    let meta = std::fs::metadata(folder).map_err(|_| FindError::NotFound)?;
+    check_owner_and_mode(Checked::Folder, meta.uid(), meta.mode(), me)
+}
+
+/// Owned by root or `me`, and not writable by group or others. A
+/// sticky folder that everyone may write to (`/tmp`) fails too: anyone
+/// could have put the binary there.
+pub(crate) fn check_owner_and_mode(
+    what: Checked,
+    uid: u32,
+    mode: u32,
+    me: u32,
+) -> Result<(), FindError> {
+    if uid != 0 && uid != me {
+        return Err(FindError::Owner(what));
+    }
+    if mode & 0o022 != 0 {
+        return Err(FindError::Writable(what));
+    }
+    Ok(())
+}
+
+/// Runs `<path> --no-config --version` with an empty environment and
+/// reads the version from what it prints.
+fn read_version(path: &Path) -> Result<Version, FindError> {
+    let mut child = Command::new(path)
+        .args(["--no-config", "--version"])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| FindError::NoVersion)?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(FindError::NoVersion);
+    };
+    let (tx, rx) = mpsc::sync_channel(1);
+    // The reader may outlive this call if a grandchild keeps the pipe
+    // open; it ends when the pipe does and holds nothing else.
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        let read = stdout.take(MAX_VERSION_OUTPUT).read_to_end(&mut out);
+        let _ = tx.send(read.map(|_| out));
+    });
+
+    let deadline = Instant::now() + VERSION_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            Ok(None) | Err(_) => break None,
+        }
+    };
+    let Some(status) = status else {
+        // Only our own child, by the handle that still owns its PID.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(FindError::NoVersion);
+    };
+    if !status.success() {
+        return Err(FindError::NoVersion);
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    let out = rx
+        .recv_timeout(left.max(Duration::from_millis(100)))
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(FindError::NoVersion)?;
+    let text = String::from_utf8_lossy(&out);
+    Version::parse(&text).ok_or(FindError::NoVersion)
+}

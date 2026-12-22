@@ -45,7 +45,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | serde_json | MIT OR Apache-2.0 | GraphQL request and response bodies; the list-edit dry run shown before confirming; mpv's JSON IPC lines | in use (`tracker`, app, `player`) |
 | form_urlencoded | MIT OR Apache-2.0 | Login redirect parsing, authorize URL | in use (`tracker`) |
 | base64 | MIT OR Apache-2.0 | Login state, token expiry (JWT payload) | in use (`tracker`) |
-| getrandom | MIT OR Apache-2.0 | Login state, feed ids and stream route tokens from the OS random source | in use (`tracker`, `torrent`, app) |
+| getrandom | MIT OR Apache-2.0 | Login state, feed ids, stream route tokens and the player's run folder names from the OS random source | in use (`tracker`, `torrent`, app, `player`) |
 | zeroize | Apache-2.0 OR MIT | Wipes tokens, received login links and feed API keys from memory | in use (`tracker`, app, `sources`) |
 | directories | MIT OR Apache-2.0 | XDG paths: the database (`storage` crate) and app settings | in use (M1) |
 | toml | MIT OR Apache-2.0 | Config | in use (app settings) |
@@ -54,7 +54,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | zbus | MIT | Single instance and link handoff over D-Bus (`org.freedesktop.Application`); reduce-motion preference from the Settings portal | in use (app) |
 | fluent-bundle, unic-langid | Apache-2.0 OR MIT | UI strings (Fluent) and language tags | in use (app) |
 | async-channel | Apache-2.0 OR MIT | Hands D-Bus, socket and worker events to the UI thread; the engine's stats stream | in use (app, `torrent`) |
-| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`); the engine root's owner check (`getuid`); placing and deleting library files without following links (`openat`, `renameat2`, `FICLONE`, `unlinkat`) and the free space (`statvfs`) | in use (app, `reader`, `torrent`) |
+| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`); the engine root's and the mpv binary's owner checks (`getuid`); placing and deleting library files without following links (`openat`, `renameat2`, `FICLONE`, `unlinkat`) and the free space (`statvfs`) | in use (app, `reader`, `torrent`, `player`) |
 | jiff | Unlicense OR MIT | Local days and times on Home: today, the seven days of "This week", airing times in the system time zone (already in the tree through GPUI); feed dates (RFC 2822, RFC 3339) | in use (app, `sources`) |
 | libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
 
@@ -137,7 +137,7 @@ crate's two are checked by hand here.
 
 | Program | Licence | Use | Status |
 |---|---|---|---|
-| mpv | GPL-2.0-or-later | Video playback, started as a separate process over its JSON IPC socket | planned (M3) |
+| mpv | GPL-2.0-or-later | Video playback, started as a separate process (0.42.0 or later) and driven over JSON IPC on an inherited socket; a runtime dependency, not linked | in use (`player`) |
 | ffmpeg | LGPL-2.1-or-later or GPL, by build | Generates test media during tests only | planned (M3) |
 
 ## Web services
