@@ -137,6 +137,8 @@ pub(super) struct Worker {
     /// The helper could not be started: the window player stands in for
     /// the rest of this player's life.
     fell_back: bool,
+    /// A sink killed a helper ([`crate::process::HelperKill`]): the same.
+    killed_helper: Arc<std::sync::atomic::AtomicBool>,
     /// The load whose decoder was reported.
     decoder_for: Option<LoadId>,
     inbox: Receiver<Inbox>,
@@ -161,6 +163,7 @@ impl Worker {
         Self {
             launch,
             fell_back: false,
+            killed_helper: Arc::default(),
             decoder_for: None,
             inbox,
             notices_to,
@@ -379,9 +382,13 @@ impl Worker {
                 sink,
                 fallback,
             } => {
+                if self.killed_helper.load(Ordering::SeqCst) {
+                    self.fell_back = true;
+                }
                 if !self.fell_back {
                     if let Ok((process, notices, greeted)) = HelperMpv::spawn(helper, access) {
                         let mut sink = sink();
+                        sink.helper(process.kill_handle(Arc::clone(&self.killed_helper)));
                         let to = self.notices_to.clone();
                         let frames = thread::Builder::new()
                             .name("helper-frames".into())

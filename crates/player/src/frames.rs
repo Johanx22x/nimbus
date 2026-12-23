@@ -62,6 +62,13 @@ pub trait FrameSink: Send {
 
     /// The helper made a new pool: every buffer imported so far is gone.
     fn reset(&mut self) {}
+
+    /// The helper process the frames come from, before its first frame:
+    /// a sink that finds the compositor stalled on one of its buffers
+    /// kills it (S5b's watchdog).
+    fn helper(&mut self, helper: crate::process::HelperKill) {
+        let _ = helper;
+    }
 }
 
 /// Whether every plane of `frame` polls readable now: its GPU work is

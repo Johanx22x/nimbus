@@ -14,7 +14,7 @@ use std::ffi::OsString;
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread::{self, JoinHandle};
 
@@ -162,6 +162,17 @@ impl HelperMpv {
         self.process.pid()
     }
 
+    /// A handle that kills this helper, for its frame sink (S5b's
+    /// watchdog); `fall_back` is set first, so that the player starts
+    /// the window player from then on.
+    #[must_use]
+    pub(crate) fn kill_handle(&self, fall_back: Arc<AtomicBool>) -> HelperKill {
+        HelperKill {
+            reaper: self.process.reaper(),
+            fall_back,
+        }
+    }
+
     /// Whether its sandbox already grants what `access` needs.
     #[must_use]
     pub(crate) fn covers(&self, access: &Access) -> bool {
@@ -182,6 +193,33 @@ impl HelperMpv {
             let _ = reader.join();
         }
         exit
+    }
+}
+
+/// Kills one helper process, from any thread: what a frame sink gets
+/// ([`crate::FrameSink::helper`]) to stop a helper whose buffer the
+/// compositor waits on (spike S5b: killing it releases its fences). The
+/// player then starts the window player in its place for the rest of
+/// its life, as when the helper cannot start. The process is never
+/// signalled once it has been reaped, so no other process can be hit.
+#[derive(Clone)]
+pub struct HelperKill {
+    reaper: Arc<super::Reaper>,
+    fall_back: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for HelperKill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HelperKill").finish_non_exhaustive()
+    }
+}
+
+impl HelperKill {
+    /// Kills the helper now and waits for it. Blocks for as long as the
+    /// kernel takes to end it.
+    pub fn kill(&self) {
+        self.fall_back.store(true, Ordering::SeqCst);
+        let _ = self.reaper.reap(std::time::Duration::ZERO);
     }
 }
 

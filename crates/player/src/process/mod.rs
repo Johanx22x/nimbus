@@ -64,7 +64,7 @@ use std::time::{Duration, Instant};
 
 pub use binary::{Checked, FindError, MIN_VERSION, MpvBinary, Version};
 pub use helper::{HelperOptions, HelperProcess};
-pub use helper_mpv::{HelperLaunch, HelperMpv};
+pub use helper_mpv::{HelperKill, HelperLaunch, HelperMpv};
 pub use sandbox::{
     Access, Driver, Gpu, GpuError, HelperGrants, Mechanism, Sandbox, SandboxError, Sound,
 };
