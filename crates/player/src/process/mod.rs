@@ -154,7 +154,7 @@ impl LaunchOptions {
 
     /// What the media to be played needs: fixed for the life of the
     /// process, so media that needs more needs a new one
-    /// ([`MpvProcess::covers`]).
+    /// (`MpvProcess::covers`).
     #[must_use]
     pub fn access(mut self, access: Access) -> Self {
         self.access = access;

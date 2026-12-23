@@ -11,7 +11,7 @@
 //! - the system's programs, libraries and their data, read only;
 //! - the media it is to play, read only: the file's folder (for the
 //!   subtitle and audio files beside it) when that folder is a safe one
-//!   to grant whole ([`rules::Session::folder_is_safe`]), else the file
+//!   to grant whole (`rules::Session::folder_is_safe`), else the file
 //!   alone; and the torrent's fonts folder on the same terms;
 //! - its run folder, and the screenshot folder for new files;
 //! - the GPU devices, `/proc` and `/sys`, read only;
