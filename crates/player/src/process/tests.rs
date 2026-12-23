@@ -952,7 +952,7 @@ fn bubblewraps_signal_codes_become_mpvs_signals() {
     use std::process::ExitStatus;
     let exited = |code: i32| ExitStatus::from_raw(code << 8);
     // SIGKILL through bubblewrap: exit code 137.
-    assert_eq!(unwrap_status(exited(137), true).signal(), Some(9));
+    assert_eq!(unwrap_status(exited(137), true).into_raw(), 9);
     assert_eq!(unwrap_status(exited(129), true).signal(), Some(1));
     // mpv's own codes, and anything outside 129..=192, stay as they are.
     for code in [0, 1, 4, 128, 193, 255] {
