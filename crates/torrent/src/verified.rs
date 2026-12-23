@@ -411,6 +411,49 @@ mod tests {
         assert!(trusted(text.as_bytes(), &s.meta, &s.folder).is_some());
     }
 
+    /// A file ending right where a piece ends is not touched by the next
+    /// piece: only the second file's piece claimed, only it is named.
+    #[test]
+    fn a_file_ending_on_a_piece_edge_is_not_in_the_next_piece() {
+        let s = setup();
+        fs::write(s.folder.join("Example 01.ass"), vec![1u8; PIECE]).expect("write");
+        let meta = metainfo(PIECE, 3 * PIECE);
+        let text = record(&meta, &[0x40], &s.folder, &KEEP_GOING).expect("record");
+        let files: Vec<&str> = text.lines().filter(|l| l.starts_with("file ")).collect();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].starts_with("file 1 "));
+        let text = record(&meta, &[0x80], &s.folder, &KEEP_GOING).expect("record");
+        let files: Vec<&str> = text.lines().filter(|l| l.starts_with("file ")).collect();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].starts_with("file 0 "));
+    }
+
+    /// The largest record the metainfo limits allow (10,000 files, each
+    /// with the widest numbers, and a million pieces) is under the cap.
+    #[test]
+    fn the_largest_record_fits_under_the_cap() {
+        let mut text = format!(
+            "{HEADER}\nhash {}\npieces 1000000\nbits {}\n",
+            "f".repeat(64),
+            "ff".repeat(125_000)
+        );
+        for index in 0..10_000 {
+            let _ = writeln!(
+                text,
+                "file {index} {} {} {} {} {} {} {}",
+                256u64 << 30,
+                u64::MAX,
+                u64::MAX,
+                i64::MAX,
+                999_999_999,
+                i64::MAX,
+                999_999_999
+            );
+        }
+        let _ = writeln!(text, "sha256 {}", "0".repeat(64));
+        assert!(text.len() as u64 <= MAX_RECORD_BYTES, "{}", text.len());
+    }
+
     #[test]
     fn nothing_to_record() {
         let s = setup();

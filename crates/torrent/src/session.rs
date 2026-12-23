@@ -2442,8 +2442,11 @@ mod tests {
         // not end cleanly leaves it too.
         wait_file(&setup.record);
         engine.shutdown();
+        let before = std::fs::read(&setup.record).expect("record");
         let engine = setup.start();
-        assert!(!setup.record.exists(), "deleted on start");
+        // Deleted on start; written again, with new stamps, if the torrent
+        // is complete already.
+        assert_ne!(std::fs::read(&setup.record).ok(), Some(before));
         assert_eq!(checked(&engine, setup.hash).have_bytes, setup.len);
         assert_eq!(engine.shared.records.trusted.load(Ordering::SeqCst), 1);
         engine.shutdown();
@@ -2477,7 +2480,11 @@ mod tests {
         let engine = setup.start();
         assert_eq!(checked(&engine, setup.hash).have_bytes, setup.len);
         assert_eq!(engine.shared.records.trusted.load(Ordering::SeqCst), 0);
-        assert!(!setup.record.exists(), "deleted on start");
+        // Deleted on start, perhaps written whole again since.
+        assert_ne!(
+            std::fs::read(&setup.record).ok(),
+            Some(text[..text.len() / 2].to_vec())
+        );
         engine.shutdown();
     }
 
