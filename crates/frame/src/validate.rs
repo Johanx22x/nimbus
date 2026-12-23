@@ -661,7 +661,11 @@ mod tests {
             width: 3840,
             height: 2159,
         };
-        assert!(check(&frame(tall, MOD_LINEAR, 15360, 15360), 33_177_600).is_ok());
+        let v = check(&frame(tall, MOD_LINEAR, 15360, 15360), 33_177_600).expect("in bounds");
+        assert_eq!(
+            (v.planes()[0].offset(), v.planes()[0].stride()),
+            (15360, 15360)
+        );
     }
 
     #[test]
