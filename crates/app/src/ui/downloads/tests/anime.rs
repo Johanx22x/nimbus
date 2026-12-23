@@ -480,6 +480,41 @@ fn a_cached_episode_done_seeding_still_plays(cx: &mut TestAppContext) {
     ));
 }
 
+/// A stream starting from here that another play replaces fails with
+/// nothing reported: Play works again once another episode is asked
+/// for.
+#[gpui::test]
+fn play_works_again_once_another_play_replaces_the_one_starting(cx: &mut TestAppContext) {
+    let mut s = screen(
+        vec![anime(1, DownloadState::Seeding, true)],
+        vec![(1, vec![video(0, 7, None)])],
+        1280.0,
+        cx,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let store = storage::Store::open(dir.path().join("library.sqlite3")).unwrap();
+    let playback = Arc::new(crate::services::playback::Playback::new(
+        Arc::new(player::FakePlayer::new()),
+        store.clone(),
+        Arc::new(crate::services::playback::StoreSink(store)),
+        Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+    ));
+    s.services
+        .update(s.cx, |services, _| services.set_playback(playback));
+    let take = |s: &mut Screen<'_>| s.view.update(s.cx, |v, _| v.played.take());
+    s.click(sel("play", id(1)));
+    assert!(take(&mut s).is_some());
+    s.click(sel("play", id(1)));
+    assert_eq!(take(&mut s), None, "still starting");
+    // Another episode asked for elsewhere: the one starting gives way.
+    s.services.update(s.cx, |services, cx| {
+        services.play_chapter(ChapterId::from_raw(9), "Example Anime - 9".into(), cx);
+    });
+    s.changed();
+    s.click(sel("play", id(1)));
+    assert!(take(&mut s).is_some(), "Play works again");
+}
+
 /// Starting a stream may wait a minute for its first bytes: a second
 /// Play meanwhile starts nothing more, and Play works again once the
 /// episode plays or fails.

@@ -301,6 +301,9 @@ pub struct Services {
     play_failed: Option<Arc<playback::PlaybackError>>,
     /// The last episode asked for: the bar names it if it fails.
     play_asked: Option<PlayAsked>,
+    /// How many plays were asked for: a play still on its way gives way
+    /// to a later one.
+    plays: u64,
     /// Why the last Keep failed.
     keep_failed: Option<Arc<downloads::DownloadError>>,
     /// What Settings → Player decides for playback, handed to it once it
@@ -430,6 +433,7 @@ impl Services {
             now_playing: None,
             play_failed: None,
             play_asked: None,
+            plays: 0,
             keep_failed: None,
             play_settings: playback::PlaySettings::default(),
             mpv_needed: 0,
@@ -1258,6 +1262,13 @@ impl Services {
         self.now_playing = Some(now);
     }
 
+    /// How many plays were asked for so far: one asked for since a
+    /// stream started replaces it, which fails unreported.
+    #[must_use]
+    pub fn plays(&self) -> u64 {
+        self.plays
+    }
+
     /// Why the last Keep failed, if it did; each failure its own `Arc`.
     #[must_use]
     pub fn keep_failed(&self) -> Option<&Arc<downloads::DownloadError>> {
@@ -1369,6 +1380,7 @@ impl Services {
         f: impl FnOnce(&playback::Playback) -> Result<(), playback::PlaybackError> + Send + 'static,
     ) {
         self.play_failed = None;
+        self.plays += 1;
         let Some(playback) = self.playback.clone() else {
             self.play_failed = Some(Arc::new(playback::PlaybackError::Player));
             self.mpv_needed += 1;

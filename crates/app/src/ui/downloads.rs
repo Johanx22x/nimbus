@@ -1006,10 +1006,12 @@ pub struct DownloadsView {
     frames: usize,
     /// What Play last asked for.
     played: Option<PlayRequest>,
-    /// The download whose episode Play is starting, and that episode,
-    /// until it plays or fails: a stream may wait a minute for its first
-    /// bytes, and a second start of it meanwhile would load it twice.
-    starting: Option<(DownloadId, Episode)>,
+    /// The download whose episode Play is starting, that episode, and
+    /// [`Services::plays`] once it was asked for, until it plays, fails
+    /// or another play replaces it: a stream may wait a minute for its
+    /// first bytes, and a second start of it meanwhile would load it
+    /// twice.
+    starting: Option<(DownloadId, Episode, u64)>,
 }
 
 impl EventEmitter<Navigate> for DownloadsView {}
@@ -1199,8 +1201,9 @@ impl DownloadsView {
     /// Takes rows as read; draws again only if what is shown changed.
     fn take(&mut self, read: &Read, cx: &mut Context<Self>) {
         let services = self.services.read(cx);
-        if let Some((_, episode)) = self.starting
+        if let Some((_, episode, asked)) = self.starting
             && (services.play_failed().is_some()
+                || services.plays() != asked
                 || services.now_playing().and_then(|n| n.episode) == Some(episode))
         {
             self.starting = None;
@@ -1265,7 +1268,7 @@ impl DownloadsView {
     /// Plays `item`'s next episode: the services start it off the UI
     /// thread, and what plays arrives as their news.
     fn play(&mut self, item: &Item, cx: &mut Context<Self>) {
-        if self.starting.is_some_and(|(id, _)| id == item.id) {
+        if self.starting.is_some_and(|(id, ..)| id == item.id) {
             return;
         }
         let Some(request) = PlayRequest::of(item, cx) else {
@@ -1283,8 +1286,10 @@ impl DownloadsView {
             } => services.play_stream(download, file, companions, title, None, cx),
         });
         // Refused at once (no player): nothing is starting.
-        if self.services.read(cx).play_failed().is_none() {
-            self.starting = episode.map(|e| (item.id, e));
+        let services = self.services.read(cx);
+        if services.play_failed().is_none() {
+            let asked = services.plays();
+            self.starting = episode.map(|e| (item.id, e, asked));
         }
     }
 
