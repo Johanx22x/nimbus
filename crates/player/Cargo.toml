@@ -19,6 +19,10 @@ async-channel = "2.5"
 # The run folder's random name, from the OS random source. Already in
 # the tree.
 getrandom = "0.3"
+# The player's sandbox (ADR 0031): Landlock rules mpv's process is
+# started under, from a thread of its own, so no `unsafe` code is needed
+# here. Its own dependency enumflags2 is already in the tree (zbus).
+landlock = "0.4.8"
 # This user's uid, for the ownership checks on the mpv binary and the
 # run folder. Already in the tree.
 rustix = { version = "1", default-features = false, features = ["process", "std"] }

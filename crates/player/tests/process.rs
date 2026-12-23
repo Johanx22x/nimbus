@@ -15,7 +15,7 @@ use player::ipc::{
     AddFlag, Command, Demuxers, EndReason, Event, FileOptions, LoadMode, MediaTitle, OptionName,
     Property, PropertyValue, Scalar, Target,
 };
-use player::process::{LaunchOptions, MIN_VERSION, MpvBinary, MpvProcess, Notice, Output};
+use player::process::{Access, LaunchOptions, MIN_VERSION, MpvBinary, MpvProcess, Notice, Output};
 
 const WAIT: Duration = Duration::from_secs(3);
 
@@ -119,6 +119,7 @@ fn real_mpv_starts_locked_down_and_stops_cleanly() {
     ]);
     let options = LaunchOptions::new(runtime.path(), shots.path())
         .output(Output::Headless)
+        .sandbox(player::process::sandbox::for_tests())
         .environment(env);
 
     let started = Instant::now();
@@ -260,6 +261,7 @@ fn the_users_own_configuration_is_read_only_when_asked_and_never_wins() {
     for own_config in [false, true] {
         let options = LaunchOptions::new(runtime.path(), shots.path())
             .output(Output::Headless)
+            .sandbox(player::process::sandbox::for_tests())
             .own_config(own_config)
             .environment(env.clone());
         // `spawn` reads every security flag back: they win either way.
@@ -295,6 +297,7 @@ fn the_log_is_kept_in_the_run_folder_only_when_asked() {
     let shots = private_dir();
     let options = LaunchOptions::new(runtime.path(), shots.path())
         .output(Output::Headless)
+        .sandbox(player::process::sandbox::for_tests())
         .log_file(true)
         .environment(vars(&[]));
     let (process, _notices) = MpvProcess::spawn(&binary, &options).unwrap();
@@ -371,9 +374,15 @@ fn a_session_description_posing_as_media_opens_no_ports() {
     };
     let runtime = private_dir();
     let media = private_dir();
+    // The sandbox grants the media folder for reading.
+    let in_media = fs::canonicalize(media.path())
+        .unwrap()
+        .join("Example Show - 01.mkv");
     let options = LaunchOptions::new(runtime.path(), media.path())
         .output(Output::Headless)
-        .environment(vars(&[]));
+        .sandbox(player::process::sandbox::for_tests())
+        .environment(vars(&[]))
+        .access(Access::new().file(in_media));
     let (process, notices) = MpvProcess::spawn(&binary, &options).unwrap();
     let client = process.client();
     let pid = process.pid();

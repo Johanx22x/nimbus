@@ -1,0 +1,507 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The rules and the bubblewrap command line, without starting anything.
+
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use super::bwrap;
+use super::rules::{Grant, Launch, Rule, Rules, Session, rules};
+use super::{Access, Granted};
+use crate::ipc::Target;
+
+fn env(vars: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+    vars.iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect()
+}
+
+fn session() -> Session {
+    Session::from_env(&env(&[
+        ("HOME", "/home/someone"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("WAYLAND_DISPLAY", "wayland-1"),
+    ]))
+}
+
+fn has(rules: &Rules, path: &str, grant: Grant) -> bool {
+    rules.paths.contains(&Rule {
+        path: PathBuf::from(path),
+        grant,
+    })
+}
+
+fn grant_of<'a>(rules: &'a Rules, path: &str) -> Vec<&'a Grant> {
+    rules
+        .paths
+        .iter()
+        .filter(|r| r.path == Path::new(path))
+        .map(|r| &r.grant)
+        .collect()
+}
+
+fn ungranted(rules: &Rules, path: &str) -> bool {
+    grant_of(rules, path).is_empty()
+}
+
+#[test]
+fn the_xdg_folders_fall_back_to_the_spec_defaults() {
+    let s = session();
+    assert_eq!(s.home.as_deref(), Some(Path::new("/home/someone")));
+    assert_eq!(s.runtime.as_deref(), Some(Path::new("/run/user/1000")));
+    assert_eq!(
+        s.config.as_deref(),
+        Some(Path::new("/home/someone/.config"))
+    );
+    assert_eq!(
+        s.data.as_deref(),
+        Some(Path::new("/home/someone/.local/share"))
+    );
+    assert_eq!(s.cache.as_deref(), Some(Path::new("/home/someone/.cache")));
+
+    let set = Session::from_env(&env(&[
+        ("HOME", "/home/someone"),
+        ("XDG_CONFIG_HOME", "/srv/config"),
+        ("XDG_DATA_HOME", "relative/data"),
+        ("XDG_CACHE_HOME", "/srv/cache"),
+    ]));
+    assert_eq!(set.config.as_deref(), Some(Path::new("/srv/config")));
+    // A relative value is not used: the default is.
+    assert_eq!(
+        set.data.as_deref(),
+        Some(Path::new("/home/someone/.local/share"))
+    );
+    assert_eq!(set.cache.as_deref(), Some(Path::new("/srv/cache")));
+    assert_eq!(Session::from_env(&env(&[("HOME", "home")])).home, None);
+}
+
+#[test]
+fn only_folders_of_their_own_are_granted_whole() {
+    let s = Session::from_env(&env(&[
+        ("HOME", "/home/someone"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("XDG_DATA_HOME", "/srv/data"),
+    ]));
+    for fine in [
+        "/home/someone/Videos",
+        "/home/someone/Videos/Example Show",
+        "/srv/library/Example Show",
+        "/var/tmp/library",
+        "/var/home/someone/Videos",
+        "/run/media/someone/Disk",
+        "/mnt/videos",
+        "/tmp/.hidden-but-not-in-home",
+    ] {
+        assert!(s.folder_is_safe(Path::new(fine)), "{fine}");
+    }
+    for refused in [
+        "relative/folder",
+        "/",
+        "/home",
+        "/home/someone",
+        "/home/someone/.ssh",
+        "/home/someone/Videos/.hidden",
+        "/home/someone/Videos/../.ssh",
+        "/run/user/1000",
+        "/run/user/1000/sub",
+        "/run/user",
+        "/run/media",
+        "/run/dbus",
+        "/srv/data",
+        "/srv/data/teno",
+        "/srv",
+        "/usr/share/videos",
+        "/etc/videos",
+        "/proc/self",
+        "/sys/kernel",
+        "/dev/shm",
+        "/boot/efi",
+        "/var/lib/videos",
+        "/var/log",
+        "/var/cache/videos",
+        "/lib64/x",
+    ] {
+        assert!(!s.folder_is_safe(Path::new(refused)), "{refused}");
+    }
+    // The default XDG folders are hidden ones in the home folder.
+    let defaults = session();
+    assert!(!defaults.folder_is_safe(Path::new("/home/someone/.local/share/teno")));
+    assert!(!defaults.folder_is_safe(Path::new("/home/someone/.config")));
+}
+
+#[test]
+fn the_display_and_sound_sockets_follow_the_environment() {
+    let rules_for = |vars: &[(&str, &str)]| {
+        let session = Session::from_env(&env(vars));
+        rules(&Launch {
+            program: Path::new("/usr/bin/mpv"),
+            run_dir: Path::new("/run/user/1000/teno/player/r"),
+            screenshot_dir: None,
+            own_config: false,
+            session: &session,
+            reads: &BTreeSet::new(),
+            ports: &BTreeSet::new(),
+            gpu_devices: &[],
+        })
+    };
+    let sockets = |r: &Rules| -> Vec<PathBuf> {
+        r.paths
+            .iter()
+            .filter(|r| r.grant == Grant::Socket)
+            .map(|r| r.path.clone())
+            .collect()
+    };
+    let base = [
+        ("HOME", "/home/someone"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+    ];
+    let mut got = sockets(&rules_for(&base));
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            PathBuf::from("/run/user/1000/pipewire-0"),
+            PathBuf::from("/run/user/1000/pulse/native"),
+        ]
+    );
+
+    let mut vars = base.to_vec();
+    vars.extend([
+        ("WAYLAND_DISPLAY", "wayland-1"),
+        ("DISPLAY", ":0.1"),
+        ("PIPEWIRE_REMOTE", "pipewire-1"),
+        ("PIPEWIRE_RUNTIME_DIR", "/srv/pw"),
+        ("PULSE_SERVER", "unix:/srv/pulse/sock"),
+    ]);
+    let mut got = sockets(&rules_for(&vars));
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            PathBuf::from("/run/user/1000/wayland-1"),
+            PathBuf::from("/srv/pulse/sock"),
+            PathBuf::from("/srv/pw/pipewire-1"),
+            PathBuf::from("/tmp/.X11-unix/X0"),
+        ]
+    );
+
+    // Names that would walk out of the runtime folder, odd displays and
+    // remote sound servers give no socket.
+    let mut vars = base.to_vec();
+    vars.extend([
+        ("WAYLAND_DISPLAY", "../bus"),
+        ("DISPLAY", "host:0"),
+        ("PIPEWIRE_REMOTE", "sub/pipewire-0"),
+        ("PULSE_SERVER", "tcp:192.0.2.1"),
+    ]);
+    assert_eq!(sockets(&rules_for(&vars)), Vec::<PathBuf>::new());
+    let mut vars = base.to_vec();
+    vars.extend([("DISPLAY", ":"), ("WAYLAND_DISPLAY", "/srv/wl/wayland-0")]);
+    assert!(
+        sockets(&rules_for(&vars)).contains(&PathBuf::from("/srv/wl/wayland-0")),
+        "an absolute Wayland socket is taken as it is"
+    );
+    assert!(
+        !sockets(&rules_for(&vars))
+            .iter()
+            .any(|p| p.starts_with("/tmp/.X11-unix"))
+    );
+    // Without a runtime folder, relative names have nowhere to be.
+    let none = rules_for(&[("WAYLAND_DISPLAY", "wayland-1")]);
+    assert_eq!(sockets(&none), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn the_rules_grant_what_mpv_needs_and_nothing_of_the_session() {
+    let s = Session::from_env(&env(&[
+        ("HOME", "/home/someone"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("WAYLAND_DISPLAY", "wayland-1"),
+        ("DISPLAY", ":0"),
+        ("XAUTHORITY", "/run/user/1000/xauth"),
+        ("PULSE_COOKIE", "/srv/cookie"),
+    ]));
+    let reads: BTreeSet<PathBuf> = [PathBuf::from("/srv/library/Example Show")].into();
+    let ports: BTreeSet<u16> = [41_000].into();
+    let gpu = [PathBuf::from("/dev/nvidia0")];
+    let launch = |own_config| Launch {
+        program: Path::new("/opt/mpv/bin/mpv"),
+        run_dir: Path::new("/run/user/1000/teno/player/r"),
+        screenshot_dir: Some(Path::new("/home/someone/Pictures/Teno")),
+        own_config,
+        session: &s,
+        reads: &reads,
+        ports: &ports,
+        gpu_devices: &gpu,
+    };
+    let r = rules(&launch(false));
+    for dir in ["/usr", "/etc", "/bin", "/sbin", "/lib", "/lib32", "/lib64"] {
+        assert!(has(&r, dir, Grant::Exec), "{dir}");
+    }
+    assert!(has(&r, "/opt/mpv/bin/mpv", Grant::Exec));
+    assert!(has(&r, "/var/cache/fontconfig", Grant::Read));
+    assert!(has(&r, "/proc", Grant::Kernel));
+    assert!(has(&r, "/sys", Grant::Kernel));
+    for dev in [
+        "/dev/null",
+        "/dev/zero",
+        "/dev/full",
+        "/dev/random",
+        "/dev/urandom",
+        "/dev/dri",
+        "/dev/nvidia0",
+    ] {
+        assert!(has(&r, dev, Grant::Device), "{dev}");
+    }
+    for read in [
+        "/home/someone/.local/share/fonts",
+        "/home/someone/.fonts",
+        "/home/someone/.config/fontconfig",
+        "/home/someone/.cache/fontconfig",
+        "/srv/cookie",
+        "/run/user/1000/xauth",
+        "/srv/library/Example Show",
+    ] {
+        assert!(has(&r, read, Grant::Read), "{read}");
+    }
+    assert!(has(&r, "/run/user/1000/wayland-1", Grant::Socket));
+    assert!(has(&r, "/tmp/.X11-unix/X0", Grant::Socket));
+    assert!(has(&r, "/run/user/1000/teno/player/r", Grant::Private));
+    assert!(has(&r, "/home/someone/Pictures/Teno", Grant::Shots));
+    assert_eq!(r.ports, ports);
+    // The user's mpv folder only with their configuration on.
+    assert!(ungranted(&r, "/home/someone/.config/mpv"));
+    assert!(ungranted(&r, "/home/someone/.mpv"));
+    let with_config = rules(&launch(true));
+    assert!(has(&with_config, "/home/someone/.config/mpv", Grant::Read));
+    assert!(has(&with_config, "/home/someone/.mpv", Grant::Read));
+
+    // Nothing of the session as a whole: not the home or runtime
+    // folders, not the bus, not the data folder.
+    for never in [
+        "/home/someone",
+        "/home/someone/.local/share",
+        "/home/someone/.local/share/teno",
+        "/run/user/1000",
+        "/run/user/1000/bus",
+        "/run",
+        "/tmp",
+        "/",
+    ] {
+        assert!(ungranted(&r, never), "{never}");
+    }
+    // Every path once, a folder before what is inside it.
+    let depth = |p: &Path| p.components().count();
+    assert!(
+        r.paths
+            .windows(2)
+            .all(|w| depth(&w[0].path) <= depth(&w[1].path))
+    );
+    let unique: BTreeSet<&Rule> = r.paths.iter().collect();
+    assert_eq!(unique.len(), r.paths.len());
+}
+
+#[test]
+fn the_cookie_and_x_authority_default_to_their_usual_files() {
+    let s = Session::from_env(&env(&[("HOME", "/home/someone"), ("DISPLAY", ":1")]));
+    let r = rules(&Launch {
+        program: Path::new("/usr/bin/mpv"),
+        run_dir: Path::new("/srv/run"),
+        screenshot_dir: None,
+        own_config: false,
+        session: &s,
+        reads: &BTreeSet::new(),
+        ports: &BTreeSet::new(),
+        gpu_devices: &[],
+    });
+    assert!(has(&r, "/home/someone/.config/pulse/cookie", Grant::Read));
+    assert!(has(&r, "/home/someone/.Xauthority", Grant::Read));
+    assert!(has(&r, "/tmp/.X11-unix/X1", Grant::Socket));
+    assert!(!r.paths.iter().any(|r| r.grant == Grant::Shots));
+    // Without a display, no X authority file.
+    let s = Session::from_env(&env(&[("HOME", "/home/someone")]));
+    let r = rules(&Launch {
+        program: Path::new("/usr/bin/mpv"),
+        run_dir: Path::new("/srv/run"),
+        screenshot_dir: None,
+        own_config: false,
+        session: &s,
+        reads: &BTreeSet::new(),
+        ports: &BTreeSet::new(),
+        gpu_devices: &[],
+    });
+    assert!(ungranted(&r, "/home/someone/.Xauthority"));
+}
+
+#[test]
+fn gpu_devices_are_nvidias() {
+    for yes in [
+        "nvidia0",
+        "nvidiactl",
+        "nvidia-uvm",
+        "nvidia-modeset",
+        "nvidia-caps",
+    ] {
+        assert!(super::rules::is_gpu_device(yes.as_ref()), "{yes}");
+    }
+    for no in ["null", "dri", "snd", "anvidia", "nvme0", "tty"] {
+        assert!(!super::rules::is_gpu_device(no.as_ref()), "{no}");
+    }
+}
+
+#[test]
+fn media_folders_are_granted_whole_only_when_safe() {
+    let s = session();
+    let access = Access::new()
+        .file("/srv/library/Example Show/Example Show - 01.mkv")
+        .file("/home/someone/Example Show - 02.mkv")
+        .file("/home/someone/.cache/stray.mkv")
+        .folder("/srv/library/Example Show/fonts")
+        .folder("/home/someone")
+        .port(41_000);
+    let reads: Vec<PathBuf> = access.reads(&s).into_iter().collect();
+    assert_eq!(
+        reads,
+        [
+            PathBuf::from("/home/someone/.cache/stray.mkv"),
+            PathBuf::from("/home/someone/Example Show - 02.mkv"),
+            PathBuf::from("/srv/library/Example Show"),
+            PathBuf::from("/srv/library/Example Show/fonts"),
+        ]
+    );
+    assert_eq!(access.ports(), &BTreeSet::from([41_000]));
+    // Paths never show in its `Debug`.
+    let shown = format!("{access:?}");
+    assert!(
+        !shown.contains("Example") && !shown.contains("someone"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_sandbox_covers_media_in_the_folders_and_ports_it_was_given() {
+    let s = session();
+    let first = Access::new()
+        .file("/srv/library/Example Show/Example Show - 01.mkv")
+        .file("/home/someone/Example Show - 05.mkv")
+        .port(41_000);
+    let granted = Granted::new(s, &first);
+    assert!(granted.covers(&first));
+    assert!(granted.covers(&Access::new()));
+    // The next episode, and its subtitles in a folder inside.
+    assert!(
+        granted.covers(
+            &Access::new()
+                .file("/srv/library/Example Show/Example Show - 02.mkv")
+                .file("/srv/library/Example Show/Subs/Example Show - 02.ass")
+                .port(41_000)
+        )
+    );
+    // Another folder, a file beside one granted alone, another port.
+    for other in [
+        Access::new().file("/srv/library/Other Show/Other Show - 01.mkv"),
+        Access::new().file("/home/someone/Example Show - 06.mkv"),
+        Access::new().port(41_001),
+        Access::new().folder("/srv/fonts"),
+    ] {
+        assert!(!granted.covers(&other), "{other:?}");
+    }
+    // A fonts folder that may not be granted adds nothing to cover.
+    assert!(granted.covers(&Access::new().folder("/home/someone")));
+}
+
+#[test]
+fn targets_give_their_file_or_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Example Show - 01.mkv");
+    std::fs::write(&file, b"x").unwrap();
+    let canonical = std::fs::canonicalize(&file).unwrap();
+    let mut access = Access::new();
+    access.target(&Target::file(&file).unwrap());
+    access.target(&Target::loopback("http://127.0.0.1:41000/s/abc").unwrap());
+    access.target(&Target::loopback("http://[::1]:8/s").unwrap());
+    assert_eq!(access, Access::new().file(canonical).port(41_000).port(8));
+}
+
+fn bwrap_rules() -> Rules {
+    let rule = |path: &str, grant| Rule {
+        path: PathBuf::from(path),
+        grant,
+    };
+    Rules {
+        paths: vec![
+            rule("/proc", Grant::Kernel),
+            rule("/sys", Grant::Kernel),
+            rule("/usr", Grant::Exec),
+            rule("/srv/no-such-link-here", Grant::Exec),
+            rule("/dev/null", Grant::Device),
+            rule("/dev/dri", Grant::Device),
+            rule("/srv/library/Example Show", Grant::Read),
+            rule("/srv/run", Grant::Private),
+            rule("/srv/shots", Grant::Shots),
+            rule("/run/user/1000/wayland-1", Grant::Socket),
+        ],
+        ports: BTreeSet::from([41_000]),
+    }
+}
+
+#[test]
+fn bubblewrap_mounts_only_the_grants() {
+    let args = bwrap::args(&bwrap_rules(), Path::new("/srv/run"));
+    let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
+    let joined = args.join(" ");
+    for want in [
+        "--unshare-user --unshare-ipc --unshare-pid --unshare-uts --unshare-cgroup-try \
+         --disable-userns --new-session --die-with-parent --cap-drop ALL --dev /dev --proc /proc",
+        "--ro-bind-try /sys /sys",
+        "--ro-bind-try /usr /usr",
+        "--ro-bind-try /srv/no-such-link-here /srv/no-such-link-here",
+        "--dev-bind-try /dev/dri /dev/dri",
+        "--ro-bind-try /srv/library/Example Show /srv/library/Example Show",
+        "--bind /srv/run /srv/run",
+        "--bind-try /srv/shots /srv/shots",
+        "--bind-try /run/user/1000/wayland-1 /run/user/1000/wayland-1",
+    ] {
+        assert!(joined.contains(want), "{want} not in {joined}");
+    }
+    // The host's /proc and the devices bubblewrap makes itself are not
+    // bound; the root is read only after the mounts; nothing shares the
+    // network away (the stream is on the host's loopback).
+    assert!(!joined.contains("bind-try /proc"));
+    assert!(!joined.contains("/dev/null"));
+    assert!(!joined.contains("--unshare-net") && !joined.contains("--share-net"));
+    assert!(
+        joined.ends_with("--remount-ro / --chdir /srv/run --"),
+        "{joined}"
+    );
+}
+
+#[test]
+fn merged_usr_links_stay_links_in_bubblewrap() {
+    let Ok(target) = std::fs::read_link("/bin") else {
+        eprintln!("/bin is not a link here; skipped");
+        return;
+    };
+    let rules = Rules {
+        paths: vec![Rule {
+            path: PathBuf::from("/bin"),
+            grant: Grant::Exec,
+        }],
+        ports: BTreeSet::new(),
+    };
+    let args = bwrap::args(&rules, Path::new("/"));
+    let at = args.iter().position(|a| a == "--symlink").unwrap();
+    assert_eq!(args[at + 1], target.as_os_str());
+    assert_eq!(args[at + 2], "/bin");
+}
+
+#[test]
+fn bubblewrap_is_looked_for_at_fixed_paths_only() {
+    assert_eq!(bwrap::CANDIDATES, ["/usr/bin/bwrap", "/bin/bwrap"]);
+    if let Some(found) = bwrap::find() {
+        assert!(found.is_absolute());
+        assert!(found.ends_with("bwrap"));
+    }
+}

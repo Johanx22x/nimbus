@@ -74,6 +74,7 @@ fn mpv_installed() -> Option<MpvBinary> {
 fn options(runtime: &Path, shots: &Path) -> LaunchOptions {
     LaunchOptions::new(runtime, shots)
         .output(Output::Headless)
+        .sandbox(sandbox::for_tests())
         .environment([(OsString::from("HOME"), runtime.as_os_str().to_owned())])
 }
 
@@ -714,12 +715,11 @@ fn inheritable_fds() -> Vec<u32> {
 fn the_child_gets_the_socket_the_allowlist_and_the_flags() {
     let dir = private_dir();
     let runtime = private_dir();
-    let out = dir.path().join("dump");
     let bin = stub(
         dir.path(),
         "mpv",
         &format!(
-            "exec > '{out}'\n\
+            "exec > dump\n\
              export -p\n\
              echo ARGS\n\
              for a in \"$@\"; do printf '%s\\n' \"$a\"; done\n\
@@ -729,7 +729,6 @@ fn the_child_gets_the_socket_the_allowlist_and_the_flags() {
              echo CWD \"$(pwd)\"\n\
              echo END\n\
              exec {sleep} 30 > /dev/null",
-            out = out.display(),
             sleep = sleep_bin(),
         ),
     );
@@ -748,10 +747,14 @@ fn the_child_gets_the_socket_the_allowlist_and_the_flags() {
     .collect();
     let shots = dir.path().join("shots");
     fs::create_dir(&shots).unwrap();
-    let options = LaunchOptions::new(runtime.path(), &shots).environment(env);
+    let options = LaunchOptions::new(runtime.path(), &shots)
+        .environment(env)
+        .sandbox(sandbox::for_tests());
     let inherited = inheritable_fds();
     let (process, _notices, _checks) = MpvProcess::start(&bin, &options).unwrap();
     let run_dir = process.run_dir().unwrap().to_path_buf();
+    // In the run folder: the one place a sandboxed stub may write.
+    let out = run_dir.join("dump");
 
     let deadline = Instant::now() + WAIT;
     let dump = loop {

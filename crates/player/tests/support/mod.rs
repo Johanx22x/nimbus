@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use player::ipc::{MAX_LIST_ENTRIES, MAX_MEDIA_SECONDS, MAX_TAG_BYTES, MAX_TEXT_BYTES};
-use player::process::{LaunchOptions, MpvBinary, Output};
+use player::process::{LaunchOptions, MpvBinary, Output, Sandbox};
 use player::{MpvPlayer, Player, PlayerEvent, Snapshot};
 
 /// How long any one thing mpv does may take, on a loaded machine.
@@ -177,6 +177,11 @@ impl MpvRig {
     }
 
     pub fn on(binary: MpvBinary, log: bool) -> Self {
+        Self::sandboxed(binary, log, player::process::sandbox::for_tests())
+    }
+
+    /// As [`MpvRig::on`], in `sandbox`.
+    pub fn sandboxed(binary: MpvBinary, log: bool, sandbox: Sandbox) -> Self {
         let runtime = private_dir();
         let shots = private_dir();
         let home = private_dir();
@@ -187,7 +192,8 @@ impl MpvRig {
         let options = LaunchOptions::new(runtime.path(), shots.path())
             .output(Output::Headless)
             .log_file(log)
-            .environment(env);
+            .environment(env)
+            .sandbox(sandbox);
         let player = MpvPlayer::new(binary, options).unwrap();
         let events = player.events();
         Self {
@@ -275,16 +281,37 @@ pub fn mpv_children(runtime: &Path) -> Vec<u32> {
             let Some((comm, rest)) = stat.split_once(") ") else {
                 return false;
             };
-            let mut fields = rest.split_whitespace();
-            let state = fields.next();
-            let ppid = fields.next().and_then(|p| p.parse().ok());
+            let state = rest.split_whitespace().next();
             let cwd = fs::read_link(format!("/proc/{pid}/cwd"));
             state != Some("Z")
                 && comm.ends_with("(mpv")
-                && ppid == Some(me)
+                && descends_from(*pid, me)
                 && cwd.is_ok_and(|cwd| cwd.starts_with(&runtime))
         })
         .collect()
+}
+
+/// Whether `ancestor` started `pid`, itself or through bubblewrap (whose
+/// two processes stand between them).
+fn descends_from(pid: u32, ancestor: u32) -> bool {
+    let parent = |pid: u32| -> Option<u32> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(") ")?
+            .1
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    };
+    let mut at = pid;
+    for _ in 0..3 {
+        match parent(at) {
+            Some(p) if p == ancestor => return true,
+            Some(p) if p > 1 => at = p,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// The inodes of every socket `pid` holds.
