@@ -1022,6 +1022,8 @@ impl EventEmitter<Navigate> for DownloadsView {}
 impl DownloadsView {
     /// The screen over the services' downloads.
     pub fn new(services: Entity<Services>, cx: &mut Context<Self>) -> Self {
+        // Reports before the screen was opened are not its to skip.
+        let reports_seen = services.read(cx).same_episode_reports();
         cx.subscribe(&services, |this, services, changed: &Changed, cx| {
             if *changed != Changed::Status {
                 return;
@@ -1053,7 +1055,7 @@ impl DownloadsView {
             error: None,
             running: HashMap::new(),
             reads: 0,
-            reports_seen: 0,
+            reports_seen,
             settling: HashMap::new(),
             list,
             smooth,

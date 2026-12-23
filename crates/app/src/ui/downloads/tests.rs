@@ -1132,6 +1132,40 @@ fn reports_of_where_the_player_is_read_nothing(cx: &mut TestAppContext) {
     assert_eq!(s.control.reads.load(SeqCst), reads + 3, "the downloads");
 }
 
+/// A screen opened after the player reported a while reads on the next
+/// change of the downloads: the reports came before it.
+#[gpui::test]
+fn a_screen_opened_while_an_episode_plays_reads_the_next_change(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let s = open(Counting::of_rows(many(1), None), 1280.0, cx);
+    for tick in 0..3 {
+        let mut snapshot = player::Snapshot::default();
+        snapshot.position = player::ipc::MediaTime::from_secs(f64::from(tick));
+        let now = crate::services::playback::NowPlaying {
+            episode: Some(Episode::Chapter(ChapterId::from_raw(1))),
+            snapshot,
+            ..crate::services::playback::NowPlaying::default()
+        };
+        s.services.update(s.cx, |services, cx| {
+            services.apply(
+                crate::services::worker::Event::NowPlaying(Arc::new(now)),
+                cx,
+            );
+        });
+    }
+    let control = Counting::of_rows(many(1), None);
+    let given = Arc::clone(&control) as Arc<dyn DownloadControl>;
+    let services = s.services.clone();
+    let late =
+        s.cx.new(|cx| DownloadsView::with_control(services, given, cx));
+    late.update(s.cx, |v, cx| v.set_visible(true, cx));
+    s.cx.run_until_parked();
+    let reads = control.reads.load(SeqCst);
+    s.services.update(s.cx, |_, cx| cx.emit(Changed::Status));
+    s.cx.run_until_parked();
+    assert_eq!(control.reads.load(SeqCst), reads + 1);
+}
+
 /// A report after the player saved where it is reads again: the row
 /// shows where the episode was left ("Watching · 08:15") and whether it
 /// was watched, from what was saved.
