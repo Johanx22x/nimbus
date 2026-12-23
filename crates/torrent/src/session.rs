@@ -594,17 +594,24 @@ impl Engine for Session {
             if entry.is_finished() {
                 return Ok(());
             }
-            if let Some(handle) = &entry.handle
-                && matches!(
-                    handle.stats().state,
-                    TorrentStatsState::Live | TorrentStatsState::Initializing { .. }
-                )
-            {
-                session.pause(handle).await.map_err(engine_error)?;
+            let mut deferred = None;
+            if let Some(handle) = &entry.handle {
+                match handle.stats().state {
+                    TorrentStatsState::Live => {
+                        session.pause(handle).await.map_err(engine_error)?;
+                    }
+                    // Never told while it checks: see `reconcile_after_check`.
+                    TorrentStatsState::Initializing { .. } => deferred = Some(handle.clone()),
+                    _ => {}
+                }
             }
             if let Some(saved) = entry.saved.as_mut() {
                 saved.paused = true;
                 entry.root.save(saved)?;
+            }
+            drop(inner);
+            if let Some(handle) = deferred {
+                tokio::spawn(reconcile_after_check(shared.clone(), torrent, handle));
             }
             Ok(())
         })
@@ -634,13 +641,9 @@ impl Engine for Session {
                     "a failed download cannot be resumed".to_owned(),
                 ));
             }
+            // Never told while it checks: see `reconcile_after_check`.
             let deferred = is_initializing(handle).then(|| handle.clone());
-            if deferred.is_some() {
-                // A pause during the check stops the check itself; only a
-                // start runs it again. While a check still runs, librqbit
-                // ignores the start, and the reconcile below applies it.
-                let _ = session.unpause(handle).await;
-            } else if is_stopped(handle) {
+            if deferred.is_none() && is_stopped(handle) {
                 session.unpause(handle).await.map_err(engine_error)?;
             }
             if let Some(saved) = entry.saved.as_mut() {
@@ -1096,25 +1099,35 @@ async fn restore_all(session: &Arc<librqbit::Session>, inner: &mut Inner) {
 }
 
 /// Paused in fact. librqbit's own paused flag follows the last start or
-/// pause asked for, which a start during the file check sets without
-/// effect, so the state is what counts.
+/// pause asked for, even one without effect, so the state is what counts.
 fn is_stopped(handle: &ManagedTorrent) -> bool {
     matches!(handle.stats().state, TorrentStatsState::Paused)
 }
 
-/// How long a deferred start or selection waits for the file check.
+/// How long a deferred start, pause or selection waits for the file check.
 const RECONCILE_WAIT: Duration = Duration::from_hours(1);
 
 fn is_initializing(handle: &ManagedTorrent) -> bool {
     matches!(handle.stats().state, TorrentStatsState::Initializing { .. })
 }
 
-/// librqbit ignores a start or a new selection while it checks the files
-/// on disk: once the check is over, bring the torrent in line with what
-/// was saved meanwhile.
+/// A torrent is never started, paused or given a new selection while
+/// librqbit checks its files on disk: once the check is over, this brings
+/// it in line with what was saved meanwhile.
+///
+/// librqbit 9.1.0 ignores a new selection then, and a start too while the
+/// check runs, but a start that comes after the check has marked itself
+/// done and before the torrent leaves `Initializing` runs a second check,
+/// over files the first one has already handed on to the torrent. That
+/// check reads nothing and, when it ends first, its empty result is what
+/// the torrent keeps: complete on disk, it sits downloading for good. A
+/// pause during the check stops the check for good, so a start would be
+/// needed after it, with the same race; so pauses wait too, the check
+/// goes on to its end, and the torrent is paused right after (librqbit
+/// itself checks a torrent added paused).
 async fn reconcile_after_check(shared: Arc<Shared>, hash: InfoHash, handle: Arc<ManagedTorrent>) {
-    // A check paused again never ends: give up rather than wait forever;
-    // the next resume starts a new reconcile.
+    // A check that never ends (a disk that stopped answering): give up
+    // rather than wait forever.
     let waited = tokio::time::timeout(RECONCILE_WAIT, handle.wait_until_initialized()).await;
     if !matches!(waited, Ok(Ok(()))) {
         return;
@@ -1135,8 +1148,14 @@ async fn reconcile_after_check(shared: Arc<Shared>, hash: InfoHash, handle: Arc<
         let set: HashSet<usize> = saved.selected.iter().copied().collect();
         let _ = session.update_only_files(&handle, &set).await;
     }
-    if !saved.paused && is_stopped(&handle) {
-        let _ = session.unpause(&handle).await;
+    match (saved.paused, handle.stats().state) {
+        (false, TorrentStatsState::Paused) => {
+            let _ = session.unpause(&handle).await;
+        }
+        (true, TorrentStatsState::Live) => {
+            let _ = session.pause(&handle).await;
+        }
+        _ => {}
     }
 }
 
@@ -2288,6 +2307,101 @@ mod tests {
             engine.move_to(hash, RootKind::Manga),
             Err(EngineError::NoRoot(RootKind::Manga))
         );
+        engine.shutdown();
+    }
+
+    /// A one-file torrent of `pieces` pieces whose hashes match nothing,
+    /// so that checking its file, of that length, reads all of it.
+    fn wrong_hashes(pieces: usize) -> Metainfo {
+        let mut bytes = format!(
+            "d4:infod6:lengthi{}e4:name20:Example Anime 01.mkv12:piece lengthi16384e6:pieces{}:",
+            pieces * 16384,
+            pieces * 20
+        )
+        .into_bytes();
+        bytes.extend(std::iter::repeat_n(0u8, pieces * 20));
+        bytes.extend_from_slice(b"ee");
+        Metainfo::from_torrent(&bytes).expect("valid")
+    }
+
+    /// A torrent that is checking its files on a new start, of a file
+    /// long enough for the check to take a while, saved paused or not.
+    fn checking_on_start(temp: &Path, paused: bool) -> (Session, InfoHash) {
+        // 256 MiB, sparse: about 150 ms of checking on a fast machine.
+        const PIECES: usize = 16384;
+        let start = || {
+            Session::start(SessionConfig {
+                stats_interval: Duration::from_millis(50),
+                network: offline(),
+                ..SessionConfig::new(temp.join("engine"))
+            })
+            .expect("start")
+        };
+        let engine = start();
+        let hash = engine
+            .add(AddRequest {
+                metainfo: wrong_hashes(PIECES),
+                selected: vec![0],
+                paused,
+                peers: Vec::new(),
+                seeding: None,
+                root: RootKind::Manga,
+            })
+            .expect("add");
+        let file = engine
+            .root(RootKind::Manga)
+            .expect("manga")
+            .join(hash.to_string())
+            .join("Example Anime 01.mkv");
+        engine.shutdown();
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .and_then(|f| f.set_len((PIECES * 16384) as u64))
+            .expect("length");
+        let engine = start();
+        assert!(
+            is_initializing(&handle_of(&engine, hash)),
+            "the check is over before the test could start"
+        );
+        (engine, hash)
+    }
+
+    fn handle_of(engine: &Session, hash: InfoHash) -> Arc<ManagedTorrent> {
+        engine.shared.inner.blocking_lock().torrents[&hash]
+            .handle
+            .clone()
+            .expect("a handle")
+    }
+
+    /// A resume while librqbit checks the files leaves librqbit alone
+    /// (see `reconcile_after_check`), and starts the torrent once the
+    /// check is over.
+    #[test]
+    fn a_resume_while_checking_waits_for_the_check() {
+        let temp = tempfile::tempdir().expect("temp");
+        let (engine, hash) = checking_on_start(temp.path(), true);
+        let handle = handle_of(&engine, hash);
+        engine.resume(hash).expect("resume");
+        // In this order: librqbit leaves `Initializing` only once.
+        let paused = handle.is_paused();
+        if is_initializing(&handle) {
+            assert!(paused, "librqbit was told to start during the check");
+        }
+        wait_state(&engine, hash, RootKind::Manga, &TorrentState::Downloading);
+        engine.shutdown();
+    }
+
+    /// A pause while librqbit checks the files lets the check end, and
+    /// pauses the torrent then; a resume starts it again.
+    #[test]
+    fn a_pause_while_checking_pauses_once_checked() {
+        let temp = tempfile::tempdir().expect("temp");
+        let (engine, hash) = checking_on_start(temp.path(), false);
+        engine.pause(hash).expect("pause");
+        wait_state(&engine, hash, RootKind::Manga, &TorrentState::Paused);
+        engine.resume(hash).expect("resume");
+        wait_state(&engine, hash, RootKind::Manga, &TorrentState::Downloading);
         engine.shutdown();
     }
 
