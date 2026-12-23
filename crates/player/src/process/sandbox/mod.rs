@@ -9,15 +9,15 @@
 //! through its socket. In the sandbox it reaches only:
 //!
 //! - the system's programs, libraries and their data, read only;
-//! - the media it is to play, read only: the file's folder (for the
-//!   subtitle and audio files beside it) when that folder is a safe one
-//!   to grant whole (`rules::Session::folder_is_safe`), else the file
-//!   alone; and the torrent's fonts folder on the same terms;
-//! - its run folder, and the screenshot folder for new files;
+//! - the media it is to play, read only, file by file: each file and
+//!   its tracks, and the video, audio and subtitle files beside it when
+//!   their folder is a safe one (`rules::Session::folder_is_safe`); the
+//!   font files of the torrent's fonts folder on the same terms;
+//! - its run folder, and a screenshot folder of Teno's own;
 //! - the GPU devices, `/proc` and `/sys`, read only;
-//! - the Wayland (or X11), `PipeWire` and `PulseAudio` sockets, and no
-//!   other UNIX socket: not the session or system bus, not the
-//!   compositor's control socket, not the keyring's;
+//! - the Wayland socket (X11 only without one), the `PipeWire` and
+//!   `PulseAudio` sockets, and no other UNIX socket: not the session or
+//!   system bus, not the compositor's control socket, not the keyring's;
 //! - TCP connections to the stream server's port only, and no UDP where
 //!   the kernel can tell;
 //! - no signals or abstract sockets outside the sandbox, and no
@@ -27,10 +27,10 @@
 //!
 //! - **Landlock alone** (Linux 7.1, Landlock ABI 9, which restricts
 //!   connecting to UNIX sockets by path): applied to a thread of the
-//!   launcher's own, which then starts mpv (see `landlock.rs`);
+//!   launcher's own, which starts mpv and ends (see `landlock.rs`);
 //! - **bubblewrap** where the kernel is older: a mount namespace that
-//!   holds only the granted paths, under Landlock's TCP rules (ABI 4,
-//!   Linux 6.7).
+//!   holds only the granted paths, under Landlock's TCP rules and
+//!   scopes (ABI 6, Linux 6.12).
 //!
 //! Neither available: mpv is not started ([`SandboxError`]).
 
@@ -53,7 +53,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub(crate) use self::landlock::Domain;
-use self::rules::{Grant, Rule, Rules, Session};
+use self::rules::{Grant, Reads, Rule, Rules, Session};
 use crate::ipc::Target;
 
 /// How long the bubblewrap check may take.
@@ -92,7 +92,7 @@ pub enum Mechanism {
 #[non_exhaustive]
 pub enum SandboxError {
     /// The kernel lacks the Landlock features needed: all of ABI 9 for
-    /// Landlock alone, TCP rules (ABI 4) under bubblewrap.
+    /// Landlock alone, TCP rules and scopes (ABI 6) under bubblewrap.
     #[error("the kernel cannot sandbox the player")]
     Kernel,
     /// No bubblewrap at `/usr/bin/bwrap` that passes the binary checks.
@@ -232,17 +232,17 @@ impl Access {
         Self::default()
     }
 
-    /// A file to play or add as a track, absolute and canonical: its
-    /// folder is granted, or the file alone where the folder may not be
-    /// granted whole.
+    /// A file to play or add as a track, absolute and canonical. It is
+    /// granted, and so are the video, audio and subtitle files beside it
+    /// when their folder is safe.
     #[must_use]
     pub fn file(mut self, path: impl Into<PathBuf>) -> Self {
         self.files.insert(path.into());
         self
     }
 
-    /// A folder to read whole (fonts), absolute and canonical; left out
-    /// where it may not be granted whole.
+    /// A fonts folder, absolute and canonical: its font files are
+    /// granted where the folder is safe; else it is left out.
     #[must_use]
     pub fn folder(mut self, path: impl Into<PathBuf>) -> Self {
         self.folders.insert(path.into());
@@ -266,22 +266,31 @@ impl Access {
         }
     }
 
-    /// The paths granted for reading in `session`: each file's folder
-    /// when it may be granted whole, else the file; each fonts folder
-    /// that may be.
-    pub(crate) fn reads(&self, session: &Session) -> BTreeSet<PathBuf> {
-        let files = self.files.iter().map(|file| {
-            file.parent()
-                .filter(|dir| session.folder_is_safe(dir))
-                .unwrap_or(file)
-                .to_path_buf()
-        });
-        let folders = self
-            .folders
+    /// The paths granted for reading in `session`, looked up on disk:
+    /// each file, and the media files beside it in a safe folder; each
+    /// safe fonts folder, to list, and its font files. A file beside is
+    /// a regular one whose canonical path stays in the folder (no link
+    /// out of it), granted by that path.
+    pub(crate) fn reads(&self, session: &Session) -> Reads {
+        let mut reads = Reads::default();
+        for file in &self.files {
+            reads.files.insert(file.clone());
+            if let Some(dir) = file.parent().filter(|dir| session.folder_is_safe(dir)) {
+                reads.files.extend(beside(dir, rules::is_media_name));
+            }
+        }
+        for dir in self.fonts(session) {
+            reads.files.extend(beside(dir, rules::is_font_name));
+            reads.lists.insert(dir.clone());
+        }
+        reads
+    }
+
+    /// The fonts folders that may be granted.
+    fn fonts<'a>(&'a self, session: &'a Session) -> impl Iterator<Item = &'a PathBuf> {
+        self.folders
             .iter()
             .filter(|dir| session.folder_is_safe(dir))
-            .cloned();
-        files.chain(folders).collect()
     }
 
     pub(crate) fn ports(&self) -> &BTreeSet<u16> {
@@ -289,11 +298,25 @@ impl Access {
     }
 }
 
+/// The regular files directly in `dir` whose names `wanted` accepts and
+/// whose canonical paths stay in `dir`, by those paths.
+fn beside(dir: &Path, wanted: fn(&std::ffi::OsStr) -> bool) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|e| wanted(&e.file_name()))
+        .filter_map(|e| std::fs::canonicalize(e.path()).ok())
+        .filter(|real| real.parent() == Some(dir) && real.is_file())
+        .collect()
+}
+
 /// What a running sandbox was given, to tell whether more media fits.
 #[derive(Clone, Debug)]
 pub(crate) struct Granted {
     session: Session,
-    reads: BTreeSet<PathBuf>,
+    reads: Reads,
     ports: BTreeSet<u16>,
 }
 
@@ -306,17 +329,33 @@ impl Granted {
         }
     }
 
-    pub(crate) fn reads(&self) -> &BTreeSet<PathBuf> {
+    pub(crate) fn reads(&self) -> &Reads {
         &self.reads
     }
 
-    /// Whether everything `access` needs is granted already.
+    /// Whether everything `access` needs is granted already: each of its
+    /// files, each of its fonts folders that may be granted, its ports.
+    /// Nothing is looked up on disk.
     pub(crate) fn covers(&self, access: &Access) -> bool {
-        access
-            .reads(&self.session)
-            .iter()
-            .all(|p| self.reads.iter().any(|r| p.starts_with(r)))
+        access.files.is_subset(&self.reads.files)
+            && access
+                .fonts(&self.session)
+                .all(|dir| self.reads.lists.contains(dir))
             && access.ports().is_subset(&self.ports)
+    }
+}
+
+/// The folder mpv's screenshots go to: one of Teno's own, which Teno
+/// makes and mpv may write in (ADR 0031). It is `chosen` when that is
+/// named after the product (the default, `~/Pictures/Teno`), else a
+/// folder so named inside it, so mpv never writes among the user's
+/// other files.
+#[must_use]
+pub fn screenshot_folder(chosen: &Path) -> PathBuf {
+    if chosen.file_name() == Some(std::ffi::OsStr::new(domain::product::NAME)) {
+        chosen.to_path_buf()
+    } else {
+        chosen.join(domain::product::NAME)
     }
 }
 
@@ -348,23 +387,34 @@ pub(crate) fn gpu_devices() -> Vec<PathBuf> {
     found
 }
 
-/// Keeps the thread that started a sandboxed process alive until it is
+/// Keeps the thread that started mpv in bubblewrap alive until it is
 /// dropped: bubblewrap's `--die-with-parent` follows that thread, so
-/// mpv is killed with bubblewrap, and with Teno.
+/// mpv is killed with bubblewrap, and with Teno. The thread shares only
+/// the network rules with mpv, and bubblewrap's PID namespace hides it.
 pub(crate) struct Holder {
     _release: mpsc::Sender<()>,
 }
 
 /// Starts `command` from a new thread restricted to `rules` as `domain`
-/// says. The thread waits until the [`Holder`] is dropped.
+/// says.
+///
+/// - [`Domain::Full`] (Landlock alone): the thread ends, and is joined,
+///   before this returns. A thread of Teno's inside mpv's domain would
+///   be in reach of mpv: its `/proc/<pid>/task/<tid>/` (environment,
+///   descriptors) and `tgkill` on it, which Landlock allows within a
+///   domain. No [`Holder`]: nothing follows the thread; mpv ends when
+///   its socket closes, as without a sandbox.
+/// - [`Domain::NetworkOnly`] (bubblewrap): the thread waits until the
+///   [`Holder`] is dropped.
 pub(crate) fn spawn(
     mut command: Command,
     rules: Rules,
     domain: Domain,
-) -> io::Result<(Child, Holder)> {
+) -> io::Result<(Child, Option<Holder>)> {
+    let hold = domain == Domain::NetworkOnly;
     let (release, released) = mpsc::channel::<()>();
     let (started_tx, started) = mpsc::sync_channel(1);
-    thread::Builder::new()
+    let thread = thread::Builder::new()
         .name("mpv-sandbox".into())
         .spawn(move || {
             let child = landlock::restrict_thread(&rules, domain).and_then(|()| command.spawn());
@@ -373,13 +423,19 @@ pub(crate) fn spawn(
             drop(command);
             let ok = child.is_ok();
             let _ = started_tx.send(child);
-            if ok {
+            if ok && hold {
                 // Ends when the holder is dropped.
                 let _ = released.recv();
             }
         })?;
     let child = started
         .recv()
-        .map_err(|_| io::Error::other("the sandbox thread ended"))??;
-    Ok((child, Holder { _release: release }))
+        .map_err(|_| io::Error::other("the sandbox thread ended"))?;
+    if !hold {
+        thread
+            .join()
+            .map_err(|_| io::Error::other("the sandbox thread panicked"))?;
+    }
+    let child = child?;
+    Ok((child, hold.then_some(Holder { _release: release })))
 }

@@ -31,6 +31,8 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 proptest = "1.12.0"
+# A memfd in the sandbox tests, for mpv to try to reach.
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 tempfile = "3.27"
 
 [lints]

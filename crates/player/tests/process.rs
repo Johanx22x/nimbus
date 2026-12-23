@@ -33,7 +33,9 @@ fn installed() -> Option<MpvBinary> {
 }
 
 fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    // Not hidden (`.tmp…`): the sandbox never grants beside a file in a
+    // hidden folder, nor screenshots there.
+    let dir = tempfile::Builder::new().prefix("teno-").tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     dir
 }
@@ -374,15 +376,17 @@ fn a_session_description_posing_as_media_opens_no_ports() {
     };
     let runtime = private_dir();
     let media = private_dir();
-    // The sandbox grants the media folder for reading.
-    let in_media = fs::canonicalize(media.path())
-        .unwrap()
-        .join("Example Show - 01.mkv");
+    let fake = media.path().join("Example Show - 01.mkv");
+    fs::write(&fake, SDP).unwrap();
+    let real = media.path().join("Example Show - 02.mka");
+    write_mka(&binary, &real);
+    // The sandbox grants the media for reading, file by file.
+    let canonical = |p: &Path| fs::canonicalize(p).unwrap();
     let options = LaunchOptions::new(runtime.path(), media.path())
         .output(Output::Headless)
         .sandbox(player::process::sandbox::for_tests())
         .environment(vars(&[]))
-        .access(Access::new().file(in_media));
+        .access(Access::new().file(canonical(&fake)).file(canonical(&real)));
     let (process, notices) = MpvProcess::spawn(&binary, &options).unwrap();
     let client = process.client();
     let pid = process.pid();
@@ -396,8 +400,6 @@ fn a_session_description_posing_as_media_opens_no_ports() {
         )
     };
 
-    let fake = media.path().join("Example Show - 01.mkv");
-    fs::write(&fake, SDP).unwrap();
     // Probed freely, and pinned to the Matroska reader: both fail.
     for demuxers in [Demuxers::default(), Demuxers::MATROSKA, Demuxers::MP4] {
         client
@@ -418,8 +420,6 @@ fn a_session_description_posing_as_media_opens_no_ports() {
     }
 
     // As an external subtitle or audio track of a real file.
-    let real = media.path().join("Example Show - 02.mka");
-    write_mka(&binary, &real);
     client
         .run(
             &Command::LoadFile {

@@ -27,7 +27,9 @@ pub const WAIT: Duration = Duration::from_secs(10);
 
 /// A folder only this user can enter, as the run folder's checks want.
 pub fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    // Not hidden (`.tmp…`): the sandbox never grants beside a file in a
+    // hidden folder, nor screenshots there.
+    let dir = tempfile::Builder::new().prefix("teno-").tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     dir
 }
@@ -205,6 +207,11 @@ impl MpvRig {
         }
     }
 
+    /// Where mpv's screenshots go: Teno's own folder in `shots`.
+    pub fn shot_folder(&self) -> PathBuf {
+        player::process::sandbox::screenshot_folder(self.shots.path())
+    }
+
     /// Waits for an event `want` accepts, skipping the rest.
     pub fn wait(&self, what: &str, want: impl Fn(&PlayerEvent) -> bool) -> PlayerEvent {
         self.wait_for(what, WAIT, want)
@@ -254,7 +261,7 @@ impl MpvRig {
     /// The folders mpv may write to: its run folder and the screenshot
     /// folder.
     pub fn allowed(&self) -> Vec<PathBuf> {
-        let mut allowed: Vec<PathBuf> = vec![canonical(self.shots.path())];
+        let mut allowed: Vec<PathBuf> = vec![canonical(&self.shot_folder())];
         allowed.extend(self.run_dir().map(|d| canonical(&d)));
         allowed
     }

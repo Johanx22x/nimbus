@@ -6,9 +6,9 @@
 //! Landlock domains and `no_new_privs` belong to a thread, and a process
 //! started from that thread inherits both, through `exec` and for good.
 //! So the launcher restricts a thread of its own, starts mpv from it,
-//! and lets the thread end: Teno's other threads are never restricted,
-//! and no code runs between `fork` and `exec` (which would need
-//! `unsafe`, `pre_exec`).
+//! and lets the thread end before mpv gets any media: Teno's other
+//! threads are never restricted, and no code runs between `fork` and
+//! `exec` (which would need `unsafe`, `pre_exec`).
 
 use std::io;
 use std::path::Path;
@@ -26,6 +26,7 @@ pub(super) fn rights(grant: Grant) -> BitFlags<AccessFs> {
     let read = AccessFs::ReadFile | AccessFs::ReadDir;
     match grant {
         Grant::Read | Grant::Kernel => read,
+        Grant::List => AccessFs::ReadDir.into(),
         Grant::Exec => read | AccessFs::Execute,
         Grant::Device => read | AccessFs::WriteFile | AccessFs::IoctlDev,
         Grant::Shots => AccessFs::WriteFile | AccessFs::MakeReg,
@@ -48,9 +49,9 @@ pub(crate) enum Domain {
     /// Files, sockets, TCP and scopes: the whole sandbox
     /// (Landlock ABI 9, Linux 7.1).
     Full,
-    /// TCP and, where the kernel has them, the scopes and UDP: under
-    /// bubblewrap, which makes the file system view. A domain that
-    /// handles file access would forbid its mounts.
+    /// TCP and the scopes (ABI 6, Linux 6.12), and UDP where the
+    /// kernel has it: under bubblewrap, which makes the file system
+    /// view. A domain that handles file access would forbid its mounts.
     NetworkOnly,
 }
 
@@ -64,17 +65,18 @@ pub(crate) fn supported(domain: Domain) -> bool {
 fn ruleset(domain: Domain) -> Result<Ruleset, RulesetError> {
     let hard = Ruleset::default().set_compatibility(CompatLevel::HardRequirement);
     let tcp = AccessNet::BindTcp | AccessNet::ConnectTcp;
+    // Both domains scope abstract sockets and signals (ABI 6): under
+    // bubblewrap mpv shares the host's network namespace, where the
+    // abstract sockets are (the X server's, D-Bus's on some systems).
     let set = match domain {
-        Domain::Full => hard
-            .handle_access(AccessFs::from_all(ABI::V9))?
-            .handle_access(tcp)?
-            .scope(Scope::AbstractUnixSocket | Scope::Signal)?
-            .set_compatibility(CompatLevel::BestEffort),
-        Domain::NetworkOnly => hard
-            .handle_access(tcp)?
-            .set_compatibility(CompatLevel::BestEffort)
-            .scope(Scope::AbstractUnixSocket | Scope::Signal)?,
-    };
+        // File rights added after ABI 9 are not handled, so they stay
+        // allowed: review this at each bump of the `landlock` crate.
+        Domain::Full => hard.handle_access(AccessFs::from_all(ABI::V9))?,
+        Domain::NetworkOnly => hard,
+    }
+    .handle_access(tcp)?
+    .scope(Scope::AbstractUnixSocket | Scope::Signal)?
+    .set_compatibility(CompatLevel::BestEffort);
     // UDP (ABI 10) where the kernel has it: mpv needs none.
     set.handle_access(AccessNet::BindUdp | AccessNet::ConnectSendUdp)
 }

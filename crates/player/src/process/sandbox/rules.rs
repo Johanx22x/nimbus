@@ -3,9 +3,9 @@
 
 //! What mpv may reach, worked out from the launch and the media: a list
 //! of paths, each with what may be done there, and the TCP ports it may
-//! connect to. Pure: nothing here touches the file system, so the list
-//! is the same for both mechanisms (Landlock rules, or bubblewrap's
-//! mounts) and testable everywhere.
+//! connect to. Pure but for [`Session::current`]: the list is the same
+//! for both mechanisms (Landlock rules, or bubblewrap's mounts) and
+//! testable everywhere.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -16,6 +16,9 @@ use std::path::{Component, Path, PathBuf};
 pub(crate) enum Grant {
     /// Read files and list folders.
     Read,
+    /// List the folder, and nothing more: a fonts folder, whose files
+    /// are granted one by one. Bubblewrap makes it empty.
+    List,
     /// As [`Grant::Read`], and run programs: the system's own folders.
     /// A program started from mpv stays in the same sandbox, and
     /// `no_new_privs` keeps set-user-ID programs from gaining anything.
@@ -70,11 +73,10 @@ const DEVICES: &[&str] = &[
     "/dev/urandom",
 ];
 
-/// Folders under which nothing is granted for writing, nor folders
-/// granted for reading as a whole (only single files): the system and
-/// the kernel's own file systems, and the system's state. `/run` holds
-/// the system bus and every user's runtime folder; removable disks
-/// mounted under `/run/media` are the exception.
+/// Folders under which no folder is safe ([`Session::folder_is_safe`]):
+/// the system and the kernel's own file systems, and the system's
+/// state. `/run` holds the system bus and every user's runtime folder;
+/// removable disks mounted under `/run/media` are the exception.
 const NEVER_A_FOLDER: &[&str] = &[
     "/usr",
     "/etc",
@@ -95,6 +97,24 @@ const NEVER_A_FOLDER: &[&str] = &[
     "/var/run",
 ];
 
+/// Folders shared with other users and programs (`/tmp` holds the
+/// sockets of `tmux` and `ssh-agent`), or that hold other folders:
+/// never safe themselves, though a folder inside them may be.
+const NEVER_THE_ROOT: &[&str] = &[
+    "/", "/tmp", "/var", "/var/tmp", "/dev/shm", "/opt", "/mnt", "/media", "/srv", "/home",
+];
+
+/// The extensions of the files mpv may read beside the one it plays:
+/// video, audio and subtitles. Matched without regard to case.
+const MEDIA_EXTENSIONS: &[&str] = &[
+    "mkv", "mp4", "m4v", "webm", "avi", "mov", "ts", "m2ts", "ogv", "wmv", "flv", "mpg", "mpeg",
+    "mka", "m4a", "aac", "ac3", "eac3", "dts", "flac", "mp3", "ogg", "opus", "wav", "ass", "ssa",
+    "srt", "vtt", "sub", "idx", "sup",
+];
+
+/// The extensions of the files mpv may read in a fonts folder.
+const FONT_EXTENSIONS: &[&str] = &["ttf", "otf", "ttc", "otc"];
+
 /// Where removable disks are mounted, under [`NEVER_A_FOLDER`]'s `/run`.
 const REMOVABLE: &str = "/run/media";
 
@@ -107,14 +127,59 @@ pub(crate) struct Session {
     pub(crate) config: Option<PathBuf>,
     pub(crate) data: Option<PathBuf>,
     pub(crate) cache: Option<PathBuf>,
+    /// The canonical spellings of the five above, where they exist and
+    /// differ (a home folder that is a link): the media's paths are
+    /// canonical, so each check holds for both.
+    real: Vec<PathBuf>,
+    /// Which of the five each of `real` stands for.
+    real_of: Vec<Folder>,
     vars: Vec<(OsString, OsString)>,
+}
+
+/// One of the session's folders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Folder {
+    Home,
+    Runtime,
+    Config,
+    Data,
+    Cache,
 }
 
 impl Session {
     /// From the environment mpv gets (already filtered). Only absolute
     /// values count; the XDG folders fall back to the base directory
     /// spec's defaults under `HOME`.
+    #[cfg(test)]
     pub(crate) fn from_env(vars: &[(OsString, OsString)]) -> Self {
+        Self::from_env_or_home(vars, None)
+    }
+
+    /// The session mpv starts in: [`Session::from_env`], with the home
+    /// folder from the user database when `HOME` is unset (as the
+    /// `directories` crate does), and the canonical spelling of each
+    /// folder that exists.
+    pub(crate) fn current(vars: &[(OsString, OsString)]) -> Self {
+        let mut session = Self::from_env_or_home(vars, std::env::home_dir());
+        for (folder, path) in [
+            (Folder::Home, &session.home),
+            (Folder::Runtime, &session.runtime),
+            (Folder::Config, &session.config),
+            (Folder::Data, &session.data),
+            (Folder::Cache, &session.cache),
+        ] {
+            let Some(path) = path else { continue };
+            if let Ok(real) = std::fs::canonicalize(path)
+                && &real != path
+            {
+                session.real.push(real);
+                session.real_of.push(folder);
+            }
+        }
+        session
+    }
+
+    fn from_env_or_home(vars: &[(OsString, OsString)], home: Option<PathBuf>) -> Self {
         let get = |name: &str| -> Option<PathBuf> {
             vars.iter()
                 .rev()
@@ -122,7 +187,7 @@ impl Session {
                 .map(|(_, v)| PathBuf::from(v))
                 .filter(|p| p.is_absolute())
         };
-        let home = get("HOME");
+        let home = get("HOME").or(home.filter(|h| h.is_absolute()));
         let under_home = |rel: &str| home.as_ref().map(|h| h.join(rel));
         Self {
             runtime: get("XDG_RUNTIME_DIR"),
@@ -130,8 +195,28 @@ impl Session {
             data: get("XDG_DATA_HOME").or_else(|| under_home(".local/share")),
             cache: get("XDG_CACHE_HOME").or_else(|| under_home(".cache")),
             home,
+            real: Vec::new(),
+            real_of: Vec::new(),
             vars: vars.to_vec(),
         }
+    }
+
+    /// Every spelling of `folder`: as given, and canonical.
+    fn spellings(&self, folder: Folder) -> impl Iterator<Item = &Path> {
+        let given = match folder {
+            Folder::Home => &self.home,
+            Folder::Runtime => &self.runtime,
+            Folder::Config => &self.config,
+            Folder::Data => &self.data,
+            Folder::Cache => &self.cache,
+        };
+        given.as_deref().into_iter().chain(
+            self.real
+                .iter()
+                .zip(&self.real_of)
+                .filter(move |(_, of)| **of == folder)
+                .map(|(real, _)| real.as_path()),
+        )
     }
 
     fn var(&self, name: &str) -> Option<&OsStr> {
@@ -142,13 +227,14 @@ impl Session {
             .map(|(_, v)| v.as_os_str())
     }
 
-    /// Whether `folder` may be granted as a whole: absolute and
-    /// normal (no `.` or `..`), no hidden part inside the home folder
-    /// (`~/.ssh`, `~/.local/share/...`), not the home folder or one
-    /// above it, not
-    /// in or above the runtime, configuration, data or cache folders
-    /// (Teno's database and settings are there), and not in the system's
-    /// or the kernel's folders.
+    /// Whether `folder` is safe: its media files (or fonts) may be read
+    /// beside the one asked for, and screenshots written to it. It is
+    /// absolute and normal (no `.` or `..`), has no hidden part
+    /// (`~/.ssh`, `~/.local/share/...`, `/tmp/.X11-unix`), is not a
+    /// shared root (`/tmp`, `/home`) nor in the system's or the
+    /// kernel's folders, is not the home folder or one above it, and is
+    /// not in or above the runtime, configuration, data or cache folders
+    /// (Teno's database and settings are there), in any spelling.
     pub(crate) fn folder_is_safe(&self, folder: &Path) -> bool {
         if !folder.is_absolute()
             || folder
@@ -157,33 +243,25 @@ impl Session {
         {
             return false;
         }
-        // Hidden folders in the home folder hold other programs' keys,
-        // cookies and settings (`~/.ssh`, `~/.mozilla`).
-        if let Some(inside) = self
-            .home
-            .as_deref()
-            .and_then(|h| folder.strip_prefix(h).ok())
-            && inside
-                .components()
-                .any(|c| c.as_os_str().as_encoded_bytes().first() == Some(&b'.'))
-        {
+        // Hidden folders hold other programs' keys, cookies, settings and
+        // sockets (`~/.ssh`, `~/.mozilla`, `/tmp/.X11-unix`).
+        if folder.components().any(|c| is_hidden(c.as_os_str())) {
+            return false;
+        }
+        if NEVER_THE_ROOT.iter().any(|root| folder == Path::new(root)) {
             return false;
         }
         let removable = folder.starts_with(REMOVABLE) && folder != Path::new(REMOVABLE);
         if !removable && NEVER_A_FOLDER.iter().any(|top| folder.starts_with(top)) {
             return false;
         }
-        if self.home.as_deref().is_some_and(|h| h.starts_with(folder)) {
+        if self.spellings(Folder::Home).any(|h| h.starts_with(folder)) {
             return false;
         }
-        let overlaps = |dir: &Option<PathBuf>| {
-            dir.as_deref()
-                .is_some_and(|d| d.starts_with(folder) || folder.starts_with(d))
-        };
-        !(overlaps(&self.runtime)
-            || overlaps(&self.config)
-            || overlaps(&self.data)
-            || overlaps(&self.cache))
+        let overlaps = |dir: &Path| dir.starts_with(folder) || folder.starts_with(dir);
+        ![Folder::Runtime, Folder::Config, Folder::Data, Folder::Cache]
+            .into_iter()
+            .any(|f| self.spellings(f).any(overlaps))
     }
 
     /// The Wayland socket: `WAYLAND_DISPLAY`, absolute or in the runtime
@@ -196,9 +274,19 @@ impl Session {
         single_name(display).then(|| self.runtime.as_ref().map(|r| r.join(display)))?
     }
 
+    /// Whether the session is an X11 one: `DISPLAY` set, and no Wayland
+    /// socket. On Wayland, mpv gets nothing of the X server, which would
+    /// let it read keys typed in X clients and type into them.
+    fn x11(&self) -> bool {
+        self.var("DISPLAY").is_some() && self.wayland_socket().is_none()
+    }
+
     /// The X11 socket of `DISPLAY` (`:N` or `:N.S`), for sessions
     /// without Wayland. Its abstract twin is closed by Landlock's scope.
     fn x11_socket(&self) -> Option<PathBuf> {
+        if !self.x11() {
+            return None;
+        }
         let display = self.var("DISPLAY")?.to_str()?;
         let number = display.strip_prefix(':')?;
         let number = number.split('.').next()?;
@@ -267,7 +355,7 @@ impl Session {
             .filter(|p| p.is_absolute())
             .or_else(|| self.config.as_ref().map(|c| c.join("pulse/cookie")));
         paths.extend(cookie);
-        if self.var("DISPLAY").is_some() {
+        if self.x11() {
             let xauthority = self
                 .var("XAUTHORITY")
                 .map(PathBuf::from)
@@ -288,6 +376,37 @@ impl Session {
     }
 }
 
+/// A name that starts with a dot.
+fn is_hidden(name: &OsStr) -> bool {
+    name.as_encoded_bytes().first() == Some(&b'.')
+}
+
+/// Whether a file named `name` may be read beside the media mpv plays.
+pub(crate) fn is_media_name(name: &OsStr) -> bool {
+    has_extension(name, MEDIA_EXTENSIONS)
+}
+
+/// Whether a file named `name` may be read in a fonts folder.
+pub(crate) fn is_font_name(name: &OsStr) -> bool {
+    has_extension(name, FONT_EXTENSIONS)
+}
+
+fn has_extension(name: &OsStr, extensions: &[&str]) -> bool {
+    !is_hidden(name)
+        && Path::new(name)
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
+}
+
+/// What the media needs read: files, and folders to list (a fonts
+/// folder, whose files are among `files`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Reads {
+    pub(crate) files: BTreeSet<PathBuf>,
+    pub(crate) lists: BTreeSet<PathBuf>,
+}
+
 /// One plain name: no folder part.
 fn single_name(path: &Path) -> bool {
     let mut parts = path.components();
@@ -302,8 +421,8 @@ pub(crate) struct Launch<'a> {
     pub(crate) screenshot_dir: Option<&'a Path>,
     pub(crate) own_config: bool,
     pub(crate) session: &'a Session,
-    /// The media's files and folders, read only.
-    pub(crate) reads: &'a BTreeSet<PathBuf>,
+    /// The media's files, read only, and folders to list.
+    pub(crate) reads: &'a Reads,
     pub(crate) ports: &'a BTreeSet<u16>,
     /// The `/dev/nvidia*` devices and the like found on this machine.
     pub(crate) gpu_devices: &'a [PathBuf],
@@ -345,8 +464,11 @@ pub(crate) fn rules(launch: &Launch<'_>) -> Rules {
     {
         add(socket, Grant::Socket);
     }
-    for path in launch.reads {
+    for path in &launch.reads.files {
         add(path.clone(), Grant::Read);
+    }
+    for path in &launch.reads.lists {
+        add(path.clone(), Grant::List);
     }
     add(launch.run_dir.to_path_buf(), Grant::Private);
     if let Some(dir) = launch.screenshot_dir {

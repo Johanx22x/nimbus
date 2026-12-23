@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::net::TcpListener;
+use std::os::fd::AsRawFd;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{SocketAddr, UnixListener};
@@ -58,18 +59,20 @@ fn this_machine_has(sandbox: Sandbox) -> bool {
             .is_ok_and(|s| s.success())
     };
     match sandbox {
-        // ABI 9 came with Linux 7.1; ABI 4 (TCP) with 6.7.
+        // ABI 9 came with Linux 7.1; ABI 6 (TCP and the scopes) with 6.12.
         Sandbox::Landlock => landlock && version >= (7, 1),
-        Sandbox::Bubblewrap => landlock && version >= (6, 7) && bwrap(),
+        Sandbox::Bubblewrap => landlock && version >= (6, 12) && bwrap(),
         _ => false,
     }
 }
 
 /// What the stub does: each probe is a name, a kind and its arguments.
-/// It writes `{name: "ok" | "denied <errno>"}` to `probes.json` in its
-/// working folder (the run folder), then waits for its socket to close.
+/// Once the test has written `go` in its working folder (the run
+/// folder), so the launch is over and only what stays for mpv's life is
+/// tried, it writes `{name: "ok" | "denied <errno>"}` to `probes.json`
+/// there, then waits for its socket to close.
 const STUB: &str = r#"
-import json, os, socket, sys
+import ctypes, json, os, socket, sys, time
 
 if "--version" in sys.argv:
     print("mpv v0.42.0 Copyright (C) 2000-2026 mpv/MPlayer/mplayer2 projects")
@@ -109,8 +112,38 @@ def attempt(kind, arg):
         s.close()
     elif kind == "signal":
         os.kill(int(arg), 0)
+    elif kind.startswith("thread-"):
+        # Through each thread of Teno's (`pid fd`): reached when any one
+        # lets it through.
+        pid, fd = arg.split()
+        tasks = os.listdir("/proc/%s/task" % pid)
+        last = PermissionError(13, "no thread")
+        for tid in tasks:
+            try:
+                thread(kind, pid, tid, fd)
+                return
+            except OSError as e:
+                last = e
+        raise last
     else:
         raise ValueError(kind)
+
+def thread(kind, pid, tid, fd):
+    base = "/proc/%s/task/%s" % (pid, tid)
+    if kind == "thread-environ":
+        with open(base + "/environ", "rb") as f:
+            f.read(1)
+    elif kind == "thread-fd":
+        os.close(os.open("%s/fd/%s" % (base, fd), os.O_RDONLY | os.O_NONBLOCK))
+    elif kind == "thread-signal":
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.tgkill(int(pid), int(tid), 0) != 0:
+            raise OSError(ctypes.get_errno(), "tgkill")
+    else:
+        raise ValueError(kind)
+
+while not os.path.exists("go"):
+    time.sleep(0.01)
 
 results = {}
 for name, kind, arg in PROBES:
@@ -139,11 +172,17 @@ struct World {
     other: TcpListener,
     _listeners: Vec<UnixListener>,
     abstract_name: String,
+    memfd: std::os::fd::OwnedFd,
+    pipe: (std::io::PipeReader, std::io::PipeWriter),
 }
 
 impl World {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        // Not hidden (`.tmp…`): a hidden folder is never granted whole.
+        let root = tempfile::Builder::new()
+            .prefix("teno-sandbox-")
+            .tempdir()
+            .unwrap();
         let base = fs::canonicalize(root.path()).unwrap();
         let dir = |name: &str| {
             let path = base.join(name);
@@ -161,6 +200,22 @@ impl World {
         let episode = media.join("Example Show - 01.mkv");
         fs::write(&episode, [0x1a, 0x45, 0xdf, 0xa3]).unwrap();
         fs::write(media.join("Example Show - 01.ass"), "[Script Info]\n").unwrap();
+        fs::write(
+            media.join("Example Show - 02.mkv"),
+            [0x1a, 0x45, 0xdf, 0xa3],
+        )
+        .unwrap();
+        fs::write(media.join("notes.txt"), "example-notes").unwrap();
+        fs::write(home.join("hidden.mkv"), "example-secret").unwrap();
+        std::os::unix::fs::symlink(home.join("hidden.mkv"), media.join("Example Show - 03.mkv"))
+            .unwrap();
+        fs::write(home.join(".Xauthority"), "example-cookie").unwrap();
+        // Descriptors of Teno's own that a thread's `fd/` would show.
+        let memfd =
+            rustix::fs::memfd_create("teno-example", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        rustix::io::write(&memfd, b"example-secret").unwrap();
+        let (pipe_out, mut pipe_in) = std::io::pipe().unwrap();
+        std::io::Write::write_all(&mut pipe_in, b"example-secret").unwrap();
         let listen = |path: PathBuf| UnixListener::bind(path).unwrap();
         let abstract_name = format!(
             "teno-sandbox-test-{}-{}",
@@ -175,6 +230,7 @@ impl World {
             listen(runtime.join("wayland-9")),
             listen(runtime.join("pipewire-0")),
             listen(runtime.join("compositor.sock")),
+            listen(media.join("player.sock")),
             abstract_listener,
         ];
         Self {
@@ -188,6 +244,8 @@ impl World {
             other: TcpListener::bind("127.0.0.1:0").unwrap(),
             _listeners: listeners,
             abstract_name,
+            memfd,
+            pipe: (pipe_out, pipe_in),
         }
     }
 
@@ -213,7 +271,7 @@ impl World {
     /// What mpv must not reach.
     fn denied(&self) -> Vec<(&'static str, &'static str, String, bool)> {
         let p = |path: &Path| path.display().to_string();
-        vec![
+        let mut denied = vec![
             ("session bus", "unix", p(&self.runtime.join("bus")), false),
             (
                 "another socket in the runtime folder",
@@ -277,6 +335,72 @@ impl World {
                 std::process::id().to_string(),
                 false,
             ),
+            (
+                "a socket beside the media",
+                "unix",
+                p(&self.media.join("player.sock")),
+                false,
+            ),
+            (
+                "a file beside the media that is not media",
+                "read",
+                p(&self.media.join("notes.txt")),
+                false,
+            ),
+            (
+                "a link beside the media to a file in home",
+                "read",
+                p(&self.media.join("Example Show - 03.mkv")),
+                false,
+            ),
+            (
+                "a file among the user's pictures",
+                "write",
+                p(&self.shots.join("planted")),
+                false,
+            ),
+            (
+                "the X11 cookie on Wayland",
+                "read",
+                p(&self.home.join(".Xauthority")),
+                false,
+            ),
+        ];
+        denied.extend(self.teno_threads());
+        denied
+    }
+
+    /// Teno through each of its threads (`/proc/<pid>/task/<tid>/`): a
+    /// thread of Teno's in mpv's domain would let these through.
+    fn teno_threads(&self) -> [(&'static str, &'static str, String, bool); 4] {
+        let pid = std::process::id();
+        let memfd = self.memfd.as_raw_fd();
+        let pipe = self.pipe.0.as_raw_fd();
+        [
+            (
+                "the environment of a thread of Teno's",
+                "thread-environ",
+                format!("{pid} 0"),
+                false,
+            ),
+            (
+                "a memfd of Teno's through a thread",
+                "thread-fd",
+                format!("{pid} {memfd}"),
+                false,
+            ),
+            (
+                "a pipe of Teno's through a thread",
+                "thread-fd",
+                format!("{pid} {pipe}"),
+                false,
+            ),
+            (
+                "a signal to a thread of Teno's",
+                "thread-signal",
+                format!("{pid} 0"),
+                false,
+            ),
         ]
     }
 
@@ -289,6 +413,12 @@ impl World {
                 "the subtitles beside it",
                 "read",
                 p(&self.media.join("Example Show - 01.ass")),
+                true,
+            ),
+            (
+                "the next episode beside it",
+                "read",
+                p(&self.media.join("Example Show - 02.mkv")),
                 true,
             ),
             ("the stream's port", "tcp", Self::port(&self.allowed), true),
@@ -313,7 +443,7 @@ impl World {
             (
                 "a new screenshot",
                 "write",
-                p(&self.shots.join("teno-shot.png")),
+                p(&self.shots.join("Teno/teno-shot.png")),
                 true,
             ),
             ("the system's files", "list", "/usr/share".to_owned(), true),
@@ -325,6 +455,7 @@ impl World {
             ("HOME", self.home.as_os_str()),
             ("XDG_RUNTIME_DIR", self.runtime.as_os_str()),
             ("WAYLAND_DISPLAY", "wayland-9".as_ref()),
+            ("DISPLAY", ":99".as_ref()),
             ("LANG", "C.UTF-8".as_ref()),
         ]
         .into_iter()
@@ -368,6 +499,8 @@ fn run(world: &World, sandbox: Sandbox) -> Option<BTreeMap<String, String>> {
     let canonical = fs::canonicalize(&bin).unwrap();
     let (process, _notices, _checks) =
         MpvProcess::start(&canonical, &world.options(sandbox)).unwrap();
+    // The launch is over: what is tried now is what mpv keeps.
+    fs::write(process.run_dir().unwrap().join("go"), "").unwrap();
     let out = process.run_dir().unwrap().join("probes.json");
     let deadline = Instant::now() + WAIT;
     let text = loop {
@@ -403,10 +536,11 @@ fn check(sandbox: Sandbox) {
         world.media.join("planted"),
         world.runtime.join("planted"),
         world.root.path().join("planted"),
+        world.shots.join("planted"),
     ] {
         assert!(!planted.exists(), "{}", planted.display());
     }
-    assert!(world.shots.join("teno-shot.png").exists());
+    assert!(world.shots.join("Teno/teno-shot.png").exists());
 }
 
 #[test]
@@ -425,6 +559,8 @@ fn bubblewrap_holds_mpv_to_what_it_needs() {
 #[test]
 fn every_probe_reaches_its_target_without_a_sandbox() {
     let world = World::new();
+    // mpv makes it itself without a sandbox; the stub does not.
+    fs::create_dir(world.shots.join("Teno")).unwrap();
     let results = run(&world, Sandbox::Off).expect("python3 is installed");
     let failed: Vec<String> = world
         .probes()

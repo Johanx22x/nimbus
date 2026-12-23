@@ -37,7 +37,9 @@ struct Clips {
 }
 
 fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    // Not hidden (`.tmp…`): the sandbox never grants beside a file in a
+    // hidden folder, nor screenshots there.
+    let dir = tempfile::Builder::new().prefix("teno-").tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     dir
 }

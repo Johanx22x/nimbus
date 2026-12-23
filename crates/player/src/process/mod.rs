@@ -128,8 +128,9 @@ impl std::fmt::Debug for LaunchOptions {
 impl LaunchOptions {
     /// mpv's run folder goes under `runtime_dir` (normally
     /// `$XDG_RUNTIME_DIR`), and screenshots taken with its keys into
-    /// `screenshot_dir`. The environment is this process's, filtered
-    /// when mpv starts.
+    /// a folder of their own in `screenshot_dir`
+    /// ([`sandbox::screenshot_folder`]). The environment is this
+    /// process's, filtered when mpv starts.
     #[must_use]
     pub fn new(runtime_dir: impl Into<PathBuf>, screenshot_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -393,7 +394,8 @@ impl MpvProcess {
         options: &LaunchOptions,
     ) -> Result<(Self, Receiver<Notice>, Vec<flags::Flag>), SpawnError> {
         utf8_folder(&options.runtime_dir, "runtime")?;
-        let screenshot_dir = utf8_folder(&options.screenshot_dir, "screenshot")?;
+        let screenshot_folder = sandbox::screenshot_folder(&options.screenshot_dir);
+        let screenshot_dir = utf8_folder(&screenshot_folder, "screenshot")?;
         let mechanism = sandbox::mechanism(options.sandbox).map_err(SpawnError::Sandbox)?;
         let run_dir = RunDir::create(&options.runtime_dir).map_err(SpawnError::RunDir)?;
         let plan = flags::Plan {
@@ -420,7 +422,7 @@ impl MpvProcess {
         let writer_half = ours.try_clone().map_err(SpawnError::Socket)?;
 
         let environment = env::allowed(options.environment.iter().cloned());
-        let session = sandbox::rules::Session::from_env(&environment);
+        let session = sandbox::rules::Session::current(&environment);
         let mut command = match &mechanism {
             Some(Mechanism::Bubblewrap(bwrap)) => Process::new(bwrap),
             _ => Process::new(program),
@@ -449,7 +451,7 @@ impl MpvProcess {
                     session: &session,
                 };
                 let (granted, spawned) = sandboxed.spawn(command, &args, options);
-                (Some(granted), spawned.map(|(c, h)| (c, Some(h))))
+                (Some(granted), spawned)
             }
         };
         let (child, holder) = spawned.map_err(SpawnError::Spawn)?;
@@ -589,18 +591,21 @@ impl Sandboxed<'_> {
         mut command: Process,
         args: &[String],
         options: &LaunchOptions,
-    ) -> (sandbox::Granted, io::Result<(Child, sandbox::Holder)>) {
+    ) -> (
+        sandbox::Granted,
+        io::Result<(Child, Option<sandbox::Holder>)>,
+    ) {
         let granted = sandbox::Granted::new(self.session.clone(), &options.access);
-        let shots = self
-            .session
-            .folder_is_safe(self.screenshot_dir)
-            .then_some(self.screenshot_dir);
-        if let Some(shots) = shots {
-            // mpv cannot make it inside the sandbox. A folder that
-            // cannot be made is not granted, and screenshots fail as
-            // they would have.
-            let _ = std::fs::create_dir_all(shots);
-        }
+        let shots = Some(self.screenshot_dir)
+            .filter(|dir| self.session.folder_is_safe(dir))
+            .filter(|dir| {
+                // mpv cannot make it inside the sandbox. A folder that
+                // cannot be made, or whose real path is not safe, is
+                // not granted, and screenshots fail.
+                std::fs::create_dir_all(dir).is_ok()
+                    && std::fs::canonicalize(dir)
+                        .is_ok_and(|real| self.session.folder_is_safe(&real))
+            });
         let gpu = sandbox::gpu_devices();
         let rules = sandbox::rules::rules(&sandbox::rules::Launch {
             program: self.program,

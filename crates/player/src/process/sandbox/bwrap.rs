@@ -67,10 +67,9 @@ pub(crate) fn args(rules: &Rules, workdir: &Path) -> Vec<OsString> {
     .into_iter()
     .map(OsString::from)
     .collect();
-    let mut push = |flag: &str, from: &Path, to: &Path| {
+    let mut push = |flag: &str, paths: &[&Path]| {
         args.push(flag.into());
-        args.push(from.into());
-        args.push(to.into());
+        args.extend(paths.iter().map(|p| p.as_os_str().to_owned()));
     };
     for rule in &rules.paths {
         let path = rule.path.as_path();
@@ -82,14 +81,16 @@ pub(crate) fn args(rules: &Rules, workdir: &Path) -> Vec<OsString> {
                     // A merged-/usr link at the top (`/bin` to `usr/bin`)
                     // stays a link.
                     Ok(target) if rule.grant == Grant::Exec && is_top_level(path) => {
-                        push("--symlink", &target, path);
+                        push("--symlink", &[&target, path]);
                     }
-                    _ => push("--ro-bind-try", path, path),
+                    _ => push("--ro-bind-try", &[path, path]),
                 }
             }
-            Grant::Device => push("--dev-bind-try", path, path),
-            Grant::Private => push("--bind", path, path),
-            Grant::Shots | Grant::Socket => push("--bind-try", path, path),
+            // An empty folder to bind the granted files in.
+            Grant::List => push("--dir", &[path]),
+            Grant::Device => push("--dev-bind-try", &[path, path]),
+            Grant::Private => push("--bind", &[path, path]),
+            Grant::Shots | Grant::Socket => push("--bind-try", &[path, path]),
         }
     }
     // The root bubblewrap builds the view on is a fresh `tmpfs`: read

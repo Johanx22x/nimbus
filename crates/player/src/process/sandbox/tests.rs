@@ -12,7 +12,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::time::{Duration, Instant};
 
 use super::bwrap;
-use super::rules::{Grant, Launch, Rule, Rules, Session, rules};
+use super::rules::{Grant, Launch, Reads, Rule, Rules, Session, rules};
 use super::{Access, Granted, SandboxError, gpu_devices, prlimit, probe_within};
 use crate::ipc::Target;
 use crate::process::binary::check_binary;
@@ -94,10 +94,12 @@ fn only_folders_of_their_own_are_granted_whole() {
         "/home/someone/Videos/Example Show",
         "/srv/library/Example Show",
         "/var/tmp/library",
+        "/tmp/library",
         "/var/home/someone/Videos",
         "/run/media/someone/Disk",
         "/mnt/videos",
-        "/tmp/.hidden-but-not-in-home",
+        "/media/disk",
+        "/opt/videos",
     ] {
         assert!(s.folder_is_safe(Path::new(fine)), "{fine}");
     }
@@ -109,6 +111,15 @@ fn only_folders_of_their_own_are_granted_whole() {
         "/home/someone/.ssh",
         "/home/someone/Videos/.hidden",
         "/home/someone/Videos/../.ssh",
+        "/tmp/.hidden-outside-home",
+        "/tmp/.X11-unix",
+        "/srv/library/.Example Show",
+        "/tmp",
+        "/var",
+        "/var/tmp",
+        "/opt",
+        "/mnt",
+        "/media",
         "/run/user/1000",
         "/run/user/1000/sub",
         "/run/user",
@@ -160,7 +171,7 @@ fn the_display_and_sound_sockets_follow_the_environment() {
             screenshot_dir: None,
             own_config: false,
             session: &session,
-            reads: &BTreeSet::new(),
+            reads: &Reads::default(),
             ports: &BTreeSet::new(),
             gpu_devices: &[],
         })
@@ -196,15 +207,18 @@ fn the_display_and_sound_sockets_follow_the_environment() {
     ]);
     let mut got = sockets(&rules_for(&vars));
     got.sort();
+    // On Wayland, nothing of X11 even with `DISPLAY` set.
     assert_eq!(
         got,
         [
             PathBuf::from("/run/user/1000/wayland-1"),
             PathBuf::from("/srv/pulse/sock"),
             PathBuf::from("/srv/pw/pipewire-1"),
-            PathBuf::from("/tmp/.X11-unix/X0"),
         ]
     );
+    let mut vars = base.to_vec();
+    vars.push(("DISPLAY", ":0.1"));
+    assert!(sockets(&rules_for(&vars)).contains(&PathBuf::from("/tmp/.X11-unix/X0")));
 
     // Names that would walk out of the runtime folder, odd displays and
     // remote sound servers give no socket.
@@ -242,7 +256,13 @@ fn the_rules_grant_what_mpv_needs_and_nothing_of_the_session() {
         ("XAUTHORITY", "/run/user/1000/xauth"),
         ("PULSE_COOKIE", "/srv/cookie"),
     ]));
-    let reads: BTreeSet<PathBuf> = [PathBuf::from("/srv/library/Example Show")].into();
+    let reads = Reads {
+        files: [PathBuf::from(
+            "/srv/library/Example Show/Example Show - 01.mkv",
+        )]
+        .into(),
+        lists: [PathBuf::from("/srv/library/Example Show/fonts")].into(),
+    };
     let ports: BTreeSet<u16> = [41_000].into();
     let gpu = [PathBuf::from("/dev/nvidia0")];
     let launch = |own_config| Launch {
@@ -280,13 +300,16 @@ fn the_rules_grant_what_mpv_needs_and_nothing_of_the_session() {
         "/home/someone/.config/fontconfig",
         "/home/someone/.cache/fontconfig",
         "/srv/cookie",
-        "/run/user/1000/xauth",
-        "/srv/library/Example Show",
+        "/srv/library/Example Show/Example Show - 01.mkv",
     ] {
         assert!(has(&r, read, Grant::Read), "{read}");
     }
+    assert!(has(&r, "/srv/library/Example Show/fonts", Grant::List));
+    assert!(ungranted(&r, "/srv/library/Example Show"));
     assert!(has(&r, "/run/user/1000/wayland-1", Grant::Socket));
-    assert!(has(&r, "/tmp/.X11-unix/X0", Grant::Socket));
+    // On Wayland, nothing of X11.
+    assert!(ungranted(&r, "/tmp/.X11-unix/X0"));
+    assert!(ungranted(&r, "/run/user/1000/xauth"));
     assert!(has(&r, "/run/user/1000/teno/player/r", Grant::Private));
     assert!(has(&r, "/home/someone/Pictures/Teno", Grant::Shots));
     assert_eq!(r.ports, ports);
@@ -331,7 +354,7 @@ fn the_cookie_and_x_authority_default_to_their_usual_files() {
         screenshot_dir: None,
         own_config: false,
         session: &s,
-        reads: &BTreeSet::new(),
+        reads: &Reads::default(),
         ports: &BTreeSet::new(),
         gpu_devices: &[],
     });
@@ -347,11 +370,30 @@ fn the_cookie_and_x_authority_default_to_their_usual_files() {
         screenshot_dir: None,
         own_config: false,
         session: &s,
-        reads: &BTreeSet::new(),
+        reads: &Reads::default(),
         ports: &BTreeSet::new(),
         gpu_devices: &[],
     });
     assert!(ungranted(&r, "/home/someone/.Xauthority"));
+    // Nor on Wayland.
+    let s = Session::from_env(&env(&[
+        ("HOME", "/home/someone"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("WAYLAND_DISPLAY", "wayland-1"),
+        ("DISPLAY", ":1"),
+    ]));
+    let r = rules(&Launch {
+        program: Path::new("/usr/bin/mpv"),
+        run_dir: Path::new("/srv/run"),
+        screenshot_dir: None,
+        own_config: false,
+        session: &s,
+        reads: &Reads::default(),
+        ports: &BTreeSet::new(),
+        gpu_devices: &[],
+    });
+    assert!(ungranted(&r, "/home/someone/.Xauthority"));
+    assert!(ungranted(&r, "/tmp/.X11-unix/X1"));
 }
 
 #[test]
@@ -370,31 +412,113 @@ fn gpu_devices_are_nvidias() {
     }
 }
 
+/// A library on disk: a show's folder with its episodes, subtitles, a
+/// note, a socket, a link out, a subfolder and a fonts folder; and a
+/// home folder with an episode in it.
+struct Library {
+    _root: tempfile::TempDir,
+    show: PathBuf,
+    home: PathBuf,
+    session: Session,
+    _socket: std::os::unix::net::UnixListener,
+}
+
+impl Library {
+    fn new() -> Self {
+        let root = tempfile::Builder::new()
+            .prefix("teno-library-")
+            .tempdir()
+            .unwrap();
+        let base = fs::canonicalize(root.path()).unwrap();
+        let show = base.join("Example Show");
+        let home = base.join("home");
+        for dir in [&show, &show.join("Subs"), &show.join("fonts"), &home] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for file in [
+            "Example Show - 01.mkv",
+            "Example Show - 02.MKV",
+            "Example Show - 01.ass",
+            "Example Show - 01.en.srt",
+            "notes.txt",
+            ".hidden.mkv",
+            "Subs/Example Show - 02.ass",
+            "fonts/Example Sans.ttf",
+            "fonts/Example Serif.OTF",
+            "fonts/readme.txt",
+        ] {
+            fs::write(show.join(file), b"x").unwrap();
+        }
+        fs::write(home.join("Example Show - 05.mkv"), b"x").unwrap();
+        fs::write(home.join("secret.mkv"), b"x").unwrap();
+        symlink(home.join("secret.mkv"), show.join("Example Show - 03.mkv")).unwrap();
+        symlink(
+            show.join("Example Show - 01.mkv"),
+            show.join("Example Show - 04.mkv"),
+        )
+        .unwrap();
+        let socket = std::os::unix::net::UnixListener::bind(show.join("player.mkv")).unwrap();
+        let session = Session::from_env(&[
+            (OsString::from("HOME"), home.clone().into_os_string()),
+            (
+                OsString::from("XDG_RUNTIME_DIR"),
+                OsString::from("/run/user/1000"),
+            ),
+        ]);
+        Self {
+            _root: root,
+            show,
+            home,
+            session,
+            _socket: socket,
+        }
+    }
+}
+
 #[test]
-fn media_folders_are_granted_whole_only_when_safe() {
-    let s = session();
+fn media_is_granted_file_by_file() {
+    let lib = Library::new();
+    let show = |name: &str| lib.show.join(name);
     let access = Access::new()
-        .file("/srv/library/Example Show/Example Show - 01.mkv")
-        .file("/home/someone/Example Show - 02.mkv")
-        .file("/home/someone/.cache/stray.mkv")
-        .folder("/srv/library/Example Show/fonts")
-        .folder("/home/someone")
+        .file(show("Example Show - 01.mkv"))
+        .file(lib.home.join("Example Show - 05.mkv"))
+        .folder(show("fonts"))
+        .folder(&lib.home)
         .port(41_000);
-    let reads: Vec<PathBuf> = access.reads(&s).into_iter().collect();
-    assert_eq!(
-        reads,
-        [
-            PathBuf::from("/home/someone/.cache/stray.mkv"),
-            PathBuf::from("/home/someone/Example Show - 02.mkv"),
-            PathBuf::from("/srv/library/Example Show"),
-            PathBuf::from("/srv/library/Example Show/fonts"),
-        ]
-    );
+    let reads = access.reads(&lib.session);
+    // The files asked for; beside the one in a safe folder, the media
+    // files that are really there (a link to another one there counts
+    // as that one); the font files of the fonts folder.
+    let files: BTreeSet<PathBuf> = [
+        show("Example Show - 01.mkv"),
+        show("Example Show - 02.MKV"),
+        show("Example Show - 01.ass"),
+        show("Example Show - 01.en.srt"),
+        show("fonts/Example Sans.ttf"),
+        show("fonts/Example Serif.OTF"),
+        lib.home.join("Example Show - 05.mkv"),
+    ]
+    .into();
+    assert_eq!(reads.files, files);
+    assert_eq!(reads.lists, BTreeSet::from([show("fonts")]));
+    // Not the note, a hidden file, a subfolder's file, a socket named
+    // like media, a link out, nor anything beside the file in home.
+    for never in [
+        show("notes.txt"),
+        show(".hidden.mkv"),
+        show("Subs/Example Show - 02.ass"),
+        show("player.mkv"),
+        show("Example Show - 03.mkv"),
+        lib.home.join("secret.mkv"),
+        lib.show.clone(),
+    ] {
+        assert!(!reads.files.contains(&never), "{}", never.display());
+    }
     assert_eq!(access.ports(), &BTreeSet::from([41_000]));
     // Paths never show in its `Debug`; how many there are does.
     let shown = format!("{access:?}");
     assert!(
-        !shown.contains("Example") && !shown.contains("someone"),
+        !shown.contains("Example") && !shown.contains("home"),
         "{shown}"
     );
     assert!(shown.starts_with("Access {"), "{shown}");
@@ -402,35 +526,123 @@ fn media_folders_are_granted_whole_only_when_safe() {
 }
 
 #[test]
-fn a_sandbox_covers_media_in_the_folders_and_ports_it_was_given() {
-    let s = session();
+fn media_names_are_video_audio_and_subtitles() {
+    use super::rules::{is_font_name, is_media_name};
+    for yes in ["a.mkv", "a.MP4", "a.ass", "a.en.srt", "a.flac", "a.sup"] {
+        assert!(is_media_name(yes.as_ref()), "{yes}");
+    }
+    for no in ["a.txt", "mkv", ".a.mkv", "a.mkv.part", "a.sh", "a"] {
+        assert!(!is_media_name(no.as_ref()), "{no}");
+    }
+    for yes in ["a.ttf", "a.OTF", "a.ttc", "a.otc"] {
+        assert!(is_font_name(yes.as_ref()), "{yes}");
+    }
+    for no in ["a.mkv", "a.txt", ".a.ttf", "a.woff"] {
+        assert!(!is_font_name(no.as_ref()), "{no}");
+    }
+}
+
+#[test]
+fn a_sandbox_covers_the_files_and_ports_it_was_given() {
+    let lib = Library::new();
+    let show = |name: &str| lib.show.join(name);
     let first = Access::new()
-        .file("/srv/library/Example Show/Example Show - 01.mkv")
-        .file("/home/someone/Example Show - 05.mkv")
+        .file(show("Example Show - 01.mkv"))
+        .file(lib.home.join("Example Show - 05.mkv"))
+        .folder(show("fonts"))
         .port(41_000);
-    let granted = Granted::new(s, &first);
+    let granted = Granted::new(lib.session.clone(), &first);
     assert!(granted.covers(&first));
     assert!(granted.covers(&Access::new()));
-    // The next episode, and its subtitles in a folder inside.
+    // The next episode beside it, with its subtitles.
     assert!(
         granted.covers(
             &Access::new()
-                .file("/srv/library/Example Show/Example Show - 02.mkv")
-                .file("/srv/library/Example Show/Subs/Example Show - 02.ass")
+                .file(show("Example Show - 02.MKV"))
+                .file(show("Example Show - 01.en.srt"))
                 .port(41_000)
         )
     );
-    // Another folder, a file beside one granted alone, another port.
+    // A file in a subfolder or another folder, one that came after the
+    // start, a file beside one granted alone, another port or fonts
+    // folder.
+    fs::write(show("Example Show - 06.mkv"), b"x").unwrap();
     for other in [
-        Access::new().file("/srv/library/Other Show/Other Show - 01.mkv"),
-        Access::new().file("/home/someone/Example Show - 06.mkv"),
+        Access::new().file(show("Subs/Example Show - 02.ass")),
+        Access::new().file(show("Example Show - 06.mkv")),
+        Access::new().file(lib.home.join("secret.mkv")),
         Access::new().port(41_001),
-        Access::new().folder("/srv/fonts"),
+        Access::new().folder(show("Subs")),
     ] {
         assert!(!granted.covers(&other), "{other:?}");
     }
     // A fonts folder that may not be granted adds nothing to cover.
-    assert!(granted.covers(&Access::new().folder("/home/someone")));
+    assert!(granted.covers(&Access::new().folder(&lib.home)));
+}
+
+#[test]
+fn a_home_folder_behind_a_link_is_known_by_its_real_path() {
+    let root = tempfile::Builder::new()
+        .prefix("teno-home-")
+        .tempdir()
+        .unwrap();
+    let base = fs::canonicalize(root.path()).unwrap();
+    let real = base.join("real-home");
+    fs::create_dir_all(real.join(".local/share/teno")).unwrap();
+    fs::create_dir_all(real.join("Videos")).unwrap();
+    let link = base.join("home");
+    symlink(&real, &link).unwrap();
+    let run = base.join("run");
+    fs::create_dir(&run).unwrap();
+    let run_link = base.join("run-link");
+    symlink(&run, &run_link).unwrap();
+    let vars = [
+        (OsString::from("HOME"), link.clone().into_os_string()),
+        (OsString::from("XDG_RUNTIME_DIR"), run_link.into_os_string()),
+    ];
+    // The media's paths are canonical: the real home's.
+    let s = Session::current(&vars);
+    for refused in [
+        real.clone(),
+        base.clone(),
+        real.join(".local/share/teno"),
+        run.clone(),
+        run.join("sub"),
+    ] {
+        assert!(!s.folder_is_safe(&refused), "{}", refused.display());
+    }
+    assert!(s.folder_is_safe(&real.join("Videos")));
+    // The given spellings still count.
+    assert!(!s.folder_is_safe(&link));
+    // Without the canonical spellings, the real home would pass.
+    assert!(Session::from_env(&vars).folder_is_safe(&real));
+}
+
+#[test]
+fn without_home_the_user_database_gives_it() {
+    let s = Session::current(&env(&[("XDG_RUNTIME_DIR", "/run/user/1000")]));
+    assert_eq!(s.home, std::env::home_dir().filter(|h| h.is_absolute()));
+    if let Some(home) = &s.home {
+        assert!(!s.folder_is_safe(home));
+        assert_eq!(s.config.as_ref(), Some(&home.join(".config")));
+    }
+}
+
+#[test]
+fn screenshots_go_to_a_folder_of_teno_s_own() {
+    use super::screenshot_folder;
+    assert_eq!(
+        screenshot_folder(Path::new("/home/someone/Pictures/Teno")),
+        Path::new("/home/someone/Pictures/Teno")
+    );
+    assert_eq!(
+        screenshot_folder(Path::new("/home/someone/Pictures")),
+        Path::new("/home/someone/Pictures/Teno")
+    );
+    assert_eq!(
+        screenshot_folder(Path::new("/home/someone/Pictures/teno")),
+        Path::new("/home/someone/Pictures/teno/Teno")
+    );
 }
 
 #[test]
@@ -459,7 +671,11 @@ fn bwrap_rules() -> Rules {
             rule("/srv/no-such-link-here", Grant::Exec),
             rule("/dev/null", Grant::Device),
             rule("/dev/dri", Grant::Device),
-            rule("/srv/library/Example Show", Grant::Read),
+            rule(
+                "/srv/library/Example Show/Example Show - 01.mkv",
+                Grant::Read,
+            ),
+            rule("/srv/library/Example Show/fonts", Grant::List),
             rule("/srv/run", Grant::Private),
             rule("/srv/shots", Grant::Shots),
             rule("/run/user/1000/wayland-1", Grant::Socket),
@@ -480,7 +696,9 @@ fn bubblewrap_mounts_only_the_grants() {
         "--ro-bind-try /usr /usr",
         "--ro-bind-try /srv/no-such-link-here /srv/no-such-link-here",
         "--dev-bind-try /dev/dri /dev/dri",
-        "--ro-bind-try /srv/library/Example Show /srv/library/Example Show",
+        "--ro-bind-try /srv/library/Example Show/Example Show - 01.mkv \
+         /srv/library/Example Show/Example Show - 01.mkv",
+        "--dir /srv/library/Example Show/fonts",
         "--bind /srv/run /srv/run",
         "--bind-try /srv/shots /srv/shots",
         "--bind-try /run/user/1000/wayland-1 /run/user/1000/wayland-1",
@@ -641,6 +859,7 @@ fn each_grant_carries_its_own_rights() {
     let read = Fs::ReadFile | Fs::ReadDir;
     assert_eq!(rights(Grant::Read), read);
     assert_eq!(rights(Grant::Kernel), read);
+    assert_eq!(rights(Grant::List), Fs::ReadDir);
     assert_eq!(rights(Grant::Exec), read | Fs::Execute);
     assert_eq!(rights(Grant::Device), read | Fs::WriteFile | Fs::IoctlDev);
     assert_eq!(rights(Grant::Shots), Fs::WriteFile | Fs::MakeReg);
@@ -658,6 +877,7 @@ fn each_grant_carries_its_own_rights() {
     // Nothing but the run folder may run, remove or rename.
     for grant in [
         Grant::Read,
+        Grant::List,
         Grant::Kernel,
         Grant::Device,
         Grant::Shots,
