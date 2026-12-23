@@ -58,7 +58,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | async-channel | Apache-2.0 OR MIT | Hands D-Bus, socket and worker events to the UI thread; the engine's stats stream; the player's events | in use (app, `torrent`, `player`) |
 | rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`); the engine root's, the mpv binary's and the player run folder's owner checks (`getuid`); mpv's core file limit set to 0 (`prlimit`); placing and deleting library files without following links (`openat`, `renameat2`, `FICLONE`, `unlinkat`) and the free space (`statvfs`) | in use (app, `reader`, `torrent`, `player`) |
 | jiff | Unlicense OR MIT | Local days and times on Home: today, the seven days of "This week", airing times in the system time zone (already in the tree through GPUI); feed dates (RFC 2822, RFC 3339) | in use (app, `sources`) |
-| libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
+| libmpv | GPL-2.0-or-later (distribution build) | The player helper renders video with it, headless, into dmabufs (ADR 0031, ADR 0033): its core and its OpenGL render API, linked from the system by the `render` crate only, never by the app process. That crate also links the system's libEGL (glvnd) and libgbm (Mesa), as GPUI links the system's font and window libraries | in use (`render`) |
 
 Considered and left out: anitomy-ng (MPL-2.0), an anime release-name
 parser, planned for M3 by ADR 0002 and ADR 0021. M3 uses its own parser

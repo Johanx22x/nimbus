@@ -24,6 +24,10 @@ env:
   GPUI_APT_PACKAGES: >-
     pkg-config libfontconfig-dev libfreetype-dev libxcb1-dev
     libxkbcommon-dev libxkbcommon-x11-dev dbus
+  # Linked by the player helper's render crate (crates/render, ADR 0033).
+  # Only the test job links; clippy and doc only check. The GPU tests stay
+  # ignored (no GPU on the runner); the libmpv tests run.
+  RENDER_APT_PACKAGES: libmpv-dev libegl-dev libgbm-dev
 
 jobs:
   fmt:
@@ -54,10 +58,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Install the system libraries GPUI links against
+      - name: Install the system libraries GPUI and the render crate link against
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends ${{ env.GPUI_APT_PACKAGES }}
+          sudo apt-get install -y -qq --no-install-recommends ${{ env.GPUI_APT_PACKAGES }} ${{ env.RENDER_APT_PACKAGES }}
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest
