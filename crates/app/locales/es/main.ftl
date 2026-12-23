@@ -1381,6 +1381,7 @@ now-playing-start-over = Empezar de nuevo · { $seconds }
 now-playing-keep = Conservar
 now-playing-next-episode = Siguiente: episodio { $number }
 now-playing-play-now = Reproducir ya
+now-playing-change = Cambiar
 
 ## Ajustes → Reproductor
 

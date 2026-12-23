@@ -1209,19 +1209,28 @@ impl Services {
 
     /// Streams video `file` of `download` with `companions`, shown as
     /// `title`, on a background thread: it may wait up to
-    /// [`playback::FIRST_BYTES_TIMEOUT`] for the first bytes. A failure
-    /// arrives as [`Event::PlayFailed`].
+    /// [`playback::FIRST_BYTES_TIMEOUT`] for the first bytes. `release`
+    /// is the release picked, for the bar's pick line. A failure arrives
+    /// as [`Event::PlayFailed`].
     pub fn play_stream(
         &mut self,
         download: domain::ids::DownloadId,
         file: usize,
         companions: Vec<playback::StreamedCompanion>,
         title: String,
+        release: Option<playback::Release>,
         cx: &App,
     ) {
         self.play(cx, move |p| {
-            p.play_stream(download, file, &companions, &title, &torrent::Cancel::new())
-                .map(drop)
+            p.play_stream(
+                download,
+                file,
+                &companions,
+                &title,
+                release,
+                &torrent::Cancel::new(),
+            )
+            .map(drop)
         });
     }
 
@@ -1291,7 +1300,11 @@ impl Services {
         let events = self.events.clone();
         cx.background_executor()
             .spawn(async move {
-                if let Err(e) = f(&playback) {
+                // A stream another play replaced is no failure: that
+                // play reports its own.
+                if let Err(e) = f(&playback)
+                    && !matches!(e, playback::PlaybackError::Replaced)
+                {
                     tracing::warn!("cannot play the episode: {e}");
                     if let Some(events) = events {
                         let _ = events.send_blocking(Event::PlayFailed(Arc::new(e)));
@@ -2828,6 +2841,7 @@ mod playback_tests {
                     snapshot: player::Snapshot::default(),
                     loading: None,
                     stream: None,
+                    release: None,
                 })),
                 cx,
             );

@@ -164,6 +164,7 @@ impl Streamed {
                 label: None,
             }],
             "Example Anime - 1",
+            None,
             &Cancel::new(),
         )
     }
@@ -268,7 +269,7 @@ fn playing_a_stream_needs_the_download_service() {
         Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
     );
     assert!(matches!(
-        bare.play_stream(s.id, 0, &[], "x", &Cancel::new()),
+        bare.play_stream(s.id, 0, &[], "x", None, &Cancel::new()),
         Err(PlaybackError::Stream(_))
     ));
     assert!(!s.playing());
@@ -322,7 +323,7 @@ fn another_download_lets_the_one_before_go() {
     s.engine().complete(hash).unwrap();
     s.player.script(FakeMedia::lasting(1440.0));
     s.playback
-        .play_stream(other, 0, &[], "Example Anime - 2", &Cancel::new())
+        .play_stream(other, 0, &[], "Example Anime - 2", None, &Cancel::new())
         .expect("plays");
     assert!(!s.playing());
     assert!(s.fx.service.lock().playing.contains(&other));
@@ -433,4 +434,105 @@ fn a_stream_is_kept_as_it_starts_when_the_library_keeps_it() {
         s.playback.current().keeps,
         crate::settings::PlayKeeps::Library
     );
+}
+
+/// Waits until a stream says it loads, at most 10 s.
+fn until_loading(s: &Streamed) {
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while s.playback.loading().is_none() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(s.playback.loading().is_some(), "it loads");
+}
+
+/// The release a stream was picked as goes with it, from its wait to
+/// its play.
+#[test]
+fn the_release_picked_goes_with_the_stream() {
+    let s = Streamed::new();
+    let release = crate::services::playback::Release::from_name(
+        "[Example Subs] Example Anime - 01 [1080p][Sub EN]",
+        Some(12),
+    );
+    std::thread::scope(|scope| {
+        let played = scope.spawn(|| {
+            s.player.script(FakeMedia::lasting(1440.0));
+            s.playback.play_stream(
+                s.id,
+                0,
+                &[],
+                "Example Anime - 1",
+                Some(release.clone()),
+                &Cancel::new(),
+            )
+        });
+        until_loading(&s);
+        assert_eq!(
+            s.playback.loading().unwrap().release.as_ref(),
+            Some(&release)
+        );
+        s.first_piece_in();
+        played.join().unwrap().expect("plays");
+    });
+    assert_eq!(s.playback.current().release, Some(release));
+}
+
+/// Another release chosen while a stream is on its way replaces it: the
+/// wait ends as replaced, the other plays, and the first lets its
+/// download go.
+#[test]
+fn another_stream_replaces_one_still_loading() {
+    let s = Streamed::new();
+    let (other, data) = start_cached(&s.fx, 7);
+    let hash = s.fx.hash(other);
+    s.engine().set_data(hash, data).unwrap();
+    s.engine().complete(hash).unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| s.play(0));
+        until_loading(&s);
+        s.player.script(FakeMedia::lasting(1440.0));
+        s.playback
+            .play_stream(other, 0, &[], "Example Anime - 2", None, &Cancel::new())
+            .expect("plays");
+        let err = first.join().unwrap().expect_err("replaced");
+        assert!(matches!(err, PlaybackError::Replaced), "{err}");
+        assert!(err.is_cancel());
+    });
+    assert!(s.playback.loading().is_none());
+    assert!(!s.playing(), "the first download goes");
+    assert!(s.fx.service.lock().playing.contains(&other));
+    assert_eq!(
+        s.playback.current().episode,
+        Some(Episode::Streamed {
+            download: other,
+            file: 0
+        })
+    );
+    let opened = s
+        .player
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, Call::Open { .. }))
+        .count();
+    assert_eq!(opened, 1, "only the second reached mpv");
+}
+
+/// An episode of the library asked for while a stream is on its way
+/// gives up that wait.
+#[test]
+fn a_library_episode_replaces_a_stream_still_loading() {
+    let s = Streamed::new();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| s.play(0));
+        until_loading(&s);
+        // No such episode: what matters is the wait it ends.
+        let asked = s
+            .playback
+            .play_chapter(domain::ids::ChapterId::from_raw(999), "Example Anime - 3");
+        assert!(matches!(asked, Err(PlaybackError::NotFound)));
+        let err = first.join().unwrap().expect_err("replaced");
+        assert!(matches!(err, PlaybackError::Replaced), "{err}");
+    });
+    assert!(s.playback.loading().is_none());
+    assert!(!s.playing());
 }

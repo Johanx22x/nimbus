@@ -15,12 +15,19 @@
 //!   and next on top, the seek bar, then the tracks, the small window and
 //!   Stop.
 //!
+//! A stream picked from a release list says which release it is, on a
+//! pick line under the title ("[Example Subs] · 1080p · Sub EN · 12
+//! seeders"), from the moment it loads; Change opens that episode's
+//! release list again, and the release chosen there replaces it.
+//!
 //! It shows while mpv has a file loaded, and goes when the file ends.
 
+use domain::ids::DownloadId;
 use gpui::{
-    AnimationExt as _, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Task, Window, div, prelude::FluentBuilder as _, px, relative,
+    AnimationExt as _, App, AppContext as _, Context, Entity, EventEmitter,
+    InteractiveElement as _, IntoElement, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div,
+    prelude::FluentBuilder as _, px, relative,
 };
 use player::ipc::{MediaTime, SeekPrecision, TrackKind, TrackList, TrackSelection};
 use player::{Control, LoadId, SeekTo, Snapshot};
@@ -36,7 +43,7 @@ use crate::{
     i18n::Translate,
     services::{
         Services,
-        playback::{Episode, Loading, NowPlaying},
+        playback::{Episode, Loading, NowPlaying, Release},
     },
     theme::Theme,
 };
@@ -53,6 +60,14 @@ const START_OVER_FOR: Duration = Duration::from_secs(10);
 const NEXT_IN: Duration = Duration::from_secs(5);
 /// How often a running countdown redraws.
 const TICK: Duration = Duration::from_millis(250);
+
+/// What the bar asks of the root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NowPlayingEvent {
+    /// Change: open the release list of the episode shown, to play
+    /// another release in its place.
+    Change,
+}
 
 /// The bar. The root view owns one.
 pub struct NowPlayingBar {
@@ -79,8 +94,13 @@ pub struct NowPlayingBar {
     keep_answered: bool,
     /// Redraws the countdowns while one runs.
     ticker: Option<Task<()>>,
+    /// The download whose release list the root can open again: Change
+    /// shows while it plays or loads.
+    change: Option<DownloadId>,
     _subscriptions: Vec<Subscription>,
 }
+
+impl EventEmitter<NowPlayingEvent> for NowPlayingBar {}
 
 impl NowPlayingBar {
     /// The bar over what `services` reports.
@@ -139,6 +159,7 @@ impl NowPlayingBar {
             next_done: false,
             keep_answered: false,
             ticker: None,
+            change: None,
             _subscriptions: subscriptions,
         }
     }
@@ -236,6 +257,30 @@ impl NowPlayingBar {
     /// margins, up to [`MAX_WIDTH`].
     pub fn set_column(&mut self, width: Pixels) {
         self.column = width;
+    }
+
+    /// The root can open the release list of `download` again, if any.
+    pub fn set_change(&mut self, download: Option<DownloadId>) {
+        self.change = download;
+    }
+
+    /// Change, while the stream of `download` plays or loads and the
+    /// root can open its release list.
+    fn change_button(
+        &self,
+        download: Option<DownloadId>,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let shown = download.is_some() && download == self.change;
+        shown.then(|| {
+            super::ghost_button(
+                "now-playing-change",
+                cx.t("now-playing-change"),
+                cx,
+                cx.listener(|_, _, _, cx| cx.emit(NowPlayingEvent::Change)),
+            )
+            .into_any_element()
+        })
     }
 
     /// The end of an episode with one after it: "Next: Episode 5" and a
@@ -370,11 +415,13 @@ impl NowPlayingBar {
             .child(div().flex().gap(theme.spacing.sm).child(no).child(keep))
     }
 
-    /// A stream on its way to mpv: its title, where the wait stands, and
-    /// Cancel.
-    fn loading(loading: &Loading, cx: &mut Context<Self>) -> gpui::Div {
+    /// A stream on its way to mpv: its title, its pick line, where the
+    /// wait stands, Change and Cancel.
+    fn loading(&self, loading: &Loading, cx: &mut Context<Self>) -> gpui::Div {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
+        let change = self.change_button(Some(loading.download), cx);
+        let pick = loading.release.as_ref().and_then(|r| pick_line(r, cx));
         let cancel = super::ghost_button(
             "now-playing-cancel",
             cx.t("now-playing-cancel"),
@@ -408,6 +455,7 @@ impl NowPlayingBar {
                             .truncate()
                             .child(SharedString::from(loading.title.clone())),
                     )
+                    .children(pick.map(|p| pick_row(p, cx)))
                     .child(
                         div()
                             .debug_selector(|| "now-playing-phase".into())
@@ -417,7 +465,14 @@ impl NowPlayingBar {
                             .child(phase_words(loading.status.as_ref(), cx)),
                     ),
             )
-            .child(cancel)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(theme.spacing.sm)
+                    .children(change)
+                    .child(cancel),
+            )
     }
 
     fn send(&self, control: Control, cx: &App) {
@@ -462,16 +517,28 @@ impl NowPlayingBar {
         let c = theme.colors;
         let narrow = width < px(NARROW_BELOW);
         let title: SharedString = snapshot.title.clone().unwrap_or_default().into();
-        let info = div().flex_1().min_w_0().flex().flex_col().child(
-            div()
-                .debug_selector(|| "now-playing-title".into())
-                .text_size(theme.text.body)
-                .font_weight(theme.weights.semibold)
-                .text_color(c.text)
-                .line_height(relative(theme.line.control))
-                .truncate()
-                .child(title),
-        );
+        let pick = now.release.as_ref().and_then(|r| pick_line(r, cx));
+        let info = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .debug_selector(|| "now-playing-title".into())
+                    .text_size(theme.text.body)
+                    .font_weight(theme.weights.semibold)
+                    .text_color(c.text)
+                    .line_height(relative(theme.line.control))
+                    .truncate()
+                    .child(title),
+            )
+            .children(pick.map(|p| pick_row(p, cx)));
+        let streamed = match now.episode {
+            Some(Episode::Streamed { download, .. }) => Some(download),
+            _ => None,
+        };
+        let change = self.change_button(streamed, cx);
         let paused = snapshot.paused;
         let play = icon_button(
             "now-playing-play",
@@ -559,11 +626,14 @@ impl NowPlayingBar {
         let tools = div()
             .flex()
             .flex_none()
+            // Narrow, the tools wrap within the bar's width.
+            .when(narrow, Styled::w_full)
             .flex_wrap()
             .justify_end()
             .items_center()
             .gap(theme.spacing.sm)
             .children(start_over)
+            .children(change)
             .children(keep)
             .when(!self.audio_ids.is_empty(), |d| d.child(self.audio.clone()))
             .when(self.subtitle_ids.len() > 1, |d| {
@@ -687,16 +757,18 @@ impl Render for NowPlayingBar {
         let theme = Theme::get(cx).clone();
         let width = (self.column - theme.spacing.lg * 2.0).min(px(MAX_WIDTH));
         let bar = match now {
+            // A stream on its way shows over what still plays: the
+            // release chosen replaces it once it loads.
+            Some(NowPlaying {
+                loading: Some(loading),
+                ..
+            }) => self.loading(&loading, cx),
             Some(now) if now.episode.is_some() && now.snapshot.loaded => match self.next_at {
                 Some(when) => Self::countdown(&now, when, cx),
                 None if self.asks_keep(&now) => Self::ask_keep(cx),
                 None => self.bar(&now, width, cx),
             },
-            Some(now) => match &now.loading {
-                Some(loading) => Self::loading(loading, cx),
-                None => return div().into_any_element(),
-            },
-            None => return div().into_any_element(),
+            _ => return div().into_any_element(),
         };
         div()
             .w_full()
@@ -760,6 +832,42 @@ fn downloaded_spans(stream: &StreamStatus) -> Vec<(u64, u64)> {
         }
     }
     out
+}
+
+/// The pick line of `release`: "[Example Subs] · 1080p · Sub EN · 12
+/// seeders", with what its name and feed say; `None` when they say
+/// nothing.
+fn pick_line(release: &Release, cx: &App) -> Option<SharedString> {
+    use crate::feeds::find::anime::Tag;
+    let mut parts: Vec<SharedString> = Vec::new();
+    parts.extend(release.group.as_ref().map(|g| format!("[{g}]").into()));
+    parts.extend(
+        release
+            .resolution
+            .map(|r| super::find_episodes::tag_text(Tag::Resolution(r), cx)),
+    );
+    parts.extend(
+        release
+            .subtitles
+            .map(|l| super::find_episodes::tag_text(Tag::Subtitles(l), cx)),
+    );
+    parts.extend(release.seeders.map(|n| {
+        let mut args = fluent_bundle::FluentArgs::new();
+        args.set("count", n);
+        cx.t_args("find-seeders", &args)
+    }));
+    (!parts.is_empty()).then(|| parts.join(" · ").into())
+}
+
+/// The pick line as drawn: muted, on one line.
+fn pick_row(line: SharedString, cx: &App) -> gpui::Div {
+    let theme = Theme::get(cx);
+    div()
+        .debug_selector(|| "now-playing-pick".into())
+        .text_size(theme.text.small)
+        .text_color(theme.colors.text_sub)
+        .truncate()
+        .child(line)
 }
 
 /// The episode the countdown leads to: "Next: Episode 5", or "Next

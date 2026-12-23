@@ -114,6 +114,12 @@ pub struct AppRoot {
     /// The last episode started to play from "Find episodes", for the
     /// playback service to stream.
     play_started: Option<PlayStarted>,
+    /// The release list a release to play was picked from, until it
+    /// starts: "Find episodes" for that episode, asked for by hand.
+    picked_from: Option<OpenFindEpisodes>,
+    /// The download playing from "Find episodes", and the release list
+    /// Change opens again for it.
+    change: Option<(domain::ids::DownloadId, OpenFindEpisodes)>,
     /// The way back from the last removal, while it can be taken back.
     undo: Option<Entity<UndoBar>>,
     palette: Option<Entity<Palette>>,
@@ -343,6 +349,15 @@ impl AppRoot {
                 p.holdings().clone(),
             )
         };
+        if mode == Mode::Play {
+            // Change opens this list again, by hand, for the episode.
+            self.picked_from = Some(OpenFindEpisodes {
+                episode: pick.episode.or(request.episode),
+                unsure: false,
+                auto: None,
+                ..request.clone()
+            });
+        }
         let folder = match mode {
             Mode::Download => Prefs::settings(cx).library.anime_downloads_folder(),
             Mode::Play => crate::settings::stream_cache_root(),
@@ -379,13 +394,33 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         self.leave_find(false, window, cx);
+        self.change = self.picked_from.take().map(|open| (started.download, open));
         let (companions, title) = (started.companions(), started.title(cx));
         let (download, file) = (started.download, started.files.video);
+        let release = Some(started.release.clone());
         self.services.update(cx, |s, cx| {
-            s.play_stream(download, file, companions, title, cx);
+            s.play_stream(download, file, companions, title, release, cx);
         });
         self.play_started = Some(started);
         cx.notify();
+    }
+
+    /// Change in the Now playing bar: the release list the episode
+    /// playing was picked from opens again, by hand.
+    fn change_release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, open)) = &self.change {
+            self.open_find_episodes(open.clone(), window, cx);
+        }
+    }
+
+    /// Change opens `open` for `download`, as if it were played from it.
+    #[cfg(test)]
+    pub(crate) fn offer_change(
+        &mut self,
+        download: domain::ids::DownloadId,
+        open: OpenFindEpisodes,
+    ) {
+        self.change = Some((download, open));
     }
 
     /// The last episode started to play from "Find episodes".
@@ -593,6 +628,14 @@ impl AppRoot {
         let sidebar = cx.new(|cx| Sidebar::new(activity.clone(), cx));
         Self::follow_navigation(&sidebar, cx);
         let now_playing = cx.new(|cx| super::now_playing::NowPlayingBar::new(services.clone(), cx));
+        cx.subscribe_in(
+            &now_playing,
+            window,
+            |this, _, event: &super::now_playing::NowPlayingEvent, window, cx| match event {
+                super::now_playing::NowPlayingEvent::Change => this.change_release(window, cx),
+            },
+        )
+        .detach();
         // The mini reader sits beside the sidebar's edge, which moves
         // while the sidebar folds or opens.
         cx.observe(&sidebar, |this, _, cx| {
@@ -748,6 +791,8 @@ impl AppRoot {
             files: None,
             feed_service,
             play_started: None,
+            picked_from: None,
+            change: None,
             undo: None,
             palette: None,
             images,
@@ -1737,7 +1782,11 @@ impl AppRoot {
     fn lay_out_column(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Pixels {
         let sidebar = self.sidebar.read(cx).shown_width(window, cx);
         let column = window.viewport_size().width - sidebar;
-        self.now_playing.update(cx, |b, _| b.set_column(column));
+        let change = self.change.as_ref().map(|(download, _)| *download);
+        self.now_playing.update(cx, |b, _| {
+            b.set_column(column);
+            b.set_change(change);
+        });
         sidebar
     }
 }
@@ -2323,6 +2372,10 @@ mod tests {
             },
             work_title: Some("Example Anime".into()),
             release_title: "[Example Subs] Example Anime - 04 [1080p]".into(),
+            release: crate::services::playback::Release::from_name(
+                "[Example Subs] Example Anime - 04 [1080p]",
+                Some(12),
+            ),
         };
         let sent = started.clone();
         files.update(cx, |_, cx| cx.emit(FilesEvent::Play(Box::new(sent))));
@@ -2334,6 +2387,21 @@ mod tests {
         // It went to the player: this root has none, so it says so.
         let failed = root.read_with(cx, |r, cx| r.services.read(cx).play_failed().is_some());
         assert!(failed, "the stream was handed to the playback service");
+        // Change in the bar opens the list again, by hand, for episode 4.
+        let offered = root.read_with(cx, |r, _| r.change.as_ref().map(|(d, _)| *d));
+        assert_eq!(offered, Some(domain::ids::DownloadId::from_raw(1)));
+        let bar = root.read_with(cx, |r, _| r.now_playing().clone());
+        bar.update(cx, |_, cx| {
+            cx.emit(super::super::now_playing::NowPlayingEvent::Change);
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |r, cx| {
+            let panel = r.find_episodes().expect("the list opened again");
+            let asked = panel.read(cx).request();
+            assert!(asked.auto.is_none() && !asked.unsure, "by hand");
+            assert_eq!(asked.episode, domain::episode::EpisodeNumber::whole(4));
+            assert!(!r.unattended(cx));
+        });
     }
 
     #[gpui::test]

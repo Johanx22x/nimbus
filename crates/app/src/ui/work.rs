@@ -1383,7 +1383,7 @@ impl WorkView {
                 PlaybackError::NotPlayable => "work-play-failed-not-playable",
                 PlaybackError::Player => "work-play-failed-player",
                 PlaybackError::Store => "work-play-failed-store",
-                PlaybackError::Stream(_) => "work-play-failed-stream",
+                PlaybackError::Stream(_) | PlaybackError::Replaced => "work-play-failed-stream",
             }
         };
         let theme = Theme::get(cx);
@@ -1471,7 +1471,7 @@ impl WorkView {
                     .map_or_default(|c| c.companions.clone());
                 let file = usize::try_from(file).unwrap_or(usize::MAX);
                 self.services.update(cx, |s, cx| {
-                    s.play_stream(download, file, companions, title, cx);
+                    s.play_stream(download, file, companions, title, None, cx);
                 });
             }
             Play::Episode(n) => self.find_episode(n, true, cx),

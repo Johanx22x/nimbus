@@ -1280,7 +1280,7 @@ impl DownloadsView {
                 file,
                 companions,
                 title,
-            } => services.play_stream(download, file, companions, title, cx),
+            } => services.play_stream(download, file, companions, title, None, cx),
         });
         // Refused at once (no player): nothing is starting.
         if self.services.read(cx).play_failed().is_none() {

@@ -137,6 +137,7 @@ fn playing(next: bool) -> Event {
         snapshot,
         loading: None,
         stream: None,
+        release: None,
     }))
 }
 
@@ -178,6 +179,7 @@ fn the_bar_shows_while_a_file_plays(cx: &mut TestAppContext) {
         snapshot: Snapshot::default(),
         loading: None,
         stream: None,
+        release: None,
     }));
     report(&services, ended, cx);
     assert!(cx.debug_bounds("now-playing").is_none());
@@ -342,8 +344,10 @@ fn a_loading_stream_shows_its_wait(cx: &mut TestAppContext) {
             download: domain::ids::DownloadId::from_raw(1),
             title: "Example Anime – 4".into(),
             status: Some(status(StreamPhase::Connecting, Vec::new())),
+            release: None,
         }),
         stream: None,
+        release: None,
     }));
     report(&services, loading, cx);
     assert!(cx.debug_bounds("now-playing").is_some());
@@ -737,4 +741,241 @@ fn the_end_of_a_cached_episode_asks_to_keep_it(cx: &mut TestAppContext) {
         cx.debug_bounds("now-playing-keep-ask").is_none(),
         "answered"
     );
+}
+
+/// The release of the fictional stream the pick line tests play.
+fn example_release() -> Release {
+    Release::from_name(
+        "[Example Subs] Example Anime - 04 [1080p][Sub EN]",
+        Some(12),
+    )
+}
+
+/// A stream of download 7 playing, picked as `release`.
+fn streamed(release: Option<Release>) -> Event {
+    with(move |n| {
+        n.episode = Some(Episode::Streamed {
+            download: DownloadId::from_raw(7),
+            file: 0,
+        });
+        n.next = None;
+        n.release = release;
+    })
+}
+
+/// Download 7 on its way, picked as `release`.
+fn loading_stream(release: Option<Release>) -> Event {
+    Event::NowPlaying(Arc::new(NowPlaying {
+        loading: Some(Loading {
+            download: DownloadId::from_raw(7),
+            title: "Example Anime – 4".into(),
+            status: Some(status(StreamPhase::Connecting, Vec::new())),
+            release,
+        }),
+        ..NowPlaying::default()
+    }))
+}
+
+/// The release list of the fictional anime, as Change opens it.
+fn example_list() -> crate::ui::find_episodes::OpenFindEpisodes {
+    crate::ui::find_episodes::OpenFindEpisodes {
+        title: "Example Anime".into(),
+        titles: crate::feeds::find::tests::titles("Example Anime"),
+        local: None,
+        remote: None,
+        format: None,
+        episodes: Some(12),
+        episode: domain::episode::EpisodeNumber::whole(4),
+        unsure: false,
+        auto: None,
+        from: None,
+    }
+}
+
+/// The root offers Change for `download`.
+fn offer_change(download: i64, cx: &mut VisualTestContext) {
+    cx.update(|window, cx| {
+        let root = window.root::<AppRoot>().flatten().expect("the root");
+        root.update(cx, |r, cx| {
+            r.offer_change(DownloadId::from_raw(download), example_list());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+}
+
+/// How many times the bar asked for Change.
+fn changes(cx: &mut VisualTestContext) -> std::rc::Rc<std::cell::Cell<usize>> {
+    let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = seen.clone();
+    let bar = cx.update(|window, cx| {
+        let root = window.root::<AppRoot>().flatten().expect("the root");
+        root.read(cx).now_playing().clone()
+    });
+    cx.update(|_, cx| {
+        cx.subscribe(&bar, move |_, event: &NowPlayingEvent, _| {
+            assert_eq!(*event, NowPlayingEvent::Change);
+            count.set(count.get() + 1);
+        })
+        .detach();
+    });
+    seen
+}
+
+/// The pick line names the release in data: its group, resolution,
+/// subtitles and seeders, each only when known.
+#[gpui::test]
+fn the_pick_line_is_data(cx: &mut TestAppContext) {
+    init(cx);
+    cx.update(|cx| {
+        let line = |r: &Release| pick_line(r, cx).map(|l| l.replace(['\u{2068}', '\u{2069}'], ""));
+        assert_eq!(
+            line(&example_release()).as_deref(),
+            Some("[Example Subs] · 1080p · Sub EN · 12 seeders")
+        );
+        let bare = Release {
+            seeders: Some(1),
+            ..Release::default()
+        };
+        assert_eq!(line(&bare).as_deref(), Some("1 seeder"));
+        assert_eq!(line(&Release::default()), None);
+    });
+}
+
+/// A stream picked from a list shows its pick line and Change, which
+/// asks the root for the list; a library episode shows neither.
+#[gpui::test]
+fn a_picked_stream_shows_its_release_and_change(cx: &mut TestAppContext) {
+    let (services, _player, _dir, cx) = shell(1440.0, cx);
+    let asked = changes(cx);
+    offer_change(7, cx);
+    report(&services, playing(true), cx);
+    assert!(cx.debug_bounds("now-playing-pick").is_none(), "library");
+    assert!(cx.debug_bounds("now-playing-change").is_none(), "library");
+    report(&services, streamed(Some(example_release())), cx);
+    let title = bounds(cx, "now-playing-title");
+    let pick = bounds(cx, "now-playing-pick");
+    assert!(pick.top() >= title.bottom() - px(0.5), "{title:?} {pick:?}");
+    click(cx, "now-playing-change");
+    assert_eq!(asked.get(), 1);
+    // Nothing known of the release: no line, Change still.
+    report(&services, streamed(None), cx);
+    assert!(cx.debug_bounds("now-playing-pick").is_none());
+    assert!(cx.debug_bounds("now-playing-change").is_some());
+}
+
+/// Change shows only for the stream the root can open the list of.
+#[gpui::test]
+fn change_is_for_the_stream_offered(cx: &mut TestAppContext) {
+    let (services, _player, _dir, cx) = shell(1440.0, cx);
+    report(&services, streamed(Some(example_release())), cx);
+    assert!(cx.debug_bounds("now-playing-pick").is_some());
+    assert!(
+        cx.debug_bounds("now-playing-change").is_none(),
+        "none offered"
+    );
+    offer_change(8, cx);
+    assert!(cx.debug_bounds("now-playing-change").is_none(), "another");
+    offer_change(7, cx);
+    assert!(cx.debug_bounds("now-playing-change").is_some());
+}
+
+/// While the stream loads its pick line shows, and Change beside
+/// Cancel; the loading shows over what still plays.
+#[gpui::test]
+fn a_loading_stream_offers_change_beside_cancel(cx: &mut TestAppContext) {
+    let (services, _player, _dir, cx) = shell(1440.0, cx);
+    let asked = changes(cx);
+    offer_change(7, cx);
+    report(&services, playing(true), cx);
+    let Event::NowPlaying(over) = loading_stream(Some(example_release())) else {
+        unreachable!()
+    };
+    let Event::NowPlaying(plays) = playing(true) else {
+        unreachable!()
+    };
+    let both = NowPlaying {
+        loading: over.loading.clone(),
+        ..(*plays).clone()
+    };
+    report(&services, Event::NowPlaying(Arc::new(both)), cx);
+    assert!(cx.debug_bounds("now-playing-phase").is_some());
+    assert!(cx.debug_bounds("now-playing-pick").is_some());
+    assert!(
+        cx.debug_bounds("now-playing-play").is_none(),
+        "the wait shows"
+    );
+    let change = bounds(cx, "now-playing-change");
+    let cancel = bounds(cx, "now-playing-cancel");
+    assert!((change.center().y - cancel.center().y).abs() < px(2.0));
+    assert!(change.right() <= cancel.left());
+    click(cx, "now-playing-change");
+    assert_eq!(asked.get(), 1);
+}
+
+/// `inner` lies within `outer`, give or take half a pixel.
+fn within(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
+    let e = px(0.5);
+    inner.left() >= outer.left() - e
+        && inner.right() <= outer.right() + e
+        && inner.top() >= outer.top() - e
+        && inner.bottom() <= outer.bottom() + e
+}
+
+/// At `width` the bar with a pick line and Change, playing or loading,
+/// fits its column, centred and capped, with every control in it.
+fn a_picked_stream_fits_at(width: f32, cx: &mut TestAppContext) {
+    {
+        let (services, _player, _dir, cx) = shell(width, cx);
+        offer_change(7, cx);
+        for (event, controls) in [
+            (
+                streamed(Some(example_release())),
+                &[
+                    "now-playing-title",
+                    "now-playing-pick",
+                    "now-playing-change",
+                    "now-playing-play",
+                    "now-playing-stop",
+                ][..],
+            ),
+            (
+                loading_stream(Some(example_release())),
+                &[
+                    "now-playing-title",
+                    "now-playing-pick",
+                    "now-playing-change",
+                    "now-playing-cancel",
+                ][..],
+            ),
+        ] {
+            report(&services, event, cx);
+            let bar = bounds(cx, "now-playing");
+            let screen = bounds(cx, "screen");
+            assert!(
+                bar.size.width <= px(MAX_WIDTH) + px(0.5),
+                "{width}: {bar:?}"
+            );
+            assert!(within(bar, screen), "{width}: {bar:?} {screen:?}");
+            let (left, right) = (bar.left() - screen.left(), screen.right() - bar.right());
+            assert!(
+                (left - right).abs() < px(2.0),
+                "{width}: {left:?} {right:?}"
+            );
+            for id in controls {
+                let b = bounds(cx, id);
+                assert!(within(b, bar), "{width}: {id} {b:?} out of {bar:?}");
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn a_picked_stream_fits_at_360(cx: &mut TestAppContext) {
+    a_picked_stream_fits_at(360.0, cx);
+}
+
+#[gpui::test]
+fn a_picked_stream_fits_at_2560(cx: &mut TestAppContext) {
+    a_picked_stream_fits_at(2560.0, cx);
 }

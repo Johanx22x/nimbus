@@ -1373,6 +1373,7 @@ now-playing-start-over = Start over · { $seconds }
 now-playing-keep = Keep
 now-playing-next-episode = Next: Episode { $number }
 now-playing-play-now = Play now
+now-playing-change = Change
 
 ## Settings → Player
 
