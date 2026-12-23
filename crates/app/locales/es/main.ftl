@@ -1363,6 +1363,7 @@ now-playing-pause = Pausa
 now-playing-next = Siguiente episodio
 now-playing-stop = Detener
 now-playing-small-window = Ventana pequeña
+now-playing-seek = Posición
 now-playing-audio = Audio
 now-playing-subtitles = Subtítulos
 now-playing-subtitles-off = Desactivados

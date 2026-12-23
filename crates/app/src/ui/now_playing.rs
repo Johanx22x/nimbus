@@ -826,6 +826,7 @@ impl NowPlayingBar {
             enabled: duration.is_some() && !snapshot.seeking,
             on: true,
             keyboard: true,
+            label: Some(cx.t("now-playing-seek")),
             state: self.seek.clone(),
             on_slide: std::rc::Rc::new(move |_, value, phase, _, cx| {
                 if phase == Phase::Commit

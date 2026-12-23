@@ -343,6 +343,7 @@ impl ScoreEditor {
             enabled,
             on: self.score.is_some(),
             keyboard: false,
+            label: None,
             state: self.slider.clone(),
             on_slide: Rc::new(move |_, at, _, _, cx| {
                 let tenths = u16::try_from(at).unwrap_or(0).saturating_mul(step);
