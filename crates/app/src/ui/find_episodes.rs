@@ -15,13 +15,16 @@
 //! the dialog opens, before the first search; without one they are
 //! placed on the entry alone.
 //!
-//! Each group says what it covers ("Episode 4", "Episodes 1–12" with a
-//! Batch tag), what the user has of it (New, "4 of 12 on disk", On disk,
-//! Watched, "Watching · 12:40"), how sure the match is when it is not
-//! exact (Likely, Ambiguous) and its best release's chips. A release
-//! read more than one way shows its readings as a segmented choice in
-//! place of the coverage, preselected as [`AnimeResults::apply`] does;
-//! the groups follow the chosen reading. Every row has Download and Play
+//! Each group says what it covers ("Episode 4", "Season 1 · Episodes
+//! 1–12" with a Batch tag), then on a line of its own what the user has
+//! of it (New, "4 of 12 on disk", On disk, Watched, "Watching · 12:40"),
+//! how sure the match is when it is not exact (Likely, Ambiguous) and its
+//! best release's chips; under them the release's name on up to two
+//! lines and its facts. A release read more than one way shows a compact
+//! select of its readings in place of the coverage, preselected as
+//! [`AnimeResults::apply`] does; the groups follow the chosen reading.
+//! Every row is as tall as the tallest needs, its tags and buttons
+//! wrapped as they are drawn. Every row has Download and Play
 //! ([`FindEpisodesEvent`]): both open the file selection next, Play
 //! streaming into the cache.
 //!
@@ -46,7 +49,7 @@ use domain::{
 use fluent_bundle::FluentArgs;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollStrategy,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, ScrollStrategy,
     SharedString, StatefulInteractiveElement as _, Styled, Task, UniformListScrollHandle, Window,
     div, prelude::FluentBuilder as _, px, relative, uniform_list,
 };
@@ -62,9 +65,10 @@ use super::{
     ButtonKind, FocusNext, FocusPrevious, action_button,
     activity::tooltip,
     button,
+    discover::filters::{flow, text_width},
     entry::dialog::dialog_width,
     feeds::tag,
-    find_volumes::{FEEDS_MAX, MAX_QUERY, PANEL_MAX, ROW_NARROW, ROW_WIDE, age, failure_text},
+    find_volumes::{FEEDS_MAX, MAX_QUERY, PANEL_MAX, age, failure_text},
     icons::{Icon, icon, icon_button},
     input::{FieldEvent, TextField},
     scrollbar,
@@ -97,6 +101,39 @@ const NARROW_BELOW: f32 = 520.0;
 
 /// Room between two rows.
 const ROW_GAP: f32 = 8.0;
+
+/// A row's title line: what it covers, or the select of its readings.
+const TITLE_H: f32 = 24.0;
+
+/// A line of tags, as [`tag`] draws them.
+const TAG_H: f32 = 18.0;
+
+/// Room each side of a tag's text, as [`tag`] draws it.
+const TAG_PAD: f32 = 7.0;
+
+/// Room between the lines of a row's text, and between its tags.
+const LINE_GAP: f32 = 4.0;
+
+/// A button, as [`button`] draws it.
+const BUTTON_H: f32 = 36.0;
+
+/// Room between buttons, and above them when they go under the text.
+const BUTTON_GAP: f32 = 8.0;
+
+/// Room between the text and the buttons beside it.
+const TEXT_GAP: f32 = 12.0;
+
+/// Width kept free when tags are measured, for what text measures a
+/// pixel off.
+const SLACK: f32 = 8.0;
+
+/// A row, its gap below included, with one line of tags and the
+/// buttons beside the text: the title line, the tags, two lines of
+/// name and the facts, each [`LINE_GAP`] apart, in the card's padding.
+const ROW_BASE: f32 = 134.0;
+
+/// [`ROW_BASE`] with the buttons on a line of their own under the text.
+const ROW_NARROW: f32 = ROW_BASE + BUTTON_GAP + BUTTON_H;
 
 /// How far a release of an open group sits in from its group.
 const ITEM_INSET: f32 = 16.0;
@@ -217,8 +254,8 @@ impl GroupKey {
 enum Control {
     /// Opens or folds a group.
     Expand(GroupKey),
-    /// Chooses reading `.1` of release `.0`.
-    Reading(usize, usize),
+    /// The select of release `.0`'s readings.
+    Reading(usize),
     /// Downloads a release.
     Download(usize),
     /// Plays a release.
@@ -264,8 +301,18 @@ pub struct FindEpisodes {
     list: UniformListScrollHandle,
     smooth: SmoothScrollHandle,
     focus: HashMap<Control, FocusHandle>,
+    /// The reading select of each release read more than one way, by
+    /// its index, made as it is first drawn.
+    selects: HashMap<usize, Entity<Select>>,
     shown: Option<(Control, usize)>,
     narrow: bool,
+    /// Every row's height, as [`FindEpisodes::measure`] found it.
+    row_h: f32,
+    /// What [`FindEpisodes::row_h`] was measured for: the rows'
+    /// generation and the list's width.
+    measured: Option<(u64, Pixels)>,
+    /// Counts each change of the rows.
+    generation: u64,
     trap: FocusHandle,
     frames: usize,
     /// Searches started, for tests.
@@ -365,8 +412,12 @@ impl FindEpisodes {
             list,
             smooth,
             focus: HashMap::new(),
+            selects: HashMap::new(),
             shown: None,
             narrow: false,
+            row_h: ROW_BASE,
+            measured: None,
+            generation: 0,
             trap,
             frames: 0,
             started: 0,
@@ -443,6 +494,7 @@ impl FindEpisodes {
         self.results = AnimeResults::default();
         self.expanded.clear();
         self.focus.clear();
+        self.selects.clear();
         self.shown = None;
         self.regroup();
         self.list.scroll_to_item(0, ScrollStrategy::Top);
@@ -608,6 +660,7 @@ impl FindEpisodes {
             self.expanded.insert(key);
         }
         self.rows = None;
+        self.generation += 1;
         cx.notify();
     }
 
@@ -667,6 +720,7 @@ impl FindEpisodes {
     fn regroup(&mut self) {
         self.groups = None;
         self.rows = None;
+        self.generation += 1;
     }
 
     /// The groups as drawn.
@@ -700,12 +754,11 @@ impl FindEpisodes {
         rows
     }
 
-    /// The controls of release `ix` in Tab order: its readings, Download
-    /// and Play.
+    /// The controls of release `ix` in Tab order: its reading select,
+    /// Download and Play.
     fn release_controls(&self, ix: usize, row: usize, out: &mut Vec<(Control, usize)>) {
-        let readings = self.results.found[ix].episodes.readings().len();
-        if readings > 1 {
-            out.extend((0..readings).map(|r| (Control::Reading(ix, r), row)));
+        if self.results.found[ix].episodes.readings().len() > 1 {
+            out.push((Control::Reading(ix), row));
         }
         out.push((Control::Download(ix), row));
         out.push((Control::Play(ix), row));
@@ -733,7 +786,12 @@ impl FindEpisodes {
         out
     }
 
-    fn handle(&mut self, control: Control, cx: &mut App) -> FocusHandle {
+    fn handle(&mut self, control: Control, cx: &mut Context<Self>) -> FocusHandle {
+        if let Control::Reading(ix) = control
+            && let Some(select) = self.reading_select(ix, cx)
+        {
+            return gpui::Focusable::focus_handle(select.read(cx), cx);
+        }
         self.focus
             .entry(control)
             .or_insert_with(|| cx.focus_handle().tab_stop(true))
@@ -883,11 +941,10 @@ impl FindEpisodes {
         let groups = self.groups();
         let rows = self.rows();
         let theme = Theme::get(cx).clone();
-        let row_h = px(if self.narrow { ROW_NARROW } else { ROW_WIDE });
         let shell = div()
             .debug_selector(move || format!("find-ep-row-{ix}"))
             .w_full()
-            .h(row_h)
+            .h(px(self.row_h))
             .pb(px(ROW_GAP))
             .flex()
             .flex_col();
@@ -919,25 +976,33 @@ impl FindEpisodes {
     }
 
     fn layout(&self, text: gpui::Div, buttons: gpui::Div) -> gpui::Div {
-        let text = text.flex_1().min_w_0().flex().flex_col().gap(px(4.0));
+        let text = text.flex_1().min_w_0().flex().flex_col().gap(px(LINE_GAP));
         if self.narrow {
             div()
                 .w_full()
+                .h_full()
                 .flex()
                 .flex_col()
                 .justify_center()
-                .gap(px(8.0))
+                .gap(px(BUTTON_GAP))
                 .child(text.w_full())
-                .child(div().w_full().flex().justify_end().child(buttons))
+                .child(buttons.w_full().flex_wrap().justify_end())
         } else {
             div()
                 .w_full()
+                .h_full()
                 .flex()
                 .items_center()
-                .gap(px(12.0))
+                .gap(px(TEXT_GAP))
                 .child(text)
-                .child(buttons)
+                .child(buttons.flex_none())
         }
+    }
+
+    /// The box of a row's buttons: "N releases" when the group holds
+    /// more than one, then Download and Play.
+    fn buttons() -> gpui::Div {
+        div().flex().items_center().gap(px(BUTTON_GAP))
     }
 
     /// Download and Play for release `index`; `at` names them for tests.
@@ -988,51 +1053,102 @@ impl FindEpisodes {
         ]
     }
 
-    /// The segmented choice of the readings of release `index`, when it
-    /// has more than one; `at` names it for tests.
-    fn readings(&mut self, index: usize, at: &str, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let found = &self.results.found[index];
-        let readings: Vec<Coverage<RemoteId>> = found.episodes.readings().to_vec();
+    /// The select of the readings of release `index`, made the first
+    /// time it is drawn; none when it reads one way.
+    fn reading_select(&mut self, index: usize, cx: &mut Context<Self>) -> Option<Entity<Select>> {
+        if let Some(select) = self.selects.get(&index) {
+            return Some(select.clone());
+        }
+        let readings = self.results.found.get(index)?.episodes.readings();
         if readings.len() < 2 {
             return None;
         }
+        let options: Vec<SharedString> = readings
+            .iter()
+            .map(|r| reading_text(r, &self.on, true, cx))
+            .collect();
         let chosen = self.results.reading(index);
-        let theme = Theme::get(cx).clone();
-        let mut seg = div()
-            .debug_selector({
-                let at = at.to_owned();
-                move || format!("find-ep-readings-{at}")
-            })
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(2.0));
-        for (r, reading) in readings.iter().enumerate() {
-            let focus = self.handle(Control::Reading(index, r), cx);
-            let me = cx.entity().downgrade();
-            let id = format!("find-ep-reading-{at}-{r}");
-            let label = reading_text(reading, &self.on, true, cx);
-            seg = seg.child(
-                div()
-                    .debug_selector({
-                        let id = id.clone();
-                        move || id
-                    })
-                    .child(
-                        button(
-                            SharedString::from(id),
-                            label,
-                            r == chosen,
-                            cx,
-                            move |_, _, cx| {
-                                let _ = me.update(cx, |this, cx| this.choose(index, r, cx));
-                            },
-                        )
-                        .track_focus(&focus),
-                    ),
-            );
+        let select = cx.new(|cx| {
+            Select::new(
+                format!("find-ep-reading-{index}"),
+                options,
+                Some(chosen),
+                cx.t("find-ep-reading"),
+                cx,
+            )
+            .compact()
+            .height(px(TITLE_H))
+        });
+        cx.subscribe(&select, move |this, _, SelectEvent::Picked(r), cx| {
+            this.choose(index, *r, cx);
+        })
+        .detach();
+        let focus = gpui::Focusable::focus_handle(select.read(cx), cx);
+        self.focus.insert(Control::Reading(index), focus);
+        self.selects.insert(index, select.clone());
+        Some(select)
+    }
+
+    /// The reading select of release `index`, showing the reading chosen,
+    /// when it has more than one; `at` names it for tests.
+    fn readings(&mut self, index: usize, at: &str, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let select = self.reading_select(index, cx)?;
+        let chosen = self.results.reading(index);
+        if select.read(cx).selected() != Some(chosen) {
+            select.update(cx, |s, cx| s.set_selected(Some(chosen), cx));
         }
-        Some(seg.gap(theme.spacing.xs))
+        let at = at.to_owned();
+        Some(
+            div()
+                .debug_selector(move || format!("find-ep-readings-{at}"))
+                .flex_none()
+                .min_w_0()
+                .child(select),
+        )
+    }
+
+    /// A row's tags, in order: Batch, what the user has of the group,
+    /// how sure the match is, then the release's chips. `group` is the
+    /// group's index and itself on a group's row; `at` names the chips.
+    fn row_tags(
+        &self,
+        group: Option<(usize, &EpisodeGroup)>,
+        index: usize,
+        at: &str,
+        cx: &App,
+    ) -> Vec<RowTag> {
+        let c = Theme::get(cx).colors;
+        let found = &self.results.found[index];
+        let mut out = Vec::new();
+        if let Some((gi, g)) = group {
+            if g.batch {
+                out.push(RowTag::new(
+                    cx.t("find-ep-batch"),
+                    c.text_sub,
+                    Some(format!("find-ep-batch-{gi}")),
+                ));
+            }
+            if let Some((text, color)) = coverage_badge(g.tag, cx) {
+                out.push(RowTag::new(text, color, Some(format!("find-ep-have-{gi}"))));
+            }
+        }
+        if let Some(sure) = confidence_badge(found.episodes.confidence(), cx) {
+            let selector = match group {
+                Some((gi, _)) => format!("find-ep-sure-{gi}"),
+                None => format!("find-ep-item-sure-{at}"),
+            };
+            out.push(RowTag::new(sure, c.accent, Some(selector)));
+        }
+        let chips = match group {
+            Some((gi, _)) => format!("find-ep-tag-{gi}"),
+            None => format!("find-ep-item-tag-{at}"),
+        };
+        out.extend(
+            found.tags.iter().enumerate().map(|(i, t)| {
+                RowTag::new(tag_text(*t, cx), c.text_sub, Some(format!("{chips}-{i}")))
+            }),
+        );
+        out
     }
 
     fn group(
@@ -1042,48 +1158,47 @@ impl FindEpisodes {
         now: SystemTime,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let theme = Theme::get(cx).clone();
         let best = group.best();
         let key = GroupKey::of(&group.covers);
         let open = self.expanded.contains(&key);
         let at = gi.to_string();
         let readings = self.readings(best, &at, cx);
-        let head = self.group_head(gi, group, readings, cx);
+        let title = self.group_title(gi, group, readings, cx);
+        let tags = tag_line(
+            self.row_tags(Some((gi, group)), best, &at, cx),
+            format!("find-ep-tags-{gi}"),
+            cx,
+        );
         let found = &self.results.found[best];
         let name = release_line(format!("find-ep-release-{gi}"), found, cx);
-        let facts = self.facts(found, now, cx);
+        let facts = self
+            .facts(found, now, cx)
+            .debug_selector(move || format!("find-ep-facts-{gi}"));
         let more = group.items.len() > 1;
         let expand = more.then(|| {
             let focus = self.handle(Control::Expand(key), cx);
-            let mut a = FluentArgs::new();
-            a.set("count", group.items.len());
             super::chip_with(
                 ("find-ep-expand", gi),
                 format!("find-ep-expand-{gi}"),
-                cx.t_args("find-releases", &a),
+                releases_label(group.items.len(), cx),
                 open,
                 cx,
             )
             .track_focus(&focus)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(gi, cx)))
         });
-        let buttons = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(theme.spacing.sm)
+        let buttons = Self::buttons()
+            .debug_selector(move || format!("find-ep-actions-{gi}"))
             .children(expand)
             .children(self.actions(best, &at, cx));
-        let text = div().child(head).child(name).child(facts);
+        let text = div().child(title).children(tags).child(name).child(facts);
         self.layout(text, buttons)
             .debug_selector(move || format!("find-ep-group-{gi}"))
     }
 
-    /// A group's first line: what it covers (or the readings of its best
-    /// release), the Batch tag, what the user has of it, how sure the
-    /// match is, and the best release's chips. One line: what does not
-    /// fit is cut.
-    fn group_head(
+    /// A group's title line: what it covers, or the reading select of its
+    /// best release when it reads more than one way.
+    fn group_title(
         &self,
         gi: usize,
         group: &EpisodeGroup,
@@ -1091,46 +1206,25 @@ impl FindEpisodes {
         cx: &App,
     ) -> gpui::Div {
         let theme = Theme::get(cx);
-        let c = theme.colors;
-        let found = &self.results.found[group.best()];
-        let title = match readings {
-            Some(seg) => seg,
-            None => div()
-                .debug_selector(move || format!("find-ep-group-title-{gi}"))
-                .flex_none()
-                .text_size(theme.text.body)
-                .font_weight(theme.weights.bold)
-                .text_color(c.text)
-                .child(covers_text(&group.covers, &self.on, cx)),
-        };
-        let mut head = div()
+        let line = div()
+            .h(px(TITLE_H))
             .flex()
             .items_center()
-            .gap(theme.spacing.sm)
-            .overflow_hidden()
-            .child(title);
-        if group.batch {
-            head = head.child(
+            .min_w_0()
+            .overflow_hidden();
+        match readings {
+            Some(select) => line.child(select),
+            None => line.child(
                 div()
-                    .debug_selector(move || format!("find-ep-batch-{gi}"))
-                    .child(tag(cx.t("find-ep-batch"), c.text_sub, cx)),
-            );
+                    .debug_selector(move || format!("find-ep-group-title-{gi}"))
+                    .min_w_0()
+                    .truncate()
+                    .text_size(theme.text.body)
+                    .font_weight(theme.weights.bold)
+                    .text_color(theme.colors.text)
+                    .child(group_text(group, &self.on, cx)),
+            ),
         }
-        if let Some((text, color)) = coverage_badge(group.tag, cx) {
-            head = head.child(
-                div()
-                    .debug_selector(move || format!("find-ep-have-{gi}"))
-                    .child(tag(text, color, cx)),
-            );
-        }
-        if let Some(sure) = confidence_badge(found.episodes.confidence(), cx) {
-            head = head.child(
-                div()
-                    .debug_selector(move || format!("find-ep-sure-{gi}"))
-                    .child(tag(sure, c.accent, cx)),
-            );
-        }
-        head.children(tag_chips(&found.tags, &format!("find-ep-tag-{gi}"), cx))
     }
 
     fn item(
@@ -1141,29 +1235,36 @@ impl FindEpisodes {
         now: SystemTime,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let theme = Theme::get(cx).clone();
         let at = format!("{gi}-{ii}");
-        let readings = self.readings(index, &at, cx);
+        let readings = self.readings(index, &at, cx).map(|select| {
+            div()
+                .h(px(TITLE_H))
+                .flex()
+                .items_center()
+                .min_w_0()
+                .child(select)
+        });
+        let tags = tag_line(
+            self.row_tags(None, index, &at, cx),
+            format!("find-ep-item-tags-{at}"),
+            cx,
+        );
         let found = &self.results.found[index];
         let name = release_line(format!("find-ep-item-release-{at}"), found, cx);
-        let head = div()
-            .flex()
-            .items_center()
-            .gap(theme.spacing.sm)
-            .overflow_hidden()
+        let facts = self.facts(found, now, cx).debug_selector({
+            let at = at.clone();
+            move || format!("find-ep-item-facts-{at}")
+        });
+        let text = div()
             .children(readings)
-            .children(tag_chips(
-                &found.tags,
-                &format!("find-ep-item-tag-{at}"),
-                cx,
-            ));
-        let facts = self.facts(found, now, cx);
-        let text = div().child(head).child(name).child(facts);
-        let buttons = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(theme.spacing.sm)
+            .children(tags)
+            .child(name)
+            .child(facts);
+        let buttons = Self::buttons()
+            .debug_selector({
+                let at = at.clone();
+                move || format!("find-ep-item-actions-{at}")
+            })
             .children(self.actions(index, &at, cx));
         self.layout(text, buttons)
             .debug_selector(move || format!("find-ep-item-{at}"))
@@ -1179,9 +1280,66 @@ impl FindEpisodes {
         });
         div()
             .text_size(theme.text.small)
+            .line_height(relative(theme.line.card))
             .text_color(theme.colors.text_muted)
             .truncate()
             .child(facts_text(found, feed.as_deref(), now, cx))
+    }
+
+    /// The height of every row as drawn in a list `list_w` wide: the
+    /// tallest row's, its tags and buttons wrapped as they will be.
+    fn measure(&mut self, list_w: Pixels, window: &Window, cx: &mut Context<Self>) -> f32 {
+        let groups = self.groups();
+        let rows = self.rows();
+        let theme = Theme::get(cx).clone();
+        let narrow = self.narrow;
+        let pill = |text: &str, weight| text_width(text, theme.text.micro, weight, window, &theme);
+        let label = |text: &str| {
+            text_width(
+                text,
+                theme.text.caption,
+                theme.weights.semibold,
+                window,
+                &theme,
+            ) + theme.spacing.md * 2.0
+                + px(2.0)
+        };
+        let download = label(&cx.t("find-ep-download"));
+        let play = label(&cx.t("find-ep-play"));
+        let mut tallest = if narrow { ROW_NARROW } else { ROW_BASE };
+        for row in rows.iter() {
+            let (group, index, inset) = match *row {
+                Row::Group(gi) => (Some((gi, &groups[gi])), groups[gi].best(), 0.0),
+                Row::Item { group, item } => (None, groups[group].items[item], ITEM_INSET),
+            };
+            let tags: Vec<Pixels> = self
+                .row_tags(group, index, "", cx)
+                .iter()
+                .map(|t| pill(&t.text, theme.weights.bold) + px(TAG_PAD * 2.0))
+                .collect();
+            let mut buttons = Vec::with_capacity(3);
+            if let Some((_, g)) = group
+                && g.items.len() > 1
+            {
+                buttons.push(label(&releases_label(g.items.len(), cx)));
+            }
+            buttons.extend([download, play]);
+            let card = list_w - px(inset) - theme.spacing.md * 2.0 - px(2.0) - px(SLACK);
+            let (text_w, button_lines) = if narrow {
+                (card, flow(&buttons, card, px(BUTTON_GAP)).len())
+            } else {
+                let used =
+                    buttons.iter().fold(px(0.0), |a, w| a + *w + px(BUTTON_GAP)) - px(BUTTON_GAP);
+                (card - used - px(TEXT_GAP), 1)
+            };
+            let tag_lines = flow(&tags, text_w, px(LINE_GAP)).len().max(1);
+            #[expect(clippy::cast_precision_loss, reason = "a handful of lines")]
+            let h = if narrow { ROW_NARROW } else { ROW_BASE }
+                + (tag_lines - 1) as f32 * (TAG_H + LINE_GAP)
+                + (button_lines.max(1) - 1) as f32 * (BUTTON_H + BUTTON_GAP);
+            tallest = tallest.max(h);
+        }
+        tallest
     }
 
     fn status(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1279,17 +1437,21 @@ fn single(coverage: &Coverage<RemoteId>, entry: RemoteId) -> Option<EpisodeNumbe
     }
 }
 
-/// The release's name as the feed gave it, on one line, whole in its
-/// tooltip.
+/// The release's name as the feed gave it, on at most two lines, whole
+/// in its tooltip and to a screen reader.
 fn release_line(selector: String, found: &AnimeFound, cx: &App) -> gpui::Stateful<gpui::Div> {
     let theme = Theme::get(cx);
     let text: SharedString = domain::text::single_line(&found.release.item.title).into();
     div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector)
+        .role(gpui::Role::Label)
+        .aria_label(text.clone())
         .text_size(theme.text.caption)
+        .line_height(relative(theme.line.card))
         .text_color(theme.colors.text_sub)
-        .truncate()
+        .line_clamp(2)
+        .text_ellipsis()
         .tooltip(tooltip(text.clone()))
         .child(text)
 }
@@ -1420,6 +1582,23 @@ pub fn covers_text(covers: &Covers, on: &Episodes, cx: &App) -> SharedString {
     }
 }
 
+/// A group's title: what it covers, with its season when it is a batch
+/// whose reading has one ("Season 1 · Episodes 1–4").
+#[must_use]
+pub fn group_text(group: &EpisodeGroup, on: &Episodes, cx: &App) -> SharedString {
+    match &group.covers {
+        Covers::Placed(c) if group.batch => reading_text(c, on, true, cx),
+        covers => covers_text(covers, on, cx),
+    }
+}
+
+/// "N releases", on a group's chip.
+fn releases_label(count: usize, cx: &App) -> SharedString {
+    let mut a = FluentArgs::new();
+    a.set("count", count);
+    cx.t_args("find-releases", &a)
+}
+
 /// The badge of what the user has of a group; none when there is
 /// nothing to compare.
 fn coverage_badge(tag: CoverageTag, cx: &App) -> Option<(SharedString, gpui::Rgba)> {
@@ -1464,21 +1643,45 @@ pub fn clock(at: Duration) -> String {
     }
 }
 
-/// A chip for each tag of a release; the first carries `selector`.
-fn tag_chips(tags: &[Tag], selector: &str, cx: &App) -> Vec<gpui::Div> {
-    let c = Theme::get(cx).colors;
-    tags.iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let chip = tag(tag_text(*t, cx), c.text_sub, cx).flex_none();
-            if i == 0 {
-                let selector = selector.to_owned();
-                chip.debug_selector(move || selector)
-            } else {
-                chip
-            }
-        })
-        .collect()
+/// A tag of a row's tag line.
+struct RowTag {
+    text: SharedString,
+    color: gpui::Rgba,
+    /// Names it for tests.
+    selector: Option<String>,
+}
+
+impl RowTag {
+    fn new(text: SharedString, color: gpui::Rgba, selector: Option<String>) -> Self {
+        Self {
+            text,
+            color,
+            selector,
+        }
+    }
+}
+
+/// A row's tags on a line of their own, wrapping, never cut; none when
+/// there is no tag. `selector` names the line for tests.
+fn tag_line(tags: Vec<RowTag>, selector: String, cx: &App) -> Option<gpui::Div> {
+    if tags.is_empty() {
+        return None;
+    }
+    Some(
+        div()
+            .debug_selector(move || selector)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(LINE_GAP))
+            .children(tags.into_iter().map(|t| {
+                let chip = tag(t.text, t.color, cx);
+                match t.selector {
+                    Some(sel) => chip.debug_selector(move || sel),
+                    None => chip,
+                }
+            })),
+    )
 }
 
 /// Each feed of a search as a chip on one wrapping line: its name and
@@ -1639,8 +1842,13 @@ impl Render for FindEpisodes {
         let pad = theme.layout.page_pad.0;
         let width = dialog_width(viewport.width, pad, PANEL_MAX);
         let tall = (viewport.height - pad * 2.0).max(px(240.0));
-        self.narrow = width - px(SIDE * 2.0) < px(NARROW_BELOW);
+        let list_w = width - px(SIDE * 2.0);
+        self.narrow = list_w < px(NARROW_BELOW);
         let status = self.status(cx);
+        if self.measured != Some((self.generation, list_w)) {
+            self.row_h = self.measure(list_w, window, cx);
+            self.measured = Some((self.generation, list_w));
+        }
         self.follow(window);
         let count = self.rows().len();
         let now = SystemTime::now();
@@ -1653,9 +1861,8 @@ impl Render for FindEpisodes {
         )
         .track_scroll(&self.list)
         .size_full();
-        let row_h = if self.narrow { ROW_NARROW } else { ROW_WIDE };
         #[expect(clippy::cast_precision_loss, reason = "a height in pixels")]
-        let full = px(row_h * count as f32);
+        let full = px(self.row_h * count as f32);
         let body = div()
             .id("find-ep-body")
             .debug_selector(|| "find-ep-body".into())

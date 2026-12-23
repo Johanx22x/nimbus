@@ -238,7 +238,7 @@ fn releases_are_grouped_by_the_episodes_they_cover(cx: &mut TestAppContext) {
         assert!(p.drawn(&format!("find-ep-have-{gi}")), "New");
     }
     assert!(p.drawn("find-ep-batch-0") && !p.drawn("find-ep-batch-1"));
-    assert!(p.drawn("find-ep-tag-2"), "the chips");
+    assert!(p.drawn("find-ep-tag-2-0"), "the chips");
     // Two releases of episode 4 behind one chip.
     assert!(p.drawn("find-ep-expand-2") && !p.drawn("find-ep-expand-1"));
     p.click("find-ep-expand-2");
@@ -381,11 +381,24 @@ fn an_ambiguous_release_offers_its_readings(cx: &mut TestAppContext) {
     assert!(p.drawn("find-ep-sure-0"), "the Ambiguous tag");
     assert!(
         !p.drawn("find-ep-group-title-0"),
-        "the readings take its place"
+        "the select shows the reading chosen in its place"
     );
+    // The tags sit under the select, not beside it.
+    let select = p.cx.debug_bounds("find-ep-readings-0").unwrap();
+    let sure = p.cx.debug_bounds("find-ep-sure-0").unwrap();
+    assert!(sure.top() >= select.bottom(), "{select:?} {sure:?}");
     let before = p.groups()[0].covers.clone();
-    p.click("find-ep-reading-0-1");
+    let shown = |p: &mut Panel<'_>| {
+        p.view.update(p.cx, |v, cx| {
+            let s = v.selects[&0].read(cx);
+            s.options()[s.selected().unwrap()].to_string()
+        })
+    };
+    let first = shown(&mut p);
+    p.click("find-ep-reading-0");
+    p.click("find-ep-reading-0-option-1");
     let after = p.groups()[0].covers.clone();
+    assert_ne!(shown(&mut p), first, "the select shows the new reading");
     assert_ne!(before, after);
     assert_eq!(p.view.read_with(p.cx, |v, _| v.results().reading(0)), 1);
     // Play follows the reading chosen.
@@ -772,11 +785,213 @@ fn one_click_play_waits_for_every_feed(cx: &mut TestAppContext) {
     });
 }
 
+/// Season 2's page with a batch of many tags, an episode read two ways
+/// and an episode with two releases: every kind of row.
+fn busy_feed(feeds: &Feeds) {
+    anime_feed(
+        feeds,
+        &[
+            (
+                "[Example Subs] Example Anime 2nd Season (01-12) [BD 1080p HEVC 10bit Dual Audio] \
+                 [Sub EN][Sub ES Latino][Sub PT BR][Batch] Complete Collection With Extras",
+                30,
+            ),
+            ("[Example Subs] Example Anime - 03 [1080p][Sub EN]", 1),
+            (
+                "[Example Subs] Example Anime 2nd Season - 05 [720p][Sub EN]",
+                5,
+            ),
+            (
+                "[Other Subs] Example Anime 2nd Season - 05 [1080p WEB][Sub ES]",
+                12,
+            ),
+        ],
+    );
+}
+
 /// The selectors drawn under `prefix`, numbered from 0 until one is not.
-fn numbered(p: &mut Panel<'_>, prefix: &str) -> Vec<gpui::Bounds<gpui::Pixels>> {
+fn numbered(p: &mut Panel<'_>, prefix: &str) -> Vec<gpui::Bounds<Pixels>> {
     (0..)
         .map_while(|i| p.cx.debug_bounds(leak(&format!("{prefix}-{i}"))))
         .collect()
+}
+
+fn inside(inner: gpui::Bounds<Pixels>, outer: gpui::Bounds<Pixels>) -> bool {
+    let e = px(0.5);
+    inner.left() >= outer.left() - e
+        && inner.right() <= outer.right() + e
+        && inner.top() >= outer.top() - e
+        && inner.bottom() <= outer.bottom() + e
+}
+
+fn overlap(a: gpui::Bounds<Pixels>, b: gpui::Bounds<Pixels>) -> bool {
+    let e = px(0.5);
+    a.left() < b.right() - e
+        && b.left() < a.right() - e
+        && a.top() < b.bottom() - e
+        && b.top() < a.bottom() - e
+}
+
+/// Card `card` of `width` lies in the dialog, its `parts` inside it
+/// and apart, and its tags (`{tags}-N`) uncut. Whether it reads two
+/// ways, its select named by `at`.
+fn check_card(
+    p: &mut Panel<'_>,
+    width: f32,
+    dialog: gpui::Bounds<Pixels>,
+    card: &str,
+    at: &str,
+    tags: &str,
+    parts: &[String],
+) -> bool {
+    let card_b =
+        p.cx.debug_bounds(leak(card))
+            .unwrap_or_else(|| panic!("{width}: {card} not drawn"));
+    assert!(inside(card_b, dialog), "{width}: {card} out of the dialog");
+    let drawn: Vec<(String, gpui::Bounds<Pixels>)> = parts
+        .iter()
+        .filter_map(|s| p.cx.debug_bounds(leak(s)).map(|b| (s.clone(), b)))
+        .collect();
+    for (s, b) in &drawn {
+        assert!(
+            inside(*b, card_b),
+            "{width}: {s} {b:?} clipped by {card_b:?}"
+        );
+    }
+    for (i, (a, ab)) in drawn.iter().enumerate() {
+        for (b, bb) in &drawn[i + 1..] {
+            assert!(
+                !overlap(*ab, *bb),
+                "{width}: {a} {ab:?} overlaps {b} {bb:?}"
+            );
+        }
+    }
+    let chips = numbered(p, tags);
+    assert!(!chips.is_empty(), "{width}: {card} has its tags");
+    for b in chips {
+        assert!(inside(b, card_b), "{width}: a tag of {card} {b:?} is cut");
+    }
+    p.drawn(&format!("find-ep-readings-{at}"))
+}
+
+fn rows_fit(width: f32, cx: &mut TestAppContext) {
+    globals(cx, "en");
+    let feeds = Feeds::new();
+    busy_feed(&feeds);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let events: Rc<RefCell<Vec<FindEpisodesEvent>>> = Rc::default();
+    let (host, cx) = cx.add_window_view(move |window, cx| {
+        let panel = cx.new(|cx| {
+            FindEpisodes::new(request(SEASON_2), backend(&feeds, None, reads), window, cx)
+        });
+        Host { panel }
+    });
+    cx.simulate_resize(size(px(width), px(2400.0)));
+    let view = host.read_with(cx, |h, _| h.panel.clone());
+    let mut p = Panel { view, events, cx };
+    p.settle();
+    // Open every group of more than one release.
+    let groups = p.groups();
+    for (gi, g) in groups.iter().enumerate() {
+        if g.items.len() > 1 {
+            p.click(&format!("find-ep-expand-{gi}"));
+        }
+    }
+    let dialog = p.cx.debug_bounds("find-episodes").unwrap();
+    assert!(
+        dialog.left() >= px(0.0) && dialog.right() <= px(width),
+        "{width}: {dialog:?}"
+    );
+    let mut ambiguous = false;
+    let mut cards = 0;
+    for (gi, g) in groups.iter().enumerate() {
+        let parts = |title: &str, tags: &str, release: &str, facts: &str, actions: &str| {
+            vec![
+                title.to_owned(),
+                tags.to_owned(),
+                release.to_owned(),
+                facts.to_owned(),
+                actions.to_owned(),
+            ]
+        };
+        let title = if p.drawn(&format!("find-ep-readings-{gi}")) {
+            format!("find-ep-readings-{gi}")
+        } else {
+            format!("find-ep-group-title-{gi}")
+        };
+        ambiguous |= check_card(
+            &mut p,
+            width,
+            dialog,
+            &format!("find-ep-group-{gi}"),
+            &gi.to_string(),
+            &format!("find-ep-tag-{gi}"),
+            &parts(
+                &title,
+                &format!("find-ep-tags-{gi}"),
+                &format!("find-ep-release-{gi}"),
+                &format!("find-ep-facts-{gi}"),
+                &format!("find-ep-actions-{gi}"),
+            ),
+        );
+        cards += 1;
+        if g.items.len() > 1 {
+            for ii in 0..g.items.len() {
+                let at = format!("{gi}-{ii}");
+                ambiguous |= check_card(
+                    &mut p,
+                    width,
+                    dialog,
+                    &format!("find-ep-item-{at}"),
+                    &at,
+                    &format!("find-ep-item-tag-{at}"),
+                    &parts(
+                        &format!("find-ep-readings-{at}"),
+                        &format!("find-ep-item-tags-{at}"),
+                        &format!("find-ep-item-release-{at}"),
+                        &format!("find-ep-item-facts-{at}"),
+                        &format!("find-ep-item-actions-{at}"),
+                    ),
+                );
+                cards += 1;
+            }
+        }
+    }
+    assert!(cards >= 5, "{width}: every kind of row drawn ({cards})");
+    assert!(ambiguous, "{width}: a row reads two ways");
+    // The buttons beside the text when wide, under it when narrow, and
+    // right-aligned either way.
+    let release = p.cx.debug_bounds("find-ep-release-0").unwrap();
+    let actions = p.cx.debug_bounds("find-ep-actions-0").unwrap();
+    let card = p.cx.debug_bounds("find-ep-group-0").unwrap();
+    if width < 600.0 {
+        assert!(actions.top() >= release.bottom(), "{width}: under the text");
+    } else {
+        assert!(
+            actions.left() >= release.right(),
+            "{width}: beside the text"
+        );
+    }
+    let play = p.cx.debug_bounds("find-ep-play-0").unwrap();
+    assert!(
+        card.right() - play.right() <= px(14.0),
+        "{width}: Play ends the row"
+    );
+}
+
+#[gpui::test]
+fn rows_fit_at_360_px(cx: &mut TestAppContext) {
+    rows_fit(360.0, cx);
+}
+
+#[gpui::test]
+fn rows_fit_at_740_px(cx: &mut TestAppContext) {
+    rows_fit(740.0, cx);
+}
+
+#[gpui::test]
+fn rows_fit_at_2560_px(cx: &mut TestAppContext) {
+    rows_fit(2560.0, cx);
 }
 
 #[gpui::test]
@@ -798,4 +1013,43 @@ fn feeds_are_chips_on_one_line(cx: &mut TestAppContext) {
         !p.drawn("find-feed-none-0") && p.drawn("find-feed-none-1"),
         "the empty one dimmed"
     );
+}
+
+#[gpui::test]
+fn a_batch_names_its_season(cx: &mut TestAppContext) {
+    let feeds = Feeds::new();
+    anime_feed(
+        &feeds,
+        &[
+            ("[Example Subs] Example Anime (01-04) [1080p]", 1),
+            ("[Example Subs] Example Anime - 05 [1080p]", 2),
+        ],
+    );
+    let mut p = open(&feeds, SEASON_1, cx);
+    let groups = p.groups();
+    let shown: Vec<String> = p.view.update(p.cx, |v, cx| {
+        groups
+            .iter()
+            .map(|g| group_text(g, &v.on, cx).to_string())
+            .collect()
+    });
+    assert_eq!(shown, ["Season 1 · Episodes 1–4", "Episode 5"]);
+}
+
+#[gpui::test]
+fn a_batch_without_seasons_names_none(cx: &mut TestAppContext) {
+    globals(cx, "en");
+    let feeds = Feeds::new();
+    anime_feed(
+        &feeds,
+        &[("[Example Subs] Example Anime (01-04) [1080p]", 1)],
+    );
+    let mut b = backend(&feeds, None, Arc::default());
+    b.chain = None;
+    let mut p = open_with(request(SEASON_1), b, 1280.0, cx);
+    let groups = p.groups();
+    let shown = p
+        .view
+        .update(p.cx, |v, cx| group_text(&groups[0], &v.on, cx).to_string());
+    assert_eq!(shown, "Episodes 1–4");
 }
