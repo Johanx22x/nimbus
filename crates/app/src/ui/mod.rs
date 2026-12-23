@@ -176,7 +176,13 @@ fn step_focus(forward: bool, window: &mut Window, cx: &mut App) {
             window.focus_prev(cx);
         }
     };
-    let Some(trap) = cx.try_global::<Modals>().and_then(|m| m.0.last().cloned()) else {
+    // The latest modal drawn: one alive but not shown (a one-click Play's
+    // dialogs while they pick on their own) has nothing to walk, and
+    // would take focus where nothing is drawn.
+    let trap = cx
+        .try_global::<Modals>()
+        .and_then(|m| m.0.iter().rev().find(|h| h.is_rendered(window)).cloned());
+    let Some(trap) = trap else {
         step(window, cx);
         return;
     };
@@ -757,5 +763,54 @@ mod tests {
         cx.simulate_keystrokes("shift-tab");
         press_enter(cx);
         assert_eq!(*clicks.borrow(), ["one", "two", "one"]);
+    }
+
+    /// [`Two`] with a modal that holds focus but is not drawn, as a
+    /// one-click Play's dialogs while they pick on their own.
+    struct HiddenModal {
+        two: Two,
+        _trap: gpui::FocusHandle,
+    }
+
+    impl Render for HiddenModal {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (a, b) = (self.two.clicks.clone(), self.two.clicks.clone());
+            with_focus_keys(div().track_focus(&self.two.focus))
+                .size_full()
+                .flex()
+                .gap(px(8.0))
+                .child(chip("one", "One".into(), false, cx, move |_, _, _| {
+                    a.borrow_mut().push("one");
+                }))
+                .child(primary_button("two", "Two".into(), cx, move |_, _, _| {
+                    b.borrow_mut().push("two");
+                }))
+        }
+    }
+
+    #[gpui::test]
+    fn a_modal_not_drawn_does_not_hold_tab(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        cx.update(|cx| cx.bind_keys(focus_key_bindings()));
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let shared = clicks.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            let trap = cx.focus_handle();
+            hold_focus(&trap, cx);
+            HiddenModal {
+                two: Two {
+                    clicks: shared,
+                    focus,
+                },
+                _trap: trap,
+            }
+        });
+        cx.simulate_resize(size(px(600.0), px(200.0)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        press_enter(cx);
+        assert_eq!(*clicks.borrow(), ["one"]);
     }
 }
