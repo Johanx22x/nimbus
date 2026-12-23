@@ -353,6 +353,23 @@ fn input_past_the_cap_is_ignored() {
     assert!(parse(&name).title.is_some_and(|t| t.len() < MAX_INPUT));
 }
 
+/// The fastest of `rounds` parses of `name`: the least a loaded machine
+/// can add to it is nothing, so the minimum is the parser's own cost.
+fn fastest_parse(name: &str, rounds: usize) -> Duration {
+    (0..rounds)
+        .map(|_| {
+            let start = Instant::now();
+            let _ = std::hint::black_box(parse(std::hint::black_box(name)));
+            start.elapsed()
+        })
+        .min()
+        .unwrap_or_default()
+}
+
+/// Hostile names cost about what an ordinary name of the same length
+/// does: no shape makes the parser superlinear. Measured against that
+/// name on the same machine at the same time, and by the fastest of
+/// several runs, so a loaded or slow machine moves both sides alike.
 #[test]
 fn long_hostile_names_parse_quickly() {
     let shapes = [
@@ -368,17 +385,21 @@ fn long_hostile_names_parse_quickly() {
         "Vols ".repeat(MAX_INPUT),
         "\u{202e}".repeat(MAX_INPUT),
     ];
-    let start = Instant::now();
-    let rounds = 50;
-    for _ in 0..rounds {
-        for shape in &shapes {
-            let _ = parse(shape);
-        }
+    let ordinary = "Example Manga ".repeat(MAX_INPUT);
+    let rounds = 20;
+    for shape in &shapes {
+        // Interleaved, so both sides see the same load.
+        let baseline = fastest_parse(&ordinary, rounds);
+        let hostile = fastest_parse(shape, rounds);
+        // The worst shapes cost about 15 times the ordinary name (digit
+        // and numeral runs); a quadratic pass over the 1 KiB cap would
+        // cost hundreds of times. A millisecond floor covers timer grain.
+        let bound = baseline * 40 + Duration::from_millis(1);
+        assert!(
+            hostile < bound,
+            "{hostile:?} against {baseline:?} for an ordinary name"
+        );
     }
-    // 1 ms a name on average, with wide margin for a debug build on a
-    // loaded test machine.
-    let budget = Duration::from_millis(5) * u32::try_from(rounds * shapes.len()).unwrap_or(1);
-    assert!(start.elapsed() < budget, "took {:?}", start.elapsed());
 }
 
 mod properties {
