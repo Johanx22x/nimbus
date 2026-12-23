@@ -183,7 +183,6 @@ name = "s5a-headless-render"
 version = "0.0.0"
 dependencies = [
  "domain",
- "libc",
  "player",
  "rustix",
  "serde_json",
