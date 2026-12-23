@@ -102,17 +102,21 @@ Each fact was checked on 2026-12-23. The source is given for each.
     (`kernel.apparmor_restrict_unprivileged_userns=1`). The
     `bwrap-userns-restrict` profile is not active out of the box, so
     `bwrap` cannot make namespaces there without changes from the user
-    (Ubuntu discourse and Launchpad bug 2046844). Ubuntu 25.04 and later
-    ship the profile.
+    (Ubuntu's own discourse posts on the restriction). Whether later
+    releases enable it by default was not checked.
   - `--die-with-parent` follows the thread that started bubblewrap
     (`prctl(2)`). Without it, killing bubblewrap leaves mpv running.
     Checked here with `sleep`.
-- **`systemd-run --user`** properties (`InaccessiblePaths`,
-  `IPAddressAllow`, `RestrictAddressFamilies`) are applied by the user's
-  service manager. Several of them need privileges a user manager lacks,
-  or a cgroup BPF program it may not be allowed to load. The started
-  process is also no longer Teno's child, so the socket on standard input
-  and the reaping by our own child handle (ADR 0022) would be lost.
+- **`systemd-run --user`** applies the unit's properties through the
+  user's service manager. Per `systemd.exec(5)` (systemd 262 here), the
+  path properties (`BindReadOnlyPaths=`, `InaccessiblePaths=` and the
+  like) in a per-user manager turn on `PrivateUsers=`, so they need
+  unprivileged user namespaces: the same need, and the same Ubuntu 24.04
+  limit, as bubblewrap. Per `systemd.resource-control(5)`, IP
+  accounting and the NFT sets are for system services only. The started
+  process is also no longer Teno's child, so the socket on standard
+  input and the reaping by our own child handle (ADR 0022) would be
+  lost.
 
 ## Alternatives
 
@@ -137,10 +141,11 @@ Each fact was checked on 2026-12-23. The source is given for each.
   - `pre_exec` needs `unsafe` code, and the code it runs between `fork`
     and `exec` must be async-signal-safe.
   - It adds nothing to criterion 1 that Landlock does not give.
-- **systemd-run scope properties.**
+- **systemd-run with the unit's sandbox properties.**
   - The process is no longer Teno's child (see above).
-  - Needs privileges or BPF a user manager may not have.
-  - Not on every desktop's session in the same way.
+  - Its path rules need user namespaces, as bubblewrap does, and add a
+    dependency on a systemd user session.
+  - Gives nothing bubblewrap does not, at the cost of ADR 0022's model.
 - **Landlock alone where the kernel has ABI 9, bubblewrap under Landlock's
   TCP rules elsewhere, and no playback without either** (chosen).
 
@@ -269,7 +274,7 @@ avoids `pre_exec`.
 ## What would reopen it
 
 - Ubuntu LTS gaining a kernel with ABI 9, or the `bwrap` AppArmor
-  profile by default.
+  profile enabled by default.
 - A driver that needs a path outside the rules: seen as software
   decoding or no picture, never as a leak.
 - The M4 helper's own needs (no Wayland socket; dmabuf export).
