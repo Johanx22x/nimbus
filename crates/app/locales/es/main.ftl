@@ -388,6 +388,7 @@ reader-open-failed = No se puede abrir este capítulo. Puede que el archivo se h
 
 reader-close = Cerrar
 reader-dock = Acoplar junto a la app
+reader-dock-resize = Ancho del panel
 reader-mini = Encoger a una esquina
 reader-next = Siguiente
 reader-previous = Anterior
@@ -981,6 +982,8 @@ feeds-mode-tv = Búsqueda de series
 feeds-mode-movie = Búsqueda de películas
 feeds-mode-music = Búsqueda de música
 feeds-caps-error = Categorías no leídas:
+feeds-kind-mismatch = La fuente responde como { $kind }, no como { $chosen }.
+feeds-kind-switch = Usar { $kind }
 feeds-name-error-empty = La fuente necesita un nombre.
 feeds-url-error-empty = La fuente necesita una dirección.
 feeds-url-error-too-long = La dirección es demasiado larga.
@@ -1023,6 +1026,7 @@ feeds-test-error-unreachable = No se pudo llegar a la fuente.
 feeds-test-error-tls = Falló la conexión segura con la fuente.
 feeds-test-error-connection = Falló la conexión con la fuente.
 feeds-test-error-failed = La fuente falló de forma inesperada.
+feeds-test-error-cancelled = La búsqueda se detuvo.
 
 ## Descargas: por qué falló una y por qué no se hizo una acción.
 download-failed-folder-missing = Se borró su carpeta, así que no se volvió a descargar. Quítala, o añádela de nuevo para empezar otra vez.
@@ -1136,6 +1140,8 @@ network-folder-use = Usar
 network-folder-picker-accept = Elegir
 network-folder-error-engine = Esa carpeta está dentro de la carpeta propia del motor de descargas.
 network-folder-error-system = Es una carpeta del sistema. Elige una carpeta tuya.
+network-folder-error-volatile = El sistema vacía esa carpeta por su cuenta. Elige otra.
+network-folder-error-not-writable = No se puede escribir en esa carpeta. Elige otra o revisa sus permisos.
 network-folder-error-in-use = Hay descargas que aún usan la carpeta actual. Termínalas o quítalas antes.
 network-folder-error-failed = No se pudo cambiar la carpeta.
 network-seeding = Compartir
@@ -1235,6 +1241,10 @@ files-not-readable = No se puede leer
 files-selected = { $count ->
     [one] 1 archivo, { $size }
    *[other] { $count } archivos, { $size }
+}
+files-ignored = { $count ->
+    [one] Se ignoró 1 parte de este enlace
+   *[other] Se ignoraron { $count } partes de este enlace
 }
 files-free = { $size } libres
 files-download = Descargar

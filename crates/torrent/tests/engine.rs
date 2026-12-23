@@ -1178,3 +1178,96 @@ fn lan_peers_are_refused_unless_allowed() {
         "refused: the peer is never called"
     );
 }
+
+/// Whether a peer at `from` that knows the torrent gets the engine's
+/// handshake back from a listener on every interface of `listen`'s
+/// family, within `within`. librqbit answers a handshake for a torrent
+/// it has and closes the connection otherwise.
+fn answers_inbound(
+    allow_lan: bool,
+    listen: std::net::IpAddr,
+    from: std::net::IpAddr,
+    within: Duration,
+) -> bool {
+    use std::io::{Read as _, Write as _};
+    let temp = tempfile::tempdir().expect("temp");
+    let port = std::net::TcpListener::bind((listen, 0))
+        .and_then(|l| l.local_addr())
+        .expect("a free port")
+        .port();
+    let engine = common::session(
+        &temp.path().join("engine"),
+        NetworkSettings {
+            listen: Listen::On {
+                address: listen,
+                ports: port..=port,
+            },
+            allow_lan,
+            ..offline()
+        },
+    );
+    let meta = inspect(&engine, &fixture(12).torrent);
+    let Some(domain::download::InfoHash::V1(hash)) = meta.info_hashes.v1() else {
+        unreachable!("the fixture is v1")
+    };
+    engine.add(request(meta, &[0], false)).expect("add");
+    let mut hello = vec![19];
+    hello.extend_from_slice(b"BitTorrent protocol");
+    hello.extend_from_slice(&[0; 8]);
+    hello.extend_from_slice(&hash);
+    hello.extend_from_slice(b"-XX0000-000000000000");
+    let end = Instant::now() + within;
+    while Instant::now() < end {
+        if let Ok(mut peer) =
+            std::net::TcpStream::connect_timeout(&SocketAddr::new(from, port), SHORT)
+        {
+            peer.set_read_timeout(Some(Duration::from_secs(1)))
+                .expect("timeout");
+            let mut answer = [0; 68];
+            if peer.write_all(&hello).is_ok()
+                && peer.read_exact(&mut answer).is_ok()
+                && answer[28..48] == hash
+            {
+                return true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// A listener on every interface takes the LAN rule with it: a peer on
+/// a local address gets no answer unless the LAN is allowed, through an
+/// IPv4 listener, and through the dual-stack one, where an IPv4 peer
+/// arrives as an IPv4-mapped IPv6 address. The same peer is answered
+/// once allowed, so the refusal is the blocklist's doing.
+#[test]
+fn lan_peers_cannot_connect_in_unless_allowed() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let v4 = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    assert!(answers_inbound(true, v4, loopback, SHORT), "allowed, IPv4");
+    assert!(
+        !answers_inbound(false, v4, loopback, Duration::from_secs(3)),
+        "refused, IPv4"
+    );
+    if std::net::TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).is_err() {
+        return;
+    }
+    let both = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+    assert!(
+        answers_inbound(true, both, loopback, SHORT),
+        "allowed, mapped"
+    );
+    assert!(
+        !answers_inbound(false, both, loopback, Duration::from_secs(3)),
+        "refused, mapped"
+    );
+    let v6_loopback = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    if answers_inbound(true, both, v6_loopback, SHORT) {
+        assert!(
+            !answers_inbound(false, both, v6_loopback, Duration::from_secs(3)),
+            "refused, IPv6"
+        );
+    }
+}

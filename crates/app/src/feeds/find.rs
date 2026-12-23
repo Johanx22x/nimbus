@@ -10,8 +10,6 @@
 //! [`run`] blocks on the keyring and the network: run it off the UI
 //! thread. Everything else is pure.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use domain::{
     ids::WorkId,
     library::MediaKind,
@@ -22,7 +20,7 @@ use parser::{
     matching::{self, Comparison, Coverage, Holdings, Match, Strength, Titles, Work},
     release::{self, ReleaseName},
 };
-use sources::{Query, SearchError, link::ReleaseLink, search::Release};
+use sources::{Cancel, Query, SearchError, link::ReleaseLink, search::Release};
 use storage::Store;
 
 use super::{
@@ -173,16 +171,18 @@ pub enum Update {
 
 /// Searches every enabled feed of `service` for `query` and scores what
 /// comes back against `work`, telling `send` as it goes ([`Update`]).
-/// Once `cancel` is set nothing more is sent; the feeds still searching
-/// are left to end on their own. Blocks until every feed is done.
+/// Once `cancel` is set nothing more is sent, and the feeds still
+/// waiting for their turn stop waiting and send no request
+/// ([`sources::search_all_until`]); one already sent ends on its own.
+/// Blocks until every feed is done.
 pub fn run(
     service: &FeedsService,
     query: &str,
     work: &Work,
-    cancel: &AtomicBool,
+    cancel: &Cancel,
     mut send: impl FnMut(Update),
 ) {
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.is_cancelled() {
         return;
     }
     let searchable = service.searchable();
@@ -198,7 +198,7 @@ pub fn run(
             },
         })
         .collect();
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.is_cancelled() {
         return;
     }
     send(Update::Feeds {
@@ -218,8 +218,8 @@ pub fn run(
     }
     let feeds: Vec<&dyn sources::Feed> = opened.iter().map(AsRef::as_ref).collect();
     let query = Query::text(query.trim());
-    sources::search_all(&feeds, &query, |outcome| {
-        if cancel.load(Ordering::Relaxed) {
+    sources::search_all_until(&feeds, &query, cancel, |outcome| {
+        if cancel.is_cancelled() {
             return;
         }
         let Some(&index) = places.get(outcome.index) else {

@@ -894,6 +894,39 @@ fn chapters_open_with_the_reader_defaults_unless_the_work_has_its_own(cx: &mut T
 }
 
 #[gpui::test]
+fn an_open_reader_takes_a_new_default_fit(cx: &mut TestAppContext) {
+    use crate::settings::PageFit;
+    let mut app = app(cx);
+    app.continue_reading();
+    let view = app.view().unwrap();
+    view.update(app.cx, |v, cx| v.pick_fit(Fit::Height, cx));
+    app.draw();
+    assert_eq!(view.read_with(app.cx, |v, _| v.fit()), Fit::Height);
+    // As Settings → Reader does: a new default, and the kept fits gone.
+    app.cx.update(|_, cx| {
+        Prefs::update(cx, |s| {
+            s.reader.fit = PageFit::Width;
+            s.reader_layout.fits.clear();
+        });
+    });
+    app.draw();
+    let fits = view.read_with(app.cx, |v, _| v.layout().fits);
+    assert_eq!(fits, [Fit::Width, Fit::Width, Fit::Width]);
+    assert!(
+        app.cx
+            .update(|_, cx| Prefs::settings(cx).reader_layout.fits.is_empty()),
+        "taking the default writes nothing back"
+    );
+    // A fit picked in the reader after it holds, and another setting
+    // changing leaves it be.
+    view.update(app.cx, |v, cx| v.pick_fit(Fit::Page, cx));
+    app.cx
+        .update(|_, cx| Prefs::update(cx, |s| s.reader.rtl = !s.reader.rtl));
+    app.draw();
+    assert_eq!(view.read_with(app.cx, |v, _| v.fit()), Fit::Page);
+}
+
+#[gpui::test]
 fn a_book_that_names_no_direction_opens_right_to_left_by_default(cx: &mut TestAppContext) {
     let mut app = app(cx);
     app.continue_reading();

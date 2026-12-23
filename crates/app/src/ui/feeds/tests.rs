@@ -324,6 +324,73 @@ fn a_test_shows_what_came_back_and_offers_the_indexers_categories(cx: &mut TestA
 }
 
 #[gpui::test]
+fn a_torznab_feed_that_answers_plain_rss_offers_the_switch(cx: &mut TestAppContext) {
+    let rig = fake_service();
+    rig.feed.put([release("any", "Example Manga v01", 1)]);
+    rig.feed.set_kind(sources::feed::FeedKind::Rss);
+    rig.feed
+        .set_caps(Some(Err(SearchError::Feed(ParseError::NotAFeed))));
+    let mut s = open(&rig, cx);
+    s.click("feeds-add");
+    s.click("feed-kind-torznab");
+    add_fields(&mut s, "My feed", PLAIN, None);
+    s.click("feed-run-test");
+    assert!(s.drawn("feed-test-report"));
+    // The format it reads as, not the caps request's failure.
+    assert!(s.drawn("feed-kind-mismatch"));
+    assert!(!s.drawn("feed-caps-error"));
+    let notice = s.cx.update(|_, cx| {
+        let mut args = FluentArgs::new();
+        args.set("kind", cx.t("feeds-kind-rss").to_string());
+        args.set("chosen", cx.t("feeds-kind-torznab").to_string());
+        cx.t_args("feeds-kind-mismatch", &args)
+    });
+    assert!(
+        notice.contains("RSS") && notice.contains("Torznab"),
+        "{notice}"
+    );
+
+    s.click("feed-kind-switch");
+    assert_eq!(s.with_editor(FeedEditor::kind), FeedKind::Rss);
+    assert!(!s.drawn("feed-kind-mismatch"));
+    assert!(!s.drawn("feed-caps-error"), "no categories for RSS");
+    s.click("feed-save");
+    assert_eq!(s.feeds()[0].kind(), FeedKind::Rss);
+}
+
+#[gpui::test]
+fn an_rss_feed_that_answers_torznab_offers_the_switch(cx: &mut TestAppContext) {
+    let rig = fake_service();
+    rig.feed.put([release("any", "Example Manga v01", 1)]);
+    let mut s = open(&rig, cx);
+    s.click("feeds-add");
+    s.click("feed-kind-rss");
+    add_fields(&mut s, "My feed", PLAIN, None);
+    s.click("feed-run-test");
+    assert!(s.drawn("feed-kind-mismatch"));
+    s.click("feed-kind-switch");
+    assert_eq!(s.with_editor(FeedEditor::kind), FeedKind::Torznab);
+    assert!(!s.drawn("feed-kind-mismatch"));
+}
+
+#[gpui::test]
+fn an_empty_torznab_answer_is_not_called_rss(cx: &mut TestAppContext) {
+    // Torznab is told apart by its item attributes: with no item, an
+    // answer reads as RSS whatever it is, so nothing is offered.
+    let rig = fake_service();
+    rig.feed.set_kind(sources::feed::FeedKind::Rss);
+    rig.feed.set_caps(Some(Err(SearchError::Timeout)));
+    let mut s = open(&rig, cx);
+    s.click("feeds-add");
+    s.click("feed-kind-torznab");
+    add_fields(&mut s, "My feed", PLAIN, None);
+    s.click("feed-run-test");
+    assert!(s.drawn("feed-test-report"));
+    assert!(!s.drawn("feed-kind-mismatch"));
+    assert!(s.drawn("feed-caps-error"));
+}
+
+#[gpui::test]
 fn errors_are_said_in_our_words_never_the_servers(cx: &mut TestAppContext) {
     let rig = fake_service();
     let mut s = open(&rig, cx);
@@ -615,4 +682,44 @@ fn the_editor_and_the_list_fit_a_narrow_window_and_do_not_stretch_a_wide_one(
             );
         }
     }
+}
+
+#[test]
+fn an_answer_reads_as_another_kind_only_when_it_is_sure() {
+    use editor::read_as;
+    use sources::feed::FeedKind as Format;
+    let answer = |kind: Format, kept: usize, caps: Option<Result<Caps, SearchError>>| TestReport {
+        kind,
+        kept,
+        dropped: sources::link::DropCounts::default(),
+        skipped: 0,
+        truncated: false,
+        incomplete: false,
+        sample: Vec::new(),
+        caps,
+    };
+    let rss = answer(Format::Rss, 1, Some(Err(SearchError::Timeout)));
+    assert_eq!(read_as(FeedKind::Torznab, &rss), Some(FeedKind::Rss));
+    assert_eq!(read_as(FeedKind::Rss, &rss), None);
+    assert_eq!(read_as(FeedKind::Atom, &rss), Some(FeedKind::Rss));
+    // Capabilities that answered say Torznab, whatever the items say.
+    let caps_ok = answer(Format::Rss, 1, Some(Ok(caps())));
+    assert_eq!(read_as(FeedKind::Torznab, &caps_ok), None);
+    // An item the parser skipped or the link rules dropped counts too.
+    let mut skipped = answer(Format::Rss, 0, None);
+    skipped.skipped = 1;
+    assert_eq!(read_as(FeedKind::Torznab, &skipped), Some(FeedKind::Rss));
+    let mut dropped = answer(Format::Rss, 0, None);
+    dropped.dropped.add(sources::link::DropReason::ALL[0]);
+    assert_eq!(read_as(FeedKind::Torznab, &dropped), Some(FeedKind::Rss));
+    assert_eq!(
+        read_as(FeedKind::Torznab, &answer(Format::Rss, 0, None)),
+        None
+    );
+    // An empty answer of another root is still told apart.
+    let atom = answer(Format::Atom, 0, None);
+    assert_eq!(read_as(FeedKind::Torznab, &atom), Some(FeedKind::Atom));
+    let torznab = answer(Format::Torznab, 1, None);
+    assert_eq!(read_as(FeedKind::Rss, &torznab), Some(FeedKind::Torznab));
+    assert_eq!(read_as(FeedKind::Torznab, &torznab), None);
 }

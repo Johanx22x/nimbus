@@ -33,6 +33,7 @@ mod root;
 pub mod seeding;
 pub mod session;
 mod subscribers;
+pub mod trackers;
 
 pub use bencode::DecodeError;
 pub use engine::{
