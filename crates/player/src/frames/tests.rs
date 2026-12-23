@@ -425,7 +425,7 @@ fn the_greeting_waits_for_the_helpers_hello_and_nothing_else() {
     let started = Instant::now();
     assert_eq!(
         greet(teno, Duration::from_millis(50)).unwrap_err(),
-        SessionEnd::Channel
+        SessionEnd::NoAnswer
     );
     assert!(started.elapsed() >= Duration::from_millis(50));
     assert_eq!(helper.recv().unwrap(), Driver::start());
@@ -457,4 +457,124 @@ fn the_greeting_waits_for_the_helpers_hello_and_nothing_else() {
         greet(teno, Duration::from_secs(5)).unwrap_err(),
         SessionEnd::Closed
     );
+}
+
+/// A sink that hands each frame and its release to the test.
+struct Pass(mpsc::Sender<(u32, u64, FrameRelease)>);
+
+impl FrameSink for Pass {
+    fn feedback(&self) -> Feedback {
+        feedback()
+    }
+    fn size(&self) -> Size {
+        SIZE
+    }
+    fn frame(&mut self, frame: ValidatedFrame<OwnedFd>, release: FrameRelease) {
+        let _ = self.0.send((frame.slot(), frame.sequence(), release));
+    }
+}
+
+/// A memfd, measured as a dmabuf of the main device's exporter: what
+/// the socket thread needs to accept a frame with no GPU.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the shape `serve` takes: each fd handed over as received"
+)]
+fn as_dmabuf(fd: ReceivedFd<OwnedFd>) -> ReceivedFd<OwnedFd> {
+    let fd = fd.fd().try_clone().unwrap();
+    ReceivedFd::for_tests(
+        fd,
+        FdFacts::for_tests(
+            DMA_BUF_MAGIC,
+            Some(1 << 20),
+            Some("drm"),
+            Some(FileId { dev: 1, ino: 100 }),
+        ),
+    )
+}
+
+#[test]
+fn an_accepted_frame_reaches_the_sink_and_its_release_reaches_the_helper() {
+    let (teno, helper) = ends();
+    let (to_test, frames) = mpsc::channel();
+    let notices = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        let notices = &notices;
+        let teno_side = scope.spawn(move || {
+            let greeted = greet(teno, std::time::Duration::from_secs(5)).unwrap();
+            let mut sink = Pass(to_test);
+            serve(
+                greeted,
+                &mut sink,
+                &|n| notices.lock().unwrap().push(n),
+                &as_dmabuf,
+            );
+        });
+        assert_eq!(helper.recv().unwrap(), Driver::start());
+        helper.send(&hello(4), &[]).unwrap();
+        assert!(matches!(helper.recv().unwrap(), ToHelper::Formats(_)));
+        assert!(matches!(
+            helper.recv().unwrap(),
+            ToHelper::SetSize { serial: 1, .. }
+        ));
+        helper.send(&ToTeno::PoolReset { serial: 1 }, &[]).unwrap();
+        let fd = memfd();
+        helper
+            .send(&ToTeno::FrameReady(frame(3, 9, 64)), &[fd.as_fd()])
+            .unwrap();
+        let (slot, sequence, release) = frames
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the frame reached the sink");
+        assert_eq!((slot, sequence), (3, 9));
+        // Held: nothing goes back until the sink lets go.
+        release.release();
+        assert_eq!(
+            helper.recv().unwrap(),
+            ToHelper::FrameReleased {
+                slot: 3,
+                sequence: 9
+            }
+        );
+        drop(helper);
+        teno_side.join().unwrap();
+    });
+    assert_eq!(
+        notices.into_inner().unwrap(),
+        [
+            FrameNotice::Format {
+                fourcc: AB24,
+                modifier: MOD_LINEAR
+            },
+            FrameNotice::Ended(SessionEnd::Closed)
+        ]
+    );
+}
+
+#[test]
+fn a_stopper_ends_the_session_while_the_helper_keeps_its_socket_open() {
+    use std::time::Duration;
+    let (teno, helper) = ends();
+    helper.send(&hello(4), &[]).unwrap();
+    let greeted = greet(teno, Duration::from_secs(5)).unwrap();
+    let stopper = greeted.stopper();
+    let (done, ended) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let mut sink = Keep {
+            frames: Vec::new(),
+            resets: 0,
+        };
+        run(greeted, &mut sink, &|n| {
+            let _ = done.send(n);
+        });
+    });
+    // The helper (or a fork of it) holds its end and says nothing.
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(ended.try_recv().is_err(), "the session ran on");
+    stopper.stop();
+    assert_eq!(
+        ended.recv_timeout(Duration::from_secs(2)).unwrap(),
+        FrameNotice::Ended(SessionEnd::Stopped)
+    );
+    thread.join().unwrap();
+    drop(helper);
 }

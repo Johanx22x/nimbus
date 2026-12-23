@@ -353,6 +353,19 @@ fn gpu_the_helper_exits_when_its_frame_socket_closes() {
         }
     );
     assert!(helper.exit().is_none());
+    // Its IPC socket (fd 0) is close-on-exec, and the security flags
+    // were read back over it all the same (`spawn` checks them).
+    let fdinfo = std::fs::read_to_string(format!("/proc/{}/fdinfo/0", helper.pid())).unwrap();
+    let flags = fdinfo
+        .lines()
+        .find_map(|l| l.strip_prefix("flags:"))
+        .map(|f| u32::from_str_radix(f.trim(), 8).unwrap())
+        .unwrap();
+    assert_ne!(
+        flags & 0o2_000_000,
+        0,
+        "fd 0 is not close-on-exec: {fdinfo}"
+    );
     // The IPC socket stays open; only the frame socket closes.
     drop(greeted);
     let deadline = Instant::now() + Duration::from_secs(5);

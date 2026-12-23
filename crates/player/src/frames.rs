@@ -104,6 +104,30 @@ pub enum SessionEnd {
     Session(SessionError),
     /// The helper reported an error.
     Helper(ErrorCode),
+    /// The helper did not answer the hello in time.
+    NoAnswer,
+    /// Teno stopped it ([`Stopper::stop`]).
+    Stopped,
+}
+
+/// Ends a [`run`] from another thread, whatever the helper does: Teno
+/// never waits on the peer to close the socket (a fork of the helper
+/// may hold it open).
+#[derive(Clone, Debug)]
+pub struct Stopper(Arc<OwnedFd>);
+
+impl Stopper {
+    fn new() -> Result<Self, SessionEnd> {
+        eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
+            .map(|fd| Self(Arc::new(fd)))
+            .map_err(|_| SessionEnd::Channel)
+    }
+
+    /// Ends the session: [`run`] returns soon after, with
+    /// [`SessionEnd::Stopped`].
+    pub fn stop(&self) {
+        let _ = rustix::io::write(&*self.0, &1u64.to_ne_bytes());
+    }
 }
 
 /// What [`run`] tells the player about the session.
@@ -334,6 +358,7 @@ impl Drop for FrameRelease {
 pub struct Greeted {
     end: TenoEnd,
     hello: ToTeno,
+    stop: Stopper,
 }
 
 impl Greeted {
@@ -341,6 +366,12 @@ impl Greeted {
     #[must_use]
     pub fn hello(&self) -> &ToTeno {
         &self.hello
+    }
+
+    /// What ends the [`run`] of this session.
+    #[must_use]
+    pub fn stopper(&self) -> Stopper {
+        self.stop.clone()
     }
 }
 
@@ -358,22 +389,23 @@ impl std::fmt::Debug for Greeted {
 /// context set"), so Teno loads nothing until this returns.
 ///
 /// # Errors
-/// [`SessionEnd`]: no answer in time ([`SessionEnd::Channel`]), an
+/// [`SessionEnd`]: no answer in time ([`SessionEnd::NoAnswer`]), an
 /// error from the helper, or anything but a hello.
 pub fn greet(socket: OwnedFd, timeout: std::time::Duration) -> Result<Greeted, SessionEnd> {
     let end = TenoEnd::new(Channel::from_fd(socket)).map_err(|_| SessionEnd::Channel)?;
+    let stop = Stopper::new()?;
     end.send(&Driver::start()).map_err(|e| channel_end(&e))?;
     let deadline = Instant::now() + timeout;
     loop {
         match end.recv().map_err(|e| channel_end(&e))? {
-            Some((hello @ ToTeno::Hello { .. }, _)) => return Ok(Greeted { end, hello }),
+            Some((hello @ ToTeno::Hello { .. }, _)) => return Ok(Greeted { end, hello, stop }),
             Some((ToTeno::Error { code, .. }, _)) => return Err(SessionEnd::Helper(code)),
             Some(_) => return Err(SessionEnd::Protocol),
             None => {}
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(SessionEnd::Channel);
+            return Err(SessionEnd::NoAnswer);
         }
         let wait = rustix::event::Timespec {
             tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
@@ -388,10 +420,22 @@ pub fn greet(socket: OwnedFd, timeout: std::time::Duration) -> Result<Greeted, S
 }
 
 /// Runs the session that [`greet`] started until it ends, telling
-/// `notify` what happened. Blocks: run it on a thread of its own.
+/// `notify` what happened, or until its [`Stopper`] stops it. Blocks:
+/// run it on a thread of its own.
 pub fn run(greeted: Greeted, sink: &mut dyn FrameSink, notify: &dyn Fn(FrameNotice)) {
+    serve(greeted, sink, notify, &|fd| fd);
+}
+
+/// [`run`], each received fd passed through `measured` first: the
+/// identity, but for tests that give memfds the facts of a dmabuf.
+fn serve(
+    greeted: Greeted,
+    sink: &mut dyn FrameSink,
+    notify: &dyn Fn(FrameNotice),
+    measured: &dyn Fn(ReceivedFd<OwnedFd>) -> ReceivedFd<OwnedFd>,
+) {
     let mut driver = Driver::new(sink.feedback(), sink.size());
-    let Greeted { end, hello } = greeted;
+    let Greeted { end, hello, stop } = greeted;
     let Ok(wake) = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK) else {
         notify(FrameNotice::Ended(SessionEnd::Channel));
         return;
@@ -432,6 +476,7 @@ pub fn run(greeted: Greeted, sink: &mut dyn FrameSink, notify: &dyn Fn(FrameNoti
         let mut fds = [
             PollFd::new(&end, PollFlags::IN),
             PollFd::new(&*wake, PollFlags::IN),
+            PollFd::new(&*stop.0, PollFlags::IN),
         ];
         match poll(&mut fds, None) {
             Ok(_) | Err(Errno::INTR) => {}
@@ -439,6 +484,10 @@ pub fn run(greeted: Greeted, sink: &mut dyn FrameSink, notify: &dyn Fn(FrameNoti
                 steps.extend(driver.lost(SessionEnd::Channel));
                 continue;
             }
+        }
+        if !fds[2].revents().is_empty() {
+            steps.extend(driver.lost(SessionEnd::Stopped));
+            continue;
         }
         let mut buf = [0u8; 8];
         let _ = rustix::io::read(&*wake, &mut buf);
@@ -449,6 +498,7 @@ pub fn run(greeted: Greeted, sink: &mut dyn FrameSink, notify: &dyn Fn(FrameNoti
         while !driver.ended() {
             match end.recv() {
                 Ok(Some((message, fds))) => {
+                    let fds = fds.into_iter().map(measured).collect();
                     steps.extend(driver.receive(message, fds, Instant::now()));
                 }
                 Ok(None) => break,

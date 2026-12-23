@@ -251,6 +251,35 @@ pub enum SpawnError {
     FlagNotApplied(&'static str),
 }
 
+impl SpawnError {
+    /// Whether trying again would fail the same way: the binary, the
+    /// sandbox, a flag mpv overrode, a folder, or the helper's own
+    /// failure (an error, a hello Teno does not speak, an exit before
+    /// it). Running out of fds or threads, a slow start and the like
+    /// may pass.
+    #[must_use]
+    pub fn repeats(&self) -> bool {
+        use crate::frames::SessionEnd;
+        match self {
+            Self::BadFolder(_) | Self::Binary(_) | Self::Sandbox(_) | Self::FlagNotApplied(_) => {
+                true
+            }
+            Self::Frames(end) => matches!(
+                end,
+                SessionEnd::Closed
+                    | SessionEnd::Protocol
+                    | SessionEnd::Session(_)
+                    | SessionEnd::Helper(_)
+            ),
+            Self::RunDir(_)
+            | Self::Socket(_)
+            | Self::Spawn(_)
+            | Self::Thread(_)
+            | Self::NoAnswer(_) => false,
+        }
+    }
+}
+
 /// How the process ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exit {
@@ -302,14 +331,60 @@ pub(crate) struct Reaper {
     /// The child is bubblewrap, which exits with `128 + n` when mpv is
     /// ended by signal `n`.
     wrapped: bool,
+    /// The child leads a process group of its own, killed with it (the
+    /// helper, ADR 0034): what it forked dies too, unless it left the
+    /// group.
+    group: bool,
 }
 
 impl Reaper {
+    pub(crate) fn new(child: Child, wrapped: bool, group: bool) -> Self {
+        Self {
+            child: Mutex::new(child),
+            exit: OnceLock::new(),
+            killed: AtomicBool::new(false),
+            wrapped,
+            group,
+        }
+    }
+
+    /// SIGKILL to the child's process group. Only while the child is
+    /// not reaped: until then its PID, and so the group's id, cannot be
+    /// another process's.
+    fn kill_group(&self, child: &Child) {
+        if !self.group {
+            return;
+        }
+        if let Some(pid) = i32::try_from(child.id())
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+
     fn try_exit(&self) -> Option<Exit> {
         if let Some(exit) = self.exit.get() {
             return Some(*exit);
         }
         let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.group {
+            // It exited by itself: what it left in its group goes before
+            // it is reaped (WNOWAIT keeps its zombie, and the group id).
+            let pid = i32::try_from(child.id())
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)?;
+            let options = rustix::process::WaitIdOptions::EXITED
+                | rustix::process::WaitIdOptions::NOHANG
+                | rustix::process::WaitIdOptions::NOWAIT;
+            match rustix::process::waitid(rustix::process::WaitId::Pid(pid), options) {
+                Ok(Some(_)) => self.kill_group(&child),
+                Ok(None) => return None,
+                // Already reaped elsewhere cannot happen (only this
+                // reaps); let `try_wait` say.
+                Err(_) => {}
+            }
+        }
         let status = child.try_wait().ok().flatten()?;
         Some(*self.exit.get_or_init(|| Exit {
             status: self.unwrap(status),
@@ -341,6 +416,7 @@ impl Reaper {
         // `Child` has not been reaped (no exit is recorded), so its PID
         // is still ours and the signal reaches mpv and nothing else.
         self.killed.store(true, Ordering::Relaxed);
+        self.kill_group(&child);
         let _ = child.kill();
         let status = child.wait();
         drop(child);
@@ -476,12 +552,11 @@ impl MpvProcess {
         // cannot land on another process. A failure is ignored: the
         // dump stays as the system configures it.
         let _ = no_core_dumps(pid);
-        let reaper = Arc::new(Reaper {
-            child: Mutex::new(child),
-            exit: OnceLock::new(),
-            killed: AtomicBool::new(false),
-            wrapped: matches!(mechanism, Some(Mechanism::Bubblewrap(_))),
-        });
+        let reaper = Arc::new(Reaper::new(
+            child,
+            matches!(mechanism, Some(Mechanism::Bubblewrap(_))),
+            false,
+        ));
 
         let (client, event_loop) = connect(reader_half, writer_half);
         let (tx, notices) = sync_channel(EVENT_QUEUE);

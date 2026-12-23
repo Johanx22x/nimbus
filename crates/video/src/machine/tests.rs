@@ -244,7 +244,7 @@ fn the_watchdog_ends_a_hold_too() {
     let (mut m, now) = showing(2);
     let _ = m.painted(now);
     // A geometry change just before: its hold has not run out.
-    let late = now + WATCHDOG - HOLD_LIMIT / 2;
+    let late = now + WATCHDOG.saturating_sub(HOLD_LIMIT / 2);
     let _ = m.place(Rect { width: 700, ..AREA }, late, &readable);
     let actions = m.tick(now + WATCHDOG, &|_| false);
     assert!(actions.contains(&Action::Kill));

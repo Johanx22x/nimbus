@@ -62,9 +62,11 @@ crate is Teno's side, so the name would mix the two).
 `HelperProcess` passes mpv's JSON IPC as the helper's **stdin**, read
 with `input-ipc-client=fd://0`, the same flag and the same read-back as
 M3. The frame socket (`SOCK_SEQPACKET`) is the helper's **stdout**. The
-helper first checks both socket types. It then moves the frame socket
-to a close-on-exec fd and points fd 1 at stderr, so a stray print from a
-library cannot reach either channel.
+helper first checks both socket types and makes fd 0 close-on-exec (mpv
+reads only the number; it sets the flag itself too, but only once its IPC
+starts). It then moves the frame socket to a close-on-exec fd and points
+fd 1 at stderr, so a stray print from a library cannot reach either
+channel.
 
 Rejected:
 
@@ -135,7 +137,10 @@ first, with `Window`.
   this is `Output(VideoOutput::Window)`.
 - `PlayerEvent::Decoder { load, hwdec }` with `hwdec-current`, read over
   the IPC after each load's first playback restart. mpv's "no" becomes
-  `None`, so a silent software fallback shows.
+  `None`, so a silent software fallback shows. A helper that does not
+  answer holds the player's worker up to the 5 s reply timeout once per
+  load. That is off the UI thread and the same wait as M3's commands,
+  so it is accepted.
 
 Rejected: a new frame-protocol message. It would only be the helper's
 word for something Teno can read or check itself, and it would grow
@@ -143,12 +148,29 @@ ADR 0032's surface.
 
 ### The fallback
 
-If the helper cannot start (no hello, a failed flag read-back, a spawn
-error), `HelperPlayer` starts the window player with the options it was
-given, and stays on it for the player's life. Without a fallback, the
-load ends `Unavailable`. Rejected: retrying the helper on each load. A
-helper that failed once (no GPU, no libmpv, a sandbox refusal) will
-fail again, and every load would pay for the start timeout.
+If the helper cannot start, `HelperPlayer` starts the window player
+with the options it was given. Without a fallback, the load ends
+`Unavailable`. What happens next depends on whether the failure will
+repeat (`SpawnError::repeats`):
+
+- **It repeats**: the binary or a folder fails its checks, there is no
+  sandbox, mpv overrode a flag, or the helper failed by itself (an error
+  message, a hello Teno does not speak, an exit before the hello). The
+  window player stays for the player's life.
+- **It may pass**: a timeout (no hello, or no IPC reply, in the start
+  timeout), or running out of fds, threads or the like. The helper is
+  tried again for the next process after a backoff of 2, 4, 8 ...
+  seconds, at most a minute. A window player running then is replaced
+  at the next load.
+
+Rejected:
+
+- **Sticky on any failure** (this ADR's first version). A slow start
+  under load, or a moment out of fds, would cost the helper for the
+  player's life.
+- **Retrying on every load.** A helper that cannot work (no GPU, no
+  libmpv, a sandbox refusal) would make every load pay for the start
+  timeout.
 
 ### Frames go to a sink
 
@@ -167,11 +189,44 @@ holds the slot states, the pinned dmabuf inode, the serials and a cap
 on rejects. Releases from the sink come back to that thread through an
 eventfd.
 
+The thread's notices (the first frame's format, the session's end) go
+to a channel of the process's own. A session has at most two, so that
+channel needs no bound. The worker's inbox only gets a nudge, which may
+be dropped when the inbox is full, because the worker reads the
+notices after every item anyway. A session that ends before its helper
+is logged and reported as `PlayerEvent::FramesEnded { reason }`.
+
+### Shutting a helper down never waits on it
+
+Teno never waits for the helper to close a socket. A taken-over helper
+might fork without exec, and under Landlock alone (no PID namespace)
+the fork would outlive a SIGKILL of the helper and keep the frame
+socket open. So:
+
+- the frame session polls a stop eventfd of Teno's own
+  (`frames::Stopper`). Stopping the process, or dropping it after the
+  helper exited by itself, writes it and then joins the thread;
+- the helper runs in a process group of its own
+  (`CommandExt::process_group(0)`, safe std). Teno kills the whole group
+  when it kills the helper. When the helper exits by itself, Teno kills
+  the group as soon as it sees the exit: `waitid` with `WNOWAIT` keeps
+  the helper's zombie, and with it the group's id, until then.
+
+What remains: a fork that calls `setsid` leaves the group and is not
+killed. It stays in the helper's Landlock domain, with nothing the
+helper could not reach, and Teno no longer waits on it. Under
+bubblewrap, the PID namespace ends every process in it when the helper
+dies. Rejected: killing every process of the session or uid (that would
+kill processes that are not Teno's), and cgroups (they need systemd or
+a cgroup delegated to Teno, which it cannot count on).
+
 ### Teno never links render
 
 `scripts/link-policy.sh` (run in CI's fmt job) checks
 `cargo tree -i render` and `cargo tree -p app` over normal and build
-edges. Only the helper may depend on render.
+edges, with all features on. Only the helper may depend on render. CI's
+test job also builds the app and checks that its `NEEDED` entries
+(`readelf -d`) name neither libmpv nor libgbm.
 
 ## Consequences
 
@@ -190,5 +245,7 @@ edges. Only the helper may depend on render.
 
 - A frame-protocol version with a fence fd: the helper stops waiting.
 - S5e's pacing: `pts` and `block_for_target_time` change.
-- A helper that can fail per file rather than per machine: the sticky
-  fallback would then cost too much.
+- A helper that can fail per file rather than per machine: a failure
+  that "repeats" would then cost too much.
+- A sandbox for the helper without a PID namespace and without
+  Landlock: the `setsid` escape would no longer be contained.

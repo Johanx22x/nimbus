@@ -215,6 +215,45 @@ fn a_helper_that_never_says_hello_is_not_used() {
     assert_eq!(std::fs::read_dir(player).unwrap().count(), 0);
 }
 
+/// A fork of the helper that keeps the frame socket (its stdout) must
+/// die with it, or Teno's frame session would wait on it for ever (ADR
+/// 0034). `body` forks a `sleep` and then waits or exits.
+fn a_fork_dies_with_the_helper(body: &str, shut_down: bool) {
+    use rustix::event::{PollFd, PollFlags, poll};
+    let tree = crate::process::sandbox::fake::Tree::new();
+    let (_dir, runtime, bin) = script(body);
+    let mut process = super::HelperProcess::spawn(&bin, &options(&tree, &runtime)).unwrap();
+    let frames = process.take_frames().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    if shut_down {
+        let _ = process.shutdown();
+    } else {
+        // It exits by itself; noticing that ends its group.
+        while process.exit().is_none() {
+            assert!(std::time::Instant::now() < deadline, "no exit seen");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    // Nobody holds the other end any more.
+    let mut fds = [PollFd::new(&frames, PollFlags::IN)];
+    let wait = rustix::event::Timespec {
+        tv_sec: 5,
+        tv_nsec: 0,
+    };
+    assert_eq!(poll(&mut fds, Some(&wait)).unwrap(), 1, "the fork lives on");
+    assert!(fds[0].revents().contains(PollFlags::HUP));
+}
+
+#[test]
+fn a_fork_of_the_helper_is_killed_with_it() {
+    a_fork_dies_with_the_helper("sleep 300 &\nexec sleep 300", true);
+}
+
+#[test]
+fn a_fork_of_a_helper_that_exits_is_killed_when_the_exit_is_seen() {
+    a_fork_dies_with_the_helper("sleep 300 &\nexit 0", false);
+}
+
 /// A sink the fall back never uses.
 struct Unused;
 
@@ -237,85 +276,150 @@ impl crate::frames::FrameSink for Unused {
     }
 }
 
-/// Opens a file in a `HelperPlayer` whose helper exits at once, and
-/// returns the events until the load ended.
-fn open_without_a_helper(fallback: bool) -> Option<Vec<crate::PlayerEvent>> {
-    use crate::Player;
-    let binary = match crate::process::MpvBinary::find(None) {
-        Ok(binary) => binary,
+/// The installed mpv, or `None` when there is none: an mpv that is on
+/// `PATH` but refused fails the test rather than skipping it.
+fn installed_mpv() -> Option<crate::process::MpvBinary> {
+    match crate::process::MpvBinary::find(None) {
+        Ok(binary) => Some(binary),
         Err(e) => {
-            eprintln!("no usable mpv ({e}); skipped");
-            return None;
-        }
-    };
-    let tree = crate::process::sandbox::fake::Tree::new();
-    let (dir, runtime, bin) = script("exit 0");
-    let media = std::fs::canonicalize(dir.path()).unwrap().join("a.mkv");
-    std::fs::write(&media, b"not a video").unwrap();
-    let launch = super::super::HelperLaunch::new(&bin, options(&tree, &runtime));
-    let shots = runtime.join("shots");
-    let window = crate::process::LaunchOptions::new(&runtime, &shots)
-        .output(crate::process::Output::Headless)
-        .sandbox(crate::process::sandbox::for_tests());
-    let player = crate::HelperPlayer::new(
-        launch,
-        || Box::new(Unused),
-        fallback.then_some((binary, window)),
-    )
-    .unwrap();
-    let events = player.events();
-    let media = crate::Media::new(
-        crate::Location::file(&media).unwrap(),
-        domain::media::Container::Matroska,
-        "Example",
-    )
-    .unwrap();
-    let _ = player.open(media).unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let mut seen = Vec::new();
-    while std::time::Instant::now() < deadline {
-        match events.try_recv() {
-            Ok(event) => {
-                let ended = matches!(event, crate::PlayerEvent::Ended { .. });
-                seen.push(event);
-                if ended {
-                    player.shutdown();
-                    return Some(seen);
-                }
-            }
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            let on_path = std::env::var_os("PATH").is_some_and(|path| {
+                std::env::split_paths(&path).any(|dir| dir.join("mpv").is_file())
+            });
+            assert!(!on_path, "mpv is on PATH but was refused: {e}");
+            eprintln!("mpv is not installed ({e}); skipped");
+            None
         }
     }
-    panic!("the load never ended: {seen:?}");
+}
+
+/// A `HelperPlayer` on the helper script `body`, which counts its
+/// starts in a file, and a file to open that is not a video.
+struct Rig {
+    _dir: tempfile::TempDir,
+    _script: tempfile::TempDir,
+    _tree: crate::process::sandbox::fake::Tree,
+    player: crate::HelperPlayer,
+    events: async_channel::Receiver<crate::PlayerEvent>,
+    media: std::path::PathBuf,
+    starts: std::path::PathBuf,
+}
+
+impl Rig {
+    fn new(body: &str, fallback: Option<crate::process::MpvBinary>) -> Self {
+        let tree = crate::process::sandbox::fake::Tree::new();
+        let dir = tempfile::Builder::new()
+            .prefix("teno-helper-")
+            .tempdir()
+            .unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let starts = root.join("starts");
+        let (script_dir, runtime, bin) =
+            script(&format!("echo x >> '{}'\n{body}", starts.display()));
+        let media = root.join("a.mkv");
+        std::fs::write(&media, b"not a video").unwrap();
+        let launch = super::super::HelperLaunch::new(&bin, options(&tree, &runtime));
+        let window = fallback.map(|binary| {
+            let shots = runtime.join("shots");
+            let options = crate::process::LaunchOptions::new(&runtime, &shots)
+                .output(crate::process::Output::Headless)
+                .sandbox(crate::process::sandbox::for_tests());
+            (binary, options)
+        });
+        let player = crate::HelperPlayer::new(launch, || Box::new(Unused), window).unwrap();
+        let events = crate::Player::events(&player);
+        Self {
+            _dir: dir,
+            _script: script_dir,
+            _tree: tree,
+            player,
+            events,
+            media,
+            starts,
+        }
+    }
+
+    fn starts(&self) -> usize {
+        std::fs::read_to_string(&self.starts).map_or(0, |s| s.lines().count())
+    }
+
+    /// Opens the file and returns the events until its load ended.
+    fn open(&self) -> Vec<crate::PlayerEvent> {
+        use crate::Player;
+        let media = crate::Media::new(
+            crate::Location::file(&self.media).unwrap(),
+            domain::media::Container::Matroska,
+            "Example",
+        )
+        .unwrap();
+        let load = self.player.open(media).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut seen = Vec::new();
+        while std::time::Instant::now() < deadline {
+            match self.events.try_recv() {
+                Ok(event) => {
+                    let ended =
+                        matches!(event, crate::PlayerEvent::Ended { load: l, .. } if l == load);
+                    seen.push(event);
+                    if ended {
+                        return seen;
+                    }
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        panic!("the load never ended: {seen:?}");
+    }
+
+    fn quit(&self) {
+        use crate::Player;
+        self.player.quit().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Ok(crate::PlayerEvent::Exited { .. }) = self.events.try_recv() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("no exit");
+    }
+}
+
+fn ended_with(events: &[crate::PlayerEvent], reason: crate::EndReason) -> bool {
+    events
+        .iter()
+        .any(|e| matches!(e, crate::PlayerEvent::Ended { reason: r, .. } if *r == reason))
 }
 
 #[test]
 fn the_window_player_stands_in_when_the_helper_cannot_start() {
-    let Some(events) = open_without_a_helper(true) else {
+    let Some(mpv) = installed_mpv() else {
         return;
     };
+    let rig = Rig::new("exit 0", Some(mpv));
+    let events = rig.open();
     assert!(
         events.contains(&crate::PlayerEvent::Output(crate::VideoOutput::Window)),
         "{events:?}"
     );
     // mpv started and tried the file (it is not a video).
+    assert!(ended_with(&events, crate::EndReason::Failed), "{events:?}");
+    // The helper's failure repeats: after a quit, even past a backoff,
+    // the next open goes straight to the window player.
+    rig.quit();
+    std::thread::sleep(crate::mpv::backoff_for_tests(1));
+    let events = rig.open();
     assert!(
-        events.iter().any(|e| matches!(
-            e,
-            crate::PlayerEvent::Ended {
-                reason: crate::EndReason::Failed,
-                ..
-            }
-        )),
+        events.contains(&crate::PlayerEvent::Output(crate::VideoOutput::Window)),
         "{events:?}"
     );
+    assert_eq!(rig.starts(), 1, "the helper was tried again");
+    rig.player.shutdown();
 }
 
 #[test]
-fn without_a_fall_back_the_load_is_unavailable() {
-    let Some(events) = open_without_a_helper(false) else {
-        return;
-    };
+fn without_a_fall_back_the_load_is_unavailable_and_the_helper_not_tried_again() {
+    let rig = Rig::new("exit 0", None);
+    let events = rig.open();
     assert!(
         !events
             .iter()
@@ -323,13 +427,39 @@ fn without_a_fall_back_the_load_is_unavailable() {
         "{events:?}"
     );
     assert!(
-        events.iter().any(|e| matches!(
-            e,
-            crate::PlayerEvent::Ended {
-                reason: crate::EndReason::Unavailable,
-                ..
-            }
-        )),
+        ended_with(&events, crate::EndReason::Unavailable),
         "{events:?}"
     );
+    assert_eq!(rig.starts(), 1);
+    // An exit before the hello is the helper's own failure: it repeats,
+    // so it is not tried again even after a backoff.
+    std::thread::sleep(crate::mpv::backoff_for_tests(1));
+    let events = rig.open();
+    assert!(
+        ended_with(&events, crate::EndReason::Unavailable),
+        "{events:?}"
+    );
+    assert_eq!(rig.starts(), 1, "the helper was tried again");
+    rig.player.shutdown();
+}
+
+#[test]
+fn a_helper_that_was_slow_to_start_is_tried_again_after_a_while() {
+    // It never answers the hello: the start times out, which may pass.
+    let rig = Rig::new("exec sleep 60", None);
+    let events = rig.open();
+    assert!(
+        ended_with(&events, crate::EndReason::Unavailable),
+        "{events:?}"
+    );
+    assert_eq!(rig.starts(), 1);
+    // Within the backoff: not tried.
+    let events = rig.open();
+    assert!(ended_with(&events, crate::EndReason::Unavailable));
+    assert_eq!(rig.starts(), 1, "tried again within the backoff");
+    // After it: tried again.
+    std::thread::sleep(crate::mpv::backoff_for_tests(1));
+    let _ = rig.open();
+    assert_eq!(rig.starts(), 2, "not tried again after the backoff");
+    rig.player.shutdown();
 }

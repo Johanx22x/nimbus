@@ -16,6 +16,12 @@
 mod mirror;
 mod worker;
 
+/// The worker's backoff after `failures` helper starts that may pass.
+#[cfg(test)]
+pub(crate) fn backoff_for_tests(failures: u32) -> Duration {
+    worker::backoff(failures)
+}
+
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
@@ -47,8 +53,9 @@ enum Inbox {
     Quit,
     /// A notice from the process of this generation.
     Notice(u64, Notice),
-    /// What the frame session of this generation's helper reported.
-    Frames(u64, crate::frames::FrameNotice),
+    /// The running helper's frame session has a notice (only a nudge:
+    /// the notices themselves are kept with the process).
+    Frames,
     Shutdown,
 }
 
