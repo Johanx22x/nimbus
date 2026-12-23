@@ -677,6 +677,15 @@ impl AppRoot {
             }
         })
         .detach();
+        // Play on the page with no usable mpv: the dialog says what to do.
+        cx.subscribe_in(
+            &work,
+            window,
+            |this, _, _: &super::work::MpvNeeded, window, cx| {
+                this.open_mpv_needed(window, cx);
+            },
+        )
+        .detach();
         cx.subscribe_in(
             &work,
             window,
@@ -2214,6 +2223,16 @@ mod tests {
         // Its pick would replace the episode the user just started.
         assert!(root.read_with(cx, |r, _| r.find_episodes().is_none()));
         assert!(root.read_with(cx, |r, _| r.file_selection().is_none()));
+    }
+
+    #[gpui::test]
+    fn play_on_the_page_with_no_mpv_opens_the_mpv_dialog(cx: &mut TestAppContext) {
+        let (root, cx) = one_click("[Example Subs] Example Anime - 04 [1080p][Sub EN]", 30, cx);
+        assert!(cx.debug_bounds("mpv-needed-backdrop").is_none());
+        let work = root.read_with(cx, |r, _| r.work.clone());
+        work.update(cx, |_, cx| cx.emit(crate::ui::work::MpvNeeded));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("mpv-needed-backdrop").is_some());
     }
 
     #[gpui::test]

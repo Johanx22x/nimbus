@@ -290,7 +290,11 @@ impl Rig<'_> {
         let services = self.services();
         services.update(self.cx, |s, cx| {
             s.apply(
-                Event::NowPlaying(Arc::new(NowPlaying { episode, snapshot })),
+                Event::NowPlaying(Arc::new(NowPlaying {
+                    episode,
+                    snapshot,
+                    ..NowPlaying::default()
+                })),
                 cx,
             );
         });
@@ -619,6 +623,7 @@ fn a_file_of_no_length_yet_has_no_position() {
     let now = NowPlaying {
         episode: Some(playback::Episode::Chapter(ChapterId::from_raw(1))),
         snapshot: snapshot.clone(),
+        ..NowPlaying::default()
     };
     assert_eq!(live_of(Some(&now), &[]).unwrap().at, None);
     snapshot.position = player::ipc::MediaTime::from_secs(5.0);
@@ -626,6 +631,7 @@ fn a_file_of_no_length_yet_has_no_position() {
     let now = NowPlaying {
         episode: now.episode,
         snapshot,
+        ..NowPlaying::default()
     };
     assert_eq!(live_of(Some(&now), &[]).unwrap().at, None);
     assert_eq!(live_of(None, &[]), None);

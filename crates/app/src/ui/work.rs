@@ -356,13 +356,10 @@ pub struct MpvNeeded;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlayingHere;
 
-/// How one-click Play picks a release: the defaults for the UI language,
-/// until Settings → Player keeps the user's own.
+/// How one-click Play picks a release: what Settings → Player keeps,
+/// its subtitle languages following the UI language until set.
 fn play_prefs(cx: &gpui::App) -> crate::feeds::find::anime::play::PlayPrefs {
-    let language = cx
-        .try_global::<crate::i18n::I18n>()
-        .map_or("en", crate::i18n::I18n::language);
-    crate::feeds::find::anime::play::PlayPrefs::for_ui_language(language)
+    crate::prefs::Prefs::play_prefs(cx)
 }
 
 /// "12:40", or "1:02:05" past the hour: a saved position, `secs` in.
