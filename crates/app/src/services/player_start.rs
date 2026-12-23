@@ -145,8 +145,8 @@ pub(crate) enum WaitingPlay {
 /// Who asks for a new look for mpv.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recheck {
-    /// Play, or the settings page shown: not within [`RECHECK_GAP`] of
-    /// the last look.
+    /// Play, or the settings page shown: not within 5 s of the last
+    /// look.
     Auto,
     /// The user's "Check again": whenever no look runs.
     Asked,
