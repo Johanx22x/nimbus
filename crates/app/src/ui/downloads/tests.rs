@@ -36,6 +36,8 @@ struct Counting {
     reads: std::sync::atomic::AtomicUsize,
     /// Strays to report with no service behind.
     strays: std::sync::atomic::AtomicUsize,
+    /// Episodes to report with no service behind.
+    episodes: Mutex<HashMap<DownloadId, Episodes>>,
 }
 
 impl Counting {
@@ -47,6 +49,7 @@ impl Counting {
             calls: Mutex::default(),
             reads: std::sync::atomic::AtomicUsize::default(),
             strays: std::sync::atomic::AtomicUsize::default(),
+            episodes: Mutex::default(),
         })
     }
 
@@ -58,6 +61,7 @@ impl Counting {
             calls: Mutex::default(),
             reads: std::sync::atomic::AtomicUsize::default(),
             strays: std::sync::atomic::AtomicUsize::default(),
+            episodes: Mutex::default(),
         })
     }
 
@@ -130,6 +134,23 @@ impl DownloadControl for Counting {
             Some(s) => s.library_folder(id),
             None => Ok(self.folder.clone()),
         }
+    }
+
+    fn episodes(&self, id: DownloadId) -> Result<Episodes, DownloadError> {
+        match &self.service {
+            Some(s) => s.episodes(id),
+            None => Ok(self
+                .episodes
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .unwrap_or_default()),
+        }
+    }
+
+    fn promote(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.call(format!("keep {id}"), |s| s.promote(id))
     }
 }
 
@@ -421,6 +442,7 @@ fn numbers_and_reasons_are_said_in_our_words(cx: &mut TestAppContext) {
     let mut private = s.item(st.seeding);
     let live = private.live.as_mut().expect("seeding live");
     live.private = true;
+    live.ratio_waived = true;
     live.seed_limits = live.seed_limits.default_for(true);
     let private = s.cx.update(|_, cx| {
         numbers(&private, cx)
@@ -435,6 +457,19 @@ fn numbers_and_reasons_are_said_in_our_words(cx: &mut TestAppContext) {
         "{private:?}"
     );
     assert!(private.iter().any(|t| t == "0 h of 72 h"), "{private:?}");
+    // A private torrent whose own limits have no ratio says only its
+    // ratio: the private default did not take one away.
+    let mut own = s.item(st.seeding);
+    let live = own.live.as_mut().expect("seeding live");
+    live.private = true;
+    live.seed_limits.ratio = None;
+    let own = s.cx.update(|_, cx| {
+        numbers(&own, cx)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    });
+    assert!(own.iter().any(|t| t == "Ratio 0.00"), "{own:?}");
     // A public torrent with no ratio limit says only its ratio.
     let mut public = s.item(st.seeding);
     let live = public.live.as_mut().expect("seeding live");
@@ -1059,3 +1094,56 @@ fn changes_during_a_read_are_read_once_more(cx: &mut TestAppContext) {
     assert_eq!(s.item(id).state, DownloadState::Seeding, "the latest");
     assert_eq!(s.control.reads.load(SeqCst), reads + 2, "one read more");
 }
+
+/// The role, label and toggled state of the node of the last
+/// accessibility tree whose element is `id`.
+fn a11y_toggle(s: &mut Screen<'_>, id: &str) -> Vec<(String, Option<String>, Option<String>)> {
+    s.cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let json =
+        s.cx.update(|window, _| window.debug_a11y_tree_json())
+            .expect("a tree was built");
+    let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let element = format!("Name({id:?})");
+    tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|n| n["element_id"].as_str() == Some(element.as_str()))
+        .map(|n| {
+            (
+                n["aria"]["role"].as_str().unwrap_or_default().to_owned(),
+                n["aria"]["label"].as_str().map(str::to_owned),
+                n["aria"]["toggled"].as_str().map(str::to_owned),
+            )
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn the_library_copy_box_is_a_checkbox_for_a_screen_reader(cx: &mut TestAppContext) {
+    use crate::i18n::Translate as _;
+    let st = states();
+    let mut s = open(Counting::over(&st.fx.service), 1280.0, cx);
+    s.cx.simulate_accessibility_activation();
+    s.click(sel("remove", st.done));
+    let label =
+        s.cx.update(|_, cx| cx.t("downloads-remove-library").to_string());
+    assert_eq!(
+        a11y_toggle(&mut s, "downloads-remove-library"),
+        [(
+            "CheckBox".to_owned(),
+            Some(label.clone()),
+            Some("False".to_owned())
+        )]
+    );
+    s.click("downloads-remove-library");
+    assert_eq!(
+        a11y_toggle(&mut s, "downloads-remove-library"),
+        [("CheckBox".to_owned(), Some(label), Some("True".to_owned()))],
+        "ticked"
+    );
+}
+
+mod anime;

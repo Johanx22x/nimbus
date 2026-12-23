@@ -463,7 +463,10 @@ impl Sidebar {
             .justify_center()
             .hover(move |s| s.bg(c.surface_raised))
             .cursor_pointer()
+            // Without a role GPUI exposes no node, so no name either.
+            .role(gpui::Role::Button)
             .aria_label(label.clone())
+            .aria_expanded(!rail)
             .aria_keyshortcuts(keys.clone())
             .tooltip(activity::tooltip(format!("{label} · {keys}").into()))
             .on_hover(cx.listener(|this, over: &bool, _, cx| {
@@ -508,6 +511,7 @@ impl Sidebar {
             .text_color(c.text_muted)
             .hover(move |s| s.border_color(c.border_strong).text_color(c.text_sub))
             .cursor_pointer()
+            .role(gpui::Role::Button)
             .aria_label(name.clone())
             .aria_keyshortcuts(keys.clone())
             .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenPalette)))
@@ -656,7 +660,10 @@ impl Sidebar {
                     .hover(move |s| s.text_color(c.text))
             })
             .cursor_pointer()
+            // A link to a screen; the one on screen is the selected one.
+            .role(gpui::Role::Link)
             .aria_label(label.clone())
+            .aria_selected(on)
             .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                 let next = if *over {
                     Some(route)

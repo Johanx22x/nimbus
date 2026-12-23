@@ -29,6 +29,7 @@ pub mod library;
 pub mod lists;
 pub mod login;
 pub mod multi_select;
+pub mod now_playing;
 pub mod palette;
 pub mod reading;
 pub mod remote_work;

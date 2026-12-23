@@ -13,7 +13,7 @@ use domain::playback::EpisodeProgress;
 use domain::time::Timestamp;
 use player::{Call, FakeMedia, FakePlayer, LoadId, Player as _};
 use sha1::{Digest as _, Sha1};
-use torrent::Cancel;
+use torrent::{Cancel, EngineError};
 
 use super::*;
 use crate::services::playback::{Episode, Playback, PlaybackError, StoreSink, StreamedCompanion};
@@ -326,4 +326,111 @@ fn another_download_lets_the_one_before_go() {
         .expect("plays");
     assert!(!s.playing());
     assert!(s.fx.service.lock().playing.contains(&other));
+}
+
+/// While the first bytes are on their way, what plays says so: the
+/// title, then where the stream stands; once mpv has the file it says
+/// no more.
+#[test]
+fn a_stream_says_it_loads_until_it_plays() {
+    let s = Streamed::new();
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let heard = Arc::clone(&reports);
+    s.playback
+        .set_report(Arc::new(move |now| heard.lock().unwrap().push(now)));
+    std::thread::scope(|scope| {
+        let played = scope.spawn(|| s.play(0));
+        let seen = |f: &dyn Fn(&crate::services::playback::NowPlaying) -> bool| {
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < until {
+                if reports.lock().unwrap().iter().any(f) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
+        assert!(seen(&|n| n.loading.as_ref().is_some_and(|l| l.title
+            == "Example Anime - 1"
+            && l.download == s.id)));
+        assert!(seen(&|n| n
+            .loading
+            .as_ref()
+            .is_some_and(|l| l.status.is_some())));
+        assert!(s.playback.loading().is_some());
+        s.first_piece_in();
+        played.join().unwrap().expect("plays");
+    });
+    assert!(s.playback.loading().is_none());
+}
+
+/// Cancel ends the wait for the first bytes: nothing plays, the
+/// download goes, and nothing says it loads.
+#[test]
+fn cancel_gives_up_a_stream_still_loading() {
+    let s = Streamed::new();
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let heard = Arc::clone(&reports);
+    s.playback
+        .set_report(Arc::new(move |now| heard.lock().unwrap().push(now)));
+    std::thread::scope(|scope| {
+        let played = scope.spawn(|| s.play(0));
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while s.playback.loading().is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.playback.cancel_loading();
+        let err = played.join().unwrap().expect_err("cancelled");
+        assert!(
+            matches!(
+                err,
+                PlaybackError::Stream(DownloadError::Engine(EngineError::Cancelled))
+            ),
+            "cancelled, not timed out: {err}"
+        );
+    });
+    assert!(s.playback.loading().is_none());
+    assert!(s.player.calls().is_empty(), "mpv never opened");
+    assert!(!s.playing());
+    let last = reports.lock().unwrap().last().cloned().expect("told");
+    assert!(last.loading.is_none());
+}
+
+/// A stream of a download in the cache says so until it is kept.
+#[test]
+fn a_cached_stream_says_so_until_kept() {
+    let s = Streamed::new();
+    s.first_piece_in();
+    s.play(0).expect("plays");
+    assert!(s.playback.current().cached);
+    s.playback.kept(DownloadId::from_raw(s.id.raw() + 1));
+    assert!(s.playback.current().cached, "another download");
+    s.playback.kept(s.id);
+    assert!(!s.playback.current().cached);
+}
+
+/// With "Save it to the library", a cached episode is kept as it starts
+/// playing; with the default it stays in the cache.
+#[test]
+fn a_stream_is_kept_as_it_starts_when_the_library_keeps_it() {
+    let s = Streamed::new();
+    s.first_piece_in();
+    s.play(0).expect("plays");
+    assert!(s.playback.current().cached, "the default keeps the cache");
+    assert_eq!(s.fx.stored(s.id).purpose, DownloadPurpose::Cache);
+
+    let s = Streamed::new();
+    s.playback
+        .set_settings(crate::services::playback::PlaySettings {
+            keeps: crate::settings::PlayKeeps::Library,
+            ..crate::services::playback::PlaySettings::default()
+        });
+    s.first_piece_in();
+    s.play(0).expect("plays");
+    assert_eq!(s.fx.stored(s.id).purpose, DownloadPurpose::Download);
+    assert!(!s.playback.current().cached);
+    assert_eq!(
+        s.playback.current().keeps,
+        crate::settings::PlayKeeps::Library
+    );
 }

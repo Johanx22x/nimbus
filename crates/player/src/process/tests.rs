@@ -292,6 +292,18 @@ fn path_is_searched_once_and_only_its_absolute_entries() {
         Err(FindError::NotFound)
     );
     assert_eq!(MpvBinary::find_in(None, None), Err(FindError::NotFound));
+    // The candidate is the file that would be checked, unchecked.
+    assert_eq!(MpvBinary::candidate(None, Some(&path)).unwrap(), second_bin);
+    assert_eq!(
+        MpvBinary::candidate(Some(&first_bin), Some(&path)).unwrap(),
+        first_bin,
+        "a configured path is taken as it is, even when missing"
+    );
+    assert_eq!(
+        MpvBinary::candidate(Some(Path::new("bin/mpv")), Some(&path)),
+        Err(FindError::NotAbsolute)
+    );
+    assert_eq!(MpvBinary::candidate(None, None), Err(FindError::NotFound));
 
     // A folder or a file without an execute bit named `mpv` is passed
     // over, not checked.
@@ -490,6 +502,7 @@ fn the_command_line_holds_every_security_flag_and_nothing_secret() {
         run_dir: &dir,
         screenshot_dir: "/home/someone/Pictures",
         own_config,
+        hwdec: !own_config,
         output,
         log_file,
     };
@@ -557,6 +570,15 @@ fn the_command_line_holds_every_security_flag_and_nothing_secret() {
     assert!(own.contains(&format!("--log-file={}", dir.log_file().display())));
     assert!(own.contains(&"--load-scripts=no".to_owned()));
     assert!(own.contains(&"--scripts-clr".to_owned()));
+    // Hardware decoding off is read back as off.
+    assert!(own.contains(&"--hwdec=no".to_owned()));
+    assert!(!own.contains(&"--hwdec=auto-safe".to_owned()));
+    let software = flags::security_flags(&plan(true, Output::Headless, true));
+    let hwdec = software
+        .iter()
+        .find(|f| f.name.as_str() == "options/hwdec")
+        .unwrap();
+    assert!(matches!(&hwdec.expect, crate::ipc::Scalar::List(v) if v == &["no"]));
 }
 
 // The read-back, against a scripted peer.
@@ -594,6 +616,7 @@ fn a_flag_that_did_not_take_refuses_the_process() {
         run_dir: &dir,
         screenshot_dir: "/home/someone/Pictures",
         own_config: false,
+        hwdec: true,
         output: Output::Headless,
         log_file: false,
     };

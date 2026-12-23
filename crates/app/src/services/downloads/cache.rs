@@ -414,7 +414,7 @@ impl DownloadService {
     ) -> Result<(), DownloadError> {
         let root = match kind {
             RootKind::Manga => Some(self.engine_root()),
-            RootKind::Anime => self.anime_engine_root.clone(),
+            RootKind::Anime => self.anime_engine_root(),
             RootKind::Cache => None,
         };
         let Some(root) = root else {

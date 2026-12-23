@@ -20,6 +20,13 @@
 //!   are said in our words ([`FailureReason::message`]).
 //! - **Removing** asks first, in a dialog that says in one line what goes;
 //!   deleting the library copy is off unless ticked.
+//! - **Anime** (M3 plan, flow G10): a row names the episodes it covers,
+//!   says whether it is in the stream cache, and is "Streaming" while
+//!   one of its videos plays, "Moving to library" while Keep moves it.
+//!   Play starts its next episode not watched, resumed where it stopped:
+//!   its library chapter when it has one, else streamed from the engine
+//!   with its subtitles and audio. Keep moves a cached one into the
+//!   library.
 
 #[cfg(test)]
 mod tests;
@@ -30,8 +37,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use domain::download::DownloadState;
-use domain::ids::DownloadId;
+use domain::download::{DownloadPurpose, DownloadState};
+use domain::episode::EpisodeRange;
+use domain::ids::{ChapterId, DownloadId};
+use domain::library::MediaKind;
 use fluent_bundle::FluentArgs;
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
@@ -45,6 +54,7 @@ use super::{
     feeds::tag,
     focusable,
     icons::{Icon, icon},
+    kind_badge,
     layout::{self, ContentBox},
     scrollbar, segmented, state_panel,
 };
@@ -54,7 +64,11 @@ use crate::{
     scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
         Changed, Services, convert,
-        downloads::{DownloadControl, DownloadRow, FailureReason, LinkChoice, size_text},
+        downloads::{
+            DownloadControl, DownloadRow, EpisodeFile, Episodes, FailureReason, LinkChoice,
+            size_text,
+        },
+        playback::{Episode, StreamedCompanion},
     },
     theme::Theme,
     ui::activity,
@@ -79,6 +93,8 @@ pub enum Filter {
     /// On its way: fetching, queued, downloading, checking, paused,
     /// being added to the library.
     Active,
+    /// In the stream cache.
+    Cache,
     /// Complete, and giving back to the swarm.
     Seeding,
     /// Finished.
@@ -88,9 +104,10 @@ pub enum Filter {
 }
 
 impl Filter {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::All,
         Self::Active,
+        Self::Cache,
         Self::Seeding,
         Self::Done,
         Self::Attention,
@@ -100,20 +117,27 @@ impl Filter {
         match self {
             Self::All => "downloads-filter-all",
             Self::Active => "downloads-filter-active",
+            Self::Cache => "downloads-filter-cache",
             Self::Seeding => "downloads-filter-seeding",
             Self::Done => "downloads-filter-done",
             Self::Attention => "downloads-filter-attention",
         }
     }
 
-    fn shows(self, group: Group) -> bool {
+    fn shows(self, item: &Item) -> bool {
         match self {
             Self::All => true,
-            Self::Active => group == Group::Active,
-            Self::Seeding => group == Group::Seeding,
-            Self::Done => group == Group::Done,
-            Self::Attention => group == Group::Attention,
+            Self::Active => item.group == Group::Active,
+            Self::Cache => item.cache,
+            Self::Seeding => item.group == Group::Seeding,
+            Self::Done => item.group == Group::Done,
+            Self::Attention => item.group == Group::Attention,
         }
+    }
+
+    /// Whether its segment shows with no row in it.
+    const fn always(self) -> bool {
+        !matches!(self, Self::Cache | Self::Attention)
     }
 }
 
@@ -156,6 +180,10 @@ impl Note {
 /// What a button of a row does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Act {
+    /// Play its next episode, resumed.
+    Play,
+    /// Keep a cached one: move it into the library.
+    Keep,
     /// Pause a download on its way.
     Pause,
     /// Resume a paused one.
@@ -181,6 +209,8 @@ pub enum Act {
 impl Act {
     const fn label(self) -> &'static str {
         match self {
+            Self::Play => "downloads-play",
+            Self::Keep => "downloads-keep",
             Self::Pause => "downloads-pause",
             Self::Resume => "downloads-resume",
             Self::StopSeeding => "downloads-stop-seeding",
@@ -196,6 +226,8 @@ impl Act {
 
     const fn selector(self) -> &'static str {
         match self {
+            Self::Play => "play",
+            Self::Keep => "keep",
             Self::Pause => "pause",
             Self::Resume => "resume",
             Self::StopSeeding => "stop-seeding",
@@ -222,6 +254,10 @@ pub enum Control {
 /// One download as the screen shows it, worked out when the rows are
 /// read, so that drawing reads nothing else.
 #[derive(Clone, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "separate facts: placed, cached, streaming, moving"
+)]
 pub struct Item {
     /// The download.
     pub id: DownloadId,
@@ -250,10 +286,20 @@ pub struct Item {
     /// Whether placement started, so files of it may be in the library
     /// ([`domain::download::Download::library_root`]).
     pub in_library: bool,
+    /// Manga or anime.
+    pub kind: MediaKind,
+    /// Whether it is in the stream cache rather than a download.
+    pub cache: bool,
+    /// Whether one of its videos plays now, streamed.
+    pub streaming: bool,
+    /// Whether Keep is moving it into the library.
+    pub moving: bool,
+    /// Its playable videos; empty for manga.
+    pub episodes: Episodes,
 }
 
 impl Item {
-    fn of(row: &DownloadRow, services: &Services) -> Option<Self> {
+    fn of(row: &DownloadRow, episodes: Option<&Episodes>, services: &Services) -> Option<Self> {
         let d = &row.download;
         let failure = row.failure();
         let note = match (d.state, &failure, &row.held) {
@@ -301,15 +347,58 @@ impl Item {
             note,
             work,
             in_library: d.library_root.is_some(),
+            kind: d.kind,
+            cache: d.purpose == DownloadPurpose::Cache,
+            streaming: services
+                .now_playing()
+                .and_then(|now| now.episode)
+                .is_some_and(
+                    |e| matches!(e, Episode::Streamed { download, .. } if download == d.id),
+                ),
+            moving: row.moving,
+            episodes: episodes.cloned().unwrap_or_default(),
         })
+    }
+
+    /// Whether the engine holds its files so that they can be streamed:
+    /// while it fetches, places or seeds them; a cached one paused or
+    /// queued, which playing resumes; and a cached one done seeding,
+    /// which keeps its files to be played again.
+    fn streams(&self) -> bool {
+        match self.state {
+            DownloadState::Downloading | DownloadState::Placing | DownloadState::Seeding => true,
+            DownloadState::Paused | DownloadState::Queued | DownloadState::Done => self.cache,
+            _ => false,
+        }
+    }
+
+    /// The video Play starts, if it offers Play.
+    #[must_use]
+    pub fn to_play(&self) -> Option<&EpisodeFile> {
+        if self.moving || self.streaming || self.note.is_some() {
+            return None;
+        }
+        self.episodes.next(self.streams())
     }
 
     /// The buttons it offers, in order.
     #[must_use]
     pub fn acts(&self) -> Vec<Act> {
-        let mut acts = Vec::with_capacity(3);
+        let mut acts = Vec::with_capacity(4);
+        if self.moving {
+            // Every action is refused until it is in place.
+            return acts;
+        }
+        if self.to_play().is_some() {
+            acts.push(Act::Play);
+        }
         if self.note.as_ref().is_some_and(Note::is_conflict) {
             acts.extend([Act::OpenWork, Act::KeepLink, Act::LinkPicked, Act::Unlink]);
+        } else if self.cache {
+            // Playing fetches and pauses it; it has no library folder.
+            if self.state != DownloadState::Failed {
+                acts.push(Act::Keep);
+            }
         } else {
             match self.state {
                 DownloadState::Metadata
@@ -328,6 +417,115 @@ impl Item {
         acts.push(Act::Remove);
         acts
     }
+}
+
+/// What Play asks the services for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlayRequest {
+    /// A chapter of the library.
+    Chapter {
+        /// The chapter.
+        chapter: ChapterId,
+        /// Its title for the player.
+        title: String,
+    },
+    /// A video of a download, streamed from the engine.
+    Stream {
+        /// The download.
+        download: DownloadId,
+        /// The video's index in the torrent.
+        file: usize,
+        /// Its subtitles and audio.
+        companions: Vec<StreamedCompanion>,
+        /// Its title for the player.
+        title: String,
+    },
+}
+
+impl PlayRequest {
+    /// The episode it plays, as playback names it.
+    fn episode(&self) -> Option<Episode> {
+        Some(match *self {
+            Self::Chapter { chapter, .. } => Episode::Chapter(chapter),
+            Self::Stream { download, file, .. } => Episode::Streamed {
+                download,
+                file: u32::try_from(file).ok()?,
+            },
+        })
+    }
+
+    /// What Play on `item` asks for, with its title as "Work · Episode N".
+    fn of(item: &Item, cx: &gpui::App) -> Option<Self> {
+        let video = item.to_play()?;
+        let title = match video.episodes {
+            Some(range) => format!("{} · {}", item.title, coverage_text(range, cx)),
+            None => item.title.to_string(),
+        };
+        Some(match video.chapter {
+            Some(chapter) => Self::Chapter { chapter, title },
+            None => Self::Stream {
+                download: item.id,
+                file: usize::try_from(video.file).ok()?,
+                companions: video.companions.clone(),
+                title,
+            },
+        })
+    }
+}
+
+/// "Episode 7", "Episodes 5–12".
+fn coverage_text(range: EpisodeRange, cx: &gpui::App) -> SharedString {
+    let mut args = FluentArgs::new();
+    if range.is_single() {
+        args.set("number", range.start().to_string());
+        cx.t_args("downloads-episode", &args)
+    } else {
+        args.set("start", range.start().to_string());
+        args.set("end", range.end().to_string());
+        cx.t_args("downloads-episodes", &args)
+    }
+}
+
+/// "08:15", "1:02:03".
+fn clock_text(millis: u32) -> String {
+    let secs = millis / 1000;
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// The badges a cached row adds after its state: Cache, then Watched,
+/// or where a single episode was left ("Watching · 08:15").
+fn cache_tags(item: &Item, cx: &gpui::App) -> Vec<(&'static str, SharedString, Tone)> {
+    if !item.cache {
+        return Vec::new();
+    }
+    let mut out = vec![("cache", cx.t("downloads-cache"), Tone::Sub)];
+    if item.episodes.watched() {
+        out.push(("watched", cx.t("downloads-watched"), Tone::Success));
+    } else if let [only] = item.episodes.files.as_slice()
+        && let Some(at) = only.progress.and_then(|p| p.position)
+    {
+        let mut args = FluentArgs::new();
+        args.set("time", clock_text(at.position_millis()));
+        out.push((
+            "watching",
+            cx.t_args("downloads-watching", &args),
+            Tone::Accent,
+        ));
+    }
+    out
+}
+
+/// A badge's colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    Sub,
+    Success,
+    Accent,
 }
 
 /// What a row with a link conflict says: the titles of the entry its
@@ -376,6 +574,19 @@ fn conflict_text(
             cx.t_args("downloads-conflict-titles", &args)
         }
         _ => cx.t("downloads-conflict"),
+    }
+}
+
+/// The label of a row's state: Moving to library, Streaming, or the
+/// download's own.
+#[must_use]
+pub const fn item_label(item: &Item) -> &'static str {
+    if item.moving {
+        "downloads-state-moving"
+    } else if item.streaming {
+        "downloads-state-streaming"
+    } else {
+        state_label(item.state)
     }
 }
 
@@ -474,15 +685,16 @@ fn numbers(item: &Item, cx: &gpui::App) -> Vec<SharedString> {
             let limits = item.live.map(|l| l.seed_limits);
             let mut args = FluentArgs::new();
             args.set("ratio", format!("{ratio:.2}"));
-            let private = item.live.is_some_and(|l| l.private);
+            let waived = item.live.is_some_and(|l| l.ratio_waived);
             match limits.and_then(|l| l.ratio) {
                 Some(limit) => {
                     args.set("limit", format!("{:.2}", limit.as_f64()));
                     out.push(cx.t_args("downloads-ratio-limit", &args));
                 }
-                // Says why there is no limit: private torrents have none
-                // by default (SeedLimits::default_for).
-                None if private => out.push(cx.t_args("downloads-ratio-private", &args)),
+                // Says why there is no limit when the private default took
+                // it away (SeedLimits::waives_ratio); a torrent's own
+                // limits without a ratio say only the ratio.
+                None if waived => out.push(cx.t_args("downloads-ratio-private", &args)),
                 None => out.push(cx.t_args("downloads-ratio", &args)),
             }
             if let Some(live) = item.live {
@@ -624,7 +836,15 @@ impl RemoveDialog {
                     .gap(theme.spacing.sm)
                     .rounded(theme.radii.sm)
                     .cursor_pointer()
+                    // Without a role GPUI exposes no node; a checkbox
+                    // says whether it is ticked.
+                    .role(gpui::Role::CheckBox)
                     .aria_label(cx.t("downloads-remove-library"))
+                    .aria_toggled(if on {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    })
                     .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
                 &theme,
             )
@@ -734,6 +954,8 @@ impl Render for RemoveDialog {
 /// One read of the downloads, off the UI thread.
 struct Read {
     rows: Vec<DownloadRow>,
+    /// The episodes of the anime rows.
+    episodes: HashMap<DownloadId, Episodes>,
     engine_failed: bool,
     strays: usize,
 }
@@ -782,6 +1004,12 @@ pub struct DownloadsView {
     opener: Option<FocusHandle>,
     /// Frames drawn, for tests.
     frames: usize,
+    /// What Play last asked for.
+    played: Option<PlayRequest>,
+    /// The download whose episode Play is starting, and that episode,
+    /// until it plays or fails: a stream may wait a minute for its first
+    /// bytes, and a second start of it meanwhile would load it twice.
+    starting: Option<(DownloadId, Episode)>,
 }
 
 impl EventEmitter<Navigate> for DownloadsView {}
@@ -822,6 +1050,8 @@ impl DownloadsView {
             dialog: None,
             opener: None,
             frames: 0,
+            played: None,
+            starting: None,
         }
     }
 
@@ -885,6 +1115,12 @@ impl DownloadsView {
         self.frames
     }
 
+    /// What Play last asked the services for.
+    #[must_use]
+    pub fn played(&self) -> Option<&PlayRequest> {
+        self.played.as_ref()
+    }
+
     /// Shows the rows of `filter`.
     pub fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         if self.filter != filter {
@@ -901,7 +1137,7 @@ impl DownloadsView {
             self.items
                 .iter()
                 .enumerate()
-                .filter(|(_, item)| filter.shows(item.group))
+                .filter(|(_, item)| filter.shows(item))
                 .map(|(i, _)| i)
                 .collect(),
         );
@@ -927,8 +1163,22 @@ impl DownloadsView {
         self.reads += 1;
         let read_no = self.reads;
         let read = cx.background_spawn(async move {
+            let rows = control.rows();
+            let episodes = rows
+                .iter()
+                .filter(|r| r.download.kind == MediaKind::Anime)
+                .filter_map(|r| {
+                    let id = r.download.id;
+                    control
+                        .episodes(id)
+                        .inspect_err(|e| tracing::debug!("cannot read the episodes of {id}: {e}"))
+                        .ok()
+                        .map(|e| (id, e))
+                })
+                .collect();
             Read {
-                rows: control.rows(),
+                rows,
+                episodes,
                 engine_failed: control.engine_failed(),
                 strays: control.strays(),
             }
@@ -949,10 +1199,16 @@ impl DownloadsView {
     /// Takes rows as read; draws again only if what is shown changed.
     fn take(&mut self, read: &Read, cx: &mut Context<Self>) {
         let services = self.services.read(cx);
+        if let Some((_, episode)) = self.starting
+            && (services.play_failed().is_some()
+                || services.now_playing().and_then(|n| n.episode) == Some(episode))
+        {
+            self.starting = None;
+        }
         let mut items: Vec<Item> = read
             .rows
             .iter()
-            .filter_map(|r| Item::of(r, services))
+            .filter_map(|r| Item::of(r, read.episodes.get(&r.download.id), services))
             .collect();
         // Stable: the service's order (oldest first) within a group.
         items.sort_by_key(|i| i.group);
@@ -971,6 +1227,11 @@ impl DownloadsView {
         self.controls.retain(|c, _| match c {
             Control::Title(id) | Control::Button(id, _) => ids.contains(id),
         });
+        let filter = self.filter;
+        if !filter.always() && !self.items.iter().any(|i| filter.shows(i)) {
+            // Its segment went away with its last row.
+            self.filter = Filter::All;
+        }
         self.refilter();
         cx.notify();
     }
@@ -992,9 +1253,39 @@ impl DownloadsView {
                 self.open_remove(&item, window, cx);
                 return;
             }
+            Act::Play => {
+                self.play(&item, cx);
+                return;
+            }
             _ => {}
         }
         self.run(id, act, false, cx);
+    }
+
+    /// Plays `item`'s next episode: the services start it off the UI
+    /// thread, and what plays arrives as their news.
+    fn play(&mut self, item: &Item, cx: &mut Context<Self>) {
+        if self.starting.is_some_and(|(id, _)| id == item.id) {
+            return;
+        }
+        let Some(request) = PlayRequest::of(item, cx) else {
+            return;
+        };
+        self.played = Some(request.clone());
+        let episode = request.episode();
+        self.services.update(cx, |services, cx| match request {
+            PlayRequest::Chapter { chapter, title } => services.play_chapter(chapter, title, cx),
+            PlayRequest::Stream {
+                download,
+                file,
+                companions,
+                title,
+            } => services.play_stream(download, file, companions, title, cx),
+        });
+        // Refused at once (no player): nothing is starting.
+        if self.services.read(cx).play_failed().is_none() {
+            self.starting = episode.map(|e| (item.id, e));
+        }
     }
 
     /// Calls the service for `act`, once: a second press while it runs,
@@ -1016,8 +1307,9 @@ impl DownloadsView {
                 Act::LinkPicked => control.settle_link(id, LinkChoice::Picked).map(|()| None),
                 Act::Unlink => control.settle_link(id, LinkChoice::Unlink).map(|()| None),
                 Act::Remove => control.remove(id, delete).map(|()| None),
+                Act::Keep => control.promote(id).map(|()| None),
                 Act::OpenFolder => control.library_folder(id),
-                Act::OpenWork => Ok(None),
+                Act::OpenWork | Act::Play => Ok(None),
             }
         });
         let task = cx.spawn(async move |this, cx| {
@@ -1190,10 +1482,10 @@ impl DownloadsView {
     }
 
     fn filters(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let count = |f: Filter| self.items.iter().filter(|i| f.shows(i.group)).count();
+        let count = |f: Filter| self.items.iter().filter(|i| f.shows(i)).count();
         let options: Vec<(&'static str, SharedString)> = Filter::ALL
             .iter()
-            .filter(|&&f| f != Filter::Attention || count(f) > 0)
+            .filter(|&&f| f.always() || count(f) > 0)
             .map(|&f| {
                 let mut args = FluentArgs::new();
                 args.set("count", count(f));
@@ -1202,7 +1494,7 @@ impl DownloadsView {
             .collect();
         let shown: Vec<Filter> = Filter::ALL
             .into_iter()
-            .filter(|&f| f != Filter::Attention || count(f) > 0)
+            .filter(|&f| f.always() || count(f) > 0)
             .collect();
         let selected = shown.iter().position(|&f| f == self.filter).unwrap_or(0);
         let me = cx.entity().downgrade();
@@ -1266,6 +1558,7 @@ impl DownloadsView {
         let narrow = self.narrow;
         let me = cx.entity().downgrade();
         let state_color = match item.state {
+            _ if item.moving || item.streaming => c.download,
             DownloadState::Downloading | DownloadState::Verifying => c.download,
             DownloadState::Seeding => c.success,
             DownloadState::Failed => c.error,
@@ -1278,7 +1571,12 @@ impl DownloadsView {
             .text_size(theme.text.body)
             .font_weight(theme.weights.semibold)
             .text_color(c.text)
-            .child(item.title.clone());
+            .child(match item.episodes.coverage() {
+                Some(range) => {
+                    SharedString::from(format!("{} · {}", item.title, coverage_text(range, cx)))
+                }
+                None => item.title.clone(),
+            });
         let title = match item.work {
             Some(route) => {
                 let handle = self.handle(Control::Title(id), cx);
@@ -1301,17 +1599,45 @@ impl DownloadsView {
             }
             None => title_text.into_any_element(),
         };
+        let kind = match item.kind {
+            MediaKind::Anime => crate::nav::MediaKind::Anime,
+            MediaKind::Manga => crate::nav::MediaKind::Manga,
+        };
+        let tags: Vec<gpui::AnyElement> = cache_tags(&item, cx)
+            .into_iter()
+            .map(|(what, text, tone)| {
+                let color = match tone {
+                    Tone::Sub => c.text_sub,
+                    Tone::Success => c.success,
+                    Tone::Accent => c.accent,
+                };
+                div()
+                    .debug_selector(move || format!("download-{what}-{raw}"))
+                    .flex_none()
+                    .child(tag(text, color, cx))
+                    .into_any_element()
+            })
+            .collect();
         let head = div()
             .min_w_0()
             .flex()
             .items_center()
             .gap(theme.spacing.sm)
+            .overflow_hidden()
+            .child(
+                div()
+                    .debug_selector(move || format!("download-kind-{raw}"))
+                    .flex_none()
+                    .child(kind_badge(kind, cx)),
+            )
             .child(title)
             .child(
                 div()
                     .debug_selector(move || format!("download-state-{raw}"))
-                    .child(tag(cx.t(state_label(item.state)), state_color, cx)),
-            );
+                    .flex_none()
+                    .child(tag(cx.t(item_label(&item)), state_color, cx)),
+            )
+            .children(tags);
         let release = div()
             .debug_selector(move || format!("download-release-{raw}"))
             .min_w_0()

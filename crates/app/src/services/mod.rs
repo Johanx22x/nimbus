@@ -24,6 +24,7 @@ pub mod last_lists;
 pub mod library;
 pub mod match_titles;
 pub mod model;
+pub mod mpv;
 pub mod placement;
 pub mod playback;
 pub mod repack;
@@ -149,7 +150,9 @@ fn ready_player(
         }
     };
     let version = binary.version();
-    let options = player::process::LaunchOptions::new(setup.runtime_dir, setup.screenshot_dir);
+    let options = player::process::LaunchOptions::new(setup.runtime_dir, setup.screenshot_dir)
+        .hardware_decoding(setup.hwdec)
+        .own_config(setup.own_config);
     let player = match player::MpvPlayer::new(binary, options) {
         Ok(player) => Arc::new(player) as Arc<dyn player::Player>,
         Err(e) => {
@@ -201,6 +204,11 @@ pub struct PlayerSetup {
     pub runtime_dir: PathBuf,
     /// Screenshots taken with mpv's keys go here.
     pub screenshot_dir: PathBuf,
+    /// Hardware decoding where mpv knows it to be safe
+    /// (`player.hwdec`).
+    pub hwdec: bool,
+    /// "Use my mpv configuration" (`player.own_config`).
+    pub own_config: bool,
 }
 
 /// Whether episodes can be played.
@@ -276,6 +284,12 @@ pub struct Services {
     now_playing: Option<Arc<playback::NowPlaying>>,
     /// Why the last episode asked for could not be played.
     play_failed: Option<Arc<playback::PlaybackError>>,
+    /// What Settings → Player decides for playback, handed to it once it
+    /// is ready.
+    play_settings: playback::PlaySettings,
+    /// How many times Play found no mpv to start: the root opens the
+    /// "mpv needed" dialog as it goes up.
+    mpv_needed: u64,
     /// Quits the player when the app quits.
     player_quit: Option<gpui::Subscription>,
     /// Set while a connection check runs, so only one runs at a time.
@@ -396,6 +410,8 @@ impl Services {
             player_state: PlayerState::NotStarted,
             now_playing: None,
             play_failed: None,
+            play_settings: playback::PlaySettings::default(),
+            mpv_needed: 0,
             player_quit: None,
             probing: Arc::default(),
             revalidating: Arc::default(),
@@ -582,7 +598,9 @@ impl Services {
                 }
                 Changed::Status
             }
-            Event::Network => Changed::Status,
+            // MpvNeeded is counted as Play asks; its event only tells
+            // the observers.
+            Event::Network | Event::MpvNeeded => Changed::Status,
             Event::Downloads(downloads) => {
                 self.downloads = downloads;
                 Changed::Status
@@ -1014,6 +1032,24 @@ impl Services {
         self.catalog = Some(catalog);
     }
 
+    /// Plays through `playback`, as if the player had started.
+    #[cfg(test)]
+    pub(crate) fn set_playback(&mut self, playback: Arc<playback::Playback>) {
+        self.playback = Some(playback);
+    }
+
+    /// Why the last episode did not play, as if the player said so.
+    #[cfg(test)]
+    pub(crate) fn set_play_failed(&mut self, error: playback::PlaybackError) {
+        self.play_failed = Some(Arc::new(error));
+    }
+
+    /// What plays, as if the player said so.
+    #[cfg(test)]
+    pub(crate) fn set_now_playing(&mut self, now: Option<playback::NowPlaying>) {
+        self.now_playing = now.map(Arc::new);
+    }
+
     /// The episodes of `scope` airing in `window`, earliest first.
     ///
     /// Answers at once from memory and never waits on the network, so a
@@ -1118,6 +1154,7 @@ impl Services {
         if let Some(service) = &self.download_service {
             playback.set_streams(Arc::clone(service) as Arc<dyn playback::Streams>);
         }
+        playback.set_settings(self.play_settings.clone());
         self.player_quit = Some(cx.on_app_quit({
             let playback = Arc::clone(&playback);
             move |_, _| {
@@ -1126,6 +1163,24 @@ impl Services {
             }
         }));
         self.playback = Some(playback);
+    }
+
+    /// Takes what Settings → Player decides, for playback now or once it
+    /// is ready.
+    pub fn set_play_settings(&mut self, settings: playback::PlaySettings) {
+        if settings == self.play_settings {
+            return;
+        }
+        if let Some(playback) = &self.playback {
+            playback.set_settings(settings.clone());
+        }
+        self.play_settings = settings;
+    }
+
+    /// How many times Play found no mpv to start.
+    #[must_use]
+    pub fn mpv_needed(&self) -> u64 {
+        self.mpv_needed
     }
 
     /// Whether episodes can be played.
@@ -1170,6 +1225,47 @@ impl Services {
         });
     }
 
+    /// Plays the episode of the library after the one playing, on a
+    /// background thread.
+    pub fn play_next(&mut self, cx: &App) {
+        self.play(cx, |p| p.play_next().map(drop));
+    }
+
+    /// Moves the cached episode playing to the library, on a background
+    /// thread: Keep.
+    pub fn keep_playing(&self, cx: &App) {
+        let (Some(playback), Some(downloads)) =
+            (self.playback.clone(), self.download_service().cloned())
+        else {
+            return;
+        };
+        let Some(playback::Episode::Streamed { download, .. }) = playback.playing() else {
+            return;
+        };
+        cx.background_executor()
+            .spawn(async move {
+                match downloads.promote(download) {
+                    Ok(()) => playback.kept(download),
+                    Err(e) => tracing::warn!("cannot keep {download}: {e}"),
+                }
+            })
+            .detach();
+    }
+
+    /// Sends `control` to the player.
+    pub fn player_control(&self, control: player::Control) {
+        if let Some(playback) = &self.playback {
+            playback.send(control);
+        }
+    }
+
+    /// Gives up a stream still on its way to the player.
+    pub fn cancel_loading(&self) {
+        if let Some(playback) = &self.playback {
+            playback.cancel_loading();
+        }
+    }
+
     /// Stops what plays.
     pub fn stop_playing(&self) {
         if let Some(playback) = &self.playback {
@@ -1185,6 +1281,11 @@ impl Services {
         self.play_failed = None;
         let Some(playback) = self.playback.clone() else {
             self.play_failed = Some(Arc::new(playback::PlaybackError::Player));
+            self.mpv_needed += 1;
+            // Through the worker's queue, so whoever observes hears it.
+            if let Some(events) = &self.events {
+                let _ = events.try_send(Event::MpvNeeded);
+            }
             return;
         };
         let events = self.events.clone();
@@ -2372,6 +2473,89 @@ mod tests {
         assert_eq!(work.link_cover, read);
     }
 
+    /// A page's cover is kept only with the links of works of its own
+    /// kind: an anime entry sharing its number with the manga entry a
+    /// work is linked to is another entry, and its cover is not the
+    /// manga's.
+    #[gpui::test]
+    fn a_page_cover_never_goes_to_a_work_of_the_other_kind(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        fixtures::engine(&f, true).cycle(std::time::SystemTime::now());
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        cx.run_until_parked();
+        let host = tracker::fake::IMAGE_HOST;
+        let read = tracker::ImageUrl::parse(&format!("https://{host}/page/a10.jpg"), &[host]);
+        // "Lantern Atlas" is linked to the manga entry 10.
+        let anime = WorkKey {
+            kind: tracker::MediaKind::Anime,
+            id: tracker::RemoteId(10),
+        };
+        services.update(cx, |s, cx| s.note_cover(anime, read.clone(), cx));
+        cx.run_until_parked();
+        let tracker_key = services.read_with(cx, |s, _| s.tracker_key().cloned().unwrap());
+        assert_eq!(f.store.link_covers(&tracker_key).unwrap(), []);
+    }
+
+    /// The lists' cover of an entry wins over the one its page picks:
+    /// a visit does not write over it, so the next pass finds nothing to
+    /// change, and the kept cover does not go back and forth.
+    #[gpui::test]
+    fn a_page_cover_never_replaces_the_lists_cover(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        let host = tracker::fake::IMAGE_HOST;
+        let url = |path: &str| tracker::ImageUrl::parse(&format!("https://{host}/{path}"), &[host]);
+        let mut lantern = tracker::fake::entry(
+            tracker::MediaKind::Manga,
+            10,
+            "Lantern Atlas",
+            tracker::ListStatus::Current,
+            1,
+        );
+        lantern.cover = url("list/10.jpg");
+        f.fake.put_entry(lantern);
+        let mut engine = fixtures::engine(&f, true);
+        engine.cycle(std::time::SystemTime::now());
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        cx.run_until_parked();
+        let key = WorkKey {
+            kind: tracker::MediaKind::Manga,
+            id: tracker::RemoteId(10),
+        };
+        services.update(cx, |s, cx| s.note_cover(key, url("page/10.jpg"), cx));
+        cx.run_until_parked();
+        let tracker_key = services.read_with(cx, |s, _| s.tracker_key().cloned().unwrap());
+        let kept = || {
+            f.store
+                .link_covers(&tracker_key)
+                .unwrap()
+                .into_iter()
+                .map(|(_, u)| u)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(), [format!("https://{host}/list/10.jpg")]);
+        assert!(
+            !engine.cycle(std::time::SystemTime::now()).links_changed,
+            "nothing for the pass to write back"
+        );
+        assert_eq!(kept(), [format!("https://{host}/list/10.jpg")]);
+    }
+
     #[gpui::test]
     fn the_title_language_follows_the_session_not_the_list_read(cx: &mut TestAppContext) {
         use tracker::TitleLanguage::{Native, Romaji};
@@ -2569,6 +2753,8 @@ mod playback_tests {
                 mpv: None,
                 runtime_dir: PathBuf::from("/nonexistent"),
                 screenshot_dir: PathBuf::from("/nonexistent"),
+                hwdec: true,
+                own_config: false,
             });
             assert!(matches!(s.player_state(), PlayerState::NotStarted));
             s.play_chapter(ChapterId::from_raw(1), "Example Anime - 1".into(), cx);
@@ -2576,7 +2762,44 @@ mod playback_tests {
                 s.play_failed(),
                 Some(playback::PlaybackError::Player)
             ));
+            assert_eq!(s.mpv_needed(), 1, "the root opens the mpv dialog");
+            s.play_chapter(ChapterId::from_raw(1), "Example Anime - 1".into(), cx);
+            assert_eq!(s.mpv_needed(), 2);
         });
+    }
+
+    /// Settings → Player reach playback: given before it is ready, they
+    /// are handed over as it gets ready; given after, at once.
+    #[gpui::test]
+    fn play_settings_reach_playback(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
+        let playback = Arc::new(playback::Playback::new(
+            Arc::new(player::FakePlayer::new()),
+            store.clone(),
+            Arc::new(playback::StoreSink(store)),
+            Arc::new(|| domain::time::Timestamp::from_millis(1_800_000_000_000)),
+        ));
+        let services = cx.new(|_| Services::detached());
+        let off = playback::PlaySettings {
+            auto_next: false,
+            ..playback::PlaySettings::default()
+        };
+        services.update(cx, |s, cx| {
+            s.set_play_settings(off.clone());
+            s.apply(
+                Event::Player(PlayerState::Ready {
+                    version: player::process::MIN_VERSION,
+                    playback: Arc::clone(&playback),
+                }),
+                cx,
+            );
+        });
+        assert!(!playback.current().auto_next, "handed over when ready");
+        services.update(cx, |s, _| {
+            s.set_play_settings(playback::PlaySettings::default());
+        });
+        assert!(playback.current().auto_next, "at once");
     }
 
     /// The player's reports are kept for the screens: a missing mpv,
@@ -2596,7 +2819,15 @@ mod playback_tests {
             s.apply(
                 Event::NowPlaying(Arc::new(playback::NowPlaying {
                     episode: Some(playback::Episode::Chapter(ChapterId::from_raw(3))),
+                    next: None,
+                    next_number: None,
+                    resumed: false,
+                    cached: false,
+                    auto_next: true,
+                    keeps: crate::settings::PlayKeeps::Cache,
                     snapshot: player::Snapshot::default(),
+                    loading: None,
+                    stream: None,
                 })),
                 cx,
             );

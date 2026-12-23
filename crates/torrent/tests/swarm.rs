@@ -4,7 +4,7 @@
 //! A local swarm: librqbit sessions on 127.0.0.1 passing a generated,
 //! fictional CBZ to each other. No DHT, no other peer, and no tracker
 //! but a fake one on this machine. The
-//! tests are named `slow_` and must each finish within 30 s
+//! tests are named `slow_` and must each finish within 60 s
 //! (.config/nextest.toml enforces it).
 
 mod common;

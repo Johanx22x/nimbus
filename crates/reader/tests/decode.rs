@@ -78,8 +78,11 @@ fn pages_are_scaled_down_to_the_target() {
 
 #[test]
 fn a_50k_by_50k_png_header_is_refused_before_decoding() {
+    // The bytes hold a header and no pixel data: a decoder that went past
+    // the header would fail for the missing data, not for a limit. The
+    // error says the header alone refused it; no clock is needed, and a
+    // loaded machine cannot fail it.
     let bytes = png_header_only(50_000, 50_000);
-    let started = Instant::now();
     let err = decode(&bytes, None, &limits()).expect_err("bomb decoded");
     assert!(
         matches!(
@@ -88,7 +91,6 @@ fn a_50k_by_50k_png_header_is_refused_before_decoding() {
         ),
         "{err:?}"
     );
-    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[test]

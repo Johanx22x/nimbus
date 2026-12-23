@@ -28,18 +28,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use domain::episode::{PlaybackPosition, Watched};
+use domain::episode::{PlaybackPosition, Watched, WatchedThreshold};
 use domain::ids::{ChapterId, DownloadId};
 use domain::library::CompanionRole;
 use domain::media::{SNIFF_LEN, sniff};
 use domain::playback::{EpisodeProgress, TrackChoice, TrackPrefs, TrackPrefsOwner};
 use domain::time::Timestamp;
+use parser::languages::Lang;
 use player::ipc::{MediaTime, TrackId, TrackKind, TrackList, TrackSelection};
 use player::{
     Control, EndReason, ExternalTrack, LoadId, Location, Media, Player, PlayerEvent, Snapshot,
 };
 use storage::Store;
-use torrent::{Cancel, StreamHandle, StreamPhase};
+use torrent::{Cancel, StreamHandle, StreamPhase, StreamStatus};
 
 use std::sync::mpsc;
 
@@ -207,6 +208,13 @@ pub trait Streams: Send + Sync {
     /// It stopped playing: one still coming is paused, and the cache's
     /// cap holds again.
     fn stop(&self, download: DownloadId);
+
+    /// Moves a download from the stream cache to the library (Keep).
+    ///
+    /// # Errors
+    ///
+    /// What the download service failed with.
+    fn keep(&self, download: DownloadId) -> Result<(), DownloadError>;
 }
 
 impl Streams for DownloadService {
@@ -222,6 +230,10 @@ impl Streams for DownloadService {
         if let Err(e) = self.stop_playing(download) {
             tracing::warn!("cannot settle {download} after playing it: {e}");
         }
+    }
+
+    fn keep(&self, download: DownloadId) -> Result<(), DownloadError> {
+        self.promote(download)
     }
 }
 
@@ -292,6 +304,12 @@ struct Playing {
     saved_at: Option<Instant>,
     /// Whose track choices this episode uses and keeps.
     owner: Option<TrackPrefsOwner>,
+    /// The episode of the library after it, and its number.
+    next: Option<(ChapterId, Option<domain::library::Number>)>,
+    /// It started where it was left.
+    resumed: bool,
+    /// A stream of a download in the cache.
+    cached: bool,
     tracks: TrackState,
 }
 
@@ -359,6 +377,86 @@ fn matching(tracks: &TrackList, kind: TrackKind, choice: &TrackChoice) -> Option
         .map(|t| t.id)
 }
 
+/// What Settings → Player decides for playback.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaySettings {
+    /// The share of an episode that counts as watched.
+    pub watched_at: WatchedThreshold,
+    /// The next episode follows the end of one, after a countdown.
+    pub auto_next: bool,
+    /// The audio languages wanted, best first, for a work with no saved
+    /// choice.
+    pub audio: Vec<Lang>,
+    /// The subtitle languages wanted, best first, likewise.
+    pub subtitles: Vec<Lang>,
+    /// Subtitles shown, likewise.
+    pub subtitles_on: bool,
+    /// What playing an episode from the stream cache keeps: the cache,
+    /// the library (it is kept as it starts), or the user's answer at
+    /// its end.
+    pub keeps: crate::settings::PlayKeeps,
+}
+
+impl Default for PlaySettings {
+    fn default() -> Self {
+        Self {
+            watched_at: WatchedThreshold::DEFAULT,
+            auto_next: true,
+            audio: vec![Lang::plain(parser::release::Language::Japanese)],
+            subtitles: Vec::new(),
+            subtitles_on: true,
+            keeps: crate::settings::PlayKeeps::default(),
+        }
+    }
+}
+
+/// The language of a track: its tag, refined by a variant its title
+/// names ("Latino", "Castellano"); else what its title names.
+fn track_lang(lang: Option<&str>, title: Option<&str>) -> Option<Lang> {
+    let tagged = lang.and_then(parser::languages::from_tag);
+    let titled = title.and_then(|title| {
+        let words = title
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .filter_map(parser::languages::from_tag);
+        let mut first = None;
+        for l in words {
+            if l.variant.is_some() {
+                return Some(l);
+            }
+            first = first.or(Some(l));
+        }
+        first
+    });
+    match (tagged, titled) {
+        (Some(t), Some(n)) if n.language == t.language && n.variant.is_some() => Some(n),
+        (Some(t), _) => Some(t),
+        (None, n) => n,
+    }
+}
+
+/// The track of `kind` in the first language of `wanted` that has one:
+/// the language with the variant asked for first, then the language in
+/// any variant. `None` when no track is in any of them: mpv's choice
+/// stands.
+fn preferred(tracks: &TrackList, kind: TrackKind, wanted: &[Lang]) -> Option<TrackId> {
+    let langs: Vec<(TrackId, Lang)> = tracks
+        .of_kind(kind)
+        .filter_map(|t| track_lang(t.lang.as_deref(), t.title.as_deref()).map(|l| (t.id, l)))
+        .collect();
+    let exact = wanted
+        .iter()
+        .find_map(|w| langs.iter().find(|(_, l)| l == w).map(|(id, _)| *id));
+    exact.or_else(|| {
+        wanted.iter().find_map(|w| {
+            langs
+                .iter()
+                .find(|(_, l)| l.language == w.language)
+                .map(|(id, _)| *id)
+        })
+    })
+}
+
 /// Plays library episodes and keeps their progress.
 pub struct Playback {
     player: Arc<dyn Player>,
@@ -370,6 +468,12 @@ pub struct Playback {
     /// download they serve.
     open: Mutex<Option<(DownloadId, Vec<StreamHandle>)>>,
     streams: Mutex<Option<Arc<dyn Streams>>>,
+    /// Where what plays is reported, once [`Playback::follow`] runs.
+    report: Mutex<Option<Report>>,
+    /// The stream on its way, and the flag that cancels its wait.
+    loading: Mutex<Option<(Loading, Cancel)>>,
+    /// What Settings → Player decides.
+    settings: Mutex<PlaySettings>,
 }
 
 impl std::fmt::Debug for Playback {
@@ -381,13 +485,50 @@ impl std::fmt::Debug for Playback {
 }
 
 /// What plays, as the Now playing bar shows it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NowPlaying {
     /// The episode, while one plays.
     pub episode: Option<Episode>,
+    /// The episode of the library after it, if one is.
+    pub next: Option<ChapterId>,
+    /// That episode's number.
+    pub next_number: Option<domain::library::Number>,
+    /// The load started where the episode was left: Start over offers
+    /// the beginning.
+    pub resumed: bool,
+    /// The episode is a stream kept in the cache: Keep moves it to the
+    /// library.
+    pub cached: bool,
+    /// What playing a cached episode keeps: with
+    /// [`crate::settings::PlayKeeps::Ask`] its end asks.
+    pub keeps: crate::settings::PlayKeeps,
+    /// The next episode follows the end of this one.
+    pub auto_next: bool,
     /// The player's state.
     pub snapshot: Snapshot,
+    /// A stream waiting for its first bytes, before mpv has it.
+    pub loading: Option<Loading>,
+    /// The stream playing, as the engine has it: the seek bar's
+    /// downloaded ranges.
+    pub stream: Option<StreamStatus>,
 }
+
+/// A stream on its way to the player.
+#[derive(Debug, Clone)]
+pub struct Loading {
+    /// The download it comes from.
+    pub download: DownloadId,
+    /// What it will be titled.
+    pub title: String,
+    /// The stream, once it is open.
+    pub status: Option<StreamStatus>,
+}
+
+/// What hears what plays: [`Playback::follow`]'s report.
+pub(crate) type Report = Arc<dyn Fn(NowPlaying) + Send + Sync>;
+
+/// How often a stream waiting for its first bytes is looked at.
+const LOADING_EVERY: Duration = Duration::from_millis(250);
 
 impl Playback {
     /// Playback through `player`, reading `store` and writing to `sink`;
@@ -406,6 +547,111 @@ impl Playback {
             playing: Mutex::new(None),
             open: Mutex::new(None),
             streams: Mutex::new(None),
+            report: Mutex::new(None),
+            loading: Mutex::new(None),
+            settings: Mutex::new(PlaySettings::default()),
+        }
+    }
+
+    /// Takes what Settings → Player decides, from the next episode on
+    /// (the tracks and threshold of one playing stay).
+    pub fn set_settings(&self, settings: PlaySettings) {
+        *self.settings.lock().unwrap_or_else(PoisonError::into_inner) = settings;
+        self.tell();
+    }
+
+    fn settings(&self) -> PlaySettings {
+        self.settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// What plays now, with the player's state `snapshot`.
+    fn now_playing(&self, snapshot: Snapshot) -> NowPlaying {
+        let (episode, next, resumed, cached) = self
+            .lock()
+            .as_ref()
+            .map_or((None, None, false, false), |p| {
+                (Some(p.episode), p.next, p.resumed, p.cached)
+            });
+        let loading = self.loading();
+        let stream = self
+            .open_lock()
+            .as_ref()
+            .and_then(|(_, handles)| handles.first().map(StreamHandle::status));
+        NowPlaying {
+            episode,
+            next: next.map(|(c, _)| c),
+            next_number: next.and_then(|(_, n)| n),
+            resumed,
+            cached,
+            auto_next: self.settings().auto_next,
+            keeps: self.settings().keeps,
+            snapshot,
+            loading,
+            stream,
+        }
+    }
+
+    /// What plays now, as the bar is told it.
+    #[must_use]
+    pub fn current(&self) -> NowPlaying {
+        self.now_playing(self.player.snapshot())
+    }
+
+    /// Tells the report what plays, if one listens.
+    fn tell(&self) {
+        let report = self
+            .report
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(report) = report {
+            report(self.current());
+        }
+    }
+
+    fn set_loading(&self, loading: Option<(Loading, Cancel)>) {
+        *self.loading.lock().unwrap_or_else(PoisonError::into_inner) = loading;
+        self.tell();
+    }
+
+    /// Where what plays is told outside the following thread: the
+    /// loading state of a stream. [`Playback::follow`] sets it.
+    pub(crate) fn set_report(&self, report: Report) {
+        *self.report.lock().unwrap_or_else(PoisonError::into_inner) = Some(report);
+    }
+
+    /// The stream playing from `download` is no longer in the cache: it
+    /// was kept.
+    pub fn kept(&self, download: DownloadId) {
+        if let Some(p) = self.lock().as_mut()
+            && matches!(p.episode, Episode::Streamed { download: d, .. } if d == download)
+        {
+            p.cached = false;
+        }
+        self.tell();
+    }
+
+    /// The stream on its way to the player, if one is.
+    pub fn loading(&self) -> Option<Loading> {
+        self.loading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|(l, _)| l.clone())
+    }
+
+    /// Gives up the wait of a stream on its way to the player.
+    pub fn cancel_loading(&self) {
+        if let Some((_, cancel)) = self
+            .loading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            cancel.cancel();
         }
     }
 
@@ -439,8 +685,10 @@ impl Playback {
     /// When the thread cannot be started.
     pub fn follow(
         self: &Arc<Self>,
-        report: impl Fn(NowPlaying) + Send + 'static,
+        report: impl Fn(NowPlaying) + Send + Sync + 'static,
     ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        let report: Report = Arc::new(report);
+        self.set_report(Arc::clone(&report));
         let this = Arc::clone(self);
         let events = self.player.events();
         std::thread::Builder::new()
@@ -456,10 +704,7 @@ impl Playback {
                         _ => None,
                     };
                     if let Some(snapshot) = snapshot {
-                        report(NowPlaying {
-                            episode: this.playing(),
-                            snapshot,
-                        });
+                        report(this.now_playing(snapshot));
                     }
                     if matches!(
                         event,
@@ -479,6 +724,14 @@ impl Playback {
     pub fn quit(&self) {
         if let Err(e) = self.player.quit() {
             tracing::warn!("the player did not quit: {e}");
+        }
+    }
+
+    /// Sends `control` to the player: pause, seek, a track, the small
+    /// window.
+    pub fn send(&self, control: Control) {
+        if let Err(e) = self.player.control(control) {
+            tracing::warn!("the player refused a control: {e}");
         }
     }
 
@@ -579,12 +832,18 @@ impl Playback {
             .ok_or(PlaybackError::NotFound)?
             .playback;
         streams.start(download).map_err(PlaybackError::Stream)?;
+        let loading = Loading {
+            download,
+            title: title.to_owned(),
+            status: None,
+        };
+        self.set_loading(Some((loading.clone(), cancel.clone())));
         let opened = (|| {
             let video = streams
                 .open(download, file)
                 .map_err(PlaybackError::Stream)?;
-            let container = video
-                .check_container(FIRST_BYTES_TIMEOUT, cancel)
+            let container = self
+                .wait_for_first_bytes(&video, &loading, cancel)
                 .map_err(|e| PlaybackError::Stream(e.into()))?;
             let complete = video.status().phase == StreamPhase::Complete;
             let location = Location::loopback(video.url().for_player())
@@ -620,11 +879,14 @@ impl Playback {
             Ok(opened) => opened,
             Err(e) => {
                 streams.stop(download);
+                self.set_loading(None);
                 return Err(e);
             }
         };
         let media = resumed(media, before);
-        self.start(
+        // The load replaces the loading state once mpv has it.
+        *self.loading.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let load = self.start(
             Episode::Streamed {
                 download,
                 file: index,
@@ -632,7 +894,47 @@ impl Playback {
             media,
             before,
             Some((download, handles)),
-        )
+        )?;
+        // "Save it to the library": kept as it starts playing.
+        if self.settings().keeps == crate::settings::PlayKeeps::Library && self.current().cached {
+            match streams.keep(download) {
+                Ok(()) => self.kept(download),
+                Err(e) => tracing::warn!("cannot keep {download} as it plays: {e}"),
+            }
+        }
+        Ok(load)
+    }
+
+    /// [`StreamHandle::check_container`] for `video`, telling the report
+    /// how the stream stands every [`LOADING_EVERY`] meanwhile.
+    fn wait_for_first_bytes(
+        &self,
+        video: &StreamHandle,
+        loading: &Loading,
+        cancel: &Cancel,
+    ) -> Result<domain::media::Container, torrent::EngineError> {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let status = Some(video.status());
+                    if let Some((l, _)) = self
+                        .loading
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_mut()
+                        .filter(|(l, _)| l.download == loading.download)
+                    {
+                        l.status = status;
+                    }
+                    self.tell();
+                    std::thread::sleep(LOADING_EVERY);
+                }
+            });
+            let checked = video.check_container(FIRST_BYTES_TIMEOUT, cancel);
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            checked
+        })
     }
 
     fn start(
@@ -643,8 +945,29 @@ impl Playback {
         streams: Option<(DownloadId, Vec<StreamHandle>)>,
     ) -> Result<LoadId, PlaybackError> {
         let owner = self.owner(episode);
+        let next = match episode {
+            Episode::Chapter(chapter) => self.next_episode(chapter).ok().flatten().map(|c| {
+                let number = self.store.episode(c).ok().flatten().and_then(|e| e.number);
+                (c, number)
+            }),
+            Episode::Streamed { .. } => None,
+        };
+        let resumed = before
+            .and_then(|p| p.position)
+            .and_then(resume_at)
+            .is_some();
+        let cached = match episode {
+            Episode::Streamed { download, .. } => self
+                .store
+                .download(download)
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.purpose == domain::download::DownloadPurpose::Cache),
+            Episode::Chapter(_) => false,
+        };
         // What plays now is saved before it is replaced.
         self.save_now();
+        let media = media.watched_threshold(self.settings().watched_at);
         let load = match self.player.open(media) {
             Ok(load) => load,
             Err(e) => {
@@ -665,6 +988,9 @@ impl Playback {
             watched: before.and_then(|p| p.watched),
             saved_at: None,
             owner,
+            next,
+            resumed,
+            cached,
             tracks: TrackState::Unknown,
         });
         // The streams of what played before close after the new load; a
@@ -709,44 +1035,73 @@ impl Playback {
     }
 
     /// Applies the saved track choices once the file's tracks are known,
-    /// and keeps a choice the user makes.
+    /// or the languages of Settings → Player when nothing is saved, and
+    /// keeps a choice the user makes.
     fn follow_tracks(&self, p: &mut Playing, tracks: &TrackList, now: Instant) {
-        let Some(owner) = p.owner.clone() else {
-            return;
-        };
         let current = Selected::of(tracks);
         match &p.tracks {
             TrackState::Unknown => {
                 if tracks.tracks.is_empty() {
                     return;
                 }
-                let saved = self
-                    .store
-                    .track_prefs(&owner)
-                    .inspect_err(|e| tracing::warn!("cannot read the track choices: {e}"))
-                    .ok()
-                    .flatten();
-                let Some(saved) = saved else {
-                    p.tracks = TrackState::Known(current);
-                    return;
+                let saved = p.owner.as_ref().and_then(|owner| {
+                    self.store
+                        .track_prefs(owner)
+                        .inspect_err(|e| tracing::warn!("cannot read the track choices: {e}"))
+                        .ok()
+                        .flatten()
+                });
+                let (audio, subtitle, subtitles_on) = if let Some(saved) = &saved {
+                    (
+                        matching(tracks, TrackKind::Audio, &saved.audio),
+                        matching(tracks, TrackKind::Sub, &saved.subtitle),
+                        saved.subtitles_on,
+                    )
+                } else {
+                    // Only what differs from mpv's own pick is asked for.
+                    let settings = self.settings();
+                    let unless_playing = |kind, id: Option<TrackId>| {
+                        id.filter(|id| tracks.selected(kind).is_none_or(|t| t.id != *id))
+                    };
+                    (
+                        unless_playing(
+                            TrackKind::Audio,
+                            preferred(tracks, TrackKind::Audio, &settings.audio),
+                        ),
+                        unless_playing(
+                            TrackKind::Sub,
+                            preferred(tracks, TrackKind::Sub, &settings.subtitles),
+                        ),
+                        settings.subtitles_on,
+                    )
                 };
-                if let Some(id) = matching(tracks, TrackKind::Audio, &saved.audio) {
+                if let Some(id) = audio {
                     self.control(Control::AudioTrack(TrackSelection::Id(id)));
                 }
-                if !saved.subtitles_on {
+                if !subtitles_on {
                     self.control(Control::SubtitleTrack(TrackSelection::Off));
-                } else if let Some(id) = matching(tracks, TrackKind::Sub, &saved.subtitle) {
+                } else if let Some(id) = subtitle {
                     self.control(Control::SubtitleTrack(TrackSelection::Id(id)));
                 }
+                // Ids are per kind: audio 2 and subtitle 2 are two tracks.
+                let choice = |kind: TrackKind, id: TrackId| {
+                    tracks
+                        .of_kind(kind)
+                        .find(|t| t.id == id)
+                        .map(|t| TrackChoice {
+                            language: t.lang.clone(),
+                            name: t.title.clone(),
+                        })
+                };
                 p.tracks = TrackState::Settling {
                     until: now + SETTLE,
                     wanted: Selected {
-                        audio: matching(tracks, TrackKind::Audio, &saved.audio)
-                            .map(|_| saved.audio.clone())
+                        audio: audio
+                            .and_then(|id| choice(TrackKind::Audio, id))
                             .or(current.audio.clone()),
-                        subtitle: if saved.subtitles_on {
-                            matching(tracks, TrackKind::Sub, &saved.subtitle)
-                                .map(|_| saved.subtitle.clone())
+                        subtitle: if subtitles_on {
+                            subtitle
+                                .and_then(|id| choice(TrackKind::Sub, id))
                                 .or(current.subtitle.clone())
                         } else {
                             None
@@ -761,9 +1116,10 @@ impl Playback {
             }
             TrackState::Known(known) => {
                 if current != *known {
-                    if let Err(e) =
-                        self.store
-                            .set_track_prefs(&owner, &current.prefs(), (self.now)())
+                    if let Some(owner) = &p.owner
+                        && let Err(e) =
+                            self.store
+                                .set_track_prefs(owner, &current.prefs(), (self.now)())
                     {
                         tracing::warn!("cannot keep the track choices: {e}");
                     }
@@ -832,6 +1188,38 @@ impl Playback {
             }
         }
         Ok(next.map(|(_, id)| id))
+    }
+
+    /// Plays the episode of the library after the one playing, titled
+    /// with its work and number. `None` when nothing plays or there is
+    /// no next one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Playback::play_chapter`].
+    pub fn play_next(&self) -> Result<Option<LoadId>, PlaybackError> {
+        let next = self.lock().as_ref().and_then(|p| p.next).map(|(c, _)| c);
+        let Some(next) = next else {
+            return Ok(None);
+        };
+        let title = self.episode_title(next)?;
+        self.play_chapter(next, &title).map(Some)
+    }
+
+    /// `chapter` as the player titles it: its work, then its number.
+    fn episode_title(&self, chapter: ChapterId) -> Result<String, PlaybackError> {
+        let episode = self
+            .store
+            .episode(chapter)?
+            .ok_or(PlaybackError::NotFound)?;
+        let work = self
+            .store
+            .work(episode.work)?
+            .ok_or(PlaybackError::NotFound)?;
+        Ok(match episode.number {
+            Some(n) => format!("{} – {n}", work.title),
+            None => work.title,
+        })
     }
 
     /// The library folder `work` is in.

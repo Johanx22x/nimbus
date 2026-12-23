@@ -1,0 +1,896 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The Now playing bar: what plays in mpv, under the screen.
+//!
+//! It sits at the bottom of the content column, centred and at most
+//! [`MAX_WIDTH`] wide, on the raised surface with the hero shadow the
+//! theme keeps for it. It takes its own room in the column rather than
+//! floating over the page, so it never covers what a page shows.
+//!
+//! - Wide: the episode on the left; play or pause and the next episode in
+//!   the centre; the audio and subtitle tracks, the small window and Stop
+//!   on the right; the seek bar and the times across the bar below.
+//! - Narrow (the bar under [`NARROW_BELOW`]): the episode, play or pause
+//!   and next on top, the seek bar, then the tracks, the small window and
+//!   Stop.
+//!
+//! It shows while mpv has a file loaded, and goes when the file ends.
+
+use gpui::{
+    AnimationExt as _, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Task, Window, div, prelude::FluentBuilder as _, px, relative,
+};
+use player::ipc::{MediaTime, SeekPrecision, TrackKind, TrackList, TrackSelection};
+use player::{Control, LoadId, SeekTo, Snapshot};
+use std::time::{Duration, Instant};
+use torrent::{StreamPhase, StreamStatus, streaming::READY_AHEAD};
+
+use super::{
+    icons::{Icon, icon_button},
+    select::{Select, SelectEvent},
+    slider::{Phase, Slider, SliderState},
+};
+use crate::{
+    i18n::Translate,
+    services::{
+        Services,
+        playback::{Episode, Loading, NowPlaying},
+    },
+    theme::Theme,
+};
+
+/// The widest the bar gets: it never spans a wide window.
+pub const MAX_WIDTH: f32 = 1040.0;
+/// Below this width the bar stacks its rows.
+pub const NARROW_BELOW: f32 = 700.0;
+/// The transport's icon buttons, a side.
+const BUTTON: f32 = 40.0;
+/// How long Start over is offered after an automatic resume.
+const START_OVER_FOR: Duration = Duration::from_secs(10);
+/// How long the countdown to the next episode runs.
+const NEXT_IN: Duration = Duration::from_secs(5);
+/// How often a running countdown redraws.
+const TICK: Duration = Duration::from_millis(250);
+
+/// The bar. The root view owns one.
+pub struct NowPlayingBar {
+    services: Entity<Services>,
+    seek: SliderState,
+    audio: Entity<Select>,
+    subtitles: Entity<Select>,
+    /// The tracks each select lists, by option: what a pick selects.
+    audio_ids: Vec<TrackSelection>,
+    subtitle_ids: Vec<TrackSelection>,
+    small_window: bool,
+    /// The width of the content column it sits in, as the root last
+    /// laid it out.
+    column: Pixels,
+    /// The load last seen: a new one starts the bar's own state again.
+    seen_load: Option<LoadId>,
+    /// Until when Start over is offered, after an automatic resume.
+    start_over_until: Option<Instant>,
+    /// When the next episode starts, while the countdown at the end runs.
+    next_at: Option<Instant>,
+    /// The countdown was cancelled, or ran, for this load.
+    next_done: bool,
+    /// The question at the end of a cached episode was answered.
+    keep_answered: bool,
+    /// Redraws the countdowns while one runs.
+    ticker: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl NowPlayingBar {
+    /// The bar over what `services` reports.
+    pub fn new(services: Entity<Services>, cx: &mut Context<Self>) -> Self {
+        let audio = cx.new(|cx| {
+            Select::new(
+                "now-playing-audio",
+                Vec::new(),
+                None,
+                cx.t("now-playing-audio"),
+                cx,
+            )
+            .compact()
+        });
+        let subtitles = cx.new(|cx| {
+            Select::new(
+                "now-playing-subtitles",
+                Vec::new(),
+                None,
+                cx.t("now-playing-subtitles"),
+                cx,
+            )
+            .compact()
+        });
+        let subscriptions = vec![
+            cx.observe(&services, |this, _, cx| {
+                this.refresh_tracks(cx);
+                this.follow_load(cx);
+                cx.notify();
+            }),
+            cx.subscribe(&audio, |this, _, event: &SelectEvent, cx| {
+                let SelectEvent::Picked(ix) = event;
+                if let Some(&track) = this.audio_ids.get(*ix) {
+                    this.send(Control::AudioTrack(track), cx);
+                }
+            }),
+            cx.subscribe(&subtitles, |this, _, event: &SelectEvent, cx| {
+                let SelectEvent::Picked(ix) = event;
+                if let Some(&track) = this.subtitle_ids.get(*ix) {
+                    this.send(Control::SubtitleTrack(track), cx);
+                }
+            }),
+        ];
+        Self {
+            services,
+            seek: SliderState::new(),
+            audio,
+            subtitles,
+            audio_ids: Vec::new(),
+            subtitle_ids: Vec::new(),
+            small_window: false,
+            column: px(MAX_WIDTH),
+            seen_load: None,
+            start_over_until: None,
+            next_at: None,
+            next_done: false,
+            keep_answered: false,
+            ticker: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Starts or ends Start over and the next-episode countdown as what
+    /// plays changes.
+    fn follow_load(&mut self, cx: &mut Context<Self>) {
+        let now = self.services.read(cx).now_playing().cloned();
+        let at = cx.background_executor().now();
+        let playing = now.filter(|n| n.episode.is_some() && n.snapshot.loaded);
+        let load = playing.as_ref().and_then(|n| n.snapshot.load);
+        if load != self.seen_load {
+            self.seen_load = load;
+            self.start_over_until = playing
+                .as_ref()
+                .filter(|n| n.resumed)
+                .map(|_| at + START_OVER_FOR);
+            self.next_at = None;
+            self.next_done = false;
+            self.keep_answered = false;
+        }
+        let at_end = playing.as_ref().is_some_and(|n| {
+            n.auto_next
+                && n.snapshot.eof
+                && n.next.is_some()
+                && matches!(n.episode, Some(Episode::Chapter(_)))
+        });
+        if !at_end {
+            // Seeking back from the end ends the countdown, and a later
+            // end starts it again.
+            self.next_at = None;
+            self.next_done = false;
+        } else if self.next_at.is_none() && !self.next_done {
+            self.next_at = Some(at + NEXT_IN);
+        }
+        self.tick(cx);
+    }
+
+    /// Redraws while a countdown runs; at its end, plays the next
+    /// episode.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        if self.ticker.is_some() || (self.start_over_until.is_none() && self.next_at.is_none()) {
+            return;
+        }
+        self.ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let more = this.update(cx, |bar, cx| {
+                    let at = cx.background_executor().now();
+                    if bar.start_over_until.is_some_and(|until| at >= until) {
+                        bar.start_over_until = None;
+                    }
+                    if bar.next_at.is_some_and(|when| at >= when) {
+                        bar.next_at = None;
+                        bar.next_done = true;
+                        bar.play_next(cx);
+                    }
+                    cx.notify();
+                    let more = bar.start_over_until.is_some() || bar.next_at.is_some();
+                    if !more {
+                        bar.ticker = None;
+                    }
+                    more
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// The seconds left on the countdown to the next episode, while it
+    /// runs.
+    #[must_use]
+    pub fn next_in(&self, cx: &App) -> Option<u64> {
+        self.next_at.map(|when| Self::left(when, cx))
+    }
+
+    /// The seconds left to Start over, while it is offered.
+    #[must_use]
+    pub fn start_over_in(&self, cx: &App) -> Option<u64> {
+        self.start_over_until.map(|until| Self::left(until, cx))
+    }
+
+    /// Whole seconds left until `until`, rounded up.
+    fn left(until: Instant, cx: &App) -> u64 {
+        let left = until.saturating_duration_since(cx.background_executor().now());
+        left.as_millis()
+            .div_ceil(1000)
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// The content column is `width` wide: the bar is that, less its
+    /// margins, up to [`MAX_WIDTH`].
+    pub fn set_column(&mut self, width: Pixels) {
+        self.column = width;
+    }
+
+    /// The end of an episode with one after it: "Next: Episode 5" and a
+    /// count of the seconds left, Cancel and Play now.
+    fn countdown(now: &NowPlaying, when: Instant, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let label = next_label(now.next_number, cx);
+        let cancel = super::ghost_button(
+            "now-playing-next-cancel",
+            cx.t("now-playing-cancel"),
+            cx,
+            cx.listener(|this, _, _, cx| {
+                this.next_at = None;
+                this.next_done = true;
+                cx.notify();
+            }),
+        );
+        let play_now = super::primary_button(
+            "now-playing-next-now",
+            cx.t("now-playing-play-now"),
+            cx,
+            cx.listener(|this, _, _, cx| {
+                this.next_at = None;
+                this.next_done = true;
+                this.play_next(cx);
+            }),
+        );
+        div()
+            .debug_selector(|| "now-playing".into())
+            .w_full()
+            .max_w(px(MAX_WIDTH))
+            .p(theme.spacing.md)
+            .rounded(theme.radii.xl)
+            .bg(c.surface_raised)
+            .shadow(theme.shadows.hero.clone())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(theme.spacing.md)
+            .child(
+                div()
+                    .debug_selector(|| "now-playing-next-left".into())
+                    .flex_none()
+                    .size(px(BUTTON))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(c.accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(theme.text.body)
+                    .font_weight(theme.weights.semibold)
+                    .text_color(c.text)
+                    .child(Self::left(when, cx).to_string()),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "now-playing-next-title".into())
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(theme.text.body)
+                    .font_weight(theme.weights.semibold)
+                    .text_color(c.text)
+                    .truncate()
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(theme.spacing.sm)
+                    .child(cancel)
+                    .child(play_now),
+            )
+    }
+
+    /// Whether the end of `now` asks to keep it: a cached episode at its
+    /// end, with "Ask when it ends" chosen, not answered yet.
+    fn asks_keep(&self, now: &NowPlaying) -> bool {
+        now.keeps == crate::settings::PlayKeeps::Ask
+            && now.cached
+            && now.snapshot.eof
+            && !self.keep_answered
+    }
+
+    /// "Keep this episode?" with Keep and No.
+    fn ask_keep(cx: &mut Context<Self>) -> gpui::Div {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let no = super::ghost_button(
+            "now-playing-keep-no",
+            cx.t("now-playing-keep-no"),
+            cx,
+            cx.listener(|this, _, _, cx| {
+                this.keep_answered = true;
+                cx.notify();
+            }),
+        );
+        let keep = super::primary_button(
+            "now-playing-keep-yes",
+            cx.t("now-playing-keep"),
+            cx,
+            cx.listener(|this, _, _, cx| {
+                this.keep_answered = true;
+                this.services.read(cx).keep_playing(cx);
+                cx.notify();
+            }),
+        );
+        div()
+            .debug_selector(|| "now-playing".into())
+            .w_full()
+            .max_w(px(MAX_WIDTH))
+            .p(theme.spacing.md)
+            .rounded(theme.radii.xl)
+            .bg(c.surface_raised)
+            .shadow(theme.shadows.hero.clone())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(theme.spacing.md)
+            .child(
+                div()
+                    .debug_selector(|| "now-playing-keep-ask".into())
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(theme.text.body)
+                    .font_weight(theme.weights.semibold)
+                    .text_color(c.text)
+                    .truncate()
+                    .child(cx.t("now-playing-keep-ask")),
+            )
+            .child(div().flex().gap(theme.spacing.sm).child(no).child(keep))
+    }
+
+    /// A stream on its way to mpv: its title, where the wait stands, and
+    /// Cancel.
+    fn loading(loading: &Loading, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let cancel = super::ghost_button(
+            "now-playing-cancel",
+            cx.t("now-playing-cancel"),
+            cx,
+            cx.listener(|this, _, _, cx| this.services.read(cx).cancel_loading()),
+        );
+        div()
+            .debug_selector(|| "now-playing".into())
+            .w_full()
+            .max_w(px(MAX_WIDTH))
+            .p(theme.spacing.md)
+            .rounded(theme.radii.xl)
+            .bg(c.surface_raised)
+            .shadow(theme.shadows.hero.clone())
+            .flex()
+            .items_center()
+            .gap(theme.spacing.md)
+            .child(spinner(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .debug_selector(|| "now-playing-title".into())
+                            .text_size(theme.text.body)
+                            .font_weight(theme.weights.semibold)
+                            .text_color(c.text)
+                            .truncate()
+                            .child(SharedString::from(loading.title.clone())),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "now-playing-phase".into())
+                            .text_size(theme.text.small)
+                            .text_color(c.text_sub)
+                            .truncate()
+                            .child(phase_words(loading.status.as_ref(), cx)),
+                    ),
+            )
+            .child(cancel)
+    }
+
+    fn send(&self, control: Control, cx: &App) {
+        self.services.read(cx).player_control(control);
+    }
+
+    /// Fills the track selects from the tracks the player lists.
+    fn refresh_tracks(&mut self, cx: &mut Context<Self>) {
+        let Some(tracks) = self
+            .services
+            .read(cx)
+            .now_playing()
+            .map(|n| n.snapshot.tracks.clone())
+        else {
+            return;
+        };
+        let audio = track_options(&tracks, TrackKind::Audio, None, cx);
+        let off = cx.t("now-playing-subtitles-off");
+        let subtitles = track_options(&tracks, TrackKind::Sub, Some(off), cx);
+        if audio.ids != self.audio_ids {
+            self.audio_ids = audio.ids;
+            self.audio
+                .update(cx, |s, cx| s.set_options(audio.labels, cx));
+        }
+        self.audio
+            .update(cx, |s, cx| s.set_selected(audio.selected, cx));
+        if subtitles.ids != self.subtitle_ids {
+            self.subtitle_ids = subtitles.ids;
+            self.subtitles
+                .update(cx, |s, cx| s.set_options(subtitles.labels, cx));
+        }
+        self.subtitles
+            .update(cx, |s, cx| s.set_selected(subtitles.selected, cx));
+    }
+
+    #[allow(clippy::too_many_lines)] // The parts of one bar, in both layouts.
+    fn bar(&self, now: &NowPlaying, width: Pixels, cx: &mut Context<Self>) -> gpui::Div {
+        let snapshot = &now.snapshot;
+        let stream = now.stream.as_ref();
+        let next = matches!(now.episode, Some(Episode::Chapter(_))) && now.next.is_some();
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let narrow = width < px(NARROW_BELOW);
+        let title: SharedString = snapshot.title.clone().unwrap_or_default().into();
+        let info = div().flex_1().min_w_0().flex().flex_col().child(
+            div()
+                .debug_selector(|| "now-playing-title".into())
+                .text_size(theme.text.body)
+                .font_weight(theme.weights.semibold)
+                .text_color(c.text)
+                .line_height(relative(theme.line.control))
+                .truncate()
+                .child(title),
+        );
+        let paused = snapshot.paused;
+        let play = icon_button(
+            "now-playing-play",
+            if paused { Icon::Play } else { Icon::Pause },
+            if paused {
+                cx.t("now-playing-play")
+            } else {
+                cx.t("now-playing-pause")
+            },
+            BUTTON,
+            cx,
+        )
+        .debug_selector(|| "now-playing-play".into())
+        .on_click(cx.listener(|this, _, _, cx| this.send(Control::TogglePause, cx)));
+        let next_button = next.then(|| {
+            icon_button(
+                "now-playing-next",
+                Icon::Next,
+                cx.t("now-playing-next"),
+                BUTTON,
+                cx,
+            )
+            .debug_selector(|| "now-playing-next".into())
+            .on_click(cx.listener(|this, _, _, cx| this.play_next(cx)))
+        });
+        let transport = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme.spacing.xs)
+            .child(play)
+            .children(next_button);
+        let small = self.small_window;
+        let small_window = icon_button(
+            "now-playing-small",
+            Icon::Mini,
+            cx.t("now-playing-small-window"),
+            BUTTON,
+            cx,
+        )
+        .debug_selector(|| "now-playing-small".into())
+        .when(small, |b| b.text_color(c.accent))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.small_window = !this.small_window;
+            this.send(Control::SmallWindow(this.small_window), cx);
+            cx.notify();
+        }));
+        let stop = icon_button(
+            "now-playing-stop",
+            Icon::Stop,
+            cx.t("now-playing-stop"),
+            BUTTON,
+            cx,
+        )
+        .debug_selector(|| "now-playing-stop".into())
+        .on_click(cx.listener(|this, _, _, cx| this.services.read(cx).stop_playing()));
+        let start_over = self.start_over_until.map(|until| {
+            let mut args = fluent_bundle::FluentArgs::new();
+            args.set("seconds", Self::left(until, cx));
+            super::ghost_button(
+                "now-playing-start-over",
+                cx.t_args("now-playing-start-over", &args),
+                cx,
+                cx.listener(|this, _, _, cx| {
+                    this.start_over_until = None;
+                    this.send(
+                        Control::Seek {
+                            to: SeekTo::Absolute(MediaTime::ZERO),
+                            precision: SeekPrecision::Default,
+                        },
+                        cx,
+                    );
+                    cx.notify();
+                }),
+            )
+        });
+        let keep = now.cached.then(|| {
+            super::ghost_button(
+                "now-playing-keep",
+                cx.t("now-playing-keep"),
+                cx,
+                cx.listener(|this, _, _, cx| this.services.read(cx).keep_playing(cx)),
+            )
+        });
+        let tools = div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .justify_end()
+            .items_center()
+            .gap(theme.spacing.sm)
+            .children(start_over)
+            .children(keep)
+            .when(!self.audio_ids.is_empty(), |d| d.child(self.audio.clone()))
+            .when(self.subtitle_ids.len() > 1, |d| {
+                d.child(self.subtitles.clone())
+            })
+            .child(small_window)
+            .child(stop);
+        let seek = self.seek_row(snapshot, stream, cx);
+        let body = div().flex().flex_col().gap(theme.spacing.sm);
+        let body = if narrow {
+            body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.md)
+                    .child(info)
+                    .child(transport),
+            )
+            .child(seek)
+            .child(div().flex().justify_end().child(tools))
+        } else {
+            body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.lg)
+                    .child(info)
+                    .child(transport)
+                    .child(div().flex_1().flex().justify_end().child(tools)),
+            )
+            .child(seek)
+        };
+        div()
+            .debug_selector(|| "now-playing".into())
+            .w_full()
+            .max_w(px(MAX_WIDTH))
+            .p(theme.spacing.md)
+            .rounded(theme.radii.xl)
+            .bg(c.surface_raised)
+            .shadow(theme.shadows.hero.clone())
+            .child(body)
+    }
+
+    /// The times either side of the seek bar.
+    fn seek_row(
+        &self,
+        snapshot: &Snapshot,
+        stream: Option<&StreamStatus>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let duration = snapshot.duration.map(secs_of);
+        let max = duration.unwrap_or(0);
+        let at = snapshot.position.map_or(0, secs_of).min(max);
+        let shown = self.seek.shown(&[at])[0];
+        let time = |text: String, id: &'static str| {
+            div()
+                .debug_selector(move || id.into())
+                .flex_none()
+                .text_size(theme.text.small)
+                .text_color(c.text_sub)
+                .child(text)
+        };
+        let services = self.services.clone();
+        let slider = Slider {
+            id: "now-playing-seek".into(),
+            names: &["thumb"],
+            max: max.max(1),
+            values: vec![at],
+            big_step: 30,
+            enabled: duration.is_some() && !snapshot.seeking,
+            on: true,
+            keyboard: true,
+            state: self.seek.clone(),
+            on_slide: std::rc::Rc::new(move |_, value, phase, _, cx| {
+                if phase == Phase::Commit
+                    && let Some(to) = MediaTime::from_secs(f64::from(value))
+                {
+                    services.read(cx).player_control(Control::Seek {
+                        to: SeekTo::Absolute(to),
+                        // As hr-seek says: keyframes while a stream is
+                        // still coming.
+                        precision: SeekPrecision::Default,
+                    });
+                }
+            }),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(theme.spacing.md)
+            .child(time(clock(shown), "now-playing-at"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(slider.render(cx))
+                    .when_some(
+                        stream.filter(|s| s.phase != StreamPhase::Complete),
+                        |d, s| d.child(downloaded_strip(s, cx)),
+                    ),
+            )
+            .child(time(
+                duration.map_or_else(|| "--:--".to_owned(), clock),
+                "now-playing-duration",
+            ))
+    }
+
+    fn play_next(&self, cx: &mut Context<Self>) {
+        self.services.update(cx, |s, cx| s.play_next(cx));
+    }
+}
+
+impl Render for NowPlayingBar {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = self.services.read(cx).now_playing().cloned();
+        let theme = Theme::get(cx).clone();
+        let width = (self.column - theme.spacing.lg * 2.0).min(px(MAX_WIDTH));
+        let bar = match now {
+            Some(now) if now.episode.is_some() && now.snapshot.loaded => match self.next_at {
+                Some(when) => Self::countdown(&now, when, cx),
+                None if self.asks_keep(&now) => Self::ask_keep(cx),
+                None => self.bar(&now, width, cx),
+            },
+            Some(now) => match &now.loading {
+                Some(loading) => Self::loading(loading, cx),
+                None => return div().into_any_element(),
+            },
+            None => return div().into_any_element(),
+        };
+        div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .px(theme.spacing.lg)
+            .pb(theme.spacing.lg)
+            .child(bar)
+            .into_any_element()
+    }
+}
+
+/// The file's downloaded ranges, as a strip under the seek bar: what
+/// can be played without waiting.
+fn downloaded_strip(stream: &StreamStatus, cx: &App) -> gpui::Div {
+    let c = Theme::get(cx).colors;
+    #[allow(clippy::cast_precision_loss)] // A fraction to draw.
+    let fraction = |at: u64| (at as f32 / stream.len.max(1) as f32).clamp(0.0, 1.0);
+    div()
+        .debug_selector(|| "now-playing-downloaded".into())
+        .relative()
+        .w_full()
+        .h(px(3.0))
+        .rounded_full()
+        .bg(c.surface_low)
+        .children(downloaded_spans(stream).into_iter().map(|(left, width)| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(relative(fraction(left)))
+                .w(relative(fraction(width)))
+                .rounded_full()
+                .bg(c.download)
+        }))
+}
+
+/// The most downloaded spans drawn.
+const MAX_SPANS: usize = 200;
+
+/// The downloaded ranges as (start, length), at most [`MAX_SPANS`]:
+/// ranges closer than a thousandth of the file are drawn joined.
+fn downloaded_spans(stream: &StreamStatus) -> Vec<(u64, u64)> {
+    let gap = stream.len / 1000;
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for r in &stream.downloaded {
+        let end = r.end.min(stream.len);
+        if r.start >= end {
+            continue;
+        }
+        match out.last_mut() {
+            Some((start, len)) if r.start <= *start + *len + gap => {
+                *len = (end - *start).max(*len);
+            }
+            _ => {
+                if out.len() == MAX_SPANS {
+                    break;
+                }
+                out.push((r.start, end - r.start));
+            }
+        }
+    }
+    out
+}
+
+/// The episode the countdown leads to: "Next: Episode 5", or "Next
+/// episode" without a number.
+fn next_label(number: Option<domain::library::Number>, cx: &App) -> SharedString {
+    match number {
+        Some(n) => {
+            let mut args = fluent_bundle::FluentArgs::new();
+            args.set("number", n.to_string());
+            cx.t_args("now-playing-next-episode", &args)
+        }
+        None => cx.t("now-playing-next"),
+    }
+}
+
+/// Where a stream's wait stands, as the loading line says it.
+fn phase_words(status: Option<&StreamStatus>, cx: &App) -> SharedString {
+    let Some(status) = status else {
+        return cx.t("now-playing-phase-starting");
+    };
+    match status.phase {
+        StreamPhase::Metadata => cx.t("now-playing-phase-metadata"),
+        StreamPhase::Checking => cx.t("now-playing-phase-checking"),
+        StreamPhase::Paused => cx.t("now-playing-phase-paused"),
+        StreamPhase::Connecting => cx.t("now-playing-phase-connecting"),
+        // The wait ends on these: the failure shows as the play's.
+        StreamPhase::Failed(_) | StreamPhase::Closed => cx.t("now-playing-phase-starting"),
+        StreamPhase::Buffering | StreamPhase::Ready | StreamPhase::Complete => {
+            let mut args = fluent_bundle::FluentArgs::new();
+            args.set("peers", status.peers);
+            args.set("buffered", mib(status.ahead.min(READY_AHEAD), 1));
+            args.set("needed", mib(READY_AHEAD, 0));
+            cx.t_args("now-playing-phase-buffering", &args)
+        }
+    }
+}
+
+/// `bytes` in MiB with `places` decimals.
+fn mib(bytes: u64, places: usize) -> String {
+    #[allow(clippy::cast_precision_loss)] // A size to read.
+    let mib = bytes as f64 / 1_048_576.0;
+    format!("{mib:.places$}")
+}
+
+/// A turning ring while a stream loads; still under reduced motion.
+fn spinner(cx: &App) -> gpui::AnyElement {
+    let ring = super::icons::icon(Icon::Loading, 22.0, Theme::get(cx).colors.accent);
+    if cx.reduce_motion() {
+        ring.into_any_element()
+    } else {
+        ring.with_animation(
+            "now-playing-spinner",
+            gpui::Animation::new(std::time::Duration::from_millis(1000)).repeat(),
+            |svg, t| svg.with_transformation(gpui::Transformation::rotate(gpui::percentage(t))),
+        )
+        .into_any_element()
+    }
+}
+
+/// The options of a track select: their labels, what each selects, and
+/// the one playing.
+struct TrackOptions {
+    labels: Vec<SharedString>,
+    ids: Vec<TrackSelection>,
+    selected: Option<usize>,
+}
+
+/// The tracks of `kind` as options, after `off` when it is given (for
+/// subtitles, which can be turned off).
+fn track_options(
+    tracks: &TrackList,
+    kind: TrackKind,
+    off: Option<SharedString>,
+    cx: &App,
+) -> TrackOptions {
+    let mut out = TrackOptions {
+        labels: Vec::new(),
+        ids: Vec::new(),
+        selected: None,
+    };
+    if let Some(off) = off {
+        out.labels.push(off);
+        out.ids.push(TrackSelection::Off);
+        out.selected = Some(0);
+    }
+    for t in tracks.of_kind(kind) {
+        if t.selected {
+            out.selected = Some(out.labels.len());
+        }
+        out.labels.push(track_label(
+            t.lang.as_deref(),
+            t.title.as_deref(),
+            t.id.get(),
+            cx,
+        ));
+        out.ids.push(TrackSelection::Id(t.id));
+    }
+    out
+}
+
+/// A track as the menus name it: its language and title, else its number.
+fn track_label(lang: Option<&str>, title: Option<&str>, id: u16, cx: &App) -> SharedString {
+    match (lang, title) {
+        (Some(l), Some(t)) => format!("{} · {t}", l.to_uppercase()).into(),
+        (Some(l), None) => l.to_uppercase().into(),
+        (None, Some(t)) => t.to_owned().into(),
+        (None, None) => {
+            let mut args = fluent_bundle::FluentArgs::new();
+            args.set("number", id);
+            cx.t_args("now-playing-track", &args)
+        }
+    }
+}
+
+/// Whole seconds of `t`, rounded down.
+fn secs_of(t: MediaTime) -> u32 {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    // At most 48 h, never negative.
+    let secs = t.as_secs().max(0.0).floor() as u32;
+    secs
+}
+
+/// `secs` as a clock: `m:ss`, or `h:mm:ss` from an hour on.
+fn clock(secs: u32) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests;
