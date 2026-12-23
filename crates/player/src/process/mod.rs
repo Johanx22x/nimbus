@@ -271,6 +271,15 @@ pub enum Notice {
     Exited(Exit),
 }
 
+/// mpv's own status: through bubblewrap (`wrapped`), an exit code of
+/// `128 + n` is mpv ended by signal `n` (mpv's own exit codes are below 5).
+fn unwrap_status(status: ExitStatus, wrapped: bool) -> ExitStatus {
+    match status.code() {
+        Some(code @ 129..=192) if wrapped => ExitStatus::from_raw(code - 128),
+        _ => status,
+    }
+}
+
 /// The child, and how it ended once it has.
 struct Reaper {
     child: Mutex<Child>,
@@ -294,13 +303,8 @@ impl Reaper {
         }))
     }
 
-    /// mpv's own status: through bubblewrap, an exit code of `128 + n`
-    /// is mpv ended by signal `n` (mpv's own exit codes are below 5).
     fn unwrap(&self, status: ExitStatus) -> ExitStatus {
-        match status.code() {
-            Some(code @ 129..=192) if self.wrapped => ExitStatus::from_raw(code - 128),
-            _ => status,
-        }
+        unwrap_status(status, self.wrapped)
     }
 
     /// Waits up to `grace` for the process to exit, then kills it and
@@ -525,12 +529,6 @@ impl MpvProcess {
     #[must_use]
     pub(crate) fn covers(&self, access: &Access) -> bool {
         self.granted.as_ref().is_none_or(|g| g.covers(access))
-    }
-
-    /// Whether it runs in a sandbox.
-    #[must_use]
-    pub fn sandboxed(&self) -> bool {
-        self.granted.is_some()
     }
 
     /// The run folder, while the process runs.

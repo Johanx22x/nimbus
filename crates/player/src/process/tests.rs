@@ -945,3 +945,21 @@ fn real_mpv_quits_when_its_socket_closes() {
     assert!(exit.clean(), "{exit:?}");
     drop(process);
 }
+
+#[test]
+fn bubblewraps_signal_codes_become_mpvs_signals() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+    let exited = |code: i32| ExitStatus::from_raw(code << 8);
+    // SIGKILL through bubblewrap: exit code 137.
+    assert_eq!(unwrap_status(exited(137), true).signal(), Some(9));
+    assert_eq!(unwrap_status(exited(129), true).signal(), Some(1));
+    // mpv's own codes, and anything outside 129..=192, stay as they are.
+    for code in [0, 1, 4, 128, 193, 255] {
+        assert_eq!(unwrap_status(exited(code), true).code(), Some(code));
+    }
+    // Not through bubblewrap, 137 is mpv's own exit code.
+    assert_eq!(unwrap_status(exited(137), false).code(), Some(137));
+    let killed = ExitStatus::from_raw(9);
+    assert_eq!(unwrap_status(killed, true).signal(), Some(9));
+}
