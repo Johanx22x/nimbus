@@ -555,9 +555,12 @@ impl crate::services::playback::Streams for Gated {
         download: DownloadId,
         file: usize,
     ) -> Result<torrent::StreamHandle, DownloadError> {
-        if download == self.held
-            && let Some(gate) = self.gate.lock().unwrap().take()
-        {
+        // Taken before the wait: a second opening is not held behind
+        // the lock.
+        let gate = (download == self.held)
+            .then(|| self.gate.lock().unwrap().take())
+            .flatten();
+        if let Some(gate) = gate {
             let _ = gate.recv();
         }
         self.inner.stream(download, file)
@@ -639,6 +642,116 @@ fn a_replaced_stream_plays_nothing_once_open() {
         })
     );
     assert!(!s.playing(), "the first download goes");
+}
+
+/// A wait given up for another of the same download leaves that
+/// download playing: the later one, already playing, still needs it.
+#[test]
+fn a_replaced_wait_leaves_the_download_that_plays() {
+    let s = Streamed::new();
+    let (open, gate) = std::sync::mpsc::channel();
+    let playback = Playback::new(
+        s.player.clone(),
+        s.fx.store.clone(),
+        Arc::new(StoreSink(s.fx.store.clone())),
+        Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+    )
+    .with_streams(Arc::new(Gated {
+        inner: s.fx.service.clone(),
+        held: s.id,
+        gate: Mutex::new(Some(gate)),
+    }));
+    s.player.script(FakeMedia::lasting(1440.0));
+    let cancel = Cancel::new();
+    std::thread::scope(|scope| {
+        let open = Unblock(open, cancel.clone());
+        // Held in its opening; the same episode asked for again plays.
+        let first =
+            scope.spawn(|| playback.play_stream(s.id, 0, &[], "Example Anime - 1", None, &cancel));
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while playback.loading().is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.first_piece_in();
+        playback
+            .play_stream(s.id, 0, &[], "Example Anime - 1", None, &Cancel::new())
+            .expect("plays");
+        drop(open);
+        let err = first.join().unwrap().expect_err("replaced");
+        assert!(matches!(err, PlaybackError::Replaced), "{err}");
+    });
+    assert_eq!(
+        playback.current().episode,
+        Some(Episode::Streamed {
+            download: s.id,
+            file: 0
+        })
+    );
+    assert!(s.playing(), "the download playing is not let go");
+}
+
+/// The download service, with every opening refused as cancelled once
+/// `refuse` is set: a wait given up.
+struct Refusing {
+    inner: Arc<DownloadService>,
+    refuse: std::sync::atomic::AtomicBool,
+}
+
+impl crate::services::playback::Streams for Refusing {
+    fn start(&self, download: DownloadId) -> Result<(), DownloadError> {
+        self.inner.play_cached(download)
+    }
+
+    fn open(
+        &self,
+        download: DownloadId,
+        file: usize,
+    ) -> Result<torrent::StreamHandle, DownloadError> {
+        if self.refuse.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(DownloadError::Engine(torrent::EngineError::Cancelled));
+        }
+        self.inner.stream(download, file)
+    }
+
+    fn stop(&self, download: DownloadId) {
+        let _ = self.inner.stop_playing(download);
+    }
+
+    fn keep(&self, download: DownloadId) -> Result<(), DownloadError> {
+        self.inner.promote(download)
+    }
+}
+
+/// A wait for the download playing (Change to the same release, then
+/// Cancel) that ends without playing leaves that download playing.
+#[test]
+fn a_given_up_wait_leaves_the_download_that_plays() {
+    let s = Streamed::new();
+    s.first_piece_in();
+    let streams = Arc::new(Refusing {
+        inner: s.fx.service.clone(),
+        refuse: std::sync::atomic::AtomicBool::new(false),
+    });
+    let playback = Playback::new(
+        s.player.clone(),
+        s.fx.store.clone(),
+        Arc::new(StoreSink(s.fx.store.clone())),
+        Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+    )
+    .with_streams(streams.clone());
+    s.player.script(FakeMedia::lasting(1440.0));
+    playback
+        .play_stream(s.id, 0, &[], "Example Anime - 1", None, &Cancel::new())
+        .expect("plays");
+    streams
+        .refuse
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let err = playback
+        .play_stream(s.id, 0, &[], "Example Anime - 1", None, &Cancel::new())
+        .expect_err("given up");
+    assert!(err.is_cancel(), "{err}");
+    assert!(playback.current().episode.is_some(), "still plays");
+    assert!(s.playing(), "the download playing is not let go");
 }
 
 /// Keep in the bar moves the cached stream playing to the library.

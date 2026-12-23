@@ -1009,8 +1009,14 @@ impl Playback {
         let (media, handles) = match opened {
             Ok(opened) if ours => opened,
             failed => {
-                // The download a later wait streams goes on.
-                if self.loading().is_none_or(|l| l.download != download) {
+                // The download a later wait streams, or the one that
+                // plays now, goes on.
+                let waited = self.loading().is_some_and(|l| l.download == download);
+                let plays = self
+                    .open_lock()
+                    .as_ref()
+                    .is_some_and(|(d, _)| *d == download);
+                if !waited && !plays {
                     streams.stop(download);
                 }
                 self.tell();
