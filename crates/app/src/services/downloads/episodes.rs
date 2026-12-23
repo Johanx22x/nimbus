@@ -216,7 +216,22 @@ impl DownloadService {
             .filter(|f| f.status == FileStatus::Placed)
             .filter_map(|f| f.placed.as_ref().map(|p| p.path.as_path()))
             .collect();
-        let library = match download.work.filter(|_| !placed.is_empty()) {
+        let work = match (download.work, &download.library_root) {
+            (Some(work), Some(root)) if !placed.is_empty() => {
+                // Only a work of the folder the files were placed into: a
+                // chapter's path is relative to its own folder, as
+                // `storage::Store::download_set_work` matches them.
+                let folder = self.store.work(work)?.map(|w| w.folder);
+                let same = self
+                    .store
+                    .folders()?
+                    .iter()
+                    .any(|f| Some(f.id) == folder && f.path == *root);
+                same.then_some(work)
+            }
+            _ => None,
+        };
+        let library = match work {
             // Only the chapters on disk.
             Some(work) => self
                 .store

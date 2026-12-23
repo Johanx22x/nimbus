@@ -457,3 +457,51 @@ fn the_service_reads_an_anime_downloads_episodes_and_none_for_manga() {
         Err(DownloadError::NotFound)
     ));
 }
+
+/// A chapter at the same relative path in another library folder is
+/// not the placed file's: Play would open a different file there, and
+/// the store hands no playback over to it either.
+#[test]
+fn a_chapter_of_the_work_in_another_folder_is_not_the_placed_files() {
+    let fx = anime_fixture();
+    let id = start_anime(&fx, DownloadPurpose::Download);
+    let placed_into = fx.dir.path().join("Anime");
+    let elsewhere = fx.dir.path().join("Elsewhere");
+    let one = "Example Anime/Example Anime - 01.mkv";
+    fx.store
+        .upsert_library(
+            ScannedLibrary {
+                folder: elsewhere,
+                works: vec![ScannedWork {
+                    path: PathBuf::from("Example Anime"),
+                    title: "Example Anime".into(),
+                    kind: MediaKind::Anime,
+                    chapters: vec![scanned(one, 1)],
+                }],
+            },
+            Timestamp::from_millis(3),
+        )
+        .unwrap();
+    let work = fx.store.works(None).unwrap()[0].id;
+    fx.store.download_set_work(id, work).unwrap();
+    fx.store
+        .download_set_library_root(id, &placed_into)
+        .unwrap();
+    fx.store
+        .download_intend_placement(id, 0, Path::new(one))
+        .unwrap();
+    fx.store
+        .download_mark_file(
+            id,
+            0,
+            domain::download::Placement::Placed(PlacedFile {
+                path: PathBuf::from(one),
+                modified: Timestamp::from_millis(5),
+                hash: ContentHash::from_bytes([1; 32]),
+            }),
+        )
+        .unwrap();
+    let e = fx.service.episodes(id).unwrap();
+    assert_eq!(e.files[0].file, 0);
+    assert_eq!(e.files[0].chapter, None);
+}
