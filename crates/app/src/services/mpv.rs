@@ -5,7 +5,7 @@
 //! G9): the state Settings → Player shows on its mpv row, and the "mpv
 //! is needed" dialog Play opens when there is none or it is too old.
 //!
-//! The services look for mpv once at start
+//! The services look for mpv at start, and again when it matters
 //! ([`super::Services::player_state`]); [`MpvState::from_player`] reads
 //! that. A new mpv chosen in the settings is checked with `mpv
 //! --version`, which may take seconds: off the UI thread, through the
@@ -82,17 +82,18 @@ impl MpvState {
         }
     }
 
-    /// The state of the mpv the services looked for at start
-    /// ([`super::Services::player_state`]), found at `candidate`, the
-    /// file their check took ([`MpvBinary::candidate`]). One that was
-    /// found but would not start counts as refused.
+    /// The state of the mpv the services looked for
+    /// ([`super::Services::player_state`]); one not ready is shown at
+    /// `candidate`, the file their check took
+    /// ([`super::Services::mpv_candidate`]). One that was found but
+    /// would not start counts as refused.
     #[must_use]
     pub fn from_player(state: &PlayerState, candidate: Option<PathBuf>) -> Self {
         match state {
             PlayerState::NotStarted => Self::Unchecked,
             PlayerState::Checking => Self::Checking,
-            PlayerState::Ready { version, .. } => Self::Ready {
-                path: candidate.map_or_else(PathBuf::new, |p| p.canonicalize().unwrap_or(p)),
+            PlayerState::Ready { version, path, .. } => Self::Ready {
+                path: path.clone(),
                 version: *version,
             },
             PlayerState::Missing(e) => Self::from_check(Err(*e), candidate),

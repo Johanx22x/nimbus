@@ -216,7 +216,16 @@ impl SettingsView {
     /// Shows `section`.
     pub fn show(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
+        self.shown(cx);
         cx.notify();
+    }
+
+    /// The screen came on screen, or a section was picked: Settings →
+    /// Player looks again for an mpv that could not be used.
+    pub fn shown(&mut self, cx: &mut Context<Self>) {
+        if self.section == Section::Player {
+            self.player.update(cx, PlayerView::shown);
+        }
     }
 
     /// The section list: 40 px rows, the one on screen raised. In a

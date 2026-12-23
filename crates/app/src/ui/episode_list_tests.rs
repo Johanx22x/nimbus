@@ -486,6 +486,7 @@ fn numbered(n: Option<u32>, shown: &str) -> Item {
         state: State::Open,
         note: None,
         chapter: None,
+        watch: Watch::default(),
     })
 }
 

@@ -848,3 +848,64 @@ fn settings_set_the_watched_share_and_auto_next() {
     fx.pump(Duration::from_secs(40));
     assert!(watched(&fx).is_some(), "past half");
 }
+
+/// The pick line's data comes from the release's name and its feed:
+/// the group, the resolution, the subtitle language and the seeders.
+#[test]
+fn a_release_reads_its_name() {
+    use parser::anime::Resolution;
+    use parser::release::Language;
+    let r = Release::from_name(
+        "[Example Subs] Example Anime - 04 [1080p][Sub EN]",
+        Some(12),
+    );
+    assert_eq!(r.group.as_deref(), Some("Example Subs"));
+    assert_eq!(r.resolution, Some(Resolution::P1080));
+    assert_eq!(r.subtitles.map(|l| l.language), Some(Language::English));
+    assert_eq!(r.seeders, Some(12));
+    assert!(!r.is_empty());
+    // A language with no role is taken as the subtitles.
+    let r = Release::from_name("[Example Subs] Example Anime - 04 [720p][ES]", None);
+    assert_eq!(r.subtitles.map(|l| l.language), Some(Language::Spanish));
+    assert_eq!(r.resolution, Some(Resolution::P720));
+    let bare = Release::from_name("Example Anime 04", None);
+    assert_eq!(bare.group, None);
+    assert_eq!(bare.subtitles, None);
+    assert!(bare.is_empty());
+    assert!(!Release::from_name("Example Anime 04", Some(0)).is_empty());
+}
+
+/// A group is untrusted text: one line, no hidden characters, cut to
+/// [`GROUP_MAX`] with an ellipsis; one that fits is kept whole.
+#[test]
+fn a_group_is_cleaned_and_capped() {
+    let long = "A Very Long Example Subs Group Name That Goes On";
+    let r = Release::from_name(&format!("[{long}] Example Anime - 04"), None);
+    let group = r.group.unwrap();
+    assert!(group.chars().count() <= GROUP_MAX, "{group}");
+    assert!(group.ends_with('…') && !group.ends_with(" …"), "{group}");
+    assert!(long.starts_with(group.trim_end_matches('…')));
+    let exact: String = "x".repeat(GROUP_MAX);
+    assert_eq!(capped(&exact), exact);
+    let over: String = "x".repeat(GROUP_MAX + 1);
+    assert_eq!(capped(&over).chars().count(), GROUP_MAX);
+    assert_eq!(capped("Ex\u{202e}ample\n\tSubs\u{200b}"), "Example Subs");
+    // Cut at a space: no space before the ellipsis.
+    let spaced = format!("{} yz", "x".repeat(GROUP_MAX - 2));
+    assert_eq!(capped(&spaced), format!("{}…", "x".repeat(GROUP_MAX - 2)));
+}
+
+/// A cancel of the wait, or a play that replaced it, is no failure.
+#[test]
+fn a_cancel_is_no_failure() {
+    assert!(PlaybackError::Replaced.is_cancel());
+    assert!(
+        PlaybackError::Stream(DownloadError::Engine(torrent::EngineError::Cancelled)).is_cancel()
+    );
+    assert!(
+        !PlaybackError::Stream(DownloadError::Engine(torrent::EngineError::StreamTimeout))
+            .is_cancel()
+    );
+    assert!(!PlaybackError::Stream(DownloadError::NotFound).is_cancel());
+    assert!(!PlaybackError::NotPlayable.is_cancel());
+}

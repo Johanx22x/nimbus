@@ -10,11 +10,14 @@
 //! - a switch, a segment, a chip or a menu choice saves on the click;
 //! - a typed number saves as soon as it is valid; one that is not says
 //!   why under its field and nothing is saved;
-//! - the mpv row shows the one the services found at start
-//!   ([`Services::player_state`]); a new one is checked off the UI thread,
-//!   and saved only when it can be started (it plays from the next
-//!   start); a refused one is said under the row, and the one before
-//!   stays;
+//! - the mpv row shows the one the services found
+//!   ([`Services::player_state`]), looked for again when the page is
+//!   shown and with "Check again" while it cannot be used; a new one is
+//!   checked off the UI thread, and saved only when it can be started; a
+//!   refused one is said under the row, and the one before stays;
+//! - the mpv, hardware decoding, its own configuration and the
+//!   screenshot folder apply without a restart: the services make the
+//!   player again from them once nothing plays;
 //! - without a system file picker, the path is typed instead.
 //!
 //! Checking a chosen mpv goes through the [`MpvProbe`] global: without
@@ -35,7 +38,7 @@ use parser::{
     languages::{Lang, Variant},
     release::Language,
 };
-use player::process::{FindError, MpvBinary};
+use player::process::FindError;
 
 use super::{
     network::{FolderProblem, Volatile, block, check_folder, with_line},
@@ -45,7 +48,7 @@ use crate::{
     i18n::{I18n, Translate},
     prefs::Prefs,
     services::{
-        Services,
+        Recheck, Services,
         mpv::{MpvProbe, MpvState},
     },
     settings::{
@@ -197,10 +200,8 @@ pub fn mpv_problem(state: &MpvState) -> Option<&'static str> {
 pub struct PlayerView {
     services: Entity<Services>,
     /// A newer mpv chosen here and checked: it is saved, and is the one
-    /// shown; `None` shows the one the services found at start.
+    /// shown; `None` shows the one the services found.
     chosen: Option<MpvState>,
-    /// Where the mpv the services found is: the file their check took.
-    found_at: Option<PathBuf>,
     checking: Option<Task<()>>,
     /// A chosen mpv that was refused: why, for the line under the row.
     mpv_error: Option<MpvState>,
@@ -226,9 +227,6 @@ impl PlayerView {
     pub fn new(services: Entity<Services>, cx: &mut Context<Self>) -> Self {
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
         let player = Prefs::settings(cx).player.clone();
-        // Only looks at files; nothing is started.
-        let found_at =
-            MpvBinary::candidate(player.mpv_path(), std::env::var_os("PATH").as_deref()).ok();
         let number = |which: PlayerNumber, text: String, cx: &mut Context<Self>| {
             let field = cx.new(|cx| {
                 let mut f = TextField::new(SharedString::default(), NUMBER_CHARS, cx).centered();
@@ -293,7 +291,6 @@ impl PlayerView {
         Self {
             services,
             chosen: None,
-            found_at,
             checking: None,
             mpv_error: None,
             picking: None,
@@ -318,12 +315,29 @@ impl PlayerView {
     }
 
     /// The mpv shown: one chosen here, else the one the services found
-    /// at start ([`Services::player_state`]).
+    /// ([`Services::player_state`]).
     #[must_use]
     pub fn mpv(&self, cx: &gpui::App) -> MpvState {
         self.chosen.clone().unwrap_or_else(|| {
-            MpvState::from_player(self.services.read(cx).player_state(), self.found_at.clone())
+            let services = self.services.read(cx);
+            MpvState::from_player(
+                services.player_state(),
+                services.mpv_candidate().map(Path::to_path_buf),
+            )
         })
+    }
+
+    /// The page came on screen: an mpv that could not be used is looked
+    /// for again, as it may have been installed since.
+    pub fn shown(&mut self, cx: &mut Context<Self>) {
+        self.services
+            .update(cx, |s, cx| s.recheck_player(Recheck::Auto, cx));
+    }
+
+    /// "Check again": looks for the mpv that could not be used again.
+    pub fn check_again(&mut self, cx: &mut Context<Self>) {
+        self.services
+            .update(cx, |s, cx| s.recheck_player(Recheck::Asked, cx));
     }
 
     /// Why the last chosen mpv was refused, if it was.
@@ -631,10 +645,26 @@ impl PlayerView {
         };
         let change = action_button(id, cx.t(text), kind, cx)
             .debug_selector(move || id.to_owned())
-            .on_click(move |_, _, cx| {
-                let _ = me.update(cx, |this, cx| this.pick(PathChoice::Mpv, cx));
+            .on_click({
+                let me = me.clone();
+                move |_, _, cx| {
+                    let _ = me.update(cx, |this, cx| this.pick(PathChoice::Mpv, cx));
+                }
             })
             .into_any_element();
+        let again = mpv.blocks_play().then(|| {
+            action_button(
+                "player-mpv-check-again",
+                cx.t("player-mpv-check-again"),
+                ButtonKind::Secondary,
+                cx,
+            )
+            .debug_selector(|| "player-mpv-check-again".into())
+            .on_click(move |_, _, cx| {
+                let _ = me.update(cx, Self::check_again);
+            })
+            .into_any_element()
+        });
         let path = mpv
             .path()
             .map(|p| SharedString::from(p.display().to_string()));
@@ -654,7 +684,7 @@ impl PlayerView {
             .child(with_line(
                 row(
                     label,
-                    Some(Self::path_control("player-mpv-path", path, change, cx)),
+                    Some(Self::path_control("player-mpv-path", path, change, cx).children(again)),
                     cx,
                 ),
                 error,
@@ -990,12 +1020,14 @@ pub enum MpvNeededEvent {
     Close,
     /// Close it and open Settings → Player.
     OpenSettings,
+    /// Look for mpv again; it stays open until mpv is found.
+    CheckAgain,
 }
 
 /// The small centred dialog Play opens when no mpv can be started (G9):
 /// a title only, the version found and the one needed as tags when it is
-/// too old, Close, and "Open player settings". Put it over the screen
-/// with a backdrop; it holds focus and Escape closes it.
+/// too old, Close, "Check again", and "Open player settings". Put it over
+/// the screen with a backdrop; it holds focus and Escape closes it.
 pub struct MpvNeeded {
     state: MpvState,
     trap: gpui::FocusHandle,
@@ -1016,6 +1048,20 @@ impl MpvNeeded {
             trap,
             settings,
         }
+    }
+
+    /// Shows `state`, as a new look for mpv found it.
+    pub fn set_state(&mut self, state: MpvState, cx: &mut Context<Self>) {
+        if self.state != state {
+            self.state = state;
+            cx.notify();
+        }
+    }
+
+    /// The state it shows.
+    #[must_use]
+    pub fn state(&self) -> &MpvState {
+        &self.state
     }
 
     /// The message id of its title.
@@ -1059,6 +1105,21 @@ impl Render for MpvNeeded {
         )
         .debug_selector(|| "mpv-needed-close".into())
         .on_click(cx.listener(|_, _, _, cx| cx.emit(MpvNeededEvent::Close)));
+        let checking = self.state == MpvState::Checking;
+        let again = action_button(
+            "mpv-needed-check-again",
+            cx.t(if checking {
+                "player-mpv-checking"
+            } else {
+                "player-mpv-check-again"
+            }),
+            ButtonKind::Secondary,
+            cx,
+        )
+        .debug_selector(|| "mpv-needed-check-again".into())
+        .when(!checking, |b| {
+            b.on_click(cx.listener(|_, _, _, cx| cx.emit(MpvNeededEvent::CheckAgain)))
+        });
         let settings = action_button(
             "mpv-needed-settings",
             cx.t("mpv-needed-settings"),
@@ -1108,6 +1169,7 @@ impl Render for MpvNeeded {
                     .justify_center()
                     .gap(theme.spacing.sm)
                     .child(close)
+                    .child(again)
                     .child(settings),
             )
     }

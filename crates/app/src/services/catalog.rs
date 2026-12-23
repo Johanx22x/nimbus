@@ -604,6 +604,28 @@ impl Catalog {
         self.peek(&part_key(ReadKind::Episodes, key))
     }
 
+    /// The season chain of the anime `id` ([`tracker::Tracker::season_chain`]),
+    /// kept on disk as a work's page is, so "Find episodes" places
+    /// releases on it offline too.
+    ///
+    /// # Errors
+    ///
+    /// The tracker's.
+    pub fn season_chain(&self, id: RemoteId) -> Result<tracker::SeasonChain, Error> {
+        let key = RemoteKey {
+            kind: MediaKind::Anime,
+            id,
+        };
+        let ttl = work_ttl(self.kept_status(key));
+        self.cached(
+            &part_key(ReadKind::SeasonChain, key),
+            |token, adult| self.tracker.season_chain(token, id, adult),
+            |_, now| now.saturating_add(ttl.as_secs()),
+            |_| None,
+        )
+        .0
+    }
+
     /// The first page of a text search of one kind.
     ///
     /// # Errors

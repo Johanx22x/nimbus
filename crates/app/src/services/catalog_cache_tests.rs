@@ -875,3 +875,33 @@ fn a_list_narrowed_by_the_users_lists_is_never_kept() {
             .is_none()
     );
 }
+
+#[test]
+fn a_season_chain_is_kept_and_served_offline() {
+    let (fake, _, dir, clock) = fixture();
+    let season = |id, episodes| tracker::ChainWork {
+        id: tracker::RemoteId(id),
+        format: Some(tracker::MediaFormat::Tv),
+        status: Some(ReleaseStatus::Finished),
+        episodes: Some(episodes),
+        season: None,
+        season_year: None,
+        adult: Some(false),
+    };
+    fake.put_seasons(&[season(11, 12), season(12, 12)]);
+    let (c, _) = run(&fake, dir.path(), &clock, None);
+    let chain = c.season_chain(tracker::RemoteId(12)).unwrap();
+    assert_eq!(chain.entries.len(), 2);
+    assert_eq!(c.requests().of(ReadKind::SeasonChain), 1);
+    // Read again: kept, and kept on disk for the next run.
+    assert_eq!(c.season_chain(tracker::RemoteId(12)).unwrap(), chain);
+    assert_eq!(c.requests().of(ReadKind::SeasonChain), 1);
+    drop(c);
+    clock.advance(Duration::from_hours(72));
+    let (offline, _) = run(&fake, dir.path(), &clock, None);
+    fake.fail_next(Error::Transport("offline".into()));
+    assert_eq!(offline.season_chain(tracker::RemoteId(12)).unwrap(), chain);
+    // Another work's chain is its own read.
+    fake.fail_next(Error::Transport("offline".into()));
+    assert!(offline.season_chain(tracker::RemoteId(11)).is_err());
+}

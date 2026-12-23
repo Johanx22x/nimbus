@@ -183,6 +183,20 @@ activity-covers-left = { $count ->
 work-back-tooltip = Volver a { $place } (Alt+←)
 work-no-volume = Sin tomo
 work-row-on-disk = En disco
+work-row-cached = En caché
+work-row-find = Buscar publicaciones
+work-row-releases = Otras publicaciones
+work-row-next-at = Siguiente · { $time }
+work-row-streaming = Transmitiendo
+work-row-streaming-at = Transmitiendo · { $percent } %
+work-play-episode = Reproducir episodio { $number }
+work-continue-episode = Continuar episodio { $number }
+work-play-failed-not-found = Este episodio ya no está en el disco
+work-play-failed-not-playable = Este archivo no se puede reproducir
+work-play-failed-player = mpv no pudo reproducir el episodio
+work-play-failed-store = No se pudo leer la biblioteca
+work-play-failed-stream = No se pudo transmitir el episodio
+work-mpv-needed = Se necesita mpv para reproducir vídeo
 work-stat-read = capítulos leídos
 work-stat-watched = episodios vistos
 work-stat-on-disk = { $count ->
@@ -1037,6 +1051,7 @@ download-failed-no-space = No había espacio libre suficiente en el disco.
 download-failed-engine = El motor de descargas la detuvo.
 download-error-no-space = No hay espacio libre suficiente: necesita { $needed } y hay { $available } libres, y deben quedar { $margin } libres.
 download-error-already-added = Este torrent ya está en tus descargas.
+download-error-in-library = Este torrent ya terminó y está en tu biblioteca: reprodúcelo desde allí.
 download-error-not-found = Esa descarga ya no existe.
 download-error-feed-gone = La fuente de la que venía se borró o se desactivó, así que no se puede obtener el torrent.
 download-error-not-now = Eso no se puede hacer con la descarga tal como está ahora.
@@ -1128,6 +1143,49 @@ find-lang-portuguese = PT
 find-lang-chinese = ZH
 find-lang-korean = KO
 
+## Buscar episodios (flujos G3 y G4)
+
+work-find-episodes = Buscar episodios
+find-ep-title = Buscar episodios
+find-ep-why-no-release = Ninguna publicación para este episodio
+find-ep-why-weak-title = Título sin coincidencia segura
+find-ep-why-not-exact = Episodio sin coincidencia segura
+find-ep-why-not-regular = No son episodios normales
+find-ep-why-not-playable = No se puede reproducir
+find-ep-why-few-seeders = Menos semillas de las que pusiste
+find-ep-why-no-language = Ninguna publicación en tus idiomas de subtítulos
+find-ep-episode-placeholder = Episodio
+find-ep-episode = Episodio { $number }
+play-untitled = Vídeo
+find-ep-episodes = Episodios { $from }–{ $to }
+find-ep-season = Temporada { $season }
+find-ep-season-episode = Temporada { $season } · Episodio { $number }
+find-ep-season-episodes = Temporada { $season } · Episodios { $from }–{ $to }
+find-ep-no-number = Sin número de episodio
+find-ep-special = Especial
+find-ep-ova = OVA
+find-ep-movie = Película
+find-ep-recap = Resumen
+find-ep-batch = Lote
+find-ep-watched = Visto
+find-ep-watching = Viendo · { $time }
+find-ep-likely = Probable
+find-ep-ambiguous = Ambiguo
+find-ep-reading = Qué episodio
+find-ep-download = Descargar
+find-ep-play = Reproducir
+find-ep-no-feeds = No hay fuentes de anime
+find-ep-feeds-off = Todas las fuentes de anime están desactivadas
+find-tag-audio = Audio { $lang }
+find-tag-dub = Doblaje { $lang }
+find-tag-sub = Sub { $lang }
+find-tag-dual-audio = Audio dual
+find-tag-multi-audio = Multiaudio
+find-tag-multi-subs = Multisubs
+find-variant-castellano = Castellano
+find-variant-latino = Latino
+find-variant-brazilian = BR
+
 download-error-root-in-use = Hay descargas que aún usan la carpeta actual. Termínalas o quítalas antes.
 
 ## Ajustes → Red y descargas
@@ -1185,6 +1243,7 @@ downloads-title = Descargas
 downloads-empty = No hay descargas
 downloads-filter-all = Todas { $count }
 downloads-filter-active = En curso { $count }
+downloads-filter-cache = Caché { $count }
 downloads-filter-seeding = Compartiendo { $count }
 downloads-filter-done = Terminadas { $count }
 downloads-filter-attention = Requieren atención { $count }
@@ -1198,6 +1257,13 @@ downloads-state-done = Terminada
 downloads-state-paused = En pausa
 downloads-state-failed = Fallida
 downloads-state-removed = Quitada
+downloads-state-streaming = Reproduciendo
+downloads-state-moving = Moviendo a la biblioteca
+downloads-cache = Caché
+downloads-watched = Visto
+downloads-watching = Viendo · { $time }
+downloads-episode = Episodio { $number }
+downloads-episodes = Episodios { $start }–{ $end }
 downloads-percent = { $percent } %
 downloads-of = { $have } de { $total }
 downloads-down = ↓ { $rate }
@@ -1215,6 +1281,8 @@ downloads-seeding-time = { $hours } h compartida
 downloads-seeding-time-limit = { $hours } h de { $limit } h
 downloads-conflict = Su obra está vinculada a otra entrada del tracker, y el vínculo se dejó como estaba.
 downloads-conflict-titles = Su obra está vinculada a { $current } en el tracker, no a { $picked }.
+downloads-play = Reproducir
+downloads-keep = Conservar
 downloads-pause = Pausar
 downloads-resume = Reanudar
 downloads-stop-seeding = Dejar de compartir
@@ -1262,6 +1330,30 @@ files-ignored = { $count ->
 files-free = { $size } libres
 files-download = Descargar
 files-unavailable = Las descargas necesitan la base de datos de la biblioteca, que no se pudo abrir.
+files-ep-title = Elegir un episodio
+files-ep-selected = { $count ->
+    [one] 1 episodio · { $size }
+   *[other] { $count } episodios · { $size }
+}
+files-ep-download = { $count ->
+    [one] Descargar 1 episodio
+   *[other] Descargar { $count } episodios
+}
+files-ep-play = Reproducir episodio { $number }
+files-ep-play-plain = Reproducir
+files-ep-chosen = Episodio { $number } · { $size }
+files-ep-subtitles = Subtítulos
+files-ep-audio = Audio
+files-ep-fonts = Fuentes tipográficas
+files-ep-font-files = { $count ->
+    [one] 1 archivo
+   *[other] { $count } archivos
+}
+files-ep-not-playable = No reproducible
+files-ep-next = Siguiente
+files-ep-creditless-opening = Opening sin créditos
+files-ep-creditless-ending = Ending sin créditos
+files-ep-preview = Avance
 notice-download-title = Antes de tu primera descarga
 notice-download-ip = Los pares y los trackers de cada torrent pueden ver tu dirección IP. { -app-name } no la oculta.
 notice-download-seed-both = Cada descarga se comparte hasta una proporción de { $ratio } o { $hours } horas, lo que llegue antes.
@@ -1280,6 +1372,7 @@ now-playing-pause = Pausa
 now-playing-next = Siguiente episodio
 now-playing-stop = Detener
 now-playing-small-window = Ventana pequeña
+now-playing-seek = Posición
 now-playing-audio = Audio
 now-playing-subtitles = Subtítulos
 now-playing-subtitles-off = Desactivados
@@ -1298,11 +1391,24 @@ now-playing-start-over = Empezar de nuevo · { $seconds }
 now-playing-keep = Conservar
 now-playing-next-episode = Siguiente: episodio { $number }
 now-playing-play-now = Reproducir ya
+now-playing-change = Cambiar
+now-playing-finding = Buscando una publicación del episodio { $number }
+now-playing-finding-any = Buscando una publicación
+now-playing-dismiss = Descartar
+now-playing-failed-not-found = Este episodio ya no está en el disco
+now-playing-failed-not-playable = Este archivo no se puede reproducir
+now-playing-failed-player = mpv no pudo reproducir el episodio
+now-playing-failed-store = No se pudo leer la biblioteca
+now-playing-failed-stream = No se pudo transmitir el episodio
+now-playing-failed-slow = El episodio tardó demasiado en empezar
+now-playing-failed-no-space = No hay suficiente espacio libre
+now-playing-keep-failed = No se pudo conservar el episodio
 
 ## Ajustes → Reproductor
 
 player-mpv = mpv
 player-mpv-checking = Comprobando…
+player-mpv-check-again = Volver a comprobar
 player-mpv-not-found = No encontrado
 player-mpv-too-old = { $version } · demasiado antiguo
 player-mpv-refused = No se puede usar

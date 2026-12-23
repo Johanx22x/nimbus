@@ -19,6 +19,9 @@ pick.
 
 Teno does not include a video player. Install mpv 0.42.0 or newer from
 your distribution. Teno looks for `mpv` on your `PATH` when it starts.
+If it finds none it can use, it looks again when you press **Play** or
+open **Settings → Player**, so an mpv installed while Teno is open is
+found without a restart.
 
 **Settings → Player** shows the mpv it found and its version, or why it
 cannot use it:
@@ -29,10 +32,15 @@ cannot use it:
 - **Can't be used**: the program is not mpv, other users can change it
   or its folder, or it runs with another user's rights. Teno refuses
   such a program, because it would start it with your files and your
-  streams.
+  streams. It also shows when `mpv --version` did not answer within
+  10 seconds, as on a very busy computer.
+
+While mpv cannot be used, **Check again** beside it looks for it at
+once.
 
 Without a usable mpv, **Play** opens a notice, **mpv is needed to play
-video**, with a button to the player settings.
+video**, with **Check again** and a button to the player settings. The
+notice closes by itself once mpv is found.
 
 Teno starts mpv the first time you play something, and reuses the same
 window for the next episodes. Closing mpv's window stops playback.
@@ -59,7 +67,8 @@ window for the next episodes. Closing mpv's window stops playback.
 | When I play an episode that isn't downloaded | Keep it in the cache | See "The stream cache" |
 
 The mpv program, hardware decoding, your own configuration and the
-screenshot folder take effect the next time Teno starts.
+screenshot folder apply without a restart: at once when nothing plays,
+otherwise from the first episode you play after the current one stops.
 
 The audio and subtitle tracks you choose while watching are remembered
 for each work.

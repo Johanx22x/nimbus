@@ -70,6 +70,8 @@ pub enum ReadKind {
     Staff,
     /// An anime's episodes and their airing times.
     Episodes,
+    /// An anime's season chain.
+    SeasonChain,
     /// The trending list.
     Trending,
     /// A Discover list other than trending.
@@ -100,6 +102,7 @@ impl ReadKind {
             Self::Characters => "characters",
             Self::Staff => "staff",
             Self::Episodes => "episodes",
+            Self::SeasonChain => "season_chain",
             Self::Trending => "trending",
             Self::DiscoverList => "discover_list",
             Self::Airing => "airing",
@@ -118,7 +121,9 @@ impl ReadKind {
     #[must_use]
     pub fn ttl(self) -> Option<Duration> {
         match self {
-            Self::WorkPage | Self::WorkFacts | Self::Episodes => Some(ttl::AIRING_WORK_PAGE),
+            Self::WorkPage | Self::WorkFacts | Self::Episodes | Self::SeasonChain => {
+                Some(ttl::AIRING_WORK_PAGE)
+            }
             Self::Characters | Self::Staff => Some(ttl::CREDITS),
             Self::Trending => Some(ttl::TRENDING),
             Self::DiscoverList => Some(ttl::DISCOVER_LIST),

@@ -30,8 +30,13 @@ pub const MIN_VERSION: Version = Version::new(0, 42, 0);
 /// The executable's name looked up on `PATH`.
 const NAME: &str = "mpv";
 
-/// How long `mpv --version` may take.
-const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long `mpv --version` may take. It answers in tens of
+/// milliseconds on an idle machine, but much later on one that is busy
+/// (a build, a game loading) or on the first start after an update,
+/// when nothing of it is in the page cache yet: 3 s was seen to run out
+/// on a loaded machine, refusing a good mpv. A hung binary still costs
+/// only this long, off the UI thread.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most output read from `mpv --version`.
 const MAX_VERSION_OUTPUT: u64 = 64 * 1024;

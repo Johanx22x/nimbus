@@ -623,3 +623,80 @@ fn an_absolute_or_relative_match_keeps_the_pages_own_reading() {
     assert_eq!(f.episodes.confidence(), Confidence::Ambiguous);
     assert_eq!(f.preselected, 0);
 }
+
+#[test]
+fn the_episode_field_keeps_the_groups_holding_it() {
+    let feeds = Feeds::new();
+    let (_, a) = feeds.add_for("Anime Feed", PLAIN, &[FeedMedia::Anime]);
+    a.put([
+        release("x", "[Example Subs] Example Anime - 03 [1080p]", 1),
+        release("x", "[Example Subs] Example Anime - 05 [1080p]", 2),
+        release("x", "[Example Subs] Example Anime (01-12) [Batch]", 3),
+        release("x", "[Example Subs] Example Anime S2 - 05 [1080p]", 4),
+        release("x", "[Example Subs] Example Anime - OVA 05 [1080p]", 5),
+    ]);
+    let results = search(&feeds, SEASON_1);
+    let on = on(SEASON_1);
+    let have = AnimeHoldings::default();
+    let all = results.groups_for(true, &have, &on, None);
+    assert_eq!(all, results.groups(true, &have, &on));
+    let five = results.groups_for(false, &have, &on, Some(ep(5)));
+    let covers: Vec<_> = five.iter().map(|g| g.covers.clone()).collect();
+    assert_eq!(
+        covers,
+        [
+            placed(vec![span(SEASON_1, 1, 1, 12)]),
+            placed(vec![span(SEASON_1, 1, 5, 5)]),
+        ],
+        "the sequel's episode 5 is another entry's"
+    );
+    assert_eq!(
+        results.groups_for(true, &have, &on, Some(ep(13))),
+        Vec::new()
+    );
+    // The weak count follows the episode.
+    assert_eq!(results.weak_for(&on, None), results.weak());
+    let weak5 = results.weak_for(&on, Some(ep(5)));
+    let weak3 = results.weak_for(&on, Some(ep(3)));
+    assert_eq!(
+        (results.weak(), weak3, weak5),
+        (2, 0, 1),
+        "of the two weak, one holds episode 5"
+    );
+}
+
+#[test]
+fn a_group_holds_an_episode_of_its_entry_only() {
+    let e = |n| ep(n);
+    let range = |a, b| EpisodeRange::new(e(a), e(b)).unwrap();
+    let episodes = placed(vec![span(SEASON_1, 1, 1, 12), span(SEASON_2, 2, 1, 3)]);
+    assert!(episodes.holds(SEASON_1, e(12)));
+    assert!(episodes.holds(SEASON_2, e(3)));
+    assert!(!episodes.holds(SEASON_2, e(4)));
+    assert!(!episodes.holds(RemoteId(3), e(1)));
+    let extra = |entry, episodes| {
+        Covers::Placed(Coverage::Extra(parser::episode_match::Extra {
+            entry,
+            kind: parser::episode_match::ExtraKind::Ova,
+            episodes,
+        }))
+    };
+    assert!(extra(SEASON_1, Some(range(1, 2))).holds(SEASON_1, e(2)));
+    assert!(!extra(SEASON_1, Some(range(1, 2))).holds(SEASON_1, e(3)));
+    assert!(!extra(SEASON_2, Some(range(1, 2))).holds(SEASON_1, e(1)));
+    assert!(
+        !extra(SEASON_1, None).holds(SEASON_1, e(1)),
+        "an unnumbered film"
+    );
+    let raw = |episodes| Covers::Raw {
+        season: Some(Season::new(4)),
+        episodes,
+    };
+    assert!(raw(Some(range(26, 28))).holds(SEASON_1, e(27)));
+    assert!(
+        raw(Some(range(26, 28))).holds(SEASON_2, e(26)),
+        "raw numbers hold for any entry"
+    );
+    assert!(!raw(Some(range(26, 28))).holds(SEASON_1, e(29)));
+    assert!(!raw(None).holds(SEASON_1, e(1)));
+}

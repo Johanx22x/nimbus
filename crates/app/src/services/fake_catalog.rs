@@ -143,6 +143,11 @@ impl CatalogFake {
         self.inner.put_work_page(RemoteId(id), page);
     }
 
+    /// Puts in `works` as one season chain in order.
+    pub(crate) fn put_seasons(&self, works: &[tracker::ChainWork]) {
+        self.inner.put_seasons(works);
+    }
+
     /// Adds an episode of the work `id`, airing at `at` (Unix seconds).
     pub(crate) fn put_airing(&self, id: u64, episode: u32, at: u64) {
         let mut s = lock(&self.state);
@@ -443,6 +448,16 @@ impl Tracker for CatalogFake {
     ) -> Result<Vec<tracker::EpisodeInfo>, Error> {
         drop(self.call("episodes", token, AdultContent::Exclude)?);
         self.inner.episodes(token, id)
+    }
+
+    fn season_chain(
+        &self,
+        token: Option<&AccessToken>,
+        id: RemoteId,
+        adult: AdultContent,
+    ) -> Result<tracker::SeasonChain, Error> {
+        drop(self.call("season_chain", token, adult)?);
+        self.inner.season_chain(token, id, adult)
     }
 
     fn search_page(

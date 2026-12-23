@@ -43,11 +43,12 @@
 //! as the scanner does; a change of selection is linear in the videos.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
 };
 
 use domain::{
+    download::{AnimeFile, FileRole},
     episode::{EpisodeNumber, Season},
     library::CompanionRole,
 };
@@ -213,6 +214,9 @@ pub struct AnimeChoice {
     fonts: Option<Fonts>,
     unplayable: Vec<Unplayable>,
     chosen: Vec<bool>,
+    /// Whether the page's chain places season numbers: only then does
+    /// a reading's entry tell one season's episodes from another's.
+    chain_known: bool,
 }
 
 /// What the files are matched for.
@@ -363,6 +367,8 @@ impl AnimeChoice {
             fonts: (!fonts.files.is_empty()).then_some(fonts),
             unplayable,
             chosen,
+            chain_known: !context.episodes.chain.cut_before
+                && !context.episodes.chain.seasons.is_empty(),
         }
     }
 
@@ -490,6 +496,127 @@ impl AnimeChoice {
         out.sort_unstable();
         out.dedup();
         out
+    }
+}
+
+/// What Play streams: the chosen video, the files that go with it, and
+/// the fonts. The playback service opens `video` of the started
+/// download and gives mpv the companions beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamFiles {
+    /// The video's index into [`Metainfo::files`].
+    pub video: usize,
+    /// The episode it is of the page's entry, if it is one.
+    pub episode: Option<EpisodeNumber>,
+    /// Its subtitles and audio, in the torrent's order.
+    pub companions: Vec<Companion>,
+    /// The font files, by index into [`Metainfo::files`].
+    pub fonts: Vec<usize>,
+}
+
+impl AnimeChoice {
+    /// The files Play streams: the first chosen video, its companions
+    /// and the fonts; `None` when no video is chosen. `entry` is the
+    /// page's entry, for the episode number.
+    #[must_use]
+    pub fn stream_files(&self, entry: RemoteId) -> Option<StreamFiles> {
+        let v = self.chosen_video()?;
+        Some(StreamFiles {
+            video: v.file,
+            episode: v.episode_of(entry),
+            companions: v.companions.clone(),
+            fonts: self
+                .fonts
+                .as_ref()
+                .map_or_else(Vec::new, |f| f.files.clone()),
+        })
+    }
+
+    /// What the download records of each file it fetches ([`Self::files`]),
+    /// by index: a video's role, and the season and episodes of its
+    /// reading when that is regular episodes of one entry, so placement
+    /// names an absolute number by the season it maps to; a companion's
+    /// role and its video; a font's role.
+    #[must_use]
+    pub fn records(&self) -> BTreeMap<usize, AnimeFile> {
+        let mut out = BTreeMap::new();
+        for (v, _) in self.videos.iter().zip(&self.chosen).filter(|(_, on)| **on) {
+            let (season, episodes) = match &v.reading {
+                Some(Coverage::Episodes(spans)) => match spans.as_slice() {
+                    [s] => (s.season.or(v.season), Some(s.episodes)),
+                    _ => (v.season, None),
+                },
+                _ => (v.season, None),
+            };
+            out.insert(
+                v.file,
+                AnimeFile {
+                    role: FileRole::Video,
+                    companion_of: None,
+                    season,
+                    episodes,
+                },
+            );
+            let of = u32::try_from(v.file).ok();
+            for c in &v.companions {
+                let role = match c.role {
+                    CompanionRole::Subtitle => FileRole::Subtitle,
+                    CompanionRole::Audio => FileRole::Audio,
+                };
+                out.insert(
+                    c.file,
+                    AnimeFile {
+                        role,
+                        companion_of: of,
+                        season: None,
+                        episodes: None,
+                    },
+                );
+            }
+        }
+        if self.fonts_chosen()
+            && let Some(f) = &self.fonts
+        {
+            for &file in &f.files {
+                out.insert(
+                    file,
+                    AnimeFile {
+                        role: FileRole::Font,
+                        companion_of: None,
+                        season: None,
+                        episodes: None,
+                    },
+                );
+            }
+        }
+        out
+    }
+
+    /// The tracker entry each chosen video is regular episodes of, by
+    /// index, as the match read it on the season chain: a video of the
+    /// second season in a batch picked from the first season's page is
+    /// the second season's. The download records it so that each entry's
+    /// page finds its own episodes in the stream cache. Empty with no
+    /// chain known from its start: every video then reads as the page's
+    /// own entry, whatever season it names, and naming that would file
+    /// another season's episodes under it.
+    #[must_use]
+    pub fn entries(&self) -> BTreeMap<usize, RemoteId> {
+        if !self.chain_known {
+            return BTreeMap::new();
+        }
+        self.videos
+            .iter()
+            .zip(&self.chosen)
+            .filter(|(_, on)| **on)
+            .filter_map(|(v, _)| match &v.reading {
+                Some(Coverage::Episodes(spans)) => match spans.as_slice() {
+                    [s] => Some((v.file, s.entry)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
     }
 }
 

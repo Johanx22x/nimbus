@@ -23,9 +23,12 @@
 //!
 //! "Download" starts it ([`DownloadService::start`]); the dialog then
 //! closes ([`FilesEvent::Started`]), and the download shows in the
-//! activity indicator. The first time, a notice comes first: the facts
+//! activity indicator. An anime torrent that is a download already, as
+//! a batch with an episode played from it, is joined rather than started
+//! again: Play streams from that download, and Download keeps it. The first time, a notice comes first: the facts
 //! that matter, one line each, with the network settings one click away.
 
+mod anime;
 #[cfg(test)]
 mod tests;
 
@@ -36,6 +39,7 @@ use std::{
 };
 
 use domain::download::DownloadPurpose;
+use domain::episode::EpisodeNumber;
 use domain::ids::{DownloadId, WorkId};
 use fluent_bundle::FluentArgs;
 use gpui::{
@@ -44,9 +48,10 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled, Task, UniformListScrollHandle, Window,
     div, prelude::FluentBuilder as _, px, relative, uniform_list,
 };
-use parser::matching::Holdings;
+use parser::{episode_match::Coverage, matching::Holdings};
 use sources::link::ReleaseLink;
 use torrent::{Cancel, EngineError, FREE_SPACE_MARGIN, SeedLimits, Source, metainfo::Metainfo};
+use tracker::RemoteId;
 
 use super::{
     ButtonKind, FocusNext, FocusPrevious, action_button, button,
@@ -65,8 +70,12 @@ use crate::{
     prefs::Prefs,
     scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
+        anime::{AnimeHoldings, Episodes},
         downloads::{DownloadError, DownloadService, Pick, StartRequest, fetch_source, size_text},
-        selection::{Choice, Kind},
+        selection::{
+            Choice, Kind,
+            anime::{self as sel, AnimeChoice, Mode, StreamFiles},
+        },
     },
     theme::Theme,
 };
@@ -97,6 +106,121 @@ pub struct OpenFiles {
     /// The work's title as its page shows it: placement names the work's
     /// folder after it.
     pub title: Option<String>,
+    /// For a release picked in "Find episodes": its files are videos with
+    /// their companions, to download or to play one of.
+    pub anime: Option<Box<AnimeFiles>>,
+}
+
+/// What a release picked in "Find episodes" brings to the dialog.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimeFiles {
+    /// Download any number of videos, or play one.
+    pub mode: Mode,
+    /// The page's entry and its chain, the videos are placed on.
+    pub episodes: Episodes,
+    /// What the user has of the chain.
+    pub have: AnimeHoldings,
+    /// The reading the user chose for the release, if it was placed.
+    pub reading: Option<Coverage<RemoteId>>,
+    /// The episode wanted, chosen first to play.
+    pub wanted: Option<EpisodeNumber>,
+    /// One-click Play picked the release: when the wanted episode is
+    /// found among its videos it starts at once, and the dialog shows
+    /// only when it needs the user (the notice, a failure, no such
+    /// episode).
+    pub auto: bool,
+}
+
+/// An episode started to play: the download, fetched into the stream
+/// cache, and the files of it to give the player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayStarted {
+    /// The cached download.
+    pub download: DownloadId,
+    /// Its video to stream, with the companions and fonts beside it.
+    pub files: StreamFiles,
+    /// The work's title as its page shows it.
+    pub work_title: Option<String>,
+    /// The release's title, as its feed gave it.
+    pub release_title: String,
+    /// What the Now playing bar's pick line says of the release.
+    pub release: crate::services::playback::Release,
+}
+
+impl PlayStarted {
+    /// What the player shows it as: the work and the episode
+    /// ("Example Anime · Episode 4"), else either alone. Never the
+    /// release's or the torrent's name (ADR 0022): with neither, a
+    /// plain "Video".
+    #[must_use]
+    pub fn title(&self, cx: &App) -> String {
+        let episode = self.files.episode.map(|n| {
+            let mut a = fluent_bundle::FluentArgs::new();
+            a.set("number", n.to_string());
+            cx.t_args("find-ep-episode", &a).to_string()
+        });
+        let work = self
+            .work_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|w| !w.is_empty());
+        match (work, episode) {
+            (Some(work), Some(episode)) => format!("{work} · {episode}"),
+            (Some(work), None) => work.to_owned(),
+            (None, Some(episode)) => episode,
+            (None, None) => cx.t("play-untitled").to_string(),
+        }
+    }
+
+    /// Its companions as the player takes them.
+    #[must_use]
+    pub fn companions(&self) -> Vec<crate::services::playback::StreamedCompanion> {
+        self.files
+            .companions
+            .iter()
+            .map(|c| crate::services::playback::StreamedCompanion {
+                file: c.file,
+                role: c.role,
+                language: c.tag.clone(),
+                label: c.label.clone(),
+            })
+            .collect()
+    }
+}
+
+/// A row of an anime torrent's list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnimeRow {
+    /// The video at this index of [`AnimeChoice::videos`].
+    Video(usize),
+    /// Companion `.1` of video `.0`, nested under it.
+    Companion(usize, usize),
+    /// The fonts, as one row.
+    Fonts,
+    /// The file at this index of [`AnimeChoice::unplayable`].
+    Unplayable(usize),
+}
+
+/// The rows of `choice` in order: each video with its companions nested
+/// under it, the fonts (under the chosen video, to play; after the
+/// videos, to download), then what is not playable.
+#[must_use]
+pub fn anime_rows(choice: &AnimeChoice) -> Vec<AnimeRow> {
+    let mut rows = Vec::new();
+    let play = choice.mode() == Mode::Play;
+    let fonts = choice.fonts().is_some();
+    for (i, v) in choice.videos().iter().enumerate() {
+        rows.push(AnimeRow::Video(i));
+        rows.extend((0..v.companions.len()).map(|c| AnimeRow::Companion(i, c)));
+        if play && fonts && choice.is_chosen(i) {
+            rows.push(AnimeRow::Fonts);
+        }
+    }
+    if !play && fonts {
+        rows.push(AnimeRow::Fonts);
+    }
+    rows.extend((0..choice.unplayable().len()).map(AnimeRow::Unplayable));
+    rows
 }
 
 /// What the dialog works with.
@@ -140,6 +264,8 @@ pub enum FilesEvent {
     Close,
     /// The download started.
     Started(DownloadId),
+    /// An episode started into the stream cache, to play.
+    Play(Box<PlayStarted>),
     /// Open the network settings, from the first download's notice.
     NetworkSettings,
 }
@@ -175,6 +301,12 @@ pub struct FileSelection {
     source: Option<Source>,
     metainfo: Option<Metainfo>,
     choice: Option<Choice>,
+    /// The files of an anime torrent, once read.
+    anime: Option<AnimeChoice>,
+    /// Their rows, as listed.
+    anime_rows: Vec<AnimeRow>,
+    /// Play on a torrent of one video: it starts as soon as it is read.
+    auto_play: bool,
     /// Bytes free on the downloads disk, once read.
     free: Option<u64>,
     /// Why the last start failed.
@@ -235,6 +367,9 @@ impl FileSelection {
             source: None,
             metainfo: None,
             choice: None,
+            anime: None,
+            anime_rows: Vec::new(),
+            auto_play: false,
             free: None,
             error: None,
             starting: false,
@@ -298,7 +433,29 @@ impl FileSelection {
     ) {
         match result {
             Ok((source, metainfo, repacks)) => {
-                self.choice = Some(Choice::new(&metainfo, &self.open.have, repacks));
+                if let Some(a) = &self.open.anime {
+                    let context = sel::Context {
+                        episodes: &a.episodes,
+                        have: &a.have,
+                        release: a.reading.as_ref(),
+                    };
+                    let choice = match a.mode {
+                        Mode::Download => AnimeChoice::download(&metainfo, context),
+                        Mode::Play => AnimeChoice::play(&metainfo, context, a.wanted),
+                    };
+                    // One video to play, or the one-click pick's episode:
+                    // nothing to choose.
+                    let wanted = a.wanted.filter(|_| a.auto).is_some_and(|w| {
+                        choice
+                            .chosen_video()
+                            .is_some_and(|v| v.episode_of(a.episodes.target.id) == Some(w))
+                    });
+                    self.auto_play = a.mode == Mode::Play && (choice.videos().len() == 1 || wanted);
+                    self.anime_rows = anime_rows(&choice);
+                    self.anime = Some(choice);
+                } else {
+                    self.choice = Some(Choice::new(&metainfo, &self.open.have, repacks));
+                }
                 self.source = Some(source);
                 self.metainfo = Some(metainfo);
                 self.step = Step::Choosing;
@@ -313,7 +470,23 @@ impl FileSelection {
             Err(ReadError::Download(DownloadError::Engine(EngineError::Cancelled))) => return,
             Err(e) => self.step = Step::Failed(read_problem(&e, cx)),
         }
+        if std::mem::take(&mut self.auto_play) {
+            self.begin(cx);
+        }
         cx.notify();
+    }
+
+    /// One-click Play runs on its own: the dialog is not shown while its
+    /// files are read and the episode starts, nor once it started.
+    #[must_use]
+    pub fn unattended(&self) -> bool {
+        let auto = self.open.anime.as_ref().is_some_and(|a| a.auto);
+        let silent = match self.step {
+            Step::Reading => true,
+            Step::Choosing => self.error.is_none() && (self.starting || self.started),
+            _ => false,
+        };
+        auto && silent
     }
 
     /// Where the dialog is, for tests.
@@ -326,6 +499,51 @@ impl FileSelection {
     #[must_use]
     pub fn choice(&self) -> Option<&Choice> {
         self.choice.as_ref()
+    }
+
+    /// The files of an anime torrent and which videos are chosen, once
+    /// read.
+    #[must_use]
+    pub fn anime_choice(&self) -> Option<&AnimeChoice> {
+        self.anime.as_ref()
+    }
+
+    /// What an anime pick brought to the dialog, if it is one.
+    #[must_use]
+    pub fn anime_files(&self) -> Option<&AnimeFiles> {
+        self.open.anime.as_deref()
+    }
+
+    /// The rows of an anime torrent, as listed.
+    #[must_use]
+    pub fn anime_rows(&self) -> &[AnimeRow] {
+        &self.anime_rows
+    }
+
+    /// Whether it plays one episode rather than downloading.
+    fn playing(&self) -> bool {
+        self.open
+            .anime
+            .as_ref()
+            .is_some_and(|a| a.mode == Mode::Play)
+    }
+
+    /// How many rows the list has.
+    fn row_count(&self) -> usize {
+        if self.open.anime.is_some() {
+            self.anime_rows.len()
+        } else {
+            self.choice.as_ref().map_or(0, |c| c.entries().len())
+        }
+    }
+
+    /// What is chosen: how many files or videos, and their bytes.
+    fn chosen(&self) -> (usize, u64) {
+        match (&self.anime, &self.choice) {
+            (Some(a), _) => (a.count(), a.bytes()),
+            (None, Some(c)) => (c.count(), c.bytes()),
+            (None, None) => (0, 0),
+        }
     }
 
     /// Frames drawn, for tests.
@@ -346,8 +564,30 @@ impl FileSelection {
         self.starts
     }
 
-    /// Flips the row at `ix`.
+    /// Flips the row at `ix`: a file, or an anime video with what goes
+    /// with it.
     pub fn toggle(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(choice) = &mut self.anime {
+            if let Some(AnimeRow::Video(v)) = self.anime_rows.get(ix).copied()
+                && choice.toggle(v)
+            {
+                self.anime_rows = anime_rows(choice);
+                // To play, the fonts row follows the chosen video, so the
+                // video's row can move: focus, kept by row, goes with it.
+                if let Some(now) = self
+                    .anime_rows
+                    .iter()
+                    .position(|r| *r == AnimeRow::Video(v))
+                    && now != ix
+                {
+                    let handle = self.handle(now, cx);
+                    self.pending_focus = Some(handle);
+                }
+                self.error = None;
+                cx.notify();
+            }
+            return;
+        }
         if let Some(choice) = &mut self.choice
             && choice.toggle(ix)
         {
@@ -358,6 +598,17 @@ impl FileSelection {
 
     /// Chooses every readable file, or none.
     pub fn choose_all(&mut self, on: bool, cx: &mut Context<Self>) {
+        if let Some(choice) = &mut self.anime {
+            if on {
+                choice.all();
+            } else {
+                choice.none();
+            }
+            self.anime_rows = anime_rows(choice);
+            self.error = None;
+            cx.notify();
+            return;
+        }
         if let Some(choice) = &mut self.choice {
             if on {
                 choice.all();
@@ -372,7 +623,10 @@ impl FileSelection {
     /// Why the download cannot start as chosen, if it cannot: not enough
     /// free space for the files and the margin.
     fn no_space(&self) -> Option<DownloadError> {
-        let needed = self.choice.as_ref()?.bytes();
+        if self.choice.is_none() && self.anime.is_none() {
+            return None;
+        }
+        let needed = self.chosen().1;
         let available = self.free?;
         (needed.saturating_add(FREE_SPACE_MARGIN) > available)
             .then_some(DownloadError::NoSpace { needed, available })
@@ -383,22 +637,32 @@ impl FileSelection {
         !self.starting
             && !self.started
             && self.step == Step::Choosing
-            && self.choice.as_ref().is_some_and(|c| c.count() > 0)
+            && self.chosen().0 > 0
             && self.no_space().is_none()
     }
 
-    /// "Download": the notice first, the first time; then the start.
+    /// "Download", or "Play episode N": the notice first, the first
+    /// time; then the start.
     pub fn download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.begin(cx) {
+            window.focus(&self.trap, cx);
+        }
+    }
+
+    /// The notice the first time, else the start; whether the notice is
+    /// shown.
+    fn begin(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.can_start() {
-            return;
+            return false;
         }
         if !Prefs::settings(cx).download_notice_seen {
             self.step = Step::Notice;
-            window.focus(&self.trap, cx);
+            self.pending_focus = Some(self.trap.clone());
             cx.notify();
-            return;
+            return true;
         }
         self.start(cx);
+        false
     }
 
     /// The notice answered: it is not shown again.
@@ -426,26 +690,55 @@ impl FileSelection {
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
-        let (Some(service), Some(source), Some(metainfo), Some(choice)) = (
+        let (Some(service), Some(source), Some(metainfo)) = (
             self.backend.downloads.clone(),
             self.source.clone(),
             self.metainfo.clone(),
-            self.choice.as_ref(),
         ) else {
             return;
         };
+        let (selected, (anime, entries), purpose, stream) =
+            match (&self.anime, &self.choice, &self.open.anime) {
+                (Some(a), _, Some(open)) => {
+                    let play = open.mode == Mode::Play;
+                    (
+                        a.files(),
+                        (a.records(), a.entries()),
+                        if play {
+                            DownloadPurpose::Cache
+                        } else {
+                            DownloadPurpose::Download
+                        },
+                        a.stream_files(open.episodes.target.id).filter(|_| play),
+                    )
+                }
+                (None, Some(c), _) => (
+                    c.files(),
+                    (BTreeMap::new(), BTreeMap::new()),
+                    DownloadPurpose::Download,
+                    None,
+                ),
+                _ => return,
+            };
         let request = StartRequest {
             source,
             metainfo,
-            selected: choice.files(),
+            selected,
             work: self.open.work,
             local_work: self.open.local,
             work_title: self.open.title.clone(),
             feed: Some(self.open.picked.feed.as_str().to_owned()),
             release_title: self.open.picked.release.item.title.clone(),
-            purpose: DownloadPurpose::Download,
-            anime: BTreeMap::new(),
+            purpose,
+            anime,
+            entries,
         };
+        let work_title = self.open.title.clone();
+        let release_title = request.release_title.clone();
+        let release = crate::services::playback::Release::from_name(
+            &release_title,
+            self.open.picked.release.item.seeders,
+        );
         self.starting = true;
         self.error = None;
         self.starts += 1;
@@ -457,7 +750,16 @@ impl FileSelection {
                 match result {
                     Ok(id) => {
                         this.started = true;
-                        cx.emit(FilesEvent::Started(id));
+                        match stream {
+                            Some(files) => cx.emit(FilesEvent::Play(Box::new(PlayStarted {
+                                download: id,
+                                files,
+                                work_title,
+                                release_title,
+                                release,
+                            }))),
+                            None => cx.emit(FilesEvent::Started(id)),
+                        }
                     }
                     Err(e) => this.error = Some(download_problem(&e, cx)),
                 }
@@ -487,8 +789,18 @@ impl FileSelection {
         }
     }
 
-    /// The rows that take focus, in order: the readable ones.
+    /// The rows that take focus, in order: the readable ones, or an
+    /// anime torrent's videos.
     fn readable_rows(&self) -> Vec<usize> {
+        if self.open.anime.is_some() {
+            return self
+                .anime_rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| matches!(r, AnimeRow::Video(_)))
+                .map(|(i, _)| i)
+                .collect();
+        }
         self.choice.as_ref().map_or_else(Vec::new, |c| {
             c.entries()
                 .iter()
@@ -596,6 +908,8 @@ impl FileSelection {
                             .font_weight(theme.weights.bold)
                             .child(cx.t(if self.step == Step::Notice {
                                 "notice-download-title"
+                            } else if self.playing() {
+                                "files-ep-title"
                             } else {
                                 "files-title"
                             })),
@@ -787,6 +1101,9 @@ impl FileSelection {
     /// The row at `ix`, as tall as every other.
     fn row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         self.rows_drawn += 1;
+        if self.open.anime.is_some() {
+            return self.anime_row(ix, cx);
+        }
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let shell = div().h(px(ROW)).pb(px(ROW_GAP)).flex().flex_col();
@@ -871,13 +1188,11 @@ impl FileSelection {
     fn footer(&self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let (count, bytes) = self
-            .choice
-            .as_ref()
-            .map_or((0, 0), |ch| (ch.count(), ch.bytes()));
+        let (count, bytes) = self.chosen();
         let mut a = FluentArgs::new();
         a.set("count", count);
         a.set("size", size_text(bytes));
+        let (summary, label) = self.footer_text(count, bytes, cx);
         let problem = self
             .no_space()
             .map(|e| e.message(cx.global::<I18n>()).into())
@@ -885,7 +1200,7 @@ impl FileSelection {
         let can = self.can_start();
         let download = action_button(
             "files-download",
-            cx.t("files-download"),
+            label.unwrap_or_else(|| cx.t("files-download")),
             ButtonKind::Primary,
             cx,
         )
@@ -925,7 +1240,7 @@ impl FileSelection {
                             .min_w_0()
                             .text_size(theme.text.body)
                             .text_color(c.text_sub)
-                            .child(cx.t_args("files-selected", &a)),
+                            .child(summary.unwrap_or_else(|| cx.t_args("files-selected", &a))),
                     )
                     .child(download),
             )
@@ -933,7 +1248,7 @@ impl FileSelection {
 
     fn choosing(&mut self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         self.follow(window);
-        let count = self.choice.as_ref().map_or(0, |c| c.entries().len());
+        let count = self.row_count();
         let list = uniform_list(
             "files-rows",
             count,
@@ -967,11 +1282,12 @@ impl FileSelection {
                 self.smooth.handle(),
                 smooth_scroll(&self.smooth, list),
             ));
-        vec![
-            self.toolbar(cx).into_any_element(),
-            body.into_any_element(),
-            self.footer(cx).into_any_element(),
-        ]
+        // One video to play: no choosing all or none.
+        let toolbar = (!self.playing()).then(|| self.toolbar(cx).into_any_element());
+        toolbar
+            .into_iter()
+            .chain([body.into_any_element(), self.footer(cx).into_any_element()])
+            .collect()
     }
 }
 
