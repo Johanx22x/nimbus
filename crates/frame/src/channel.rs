@@ -328,6 +328,8 @@ fn exporter_from_fdinfo(text: &str) -> Option<String> {
 /// cannot say.
 #[must_use]
 pub fn main_exporter(main_device: u64) -> Option<String> {
+    // The logic is main_exporter_in's, tested on a fake sysfs; what the
+    // real one says depends on the machine's GPUs.
     main_exporter_in(Path::new("/sys"), main_device)
 }
 

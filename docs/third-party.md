@@ -159,7 +159,7 @@ the About section's licence list leaves them out
 | Component | Licence | Use | Status |
 |---|---|---|---|
 | proptest | MIT OR Apache-2.0 | Property tests | in use (app, `domain`, `frame`, `parser`, `player`, `reader`, `sources`, `storage`, `torrent` tests) |
-| tempfile | MIT OR Apache-2.0 | Temporary folders and files | in use (app, `fetch`, `player`, `reader`, `storage`, `torrent` tests) |
+| tempfile | MIT OR Apache-2.0 | Temporary folders and files | in use (app, `fetch`, `frame`, `player`, `reader`, `storage`, `torrent` tests) |
 | fluent-syntax | Apache-2.0 OR MIT | Reads the Fluent files, to check that every locale has the same message ids | in use (app tests) |
 | libfuzzer-sys | (MIT OR Apache-2.0) AND NCSA | Runs the fuzz targets; bundles LLVM's libFuzzer, which is NCSA | in use (`fuzz/`, its own workspace, never built into the app) |
 | arbitrary | MIT OR Apache-2.0 | Pulled in by libfuzzer-sys | in use (`fuzz/`) |
