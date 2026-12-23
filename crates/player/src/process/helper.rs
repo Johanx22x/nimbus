@@ -32,10 +32,10 @@ use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use super::binary::check_binary;
 use super::run_dir::RunDir;
@@ -189,7 +189,10 @@ impl HelperProcess {
             Some(Mechanism::Bubblewrap(bwrap)) => Process::new(bwrap),
             _ => Process::new(&program),
         };
+        // A process group of its own, killed with it: a fork it makes
+        // cannot keep the frame socket open after it (ADR 0034).
         command
+            .process_group(0)
             .env_clear()
             .envs(environment)
             .current_dir(run_dir.path())
@@ -235,12 +238,11 @@ impl HelperProcess {
             socket: ours,
             frames: Some(frames),
             granted,
-            reaper: Arc::new(Reaper {
-                child: Mutex::new(child),
-                exit: OnceLock::new(),
-                killed: AtomicBool::new(false),
-                wrapped: matches!(mechanism, Some(Mechanism::Bubblewrap(_))),
-            }),
+            reaper: Arc::new(Reaper::new(
+                child,
+                matches!(mechanism, Some(Mechanism::Bubblewrap(_))),
+                true,
+            )),
             pid,
             holder,
             run_dir: Some(run_dir),

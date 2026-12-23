@@ -652,6 +652,12 @@ pub enum PlayerEvent {
         /// software decoding.
         hwdec: Option<String>,
     },
+    /// The helper's frame session ended before the helper did (from a
+    /// [`crate::HelperPlayer`] only): no more frames come from it.
+    FramesEnded {
+        /// Why.
+        reason: crate::frames::SessionEnd,
+    },
     /// The mpv process ended. The next open starts a new one.
     Exited {
         /// Teno asked for it ([`Player::quit`]).

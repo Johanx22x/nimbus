@@ -32,6 +32,7 @@ landlock = "0.4.8"
 rustix = { version = "1", default-features = false, features = ["event", "net", "process", "std"] }
 serde_json = "1"
 thiserror = "2.0.21"
+tracing = "0.1"
 
 [dev-dependencies]
 # Facts for received fds in the frame session's tests.
