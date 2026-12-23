@@ -1161,6 +1161,7 @@ find-ep-watched = Watched
 find-ep-watching = Watching · { $time }
 find-ep-likely = Likely
 find-ep-ambiguous = Ambiguous
+find-ep-reading = Which episode
 find-ep-download = Download
 find-ep-play = Play
 find-ep-no-feeds = No anime feeds
