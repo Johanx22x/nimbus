@@ -17,7 +17,7 @@ publish = false
 [workspace]
 
 [dependencies]
-rustix = { version = "1", features = ["net", "fs", "event", "std"] }
+rustix = { version = "1", features = ["net", "fs", "event", "process", "std"] }
 serde_json = "1"
 # S5f drives libmpv with Teno's own IPC client and flag list, unchanged.
 player = { path = "../../crates/player" }
