@@ -122,6 +122,17 @@ fn a_work_with_no_tracker_entry_plays_only_what_is_on_disk() {
     let rows = build(f);
     assert_eq!(rows[1].watch.play, None);
     assert!(!rows[1].watch.find);
+    assert!(!rows[0].watch.releases, "no entry: no release list");
+}
+
+#[test]
+fn an_episode_on_disk_or_cached_offers_its_other_releases() {
+    let d = [disk(11, Some(1), true, None), disk(12, None, false, None)];
+    let c = [cached(2, false, None)];
+    let rows = build(facts(base(4, 0, Some(4)), &d, &c));
+    let releases: Vec<bool> = rows.iter().map(|r| r.watch.releases).collect();
+    // On disk, cached, missing (Find instead), not out yet, no number.
+    assert_eq!(releases, [true, true, false, false, false]);
 }
 
 #[test]

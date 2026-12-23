@@ -17,16 +17,16 @@
 //!
 //! A stream picked from a release list says which release it is, on a
 //! pick line under the title ("[Example Subs] · 1080p · Sub EN · 12
-//! seeders"), from the moment it loads; Change opens that episode's
-//! release list again, and the release chosen there replaces it.
+//! seeders"), from the moment it loads. Change opens the release list of
+//! the episode shown, by hand, whatever started it, when its work and
+//! episode are known ([`change`]); the release chosen there replaces it.
 //!
 //! When Play or Keep fails it says why in a word, with Dismiss, and
-//! Change when it was a stream from a release list.
+//! Change when it was a stream Change knows.
 //!
 //! It shows while mpv has a file loaded, and goes when the file ends.
 
 use domain::episode::EpisodeNumber;
-use domain::ids::DownloadId;
 use gpui::{
     AnimationExt as _, App, AppContext as _, Context, Entity, EventEmitter,
     InteractiveElement as _, IntoElement, ParentElement, Pixels, Render, SharedString,
@@ -71,12 +71,16 @@ const NEXT_IN: Duration = Duration::from_secs(5);
 /// How often a running countdown redraws.
 const TICK: Duration = Duration::from_millis(250);
 
+pub mod change;
+
+use change::Target;
+
 /// What the bar asks of the root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NowPlayingEvent {
     /// Change: open the release list of the episode shown, to play
     /// another release in its place.
-    Change,
+    Change(Target),
     /// Change while one-click Play picks: show its list instead.
     ChooseInstead,
     /// Cancel while one-click Play picks: stop picking.
@@ -117,9 +121,9 @@ pub struct NowPlayingBar {
     keep_answered: bool,
     /// Redraws the countdowns while one runs.
     ticker: Option<Task<()>>,
-    /// The download whose release list the root can open again: Change
-    /// shows while it plays or loads.
-    change: Option<DownloadId>,
+    /// What the root can open the release list of: Change shows while
+    /// one of them plays, loads or failed.
+    change: Vec<Target>,
     /// One-click Play picking a release, while it does.
     finding: Option<Finding>,
     /// The last play failure dismissed: the next one shows again.
@@ -188,7 +192,7 @@ impl NowPlayingBar {
             next_done: false,
             keep_answered: false,
             ticker: None,
-            change: None,
+            change: Vec::new(),
             finding: None,
             dismissed_play: None,
             dismissed_keep: None,
@@ -291,9 +295,9 @@ impl NowPlayingBar {
         self.column = width;
     }
 
-    /// The root can open the release list of `download` again, if any.
-    pub fn set_change(&mut self, download: Option<DownloadId>) {
-        self.change = download;
+    /// The root can open the release list of each of `targets`.
+    pub fn set_change(&mut self, targets: Vec<Target>) {
+        self.change = targets;
     }
 
     /// One-click Play is picking a release, or no longer.
@@ -301,23 +305,23 @@ impl NowPlayingBar {
         self.finding = finding;
     }
 
-    /// Change, while the stream of `download` plays or loads and the
-    /// root can open its release list.
+    /// Change, while `target` plays, loads or failed and the root can
+    /// open its release list.
     fn change_button(
         &self,
-        download: Option<DownloadId>,
+        target: Option<Target>,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let shown = download.is_some() && download == self.change;
-        shown.then(|| {
+        let target = target.filter(|t| self.change.contains(t))?;
+        Some(
             super::ghost_button(
                 "now-playing-change",
                 cx.t("now-playing-change"),
                 cx,
-                cx.listener(|_, _, _, cx| cx.emit(NowPlayingEvent::Change)),
+                cx.listener(move |_, _, _, cx| cx.emit(NowPlayingEvent::Change(target))),
             )
-            .into_any_element()
-        })
+            .into_any_element(),
+        )
     }
 
     /// The end of an episode with one after it: "Next: Episode 5" and a
@@ -455,7 +459,7 @@ impl NowPlayingBar {
     /// A stream on its way to mpv: its title, its pick line, where the
     /// wait stands, Change and Cancel.
     fn loading(&self, loading: &Loading, cx: &mut Context<Self>) -> gpui::Div {
-        let change = self.change_button(Some(loading.download), cx);
+        let change = self.change_button(Some(Target::stream(loading.download)), cx);
         let pick = loading.release.as_ref().and_then(|r| pick_line(r, cx));
         let cancel = super::ghost_button(
             "now-playing-cancel",
@@ -524,7 +528,7 @@ impl NowPlayingBar {
             } => (play_error_words(error, cx), title.clone(), *stream),
             Problem::Keep { error, title } => (keep_error_words(error, cx), title.clone(), None),
         };
-        let change = self.change_button(stream, cx);
+        let change = self.change_button(stream.map(Target::stream), cx);
         let dismissed = problem.clone();
         let dismiss = icon_button(
             "now-playing-dismiss",
@@ -656,11 +660,7 @@ impl NowPlayingBar {
                     .child(title),
             )
             .children(pick.map(|p| pick_row(p, cx)));
-        let streamed = match now.episode {
-            Some(Episode::Streamed { download, .. }) => Some(download),
-            _ => None,
-        };
-        let change = self.change_button(streamed, cx);
+        let change = self.change_button(now.episode.map(Target::of), cx);
         let paused = snapshot.paused;
         let play = icon_button(
             "now-playing-play",
@@ -1069,7 +1069,7 @@ enum Problem {
     Play {
         error: Arc<PlaybackError>,
         title: Option<String>,
-        stream: Option<DownloadId>,
+        stream: Option<domain::ids::DownloadId>,
     },
     /// Keep failed, of the episode titled `title`.
     Keep {

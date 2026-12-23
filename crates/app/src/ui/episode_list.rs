@@ -169,6 +169,9 @@ pub struct Watch {
     pub play: Option<Play>,
     /// It is not on disk: the Find icon at its end opens the release list.
     pub find: bool,
+    /// It is on disk or cached: the Other releases icon at its end opens
+    /// the release list.
+    pub releases: bool,
     /// How far a partly watched episode got, in thousandths: the resume
     /// bar along the row's bottom.
     pub resume: Option<u16>,
@@ -630,6 +633,47 @@ pub const DATED_FROM: f32 = 560.0;
 /// The leading action column of an anime's list.
 const ACTION_W: f32 = 44.0;
 
+/// The column of a row's state chip; under [`DATED_FROM`] it is as wide
+/// as its chip, which keeps the title some room.
+const STATE_W: f32 = 110.0;
+
+/// The widths a list's columns take: narrower under [`DATED_FROM`].
+#[derive(Clone, Copy)]
+struct Grid {
+    /// The padding at each end of a row.
+    pad: f32,
+    /// The number column.
+    number: f32,
+    /// The state column, when it has a fixed width.
+    state: Option<f32>,
+}
+
+impl Grid {
+    /// The columns of a list `width` wide.
+    fn at(width: Pixels) -> Self {
+        if width < px(DATED_FROM) {
+            Self {
+                pad: 12.0,
+                number: 40.0,
+                state: None,
+            }
+        } else {
+            Self {
+                pad: 16.0,
+                number: 64.0,
+                state: Some(STATE_W),
+            }
+        }
+    }
+}
+
+/// The column after the state, of an anime's list: Find, or Other
+/// releases.
+const TOOL_W: f32 = 36.0;
+
+/// A row's icon buttons, a side.
+const ROW_BUTTON: f32 = 32.0;
+
 /// The list's parts: its tools, when its tier has any, and the rows.
 pub struct Parts {
     /// The row of tools over the list.
@@ -656,6 +700,7 @@ pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> 
         play: l.play.clone(),
         find: l.find.clone(),
     };
+    let grid = Grid::at(l.width);
     let marked = tier != Tier::Plain;
     let flash = nav.flash.get();
     let row_els: Vec<AnyElement> = items[from..to]
@@ -671,6 +716,7 @@ pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> 
                         kind: l.kind,
                         lit: flash == Some(ix),
                         dated,
+                        grid,
                     };
                     row(r, &at, l.open.clone(), &actions, cx)
                 }
@@ -721,7 +767,7 @@ pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> 
         .max_w_full()
         .flex()
         .flex_col()
-        .child(columns(l.kind, dated, actions.play.is_some(), cx))
+        .child(columns(l.kind, dated, grid, &actions, cx))
         .child(body);
     let list = super::focusable(list, &theme).into_any_element();
     let tools = marked.then(|| tools(nav, &items, tier, l.kind, next, cx));
@@ -1100,9 +1146,9 @@ fn tools<V: TrackedHost>(
         .into_any_element()
 }
 
-/// The column titles over the rows; with `actions`, an empty one over the
-/// action column.
-fn columns(kind: RemoteKind, dated: bool, actions: bool, cx: &App) -> AnyElement {
+/// The column titles over the rows; with Play, an empty one over the
+/// action column, and with Find, the room of its icon after the state.
+fn columns(kind: RemoteKind, dated: bool, grid: Grid, actions: &Actions, cx: &App) -> AnyElement {
     let theme = Theme::get(cx);
     let c = theme.colors;
     div()
@@ -1110,14 +1156,16 @@ fn columns(kind: RemoteKind, dated: bool, actions: bool, cx: &App) -> AnyElement
         .flex_none()
         .flex()
         .items_center()
-        .px(px(16.0))
+        .px(px(grid.pad))
         .border_b_1()
         .border_color(c.border)
         .text_size(theme.text.small)
         .font_weight(theme.weights.semibold)
         .text_color(c.text_muted)
-        .when(actions, |d| d.child(div().w(px(ACTION_W)).flex_none()))
-        .child(div().w(px(64.0)).flex_none().child("#"))
+        .when(actions.play.is_some(), |d| {
+            d.child(div().w(px(ACTION_W)).flex_none())
+        })
+        .child(div().w(px(grid.number)).flex_none().child("#"))
         .child(div().flex_1().min_w_0().child(cx.t("work-list-title")))
         .when(dated, |d| {
             d.child(div().w(px(130.0)).flex_none().child(cx.t(match kind {
@@ -1125,7 +1173,10 @@ fn columns(kind: RemoteKind, dated: bool, actions: bool, cx: &App) -> AnyElement
                 RemoteKind::Manga => "work-list-released",
             })))
         })
-        .child(div().w(px(110.0)).flex_none())
+        .children(grid.state.map(|w| div().w(px(w)).flex_none()))
+        .when(actions.find.is_some(), |d| {
+            d.child(div().w(px(TOOL_W)).flex_none())
+        })
         .into_any_element()
 }
 
@@ -1212,9 +1263,10 @@ struct RowAt {
     kind: RemoteKind,
     lit: bool,
     dated: bool,
+    grid: Grid,
 }
 
-/// What an anime's rows do: Play, and Find.
+/// What an anime's rows do: Play, and Find or Other releases.
 struct Actions {
     play: Option<PlayRow>,
     find: Option<FindRow>,
@@ -1254,12 +1306,7 @@ fn row<V: 'static>(
         .play
         .as_ref()
         .map(|play| action_cell(r, play, theme));
-    let find = actions
-        .find
-        .clone()
-        .filter(|_| r.watch.find)
-        .zip(r.number)
-        .map(|(find, n)| find_cell(&r.shown, n, find, theme));
+    let tool = actions.find.clone().map(|find| tool_cell(r, find, cx));
     let resume = r.watch.resume.map(|t| resume_bar(&r.shown, t, theme));
     div()
         .id(("work-list-row", ix))
@@ -1269,14 +1316,14 @@ fn row<V: 'static>(
         .flex_none()
         .flex()
         .items_center()
-        .px(px(16.0))
+        .px(px(at.grid.pad))
         .border_b_1()
         .border_color(c.border)
         .when_some(fill, gpui::Styled::bg)
         .children(action)
         .child(
             div()
-                .w(px(64.0))
+                .w(px(at.grid.number))
                 .flex_none()
                 .text_size(theme.text.caption)
                 .font_weight(theme.weights.bold)
@@ -1305,7 +1352,8 @@ fn row<V: 'static>(
                     .children(r.date.clone()),
             )
         })
-        .child(last_cell(chip, find))
+        .child(state_cell(chip, at.grid))
+        .children(tool)
         .children(resume)
         .when_some(opens, |d, (open, chapter)| {
             let hover = c.surface_raised;
@@ -1316,15 +1364,14 @@ fn row<V: 'static>(
         .into_any_element()
 }
 
-/// A row's last column: its chip, and the Find icon.
-fn last_cell(chip: Option<AnyElement>, find: Option<AnyElement>) -> gpui::Div {
+/// A row's state column: its chip.
+fn state_cell(chip: Option<AnyElement>, grid: Grid) -> gpui::Div {
     div()
-        .w(px(110.0))
+        .when_some(grid.state, |d, w| d.w(px(w)))
         .flex_none()
         .flex()
         .justify_end()
         .children(chip)
-        .children(find)
 }
 
 /// The resume bar along the bottom of the row `shown`, `t` thousandths
@@ -1383,27 +1430,47 @@ fn action_cell(r: &Row, play: &PlayRow, theme: &Theme) -> gpui::Div {
     )
 }
 
-/// The Find icon at the end of the row of episode `n`, `shown` as it is.
-fn find_cell(shown: &SharedString, n: u32, find: FindRow, theme: &Theme) -> AnyElement {
+/// The last column of an anime's row: Find on an episode out with
+/// neither a file nor a stream, Other releases on one with either; both
+/// open the release list for it.
+fn tool_cell<V: 'static>(r: &Row, find: FindRow, cx: &Context<V>) -> AnyElement {
+    let cell = div().w(px(TOOL_W)).flex_none().flex().justify_end();
+    let what = if r.watch.find {
+        Some(("find", "work-row-find"))
+    } else if r.watch.releases {
+        Some(("releases", "work-row-releases"))
+    } else {
+        None
+    };
+    let Some(((name, label), n)) = what.zip(r.number) else {
+        return cell.into_any_element();
+    };
+    let theme = Theme::get(cx);
     let c = theme.colors;
-    let selector = format!("work-row-find-{shown}");
+    let selector = format!("work-row-{name}-{}", r.shown);
+    let label = cx.t(label);
     let hover = c.surface_raised;
-    div()
-        .id(SharedString::from(selector.clone()))
-        .debug_selector(move || selector.clone())
-        .size(px(32.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(16.0))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .child(icon(Icon::Search, 16.0, c.text_muted))
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            find(n, cx);
-        })
-        .into_any_element()
+    cell.child(
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .size(px(ROW_BUTTON))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(ROW_BUTTON / 2.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .tooltip(super::activity::tooltip(label))
+            .child(icon(Icon::Search, 16.0, c.text_muted))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                find(n, cx);
+            }),
+    )
+    .into_any_element()
 }
 
 /// The chip of a row's state, or its note.

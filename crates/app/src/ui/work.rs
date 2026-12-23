@@ -356,6 +356,40 @@ pub struct MpvNeeded;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlayingHere;
 
+/// What "Find episodes" searches for, for an anime with an entry on
+/// the tracker: its titles there, and the entry its releases are placed
+/// on; by hand, for no episode yet, and from no control. A download of
+/// anime goes to a tracker entry, so a work only on disk has none.
+pub(crate) fn find_episodes_request(
+    item: &Item,
+    services: &crate::services::Services,
+) -> Option<super::find_episodes::OpenFindEpisodes> {
+    use crate::services::match_titles::MatchTitles;
+    if item.tab != MediaKind::Anime {
+        return None;
+    }
+    let remote = item.remote?;
+    let titles = item
+        .entry
+        .as_ref()
+        .map(|e| MatchTitles::of(&e.media))
+        .filter(|t| !t.is_empty())
+        .or_else(|| services.match_titles(remote))
+        .filter(|t| !t.is_empty())?;
+    Some(super::find_episodes::OpenFindEpisodes {
+        title: item.title.clone(),
+        titles,
+        local: item.local.as_ref().map(|w| w.work.id),
+        remote: Some(remote),
+        format: None,
+        episodes: item.entry.as_ref().and_then(|e| e.media.episodes),
+        episode: None,
+        unsure: None,
+        auto: None,
+        from: None,
+    })
+}
+
 /// How one-click Play picks a release: what Settings → Player keeps,
 /// its subtitle languages following the UI language until set.
 fn play_prefs(cx: &gpui::App) -> crate::feeds::find::anime::play::PlayPrefs {
@@ -1251,30 +1285,9 @@ impl WorkView {
         item: &Item,
         cx: &gpui::App,
     ) -> Option<super::find_episodes::OpenFindEpisodes> {
-        use crate::services::match_titles::MatchTitles;
-        if item.tab != MediaKind::Anime {
-            return None;
-        }
-        let remote = item.remote?;
-        let titles = item
-            .entry
-            .as_ref()
-            .map(|e| MatchTitles::of(&e.media))
-            .filter(|t| !t.is_empty())
-            .or_else(|| self.services.read(cx).match_titles(remote))
-            .filter(|t| !t.is_empty())?;
-        Some(super::find_episodes::OpenFindEpisodes {
-            title: item.title.clone(),
-            titles,
-            local: item.local.as_ref().map(|w| w.work.id),
-            remote: Some(remote),
-            format: None,
-            episodes: item.entry.as_ref().and_then(|e| e.media.episodes),
-            episode: None,
-            unsure: None,
-            auto: None,
-            from: Some(self.find_focus.clone()),
-        })
+        let mut open = find_episodes_request(item, self.services.read(cx))?;
+        open.from = Some(self.find_focus.clone());
+        Some(open)
     }
 
     /// The section's heading row, then its list with the list's tools;

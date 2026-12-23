@@ -16,6 +16,7 @@ fn times_read_as_a_clock() {
 
 use std::sync::Arc;
 
+use domain::ids::DownloadId;
 use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, size as gsize};
 use player::ipc::{Track, TrackId};
 use player::{Call, FakeMedia, FakePlayer};
@@ -818,7 +819,7 @@ fn changes(cx: &mut VisualTestContext) -> std::rc::Rc<std::cell::Cell<usize>> {
     });
     cx.update(|_, cx| {
         cx.subscribe(&bar, move |_, event: &NowPlayingEvent, _| {
-            assert_eq!(*event, NowPlayingEvent::Change);
+            assert!(matches!(event, NowPlayingEvent::Change(_)), "{event:?}");
             count.set(count.get() + 1);
         })
         .detach();
@@ -1598,4 +1599,337 @@ fn long_tracks_overlap_nothing_at_2560(cx: &mut TestAppContext) {
 #[gpui::test]
 fn long_tracks_overlap_nothing_at_360(cx: &mut TestAppContext) {
     long_tracks_overlap_nothing_at(360.0, cx);
+}
+
+/// What [`library_shell`] holds: a work on disk linked to entry 1, and
+/// a stream started outside any release list.
+struct Library {
+    services: Entity<Services>,
+    _dir: tempfile::TempDir,
+    store: storage::Store,
+    work: domain::ids::WorkId,
+    /// Episode 2 of the work on disk.
+    chapter: domain::ids::ChapterId,
+    /// A cached download picked for entry 1, holding episode 4 as its
+    /// file 0.
+    download: DownloadId,
+}
+
+/// A cached download picked for entry 1 on `key`, holding episode 4 as
+/// its file 0 with its subtitles, as a stream started outside any release list leaves.
+fn cached_episode_four(
+    store: &storage::Store,
+    key: &domain::tracker::TrackerKey,
+    at: domain::time::Timestamp,
+) -> DownloadId {
+    use domain::download::{
+        AnimeFile, DownloadPurpose, DownloadSource, DownloadTarget, FileRole, InfoHash,
+        NewDownload, NewFile,
+    };
+    use domain::episode::{EpisodeNumber, EpisodeRange};
+    let new = NewDownload {
+        info_hash: InfoHash::from_bytes(&[4; 20]).unwrap(),
+        kind: domain::library::MediaKind::Anime,
+        name: "Example Anime - 04".into(),
+        source: DownloadSource::Magnet("magnet:?xt=urn:btih:example".into()),
+        feed: None,
+        release_title: "Example Anime - 04".into(),
+        target: Some(DownloadTarget {
+            tracker: key.clone(),
+            remote_id: crate::services::convert::to_domain_remote(tracker::RemoteId(1)),
+        }),
+        work: None,
+        work_title: Some("Example Anime".into()),
+        added_at: at,
+        purpose: DownloadPurpose::Cache,
+    };
+    let video = NewFile {
+        index: 0,
+        rel_path: "Example Anime - 04.mkv".into(),
+        size: 100,
+        selected: true,
+        volumes: None,
+        anime: Some(AnimeFile {
+            role: FileRole::Video,
+            companion_of: None,
+            season: None,
+            episodes: Some(EpisodeRange::single(EpisodeNumber::whole(4).unwrap())),
+        }),
+    };
+    // Its subtitles, which are no video of their own.
+    let subtitles = NewFile {
+        index: 1,
+        rel_path: "Example Anime - 04.en.ass".into(),
+        anime: Some(AnimeFile {
+            role: FileRole::Subtitle,
+            companion_of: Some(0),
+            season: None,
+            episodes: None,
+        }),
+        ..video.clone()
+    };
+    store.download_add(&new, vec![video, subtitles]).unwrap().id
+}
+
+/// "Example Anime" scanned from `dir` with episodes 1 and 2: the work,
+/// and the chapter of episode 2.
+fn example_anime_on_disk(
+    store: &storage::Store,
+    dir: &std::path::Path,
+    at: domain::time::Timestamp,
+) -> (domain::ids::WorkId, domain::ids::ChapterId) {
+    let anime = dir.join("Anime");
+    std::fs::create_dir_all(anime.join("Example Anime")).unwrap();
+    for n in ["01", "02"] {
+        std::fs::write(
+            anime.join(format!("Example Anime/Example Anime - {n}.mkv")),
+            crate::services::scan::video::tests::mkv(),
+        )
+        .unwrap();
+    }
+    store
+        .upsert_library(
+            crate::services::scan::scan(&anime, &crate::services::scan::KnownFiles::new()).unwrap(),
+            at,
+        )
+        .unwrap();
+    let work = store.works(None).unwrap()[0].id;
+    let chapter = store
+        .chapters(work)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.number.map(domain::library::Number::floor) == Some(2))
+        .unwrap()
+        .id;
+    (work, chapter)
+}
+
+/// The shell at `width` over a library database: "Example Anime" on
+/// disk with episodes 1 and 2, linked to the listed entry 1, and a
+/// cached stream of its episode 4, as one started from an episode row,
+/// the Downloads screen or before a restart.
+fn library_shell(width: f32, cx: &mut TestAppContext) -> (Library, &mut VisualTestContext) {
+    init(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let store = storage::Store::open(dir.path().join("library.sqlite3")).unwrap();
+    let at = domain::time::Timestamp::from_millis(1_800_000_000_000);
+    let (work, chapter) = example_anime_on_disk(&store, dir.path(), at);
+    let key = domain::tracker::TrackerKey::new("example-tracker").unwrap();
+    let entry = crate::services::convert::to_domain_remote(tracker::RemoteId(1));
+    store
+        .set_link(domain::tracker::TrackerLink {
+            work,
+            tracker: key.clone(),
+            remote_id: entry,
+            status: None,
+            score: None,
+            remote_progress: None,
+            synced_at: None,
+        })
+        .unwrap();
+    let download = cached_episode_four(&store, &key, at);
+    let config = crate::services::Config {
+        store: Some(store.clone()),
+        tracker: None,
+        tokens: Box::new(crate::services::session::Fixed(None)),
+        folders: Vec::new(),
+        backup_dir: dir.path().join("backups"),
+        debounce: Duration::ZERO,
+    };
+    let services = cx.new(|cx| Services::start_inline(config, cx).0);
+    cx.run_until_parked();
+    let player = Arc::new(FakePlayer::new());
+    let playback = Arc::new(Playback::new(
+        player,
+        store.clone(),
+        Arc::new(StoreSink(store.clone())),
+        Arc::new(move || at),
+    ));
+    let mut listed = tracker::fake::entry(
+        tracker::MediaKind::Anime,
+        1,
+        "Example Anime",
+        tracker::ListStatus::Current,
+        1,
+    );
+    listed.media.episodes = Some(12);
+    let sequel = tracker::fake::entry(
+        tracker::MediaKind::Anime,
+        2,
+        "Example Anime Second Season",
+        tracker::ListStatus::Planning,
+        0,
+    );
+    let local = crate::services::model::load_local(&store, Some(&key)).unwrap();
+    services.update(cx, |s, cx| {
+        s.apply(
+            Event::Player(PlayerState::Ready {
+                version: player::process::MIN_VERSION,
+                playback,
+            }),
+            cx,
+        );
+        s.apply(
+            Event::Remote(Arc::new(crate::services::model::RemoteSnapshot {
+                entries: vec![listed, sequel],
+                ..Default::default()
+            })),
+            cx,
+        );
+        s.apply(Event::Local(Arc::new(local)), cx);
+    });
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    let held = services.clone();
+    let (_root, vcx) = cx.add_window_view(|window, cx| AppRoot::new(images, held, window, cx));
+    vcx.simulate_resize(gsize(px(width), px(800.0)));
+    vcx.run_until_parked();
+    let lib = Library {
+        services,
+        _dir: dir,
+        store,
+        work,
+        chapter,
+        download,
+    };
+    (lib, vcx)
+}
+
+/// `episode` plays, loaded.
+fn plays(episode: Episode) -> Event {
+    with(move |n| {
+        n.episode = Some(episode);
+        n.next = None;
+    })
+}
+
+/// The release list Change opened, as it was asked for.
+fn change_opened(cx: &mut VisualTestContext) -> crate::ui::find_episodes::OpenFindEpisodes {
+    click(cx, "now-playing-change");
+    cx.update(|window, cx| {
+        let root = window.root::<AppRoot>().flatten().expect("the root");
+        let r = root.read(cx);
+        let panel = r.find_episodes().expect("Change opened the release list");
+        panel.read(cx).request().clone()
+    })
+}
+
+/// Change on a library episode: its work's entry, that episode, by
+/// hand.
+#[gpui::test]
+fn a_library_episode_offers_change_for_its_episode(cx: &mut TestAppContext) {
+    let (lib, cx) = library_shell(1440.0, cx);
+    report(&lib.services, plays(Episode::Chapter(lib.chapter)), cx);
+    let open = change_opened(cx);
+    assert_eq!(open.episode, domain::episode::EpisodeNumber::whole(2));
+    assert_eq!(open.local, Some(lib.work));
+    assert_eq!(
+        open.remote.map(|k| k.id),
+        Some(tracker::RemoteId(1)),
+        "{open:?}"
+    );
+    assert_eq!(open.title, "Example Anime");
+    assert!(open.auto.is_none() && open.unsure.is_none(), "by hand");
+}
+
+/// Change on a stream not picked from a list in this session (an
+/// episode row, one-click, the Downloads screen, before a restart): the
+/// entry and episode its download recorded.
+#[gpui::test]
+fn a_stream_not_picked_from_a_list_offers_change_for_its_episode(cx: &mut TestAppContext) {
+    let (lib, cx) = library_shell(1440.0, cx);
+    let streamed = Episode::Streamed {
+        download: lib.download,
+        file: 0,
+    };
+    report(&lib.services, plays(streamed), cx);
+    let open = change_opened(cx);
+    assert_eq!(open.episode, domain::episode::EpisodeNumber::whole(4));
+    assert_eq!(open.remote.map(|k| k.id), Some(tracker::RemoteId(1)));
+    assert!(open.auto.is_none() && open.unsure.is_none(), "by hand");
+}
+
+/// What Change cannot place gets none: a file the download does not
+/// have, a chapter the library does not know.
+#[gpui::test]
+fn change_needs_the_work_and_the_episode(cx: &mut TestAppContext) {
+    let (lib, cx) = library_shell(1440.0, cx);
+    let unknown = Episode::Streamed {
+        download: lib.download,
+        file: 9,
+    };
+    report(&lib.services, plays(unknown), cx);
+    assert!(cx.debug_bounds("now-playing").is_some());
+    assert!(cx.debug_bounds("now-playing-change").is_none(), "no file 9");
+    let gone = Episode::Chapter(domain::ids::ChapterId::from_raw(999));
+    report(&lib.services, plays(gone), cx);
+    assert!(
+        cx.debug_bounds("now-playing-change").is_none(),
+        "no chapter"
+    );
+}
+
+/// The bar with Change for a library episode fits at `width`.
+fn library_change_fits_at(width: f32, cx: &mut TestAppContext) {
+    let (lib, cx) = library_shell(width, cx);
+    report(&lib.services, plays(Episode::Chapter(lib.chapter)), cx);
+    let bar = bounds(cx, "now-playing");
+    let ids = [
+        "now-playing-title",
+        "now-playing-change",
+        "now-playing-stop",
+    ];
+    for id in ids {
+        let b = bounds(cx, id);
+        assert!(within(b, bar), "{width}: {id} {b:?} out of {bar:?}");
+    }
+    let (title, change) = (bounds(cx, ids[0]), bounds(cx, ids[1]));
+    assert!(!title.intersects(&change), "{width}: {title:?} {change:?}");
+}
+
+#[gpui::test]
+fn library_change_fits_at_360(cx: &mut TestAppContext) {
+    library_change_fits_at(360.0, cx);
+}
+
+#[gpui::test]
+fn library_change_fits_at_2560(cx: &mut TestAppContext) {
+    library_change_fits_at(2560.0, cx);
+}
+
+/// While the stream loads, Change knows its episode from the download's
+/// only video: its subtitles are no second one.
+#[gpui::test]
+fn a_loading_stream_offers_change_for_its_only_video(cx: &mut TestAppContext) {
+    let (lib, cx) = library_shell(1440.0, cx);
+    let loading = Event::NowPlaying(Arc::new(NowPlaying {
+        loading: Some(Loading {
+            download: lib.download,
+            title: "Example Anime – 4".into(),
+            status: None,
+            release: None,
+        }),
+        ..NowPlaying::default()
+    }));
+    report(&lib.services, loading, cx);
+    let open = change_opened(cx);
+    assert_eq!(open.episode, domain::episode::EpisodeNumber::whole(4));
+}
+
+/// A video the download recorded as another entry's episode opens that
+/// entry's list.
+#[gpui::test]
+fn change_follows_the_entry_recorded_for_the_video(cx: &mut TestAppContext) {
+    let (lib, cx) = library_shell(1440.0, cx);
+    let sequel = crate::services::convert::to_domain_remote(tracker::RemoteId(2));
+    lib.store
+        .download_set_entries(lib.download, &[(0, sequel)])
+        .unwrap();
+    let streamed = Episode::Streamed {
+        download: lib.download,
+        file: 0,
+    };
+    report(&lib.services, plays(streamed), cx);
+    let open = change_opened(cx);
+    assert_eq!(open.remote.map(|k| k.id), Some(tracker::RemoteId(2)));
+    assert_eq!(open.title, "Example Anime Second Season");
 }

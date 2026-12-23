@@ -392,6 +392,28 @@ fn play_on_an_episode_not_on_disk_asks_for_a_pick_and_find_for_the_list(cx: &mut
     assert!(finds[1].unsure.is_none());
 }
 
+/// Other releases, on a row on disk and on a cached one, opens the
+/// release list for that episode by hand.
+#[gpui::test]
+fn other_releases_on_a_row_on_disk_or_cached_opens_the_list(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let (mut rig, _) = kite_on_disk(cx, &disk, (1600.0, 900.0), |disk, _| {
+        disk.cache(6);
+    });
+    let asked = rig.listen();
+    assert!(!rig.has("work-row-releases-5"), "not on disk: Find");
+    rig.click("work-row-releases-3");
+    rig.click("work-row-releases-6");
+    let finds = &asked.borrow().finds;
+    assert_eq!(finds.len(), 2);
+    for (open, n) in finds.iter().zip([3, 6]) {
+        assert_eq!(open.episode, EpisodeNumber::whole(n));
+        assert_eq!(open.title, "Kite Season");
+        assert!(open.auto.is_none() && open.unsure.is_none(), "by hand");
+    }
+    assert_eq!(asked.borrow().here, 0, "nothing plays");
+}
+
 #[gpui::test]
 fn a_partly_watched_episode_shows_its_bar_and_the_header_continues_it(cx: &mut TestAppContext) {
     let disk = Disk::new();
@@ -560,7 +582,18 @@ fn fits(cx: &mut TestAppContext, w: f32, dated: bool) {
     assert!(list.left() >= rig.left - px(0.5), "{list:?}");
     let play = rig.bounds("work-row-play-5").expect("Play");
     let find = rig.bounds("work-row-find-5").expect("Find");
-    assert!(play.left() >= list.left() && find.right() <= list.right() + px(0.5));
+    assert!(
+        play.left() >= list.left() && find.right() <= list.right() + px(0.5),
+        "{w}: {play:?} {find:?} in {list:?}"
+    );
+    // A row on disk with its chip and Other releases, side by side.
+    let releases = rig.bounds("work-row-releases-3").expect("Other releases");
+    let chip = rig.bounds("work-row-state-3").expect("its chip");
+    assert!(releases.right() <= list.right() + px(0.5), "{releases:?}");
+    assert!(
+        chip.right() <= releases.left() + px(0.5),
+        "{chip:?} {releases:?}"
+    );
     assert_eq!(rig.has("work-row-date-5"), dated);
 }
 
