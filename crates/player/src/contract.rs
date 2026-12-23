@@ -638,6 +638,20 @@ pub enum PlayerEvent {
         /// Why.
         failure: Failure,
     },
+    /// Where the picture goes, from a [`crate::HelperPlayer`] only: once
+    /// for each helper that sends its first frame, or for each window
+    /// player started in its place.
+    Output(VideoOutput),
+    /// The decoder of this load, once playback first starts (from a
+    /// [`crate::HelperPlayer`] only): `hwdec-current`. A missing GPU
+    /// grant shows up as nothing but this (S5c finding 5).
+    Decoder {
+        /// The load.
+        load: LoadId,
+        /// The hardware decoder in use (`nvdec`, `vaapi`), or `None` for
+        /// software decoding.
+        hwdec: Option<String>,
+    },
     /// The mpv process ended. The next open starts a new one.
     Exited {
         /// Teno asked for it ([`Player::quit`]).
@@ -647,6 +661,24 @@ pub enum PlayerEvent {
         /// The signal that ended it, if one did.
         signal: Option<i32>,
     },
+}
+
+/// Where a [`crate::HelperPlayer`]'s picture goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VideoOutput {
+    /// The helper renders on this GPU, in this format: what its first
+    /// accepted frame was.
+    Helper {
+        /// The render node Teno granted it.
+        render_node: PathBuf,
+        /// The DRM fourcc.
+        fourcc: u32,
+        /// The DRM modifier.
+        modifier: u64,
+    },
+    /// mpv's own window, because the helper could not be started.
+    Window,
 }
 
 /// A video player. Every method returns at once (see the module docs);

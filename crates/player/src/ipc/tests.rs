@@ -1093,6 +1093,40 @@ fn times_are_range_checked() {
 }
 
 #[test]
+fn the_decoder_name_is_one_word_of_mpvs_spelling() {
+    use PropertyValue as V;
+    let name = |s: &str| Some(V::Text(Some(s.to_owned())));
+    assert_eq!(
+        value_of(Property::HwdecCurrent, r#""nvdec""#),
+        name("nvdec")
+    );
+    assert_eq!(
+        value_of(Property::HwdecCurrent, r#""vaapi-copy""#),
+        name("vaapi-copy")
+    );
+    assert_eq!(value_of(Property::HwdecCurrent, r#""no""#), name("no"));
+    for bad in [
+        r#""""#,
+        r#""NVDEC""#,
+        r#""nv dec""#,
+        r#""nvdec\n""#,
+        r#""aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa""#,
+        "true",
+        "1",
+    ] {
+        assert_eq!(value_of(Property::HwdecCurrent, bad), None, "{bad}");
+    }
+    assert_eq!(
+        value_of(
+            Property::HwdecCurrent,
+            r#""aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa""#
+        ),
+        name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    assert_eq!(Property::HwdecCurrent.name(), "hwdec-current");
+}
+
+#[test]
 fn other_numbers_are_range_checked() {
     use PropertyValue as V;
     assert_eq!(value_of(Property::Volume, "100"), Some(V::Number(100.0)));
@@ -1524,6 +1558,7 @@ fn every_hostile_line_as_a_reply_to_each_property_is_contained() {
         Property::ChapterList,
         Property::MediaTitle,
         Property::Metadata,
+        Property::HwdecCurrent,
         Property::Option(OptionName::new("options/vo")),
     ];
     let data = [

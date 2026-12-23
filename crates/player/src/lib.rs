@@ -16,6 +16,7 @@
 mod clock;
 mod contract;
 mod fake;
+pub mod frames;
 pub mod ipc;
 mod mpv;
 pub mod process;
@@ -23,7 +24,8 @@ pub mod process;
 pub use clock::{COVER_SLACK, OVERRUN_SECS, Sample, WatchClock, WatchProgress};
 pub use contract::{
     Control, EndReason, ExternalTrack, Failure, LoadId, Location, MAX_EXTERNAL_TRACKS, Media,
-    MediaError, Player, PlayerError, PlayerEvent, SeekTo, Snapshot,
+    MediaError, Player, PlayerError, PlayerEvent, SeekTo, Snapshot, VideoOutput,
 };
 pub use fake::{Call, FAKE_TICK, FakeMedia, FakeOutcome, FakePlayer};
-pub use mpv::{MpvPlayer, PUBLISH_EVERY};
+pub use frames::{FrameNotice, FrameRelease, FrameSink, SessionEnd};
+pub use mpv::{HelperPlayer, MpvPlayer, PUBLISH_EVERY};

@@ -18,11 +18,14 @@ use crate::clock::WatchClock;
 use crate::contract::{
     Control, EndReason, ExternalTrack, Failure, LoadId, Location, Media, PlayerEvent, Snapshot,
 };
+use crate::frames::{FrameNotice, FrameSink};
 use crate::ipc::{
     self, AddFlag, Command, Demuxers, Event, FileOptions, FontsDir, HrSeek, LoadMode, Property,
     PropertyValue, SeekPrecision, SeekTarget, Setting, Target, TargetError,
 };
-use crate::process::{Access, Exit, LaunchOptions, MpvBinary, MpvProcess, Notice};
+use crate::process::{
+    Access, Exit, HelperLaunch, HelperMpv, LaunchOptions, MpvBinary, MpvProcess, Notice,
+};
 
 /// How long a reply from mpv may take.
 const REPLY: Duration = Duration::from_secs(5);
@@ -49,8 +52,75 @@ const OBSERVED: [Property; 14] = [
     Property::MediaTitle,
 ];
 
+/// How the worker starts its player.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per player, made once and never moved"
+)]
+pub(crate) enum Launch {
+    /// mpv in its own window (M3).
+    Window {
+        binary: MpvBinary,
+        options: LaunchOptions,
+    },
+    /// The helper (M4), its frames to a new sink for each process; the
+    /// window player when the helper cannot be started.
+    Helper {
+        helper: HelperLaunch,
+        sink: Box<dyn FnMut() -> Box<dyn FrameSink> + Send>,
+        fallback: Option<(MpvBinary, LaunchOptions)>,
+    },
+}
+
+/// The process the worker drives: both speak the same IPC.
+enum Process {
+    Window(MpvProcess),
+    Helper {
+        helper: HelperMpv,
+        frames: Option<thread::JoinHandle<()>>,
+    },
+}
+
+impl Process {
+    fn client(&self) -> &ipc::Client {
+        match self {
+            Self::Window(p) => p.client(),
+            Self::Helper { helper, .. } => helper.client(),
+        }
+    }
+
+    fn exit(&self) -> Option<Exit> {
+        match self {
+            Self::Window(p) => p.exit(),
+            Self::Helper { helper, .. } => helper.exit(),
+        }
+    }
+
+    fn covers(&self, access: &Access) -> bool {
+        match self {
+            Self::Window(p) => p.covers(access),
+            Self::Helper { helper, .. } => helper.covers(access),
+        }
+    }
+
+    fn shutdown(self) -> Exit {
+        match self {
+            Self::Window(p) => p.shutdown(),
+            Self::Helper { helper, frames } => {
+                let exit = helper.shutdown();
+                // The helper is gone, so its frame socket is closed and
+                // the session ends.
+                if let Some(frames) = frames {
+                    let _ = frames.join();
+                }
+                exit
+            }
+        }
+    }
+}
+
 struct Running {
-    process: MpvProcess,
+    process: Process,
     generation: u64,
 }
 
@@ -63,8 +133,12 @@ struct Prefs {
 }
 
 pub(super) struct Worker {
-    binary: MpvBinary,
-    options: LaunchOptions,
+    launch: Launch,
+    /// The helper could not be started: the window player stands in for
+    /// the rest of this player's life.
+    fell_back: bool,
+    /// The load whose decoder was reported.
+    decoder_for: Option<LoadId>,
     inbox: Receiver<Inbox>,
     notices_to: SyncSender<Inbox>,
     shared: Arc<Shared>,
@@ -78,16 +152,16 @@ pub(super) struct Worker {
 
 impl Worker {
     pub(super) fn new(
-        binary: MpvBinary,
-        options: LaunchOptions,
+        launch: Launch,
         inbox: Receiver<Inbox>,
         notices_to: SyncSender<Inbox>,
         shared: Arc<Shared>,
         events: Sender<PlayerEvent>,
     ) -> Self {
         Self {
-            binary,
-            options,
+            launch,
+            fell_back: false,
+            decoder_for: None,
             inbox,
             notices_to,
             shared,
@@ -146,6 +220,15 @@ impl Worker {
                         Notice::Event(event) => self.event(event),
                         Notice::Exited(exit) => self.exited(exit),
                     }
+                }
+            }
+            Inbox::Frames(generation, notice) => {
+                if self
+                    .mpv
+                    .as_ref()
+                    .is_some_and(|m| m.generation == generation)
+                {
+                    self.frames(notice);
                 }
             }
             Inbox::Shutdown => {}
@@ -233,12 +316,11 @@ impl Worker {
         if self.mpv.is_some() {
             return true;
         }
-        let options = self.options.clone().access(access.clone());
-        let Ok((process, notices)) = MpvProcess::spawn(&self.binary, &options) else {
-            return false;
-        };
         self.generation += 1;
         let generation = self.generation;
+        let Some((process, notices)) = self.spawn(access, generation) else {
+            return false;
+        };
         let client = process.client();
         let tickets: Result<Vec<_>, _> = OBSERVED
             .iter()
@@ -275,6 +357,99 @@ impl Worker {
         self.mirror.state.running = true;
         self.mirror.dirty = true;
         true
+    }
+
+    /// Starts the player for `access`: the helper, or the window player
+    /// in its place when the helper cannot be started.
+    fn spawn(
+        &mut self,
+        access: &Access,
+        generation: u64,
+    ) -> Option<(Process, std::sync::mpsc::Receiver<Notice>)> {
+        let window = |binary: &MpvBinary, options: &LaunchOptions| {
+            let options = options.clone().access(access.clone());
+            MpvProcess::spawn(binary, &options)
+                .ok()
+                .map(|(p, n)| (Process::Window(p), n))
+        };
+        match &mut self.launch {
+            Launch::Window { binary, options } => window(binary, options),
+            Launch::Helper {
+                helper,
+                sink,
+                fallback,
+            } => {
+                if !self.fell_back {
+                    if let Ok((process, notices, socket)) = HelperMpv::spawn(helper, access) {
+                        {
+                            let mut sink = sink();
+                            let to = self.notices_to.clone();
+                            let frames = thread::Builder::new()
+                                .name("helper-frames".into())
+                                .spawn(move || {
+                                    crate::frames::run(socket, sink.as_mut(), &|notice| {
+                                        let _ = to.send(Inbox::Frames(generation, notice));
+                                    });
+                                })
+                                .ok();
+                            if frames.is_some() {
+                                return Some((
+                                    Process::Helper {
+                                        helper: process,
+                                        frames,
+                                    },
+                                    notices,
+                                ));
+                            }
+                        }
+                    }
+                    self.fell_back = true;
+                }
+                let (binary, options) = fallback.as_ref()?;
+                let started = window(binary, options);
+                if started.is_some() {
+                    self.mirror
+                        .emit(PlayerEvent::Output(crate::contract::VideoOutput::Window));
+                }
+                started
+            }
+        }
+    }
+
+    /// What the helper's frame session reported.
+    fn frames(&mut self, notice: FrameNotice) {
+        let Launch::Helper { helper, .. } = &self.launch else {
+            return;
+        };
+        if let FrameNotice::Format { fourcc, modifier } = notice {
+            self.mirror
+                .emit(PlayerEvent::Output(crate::contract::VideoOutput::Helper {
+                    render_node: helper.render_node().to_path_buf(),
+                    fourcc,
+                    modifier,
+                }));
+        }
+    }
+
+    /// After the first playback start of a load in the helper, which
+    /// decoder it uses.
+    fn report_decoder(&mut self) {
+        let helper = self
+            .mpv
+            .as_ref()
+            .is_some_and(|m| matches!(m.process, Process::Helper { .. }));
+        let load = self.mirror.load();
+        if !helper || load.is_none() || self.decoder_for == load {
+            return;
+        }
+        let Some(load) = load else { return };
+        self.decoder_for = Some(load);
+        let hwdec = match self.run_command(&Command::Get(Property::HwdecCurrent)) {
+            Ok(Some(PropertyValue::Text(Some(name)))) => (name != "no").then_some(name),
+            // Unknown: reported as software, the case to notice.
+            _ => None,
+        };
+        self.mirror.emit(PlayerEvent::Decoder { load, hwdec });
     }
 
     /// mpv went away on its own.
@@ -381,11 +556,15 @@ impl Worker {
     }
 
     fn event(&mut self, event: Event) {
+        let restart = matches!(event, Event::PlaybackRestart);
         if let Some((load, tracks)) = self.mirror.event(Instant::now(), event) {
             for (sub, track) in tracks {
                 self.add_track(sub, track);
             }
             self.mirror.emit(PlayerEvent::FileLoaded { load });
+        }
+        if restart {
+            self.report_decoder();
         }
     }
 
