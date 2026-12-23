@@ -219,6 +219,17 @@ fn the_display_and_sound_sockets_follow_the_environment() {
     let mut vars = base.to_vec();
     vars.push(("DISPLAY", ":0.1"));
     assert!(sockets(&rules_for(&vars)).contains(&PathBuf::from("/tmp/.X11-unix/X0")));
+    // An X11 session whose display has no number, or not one, gives none.
+    for display in [":", ":.1", ":a", ":1a"] {
+        let mut vars = base.to_vec();
+        vars.push(("DISPLAY", display));
+        assert!(
+            !sockets(&rules_for(&vars))
+                .iter()
+                .any(|p| p.starts_with("/tmp/.X11-unix")),
+            "{display}"
+        );
+    }
 
     // Names that would walk out of the runtime folder, odd displays and
     // remote sound servers give no socket.
