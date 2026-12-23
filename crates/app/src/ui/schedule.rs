@@ -828,9 +828,8 @@ impl ScheduleView {
             .into_any_element()
     }
 
-    /// The legend under the toolbar, and the time zone note with the time
-    /// now.
-    fn legend(&self, cx: &App) -> AnyElement {
+    /// The legend under the toolbar.
+    fn legend(cx: &App) -> AnyElement {
         let theme = Theme::get(cx);
         let c = theme.colors;
         let swatch = |color: gpui::Rgba, round: bool, label: SharedString| {
@@ -847,18 +846,6 @@ impl ScheduleView {
                 )
                 .child(label)
         };
-        let now = self.now(cx);
-        let today = self.today(cx);
-        let mut args = FluentArgs::new();
-        args.set(
-            "now",
-            format!(
-                "{} {}, {}",
-                weekday(today.weekday(), cx),
-                day_month(today, false, cx),
-                clock(now, &self.tz)
-            ),
-        );
         div()
             .debug_selector(|| "schedule-legend".into())
             .flex()
@@ -872,7 +859,6 @@ impl ScheduleView {
             .child(swatch(c.accent, false, cx.t("schedule-legend-mine")))
             .child(swatch(c.accent, true, cx.t("schedule-premiere")))
             .child(swatch(c.finale.0, true, cx.t("schedule-finale")))
-            .child(cx.t_args("schedule-time-zone", &args))
             .into_any_element()
     }
 
@@ -1326,26 +1312,13 @@ impl ScheduleView {
                 focusable(el, &theme).into_any_element()
             })
             .collect();
-        let note = if self.scope == Scope::Everything {
-            "schedule-premieres-all"
-        } else {
-            "schedule-premieres-mine"
-        };
         div()
             .debug_selector(|| "schedule-premieres".into())
             .pt(theme.layout.section_gap - theme.spacing.lg)
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_baseline()
-                    .gap(theme.spacing.md)
-                    .child(super::section_title(cx.t("schedule-premieres"), cx))
-                    .child(hint(cx.t(note), cx)),
-            )
+            .child(super::section_title(cx.t("schedule-premieres"), cx))
             .child(
                 div()
                     .flex()
@@ -1650,7 +1623,7 @@ impl ScheduleView {
                 "schedule-needs-account",
                 Some(Icon::SignIn),
                 cx.t("schedule-needs-account-title"),
-                Some(cx.t("schedule-needs-account")),
+                None,
                 cx,
             )
             .child(
@@ -1672,8 +1645,8 @@ impl ScheduleView {
             State::Failed => state_panel(
                 "schedule-error",
                 Some(Icon::Alert),
-                cx.t("schedule-error-title"),
-                Some(cx.t("schedule-error")),
+                cx.t("schedule-error"),
+                None,
                 cx,
             )
             .child(actions().child(ghost_button(
@@ -1688,14 +1661,7 @@ impl ScheduleView {
                     Scope::Mine => "schedule-empty-mine",
                     Scope::Everything => "schedule-empty-all",
                 };
-                state_panel(
-                    id,
-                    Some(Icon::Schedule),
-                    cx.t("schedule-nothing"),
-                    Some(cx.t(id)),
-                    cx,
-                )
-                .into_any_element()
+                state_panel(id, Some(Icon::Schedule), cx.t(id), None, cx).into_any_element()
             }
             State::Ready => {
                 let Some(Ok(t)) = self.answer(self.services.read(cx)) else {
@@ -1736,7 +1702,7 @@ impl ScheduleView {
             self.renders.set(self.renders.get() + 1);
         }
         let header = self.header(cx);
-        let legend = self.legend(cx);
+        let legend = Self::legend(cx);
         let state = self.state(cx);
         let body = self.body(state, cb.width, cx);
         // A new window or scope fades in; a quiet refresh of the same one
