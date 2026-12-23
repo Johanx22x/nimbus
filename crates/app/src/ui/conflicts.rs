@@ -542,13 +542,6 @@ impl Render for ConflictDialog {
                 .px(px(22.0))
                 .flex()
                 .flex_col()
-                .child(
-                    div()
-                        .pb(theme.spacing.lg)
-                        .text_size(theme.text.body)
-                        .text_color(c.text_muted)
-                        .child(cx.t("conflict-intro")),
-                )
                 .children(rows),
         );
         let body = super::scrollbar::scrollbar("conflict-dialog-body", self.scroll.handle(), body);

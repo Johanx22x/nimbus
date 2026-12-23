@@ -297,15 +297,6 @@ impl ReaderView {
                             .text_center()
                             .child(reason),
                     )
-                    .when(!compact, |this| {
-                        this.child(
-                            div()
-                                .text_size(theme.text.small)
-                                .text_color(theme.colors.text_muted)
-                                .text_center()
-                                .child(cx.t("reader-error-hint")),
-                        )
-                    })
                     .child(
                         ghost(
                             ("retry", index),
