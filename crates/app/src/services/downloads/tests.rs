@@ -18,6 +18,9 @@ use tracker::{MediaKind as RemoteKind, RemoteId};
 
 use super::*;
 
+mod cache;
+mod stream;
+
 const PIECE: usize = 16 * 1024;
 
 fn bencode_str(out: &mut Vec<u8>, s: &[u8]) {
@@ -107,6 +110,12 @@ pub(crate) struct FakeLauncher {
     fail_next_call: Mutex<Option<EngineError>>,
     /// Metadata each engine can fetch by magnet link.
     swarm: Mutex<Vec<Metainfo>>,
+    /// Each engine moves between roots by copying, as across disks.
+    copy_moves: std::sync::atomic::AtomicBool,
+    /// Each engine holds its moves before they copy, as a slow disk
+    /// would, until `held` is emptied.
+    pub(crate) hold_moves: std::sync::atomic::AtomicBool,
+    pub(crate) held: Mutex<Vec<torrent::fake::MoveHold>>,
 }
 
 impl FakeLauncher {
@@ -118,14 +127,21 @@ impl FakeLauncher {
 impl Launch for FakeLauncher {
     fn launch(
         &self,
-        root: &Path,
+        roots: &torrent::Roots,
         network: &NetworkSettings,
     ) -> Result<Arc<dyn Engine>, EngineError> {
         if let Some(e) = self.fail_launch.lock().unwrap().take() {
             return Err(e);
         }
         self.launches.fetch_add(1, Ordering::SeqCst);
-        let engine = Arc::new(FakeEngine::with_root(root)?);
+        let mut engine = FakeEngine::with_roots(roots)?;
+        if self.copy_moves.load(Ordering::SeqCst) {
+            engine = engine.copying_moves();
+        }
+        if self.hold_moves.load(Ordering::SeqCst) {
+            self.held.lock().unwrap().push(engine.hold_moves());
+        }
+        let engine = Arc::new(engine);
         engine.set_network(network.clone())?;
         for m in self.swarm.lock().unwrap().iter() {
             engine.publish(m.clone());
@@ -164,6 +180,9 @@ pub(crate) struct Fixture {
     pub(crate) clock: Arc<ManualClock>,
     recorder: Arc<Recorder>,
     pub(crate) service: Arc<DownloadService>,
+    /// With anime and cache roots: the cache cap, and the cache root
+    /// within the temporary folder.
+    cache: Option<(u64, &'static str)>,
 }
 
 impl Fixture {
@@ -179,6 +198,15 @@ impl Fixture {
 
     /// With `library` deleting library copies.
     fn on_with(dir: tempfile::TempDir, store: Store, library: Arc<dyn LibraryCopy>) -> Self {
+        Self::build(dir, store, library, None)
+    }
+
+    fn build(
+        dir: tempfile::TempDir,
+        store: Store,
+        library: Arc<dyn LibraryCopy>,
+        cache: Option<(u64, &'static str)>,
+    ) -> Self {
         let root = dir.path().join("Manga").join(".engine");
         let launcher = Arc::new(FakeLauncher {
             launches: AtomicUsize::new(0),
@@ -186,6 +214,9 @@ impl Fixture {
             fail_launch: Mutex::new(None),
             fail_next_call: Mutex::new(None),
             swarm: Mutex::new(Vec::new()),
+            copy_moves: std::sync::atomic::AtomicBool::new(false),
+            hold_moves: std::sync::atomic::AtomicBool::new(false),
+            held: Mutex::new(Vec::new()),
         });
         let clock = ManualClock::new();
         let recorder = Arc::new(Recorder::default());
@@ -197,6 +228,11 @@ impl Fixture {
         setup.library = library;
         setup.clock = Arc::clone(&clock) as Arc<dyn Clock>;
         setup.tracker = Some(TrackerKey::new("example-tracker").unwrap());
+        if let Some((cap, at)) = cache {
+            setup.anime_engine_root = Some(dir.path().join("Anime").join(".engine"));
+            setup.cache_root = Some(dir.path().join(at));
+            setup.cache_cap = cap;
+        }
         let links = Arc::clone(&recorder);
         setup.links_changed = Arc::new(move || {
             links.links.fetch_add(1, Ordering::SeqCst);
@@ -209,6 +245,7 @@ impl Fixture {
             clock,
             recorder,
             service,
+            cache,
         }
     }
 
@@ -216,8 +253,16 @@ impl Fixture {
     /// a new one on the same database and engine root.
     pub(crate) fn restart(self) -> Self {
         self.service.shutdown();
-        let Self { dir, store, .. } = self;
-        let next = Self::on(dir, store);
+        let Self {
+            dir,
+            store,
+            cache,
+            launcher,
+            ..
+        } = self;
+        let next = Self::build(dir, store, Arc::new(NoLibrary), cache);
+        let copy = launcher.copy_moves.load(Ordering::SeqCst);
+        next.launcher.copy_moves.store(copy, Ordering::SeqCst);
         next.service.reconcile().unwrap();
         next
     }
@@ -280,6 +325,8 @@ impl Fixture {
                 work_title: Some("Example Manga".into()),
                 feed: Some("feed-example".into()),
                 release_title: "Example Manga v01-02".into(),
+                purpose: DownloadPurpose::Download,
+                anime: BTreeMap::new(),
             })
             .unwrap()
     }
@@ -754,6 +801,8 @@ fn no_space_refuses_the_start_in_our_own_words_and_keeps_nothing() {
             work_title: None,
             feed: None,
             release_title: "Example Manga v01".into(),
+            purpose: DownloadPurpose::Download,
+            anime: BTreeMap::new(),
         })
         .unwrap_err();
     assert!(
@@ -791,6 +840,8 @@ fn a_source_and_metadata_that_disagree_are_refused() {
             work_title: None,
             feed: None,
             release_title: "Example Manga".into(),
+            purpose: DownloadPurpose::Download,
+            anime: BTreeMap::new(),
         })
         .unwrap_err();
     assert!(matches!(err, DownloadError::Mismatch), "{err:?}");
@@ -807,6 +858,8 @@ fn a_source_and_metadata_that_disagree_are_refused() {
                 work_title: None,
                 feed: None,
                 release_title: "Example Manga".into(),
+                purpose: DownloadPurpose::Download,
+                anime: BTreeMap::new(),
             })
             .unwrap_err();
         assert!(matches!(err, DownloadError::InvalidSelection), "{err:?}");
@@ -830,6 +883,8 @@ fn the_same_torrent_twice_is_one_download() {
             work_title: None,
             feed: None,
             release_title: "Example Manga".into(),
+            purpose: DownloadPurpose::Download,
+            anime: BTreeMap::new(),
         })
         .unwrap_err();
     assert!(matches!(err, DownloadError::AlreadyAdded(found) if found == id));
@@ -911,6 +966,8 @@ fn a_magnet_download_keeps_its_link_and_its_metadata() {
             work_title: None,
             feed: Some("feed-example".into()),
             release_title: "Example Manga v02".into(),
+            purpose: DownloadPurpose::Download,
+            anime: BTreeMap::new(),
         })
         .unwrap();
     let d = fx.stored(id);
@@ -1486,6 +1543,8 @@ fn request(seed: u8) -> StartRequest {
         work_title: None,
         feed: None,
         release_title: "Example Manga".into(),
+        purpose: DownloadPurpose::Download,
+        anime: BTreeMap::new(),
     }
 }
 
@@ -1753,8 +1812,16 @@ impl Engine for SlowStop {
     fn stop_seeding(&self, torrent: InfoHash) -> Result<(), EngineError> {
         self.engine.stop_seeding(torrent)
     }
-    fn remove(&self, torrent: InfoHash, data: RemoveData) -> Result<(), EngineError> {
-        self.engine.remove(torrent, data)
+    fn remove(
+        &self,
+        torrent: InfoHash,
+        data: RemoveData,
+        root: torrent::RootKind,
+    ) -> Result<(), EngineError> {
+        self.engine.remove(torrent, data, root)
+    }
+    fn move_to(&self, torrent: InfoHash, to: torrent::RootKind) -> Result<(), EngineError> {
+        self.engine.move_to(torrent, to)
     }
     fn stats(&self) -> Vec<Stats> {
         self.engine.stats()
@@ -1767,6 +1834,9 @@ impl Engine for SlowStop {
     }
     fn set_network(&self, settings: NetworkSettings) -> Result<(), EngineError> {
         self.engine.set_network(settings)
+    }
+    fn stream(&self, torrent: InfoHash, file: usize) -> Result<torrent::StreamHandle, EngineError> {
+        self.engine.stream(torrent, file)
     }
     fn shutdown(&self) {
         let _ = self
@@ -1788,7 +1858,11 @@ struct SlowLauncher {
 }
 
 impl Launch for SlowLauncher {
-    fn launch(&self, _: &Path, _: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
+    fn launch(
+        &self,
+        _: &torrent::Roots,
+        _: &NetworkSettings,
+    ) -> Result<Arc<dyn Engine>, EngineError> {
         let mut last = self.last_stopped.lock().unwrap();
         let before = last.as_ref().is_none_or(|s| s.load(Ordering::SeqCst));
         self.before.lock().unwrap().push(before);
@@ -2005,6 +2079,7 @@ fn a_download_goes_from_the_engine_into_the_library_and_out_again() {
         store: store.clone(),
         downloads_folder: dir.path().join("Manga"),
         engine_root: dir.path().join("Manga/.engine"),
+        anime: None,
         disk: Arc::new(Roomy),
         scanned: Arc::new(|| {}),
         repackers: Arc::new(|| None),
@@ -2035,6 +2110,8 @@ fn a_download_goes_from_the_engine_into_the_library_and_out_again() {
             work_title: Some("Example Manga".into()),
             feed: None,
             release_title: "Example Manga v01".into(),
+            purpose: DownloadPurpose::Download,
+            anime: BTreeMap::new(),
         })
         .unwrap();
     let folder = fx.root().join(fx.hash(id).to_string());
@@ -2129,6 +2206,8 @@ fn a_magnet_link_runs_the_engine_only_while_its_metadata_is_awaited() {
             work_title: None,
             feed: None,
             release_title: "Example Manga v02".into(),
+            purpose: DownloadPurpose::Download,
+            anime: BTreeMap::new(),
         })
         .unwrap();
     let files = fx.store.download_files(id).unwrap();

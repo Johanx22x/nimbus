@@ -19,6 +19,8 @@ use zip::write::{SimpleFileOptions, ZipWriter};
 use super::*;
 use crate::services::repack::tests as repack_tests;
 
+mod anime;
+
 /// A disk with as much room as a test says, cloning blocks or not.
 struct TestDisk {
     free: AtomicU64,
@@ -144,6 +146,7 @@ impl Fx {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
         fs::create_dir_all(dir.path().join("Manga/.engine")).unwrap();
+        fs::create_dir_all(dir.path().join("Anime/.engine")).unwrap();
         let disk = Arc::new(TestDisk {
             free: AtomicU64::new(u64::MAX / 2),
             clones: AtomicBool::new(true),
@@ -160,6 +163,10 @@ impl Fx {
             store: store.clone(),
             downloads_folder: dir.path().join("Manga"),
             engine_root: dir.path().join("Manga/.engine"),
+            anime: Some(AnimeFolders {
+                downloads: dir.path().join("Anime"),
+                engine_root: dir.path().join("Anime/.engine"),
+            }),
             disk: Arc::clone(&disk) as Arc<dyn Disk>,
             scanned: Arc::new(move || {
                 counted.fetch_add(1, Ordering::SeqCst);
@@ -250,6 +257,11 @@ impl Fx {
 
     /// Every entry under the downloads folder but the engine's, relative.
     fn library(&self) -> Vec<String> {
+        Self::entries(&self.manga())
+    }
+
+    /// Every file under `root` but the engine's, relative, in byte order.
+    fn entries(root: &Path) -> Vec<String> {
         fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
             for entry in fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -261,7 +273,8 @@ impl Fx {
                 if rel == ".engine" {
                     continue;
                 }
-                if path.is_dir() {
+                // A link is listed, never followed.
+                if fs::symlink_metadata(&path).unwrap().is_dir() {
                     walk(root, &path, out);
                 } else {
                     out.push(rel);
@@ -269,7 +282,7 @@ impl Fx {
             }
         }
         let mut out = Vec::new();
-        walk(&self.manga(), &self.manga(), &mut out);
+        walk(root, root, &mut out);
         out.sort();
         out
     }
@@ -664,6 +677,44 @@ fn without_block_clones_a_copy_is_placed() {
     );
 }
 
+/// A source that ends before its recorded size (cut short while it was
+/// copied) is never placed: the copy would be recorded with the wrong
+/// size, and taken for the user's file ever after. Nor is a file of
+/// another size than the one recorded.
+#[test]
+fn a_copy_of_another_size_is_never_placed() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    fs::write(&source, [7; 10]).unwrap();
+    let out = open_dir(dir.path()).unwrap();
+    for clone in [false, true] {
+        let file = fs::File::open(&source).unwrap();
+        let put = put(&file, 20, &out, "placed", ".part", clone);
+        assert!(put.is_err(), "clone {clone}: {put:?}");
+        assert!(!dir.path().join("placed").exists(), "clone {clone}");
+        assert!(!dir.path().join(".part").exists(), "clone {clone}");
+    }
+    // Grown past its size: a copy takes only its size, and a clone, which
+    // takes the whole file, is refused.
+    fs::write(&source, [7; 30]).unwrap();
+    for clone in [false, true] {
+        let _ = fs::remove_file(dir.path().join("placed"));
+        let file = fs::File::open(&source).unwrap();
+        match put(&file, 20, &out, "placed", ".part", clone) {
+            Ok(Some(_)) => assert_eq!(
+                fs::read(dir.path().join("placed")).unwrap(),
+                [7; 20],
+                "clone {clone}"
+            ),
+            other => assert!(
+                other.is_err() && !dir.path().join("placed").exists(),
+                "clone {clone}: {other:?}"
+            ),
+        }
+        assert!(!dir.path().join(".part").exists(), "clone {clone}");
+    }
+}
+
 #[test]
 fn a_placed_file_is_never_executable() {
     let fx = Fx::new();
@@ -953,6 +1004,7 @@ fn removal_reads_the_folder_a_download_was_placed_into() {
         store: fx.store.clone(),
         downloads_folder: elsewhere.clone(),
         engine_root: elsewhere.join(".engine"),
+        anime: None,
         disk: Arc::clone(&fx.disk) as Arc<dyn Disk>,
         scanned: Arc::new(|| {}),
         repackers: Arc::new(|| None),

@@ -7,6 +7,7 @@
 
 pub mod activity;
 pub mod airing;
+pub mod anime;
 pub mod catalog;
 pub mod catalog_cache;
 #[cfg(test)]
@@ -24,6 +25,7 @@ pub mod library;
 pub mod match_titles;
 pub mod model;
 pub mod placement;
+pub mod playback;
 pub mod repack;
 pub mod scan;
 pub mod schedule;
@@ -131,6 +133,97 @@ fn write_progress(
     })
 }
 
+/// Finds mpv as `setup` says and makes playback ready on it, following
+/// its events into `events`.
+fn ready_player(
+    setup: PlayerSetup,
+    store: Store,
+    sink: playback::SyncSink,
+    events: &async_channel::Sender<Event>,
+) -> PlayerState {
+    let binary = match player::process::MpvBinary::find(setup.mpv.as_deref()) {
+        Ok(binary) => binary,
+        Err(e) => {
+            tracing::info!("no usable mpv: {e}");
+            return PlayerState::Missing(e);
+        }
+    };
+    let version = binary.version();
+    let options = player::process::LaunchOptions::new(setup.runtime_dir, setup.screenshot_dir);
+    let player = match player::MpvPlayer::new(binary, options) {
+        Ok(player) => Arc::new(player) as Arc<dyn player::Player>,
+        Err(e) => {
+            tracing::error!("cannot start the player: {e}");
+            return PlayerState::Failed;
+        }
+    };
+    let playback = Arc::new(playback::Playback::new(
+        player,
+        store,
+        Arc::new(sink),
+        Arc::new(|| domain::time::Timestamp::from_system_time(std::time::SystemTime::now())),
+    ));
+    let report = events.clone();
+    if let Err(e) = playback.follow(move |now| {
+        let _ = report.send_blocking(Event::NowPlaying(Arc::new(now)));
+    }) {
+        tracing::error!("cannot follow the player: {e}");
+        return PlayerState::Failed;
+    }
+    PlayerState::Ready { version, playback }
+}
+
+/// Where the download engine keeps its torrents
+/// ([`Services::start_downloads`]).
+#[derive(Debug, Clone)]
+pub struct DownloadFolders {
+    /// The managed manga downloads folder (ADR 0020).
+    pub downloads_folder: PathBuf,
+    /// The engine's manga root, `.engine` inside it.
+    pub engine_root: PathBuf,
+    /// The managed anime downloads folder (ADR 0020).
+    pub anime_downloads_folder: Option<PathBuf>,
+    /// The engine's anime root, `.engine` inside the anime downloads
+    /// folder.
+    pub anime_engine_root: Option<PathBuf>,
+    /// The stream cache's root (ADR 0026).
+    pub cache_root: Option<PathBuf>,
+    /// The most the stream cache holds, bytes.
+    pub cache_cap: u64,
+}
+
+/// Where the player is looked for and runs ([`Services::start_playback`]).
+#[derive(Debug, Clone)]
+pub struct PlayerSetup {
+    /// The mpv binary the settings name; `None` looks on `PATH`.
+    pub mpv: Option<PathBuf>,
+    /// mpv's run folder goes under it (`$XDG_RUNTIME_DIR`).
+    pub runtime_dir: PathBuf,
+    /// Screenshots taken with mpv's keys go here.
+    pub screenshot_dir: PathBuf,
+}
+
+/// Whether episodes can be played.
+#[derive(Debug, Clone, Default)]
+pub enum PlayerState {
+    /// [`Services::start_playback`] has not run.
+    #[default]
+    NotStarted,
+    /// mpv is being looked for.
+    Checking,
+    /// mpv was found; it starts when an episode is first played.
+    Ready {
+        /// Its release.
+        version: player::process::Version,
+        /// Playback on it.
+        playback: Arc<playback::Playback>,
+    },
+    /// No usable mpv: why.
+    Missing(player::process::FindError),
+    /// mpv was found but could not be started.
+    Failed,
+}
+
 /// The services entity: the latest snapshots and the sync state, and the
 /// handles to the workers.
 pub struct Services {
@@ -175,6 +268,16 @@ pub struct Services {
     anime_folder: Option<PathBuf>,
     /// Shuts the download engine down when the app quits.
     download_quit: Option<gpui::Subscription>,
+    /// Plays episodes, once [`Services::start_playback`] found mpv.
+    playback: Option<Arc<playback::Playback>>,
+    /// Whether mpv was found ([`Services::start_playback`]).
+    player_state: PlayerState,
+    /// What plays, as the player last reported it.
+    now_playing: Option<Arc<playback::NowPlaying>>,
+    /// Why the last episode asked for could not be played.
+    play_failed: Option<Arc<playback::PlaybackError>>,
+    /// Quits the player when the app quits.
+    player_quit: Option<gpui::Subscription>,
     /// Set while a connection check runs, so only one runs at a time.
     probing: Arc<AtomicBool>,
     /// Set while kept work pages are checked, so only one check runs.
@@ -289,6 +392,11 @@ impl Services {
             scan_folders: std::cell::RefCell::default(),
             anime_folder: None,
             download_quit: None,
+            playback: None,
+            player_state: PlayerState::NotStarted,
+            now_playing: None,
+            play_failed: None,
+            player_quit: None,
             probing: Arc::default(),
             revalidating: Arc::default(),
             session: SharedSession::default(),
@@ -486,6 +594,21 @@ impl Services {
             Event::EditRefused(refusal) => {
                 self.take_refusal(refusal);
                 Changed::Library
+            }
+            Event::Player(state) => {
+                if let PlayerState::Ready { playback, .. } = &state {
+                    self.attach_playback(Arc::clone(playback), cx);
+                }
+                self.player_state = state;
+                Changed::Status
+            }
+            Event::NowPlaying(now) => {
+                self.now_playing = Some(now);
+                Changed::Status
+            }
+            Event::PlayFailed(error) => {
+                self.play_failed = Some(error);
+                Changed::Status
             }
             Event::AddRefused(refused) => {
                 tracing::info!("the tracker refused an add: {}", refused.error);
@@ -744,8 +867,7 @@ impl Services {
     /// Does nothing without a library database, or when it already ran.
     pub fn start_downloads(
         &mut self,
-        downloads_folder: PathBuf,
-        engine_root: PathBuf,
+        folders: DownloadFolders,
         network: torrent::NetworkSettings,
         cx: &mut Context<Self>,
     ) {
@@ -774,16 +896,33 @@ impl Services {
                 }
             })
         };
+        let DownloadFolders {
+            downloads_folder,
+            engine_root,
+            anime_downloads_folder,
+            anime_engine_root,
+            cache_root,
+            cache_cap,
+        } = folders;
         let links_changed: downloads::LinksChanged = scanned.clone();
         let placement = placement::Placement::new(placement::PlacementSetup {
             store: store.clone(),
             downloads_folder,
             engine_root: engine_root.clone(),
+            anime: anime_downloads_folder.zip(anime_engine_root.clone()).map(
+                |(downloads, engine_root)| placement::AnimeFolders {
+                    downloads,
+                    engine_root,
+                },
+            ),
             disk: Arc::new(placement::SystemDisk),
             scanned,
             repackers: Arc::new(repack::Repacker::system),
         });
         let mut setup = downloads::Setup::new(store.clone(), engine_root, notify);
+        setup.anime_engine_root = anime_engine_root;
+        setup.cache_root = cache_root;
+        setup.cache_cap = cache_cap;
         setup.network = network;
         setup.tracker.clone_from(&self.tracker_key);
         setup.links_changed = links_changed;
@@ -791,6 +930,9 @@ impl Services {
         setup.library = Arc::clone(&placement) as Arc<dyn downloads::LibraryCopy>;
         let service = downloads::DownloadService::new(setup);
         placement.attach(&service);
+        if let Some(playback) = &self.playback {
+            playback.set_streams(Arc::clone(&service) as Arc<dyn playback::Streams>);
+        }
         self.download_service = Some(Arc::clone(&service));
         self.placement = Some(placement);
         let folders = self.scan_folders.borrow().clone();
@@ -936,6 +1078,126 @@ impl Services {
         keep: domain::conflict::Keep,
     ) {
         self.send(Command::ResolveConflict(Box::new(shown), keep));
+    }
+
+    /// Looks for mpv off the UI thread and, when it is there, makes
+    /// playback ready on it: mpv itself starts when an episode is first
+    /// played. Its state arrives as [`Event::Player`], what plays as
+    /// [`Event::NowPlaying`]. Does nothing without a library database,
+    /// or when it already ran.
+    pub fn start_playback(&mut self, setup: PlayerSetup) {
+        if !matches!(self.player_state, PlayerState::NotStarted) {
+            return;
+        }
+        let (Some(store), Some(events)) = (self.store.clone(), self.events.clone()) else {
+            return;
+        };
+        self.player_state = PlayerState::Checking;
+        let sink = playback::SyncSink {
+            store: store.clone(),
+            key: self.tracker_key.clone(),
+            signed: self.signed.clone(),
+            image_hosts: tracker::DEFAULT_IMAGE_HOSTS,
+            sync: self.sync.clone(),
+        };
+        let spawned = std::thread::Builder::new()
+            .name("player-start".into())
+            .spawn(move || {
+                let state = ready_player(setup, store, sink, &events);
+                let _ = events.send_blocking(Event::Player(state));
+            });
+        if let Err(e) = spawned {
+            tracing::error!("cannot look for the player: {e}");
+            self.player_state = PlayerState::Failed;
+        }
+    }
+
+    /// Playback found its player: streams come from the download
+    /// service, and the player quits with the app.
+    fn attach_playback(&mut self, playback: Arc<playback::Playback>, cx: &mut Context<Self>) {
+        if let Some(service) = &self.download_service {
+            playback.set_streams(Arc::clone(service) as Arc<dyn playback::Streams>);
+        }
+        self.player_quit = Some(cx.on_app_quit({
+            let playback = Arc::clone(&playback);
+            move |_, _| {
+                playback.quit();
+                async {}
+            }
+        }));
+        self.playback = Some(playback);
+    }
+
+    /// Whether episodes can be played.
+    #[must_use]
+    pub fn player_state(&self) -> &PlayerState {
+        &self.player_state
+    }
+
+    /// What plays, as the player last reported it.
+    #[must_use]
+    pub fn now_playing(&self) -> Option<&playback::NowPlaying> {
+        self.now_playing.as_deref()
+    }
+
+    /// Why the last episode asked for could not be played, if it could not.
+    #[must_use]
+    pub fn play_failed(&self) -> Option<&playback::PlaybackError> {
+        self.play_failed.as_deref()
+    }
+
+    /// Plays `chapter`, an episode of the library, shown as `title`, on a
+    /// background thread. A failure arrives as [`Event::PlayFailed`].
+    pub fn play_chapter(&mut self, chapter: ChapterId, title: String, cx: &App) {
+        self.play(cx, move |p| p.play_chapter(chapter, &title).map(drop));
+    }
+
+    /// Streams video `file` of `download` with `companions`, shown as
+    /// `title`, on a background thread: it may wait up to
+    /// [`playback::FIRST_BYTES_TIMEOUT`] for the first bytes. A failure
+    /// arrives as [`Event::PlayFailed`].
+    pub fn play_stream(
+        &mut self,
+        download: domain::ids::DownloadId,
+        file: usize,
+        companions: Vec<playback::StreamedCompanion>,
+        title: String,
+        cx: &App,
+    ) {
+        self.play(cx, move |p| {
+            p.play_stream(download, file, &companions, &title, &torrent::Cancel::new())
+                .map(drop)
+        });
+    }
+
+    /// Stops what plays.
+    pub fn stop_playing(&self) {
+        if let Some(playback) = &self.playback {
+            playback.stop();
+        }
+    }
+
+    fn play(
+        &mut self,
+        cx: &App,
+        f: impl FnOnce(&playback::Playback) -> Result<(), playback::PlaybackError> + Send + 'static,
+    ) {
+        self.play_failed = None;
+        let Some(playback) = self.playback.clone() else {
+            self.play_failed = Some(Arc::new(playback::PlaybackError::Player));
+            return;
+        };
+        let events = self.events.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(e) = f(&playback) {
+                    tracing::warn!("cannot play the episode: {e}");
+                    if let Some(events) = events {
+                        let _ = events.send_blocking(Event::PlayFailed(Arc::new(e)));
+                    }
+                }
+            })
+            .detach();
     }
 
     /// Records reading progress at once, on a background thread, with the
@@ -2315,5 +2577,97 @@ mod tests {
         drop(held.lock().unwrap().pop());
         services.probe_network();
         assert_eq!(held.lock().unwrap().len(), 1, "checked again");
+    }
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use std::sync::Arc;
+
+    use gpui::{AppContext as _, TestAppContext};
+
+    use super::*;
+
+    /// Without a database there is nothing to play: playback never
+    /// starts, and asking to play says the player is not there.
+    #[gpui::test]
+    fn without_a_library_nothing_plays(cx: &mut TestAppContext) {
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| {
+            s.start_playback(PlayerSetup {
+                mpv: None,
+                runtime_dir: PathBuf::from("/nonexistent"),
+                screenshot_dir: PathBuf::from("/nonexistent"),
+            });
+            assert!(matches!(s.player_state(), PlayerState::NotStarted));
+            s.play_chapter(ChapterId::from_raw(1), "Example Anime - 1".into(), cx);
+            assert!(matches!(
+                s.play_failed(),
+                Some(playback::PlaybackError::Player)
+            ));
+        });
+    }
+
+    /// The player's reports are kept for the screens: a missing mpv,
+    /// what plays, and why an episode did not.
+    #[gpui::test]
+    fn the_players_reports_are_kept(cx: &mut TestAppContext) {
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| {
+            s.apply(
+                Event::Player(PlayerState::Missing(player::process::FindError::NotFound)),
+                cx,
+            );
+            assert!(matches!(
+                s.player_state(),
+                PlayerState::Missing(player::process::FindError::NotFound)
+            ));
+            s.apply(
+                Event::NowPlaying(Arc::new(playback::NowPlaying {
+                    episode: Some(playback::Episode::Chapter(ChapterId::from_raw(3))),
+                    snapshot: player::Snapshot::default(),
+                })),
+                cx,
+            );
+            assert_eq!(
+                s.now_playing().and_then(|n| n.episode),
+                Some(playback::Episode::Chapter(ChapterId::from_raw(3)))
+            );
+            s.apply(
+                Event::PlayFailed(Arc::new(playback::PlaybackError::NotPlayable)),
+                cx,
+            );
+            assert!(matches!(
+                s.play_failed(),
+                Some(playback::PlaybackError::NotPlayable)
+            ));
+        });
+    }
+
+    /// Ready, playback is kept and a playback started later has the
+    /// download service's streams.
+    #[gpui::test]
+    fn a_ready_player_is_kept(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
+        let playback = Arc::new(playback::Playback::new(
+            Arc::new(player::FakePlayer::new()),
+            store.clone(),
+            Arc::new(playback::StoreSink(store)),
+            Arc::new(|| domain::time::Timestamp::from_millis(1_800_000_000_000)),
+        ));
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| {
+            s.apply(
+                Event::Player(PlayerState::Ready {
+                    version: player::process::MIN_VERSION,
+                    playback: Arc::clone(&playback),
+                }),
+                cx,
+            );
+            assert!(matches!(s.player_state(), PlayerState::Ready { .. }));
+            assert!(s.playback.is_some());
+            assert!(s.player_quit.is_some());
+        });
     }
 }

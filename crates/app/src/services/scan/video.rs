@@ -230,13 +230,13 @@ pub(crate) fn walk_into(
 }
 
 /// The name without its last extension.
-fn stem(name: &str) -> &str {
+pub(crate) fn stem(name: &str) -> &str {
     name.rsplit_once('.').map_or(name, |(stem, _)| stem)
 }
 
 /// Episode and season a name gives, as the parser reads them. Extras
 /// (specials, films, openings) get no episode.
-fn numbers(name: &str) -> (Option<Number>, Option<Season>) {
+pub(crate) fn numbers(name: &str) -> (Option<Number>, Option<Season>) {
     let parsed = anime::parse(name);
     let season = parsed
         .season
@@ -251,11 +251,25 @@ fn numbers(name: &str) -> (Option<Number>, Option<Season>) {
 }
 
 /// The season a folder name gives, if any.
-fn folder_season(name: &str) -> Option<Season> {
+pub(crate) fn folder_season(name: &str) -> Option<Season> {
     anime::parse(name)
         .season
         .filter(|s| !s.is_range())
         .map(|s| Season::new(s.start))
+}
+
+/// The episode and season of a video whose name without its extension
+/// is `stem`, in the folder `dir`: what its name gives, the season else
+/// from the nearest folder that gives one. The file selection of a
+/// torrent numbers its videos the same way.
+pub(crate) fn video_numbers(stem: &str, dir: &Path) -> (Option<Number>, Option<Season>) {
+    let (number, own_season) = numbers(stem);
+    let season = own_season.or_else(|| {
+        dir.ancestors()
+            .take_while(|d| !d.as_os_str().is_empty())
+            .find_map(|d| d.file_name()?.to_str().and_then(folder_season))
+    });
+    (number, season)
 }
 
 /// A video with what its name says.
@@ -326,7 +340,7 @@ fn looks_like_language(word: &str) -> bool {
 /// by its name: what follows the first dot of its stem, the last
 /// bracket that ends it (`Episode 02 [eng].ass`), or the whole stem when
 /// that is a plain word without digits (`English.ass`).
-fn loose_suffix(name: &str) -> &str {
+pub(crate) fn loose_suffix(name: &str) -> &str {
     let stem = stem(name);
     if let Some((_, after)) = stem.split_once('.') {
         return after;
@@ -583,25 +597,45 @@ fn utf16(bytes: &[u8], word: fn([u8; 2]) -> u16) -> String {
     String::from_utf16_lossy(&words)
 }
 
-/// Whether a companion file is what its extension says, within its cap.
-fn companion_ok(found: &Found, role: CompanionRole) -> io::Result<bool> {
+/// Whether a companion of `len` bytes is within its role's cap.
+pub(crate) fn companion_size_ok(role: CompanionRole, len: u64) -> bool {
     let cap = match role {
         CompanionRole::Subtitle => MAX_SUBTITLE_BYTES,
         CompanionRole::Audio => MAX_AUDIO_BYTES,
     };
-    if found.meta.len() > cap || found.meta.len() == 0 {
+    len > 0 && len <= cap
+}
+
+/// How many leading bytes of a companion of `role` its check reads.
+pub(crate) const fn companion_head_len(role: CompanionRole) -> usize {
+    match role {
+        CompanionRole::Subtitle => SUBTITLE_HEAD,
+        CompanionRole::Audio => media::SNIFF_LEN,
+    }
+}
+
+/// Whether the first bytes of a companion of `role` whose extension is
+/// `ext` (lowercase) are what that extension says: a subtitle of that
+/// format, or Matroska audio.
+pub(crate) fn companion_head_ok(role: CompanionRole, ext: &str, head: &[u8]) -> bool {
+    match role {
+        CompanionRole::Subtitle => looks_like_subtitle(head, ext),
+        CompanionRole::Audio => media::sniff(head) == Some(media::Container::Matroska),
+    }
+}
+
+/// Whether a companion file is what its extension says, within its cap.
+fn companion_ok(found: &Found, role: CompanionRole) -> io::Result<bool> {
+    if !companion_size_ok(role, found.meta.len()) {
         return Ok(false);
     }
     let mut file = open_listed(&found.path, &found.meta)?;
-    Ok(match role {
-        CompanionRole::Subtitle => {
-            let ext = extension(&found.path).unwrap_or_default();
-            looks_like_subtitle(&head(&mut file, SUBTITLE_HEAD)?, &ext)
-        }
-        CompanionRole::Audio => {
-            media::sniff(&head(&mut file, media::SNIFF_LEN)?) == Some(media::Container::Matroska)
-        }
-    })
+    let ext = extension(&found.path).unwrap_or_default();
+    Ok(companion_head_ok(
+        role,
+        &ext,
+        &head(&mut file, companion_head_len(role))?,
+    ))
 }
 
 /// An episode the scanner keeps, with the title its own name gives (for
@@ -656,12 +690,7 @@ pub(crate) fn episodes(
         *budget -= 1;
         let dir = found.rel.parent().unwrap_or(Path::new("")).to_owned();
         let stem = stem(&found.name).to_owned();
-        let (number, own_season) = numbers(&stem);
-        let season = own_season.or_else(|| {
-            dir.ancestors()
-                .take_while(|d| !d.as_os_str().is_empty())
-                .find_map(|d| d.file_name()?.to_str().and_then(folder_season))
-        });
+        let (number, season) = video_numbers(&stem, &dir);
         titles.push(anime::parse(&stem).title.filter(|t| !t.is_empty()));
         list.push(Episode {
             found,

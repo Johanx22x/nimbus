@@ -270,11 +270,8 @@ pub fn run() -> ExitCode {
         if let Some(anime) = Prefs::settings(cx).library.anime_downloads_folder() {
             services.update(cx, |s, _| s.scan_anime_folder(anime));
         }
-        let library = &Prefs::settings(cx).library;
-        if let (Some(folder), Some(root)) = (library.downloads_folder(), library.engine_root()) {
-            let network = Prefs::settings(cx).network.engine_settings();
-            services.update(cx, |s, cx| s.start_downloads(folder, root, network, cx));
-        }
+        start_downloads(&services, cx);
+        start_playback(&services, cx);
         let options = window_options(Prefs::settings(cx), cx);
         let opening = cx.open_window(options, |window, cx| {
             window.on_window_should_close(cx, |window, cx| {
@@ -315,6 +312,45 @@ pub fn run() -> ExitCode {
         .detach();
     });
     ExitCode::SUCCESS
+}
+
+/// Starts the download service on the folders the settings name.
+fn start_downloads(services: &gpui::Entity<Services>, cx: &mut App) {
+    let settings = Prefs::settings(cx);
+    let library = &settings.library;
+    let (Some(folder), Some(root)) = (library.downloads_folder(), library.engine_root()) else {
+        return;
+    };
+    let folders = crate::services::DownloadFolders {
+        downloads_folder: folder,
+        engine_root: root,
+        anime_downloads_folder: library.anime_downloads_folder(),
+        anime_engine_root: library.anime_engine_root(),
+        cache_root: crate::settings::stream_cache_root(),
+        cache_cap: settings.stream_cache.cap_bytes(),
+    };
+    let network = settings.network.engine_settings();
+    services.update(cx, |s, cx| s.start_downloads(folders, network, cx));
+}
+
+/// Looks for mpv and readies playback on it. Without a run folder
+/// (`$XDG_RUNTIME_DIR`) mpv's control socket has nowhere private to
+/// live, so nothing plays.
+fn start_playback(services: &gpui::Entity<Services>, cx: &mut App) {
+    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+        tracing::warn!("no XDG_RUNTIME_DIR: episodes cannot be played");
+        return;
+    };
+    let screenshot_dir = directories::UserDirs::new()
+        .and_then(|d| d.picture_dir().map(PathBuf::from))
+        .unwrap_or_else(|| runtime_dir.clone());
+    let setup = crate::services::PlayerSetup {
+        // The mpv path setting comes with Settings → Player.
+        mpv: None,
+        runtime_dir,
+        screenshot_dir,
+    };
+    services.update(cx, |s, _| s.start_playback(setup));
 }
 
 /// Sets the theme for the fonts installed on this machine.

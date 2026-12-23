@@ -51,6 +51,81 @@ pub struct Settings {
     pub sidebar: SidebarSettings,
     /// How the download engine reaches the network.
     pub network: NetworkPrefs,
+    /// What playing an episode that is not downloaded keeps, and how big
+    /// the stream cache may grow (ADR 0026).
+    pub stream_cache: StreamCacheSettings,
+}
+
+/// What playing an episode that is not on disk keeps (ADR 0026): the
+/// setting "When I play an episode that isn't downloaded".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayKeeps {
+    /// It stays in the stream cache.
+    #[default]
+    Cache,
+    /// It is saved to the library, as a download.
+    Library,
+    /// The user is asked at the end.
+    Ask,
+}
+
+/// The stream cache's settings, saved as `[stream_cache]`. A value a
+/// hand edit broke reads as its default, never as a broken file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StreamCacheSettings {
+    /// What playing keeps.
+    #[serde(deserialize_with = "lenient_play")]
+    pub play: PlayKeeps,
+    /// The cache's cap, GiB; held to [`CACHE_CAP_GIB`].
+    #[serde(deserialize_with = "lenient_cap")]
+    pub cap_gib: u32,
+}
+
+/// The stream cache caps accepted, GiB: at least one episode, at most a
+/// large disk.
+pub const CACHE_CAP_GIB: std::ops::RangeInclusive<u32> = 1..=4096;
+
+impl Default for StreamCacheSettings {
+    fn default() -> Self {
+        Self {
+            play: PlayKeeps::default(),
+            cap_gib: 20,
+        }
+    }
+}
+
+impl StreamCacheSettings {
+    /// The cap in bytes, held to [`CACHE_CAP_GIB`].
+    #[must_use]
+    pub fn cap_bytes(&self) -> u64 {
+        let gib = self
+            .cap_gib
+            .clamp(*CACHE_CAP_GIB.start(), *CACHE_CAP_GIB.end());
+        u64::from(gib) * 1024 * 1024 * 1024
+    }
+}
+
+/// The stream cache's folder, `$XDG_CACHE_HOME/<product>/stream`: the
+/// engine's alone, never a library folder (ADR 0026). `None` without a
+/// home directory.
+#[must_use]
+pub fn stream_cache_root() -> Option<PathBuf> {
+    directories::ProjectDirs::from_path(PathBuf::from(product::BINARY))
+        .map(|dirs| dirs.cache_dir().join("stream"))
+}
+
+/// A play choice; anything else reads as the default.
+fn lenient_play<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PlayKeeps, D::Error> {
+    Ok(Lenient::deserialize(d)?.0.unwrap_or_default())
+}
+
+/// A cache cap; one that is not a number reads as the default.
+fn lenient_cap<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(Lenient::deserialize(d)?
+        .0
+        .unwrap_or(StreamCacheSettings::default().cap_gib))
 }
 
 /// The download engine's network choices the user makes. Saved as
@@ -842,6 +917,11 @@ pub struct LibrarySettings {
     /// own files in `.engine` inside it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub downloads_folder: Option<PathBuf>,
+    /// The managed folder downloaded anime goes to (ADR 0020), absolute;
+    /// `None`, or a relative path, means `~/Anime`. The engine keeps its
+    /// own files in `.engine` inside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anime_downloads_folder: Option<PathBuf>,
 }
 
 impl LibrarySettings {
@@ -854,19 +934,30 @@ impl LibrarySettings {
         }
     }
 
-    /// The anime folder, `~/Anime` (ADR 0020), or `None` without a home
-    /// directory. It is scanned with the library folders whenever it is
-    /// there; its settings key and its engine root come with the anime
-    /// downloads (M3 plan, PR 10).
-    #[must_use]
-    pub fn anime_downloads_folder(&self) -> Option<PathBuf> {
-        directories::UserDirs::new().map(|dirs| dirs.home_dir().join("Anime"))
-    }
-
     /// The download engine's root inside the downloads folder (ADR 0020).
     #[must_use]
     pub fn engine_root(&self) -> Option<PathBuf> {
         self.downloads_folder().map(|folder| folder.join(".engine"))
+    }
+
+    /// The anime folder: `library.anime_downloads_folder` if absolute,
+    /// else `~/Anime` (ADR 0020), or `None` without a home directory. It
+    /// is scanned with the library folders whenever it is there, and
+    /// holds the engine's anime root.
+    #[must_use]
+    pub fn anime_downloads_folder(&self) -> Option<PathBuf> {
+        match &self.anime_downloads_folder {
+            Some(path) if path.is_absolute() => Some(path.clone()),
+            _ => directories::UserDirs::new().map(|dirs| dirs.home_dir().join("Anime")),
+        }
+    }
+
+    /// The download engine's anime root inside the anime downloads
+    /// folder (ADR 0020).
+    #[must_use]
+    pub fn anime_engine_root(&self) -> Option<PathBuf> {
+        self.anime_downloads_folder()
+            .map(|folder| folder.join(".engine"))
     }
 }
 
@@ -1415,7 +1506,12 @@ mod tests {
         let library = LibrarySettings {
             folders: Vec::new(),
             downloads_folder: Some(PathBuf::from("/srv/books")),
+            anime_downloads_folder: Some(PathBuf::from("/srv/shows")),
         };
+        assert_eq!(
+            library.anime_engine_root(),
+            Some(PathBuf::from("/srv/shows/.engine"))
+        );
         assert_eq!(
             library.engine_root(),
             Some(PathBuf::from("/srv/books/.engine"))
@@ -1423,10 +1519,53 @@ mod tests {
         let relative = LibrarySettings {
             folders: Vec::new(),
             downloads_folder: Some(PathBuf::from("books")),
+            anime_downloads_folder: Some(PathBuf::from("shows")),
         };
         if let Some(root) = relative.engine_root() {
             assert!(root.is_absolute(), "{root:?}");
             assert!(root.ends_with("Manga/.engine"), "{root:?}");
+        }
+        if let Some(root) = relative.anime_engine_root() {
+            assert!(root.is_absolute(), "{root:?}");
+            assert!(root.ends_with("Anime/.engine"), "{root:?}");
+        }
+    }
+
+    #[test]
+    fn the_stream_cache_settings_read_safely() {
+        let read = |text: &str| -> StreamCacheSettings {
+            toml::from_str::<Settings>(text)
+                .expect("parses")
+                .stream_cache
+        };
+        assert_eq!(read(""), StreamCacheSettings::default());
+        assert_eq!(read("").cap_bytes(), 20 * 1024 * 1024 * 1024);
+        let chosen = read("[stream_cache]\nplay = \"ask\"\ncap_gib = 50\n");
+        assert_eq!(chosen.play, PlayKeeps::Ask);
+        assert_eq!(chosen.cap_bytes(), 50 * 1024 * 1024 * 1024);
+        // Broken values read as their defaults; caps are held in range.
+        let broken = read("[stream_cache]\nplay = \"never\"\ncap_gib = \"lots\"\n");
+        assert_eq!(broken, StreamCacheSettings::default());
+        assert_eq!(
+            read("[stream_cache]\ncap_gib = 0\n").cap_bytes(),
+            1024 * 1024 * 1024
+        );
+        assert_eq!(
+            read("[stream_cache]\ncap_gib = 99999\n").cap_bytes(),
+            4096 * 1024 * 1024 * 1024
+        );
+        // Saved and read back the same.
+        let text = toml::to_string(&Settings {
+            stream_cache: chosen,
+            ..Settings::default()
+        })
+        .expect("serialises");
+        assert_eq!(read(&text), chosen);
+        if let Some(root) = stream_cache_root() {
+            assert!(
+                root.ends_with(format!("{}/stream", product::BINARY)),
+                "{root:?}"
+            );
         }
     }
 

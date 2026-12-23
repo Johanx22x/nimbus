@@ -794,6 +794,7 @@ fn row(raw: i64, state: DownloadState) -> DownloadRow {
         },
         live: None,
         held: None,
+        moving: false,
     }
 }
 

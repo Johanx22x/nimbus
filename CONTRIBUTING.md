@@ -98,7 +98,7 @@ outside the main workspace with its own lock file:
 | `metainfo` | A .torrent file or fetched metadata: the bencode pass, names, limits, the rebuilt torrent (`torrent`) |
 | `magnet` | A magnet link: parse, rebuild, parse again (`domain::magnet`) |
 | `engine_state` | A saved state file (format 1 or 2) against a saved .torrent, as the next start reads it (`torrent`) |
-| `placement_name` | A work title and a torrent's file name: the folder and file names placement makes (`app`) |
+| `placement_name` | A work title, a torrent's file name, a companion's suffix and episode numbers: the folder and file names placement makes, books, episodes, companions and fonts (`app`) |
 | `container_sniff` | A video file's first bytes: the Matroska, WebM and MP4 magic check (`domain`) |
 
 They need [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and a

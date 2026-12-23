@@ -28,6 +28,12 @@ pub struct EpisodeProgress {
     /// Where playback stopped, with the duration mpv reported; `None` if
     /// only the watched state is known.
     pub position: Option<PlaybackPosition>,
+    /// Real played time in milliseconds, as the player's watch clock
+    /// counted it: the credit a later session starts from. Never more
+    /// than the position's duration, and only with a position
+    /// ([`Self::clamped`]). A saved position is never credit: resuming
+    /// at 20 minutes counts none of them as played.
+    pub played_ms: Option<u32>,
     /// When it was last watched to the threshold, if ever.
     pub watched: Option<Watched>,
     /// When this was recorded.
@@ -35,10 +41,26 @@ pub struct EpisodeProgress {
 }
 
 impl EpisodeProgress {
+    /// The same record with its played time held to what it can be: at
+    /// most the position's duration, and none without a position, since
+    /// there is nothing to bound it by.
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        Self {
+            played_ms: self
+                .position
+                .and_then(|p| self.played_ms.map(|ms| ms.min(p.duration_millis()))),
+            ..self
+        }
+    }
+
     /// Both records as one, never losing what either knows:
     ///
     /// - the position is the newer record's (by [`Self::updated_at`]),
     ///   or the other's when the newer has none; on a tie, `other`'s;
+    /// - the played time is the larger of the two, [clamped](Self::clamped)
+    ///   to the merged position: credit is never lost to an older or a
+    ///   shorter record;
     /// - an episode watched in either stays watched, at the later time,
     ///   so watching it again counts as a new watch;
     /// - the time is the later one.
@@ -55,9 +77,13 @@ impl EpisodeProgress {
         };
         Self {
             position: newer.position.or(older.position),
+            // Each side as it can be kept first: a record without a
+            // position has no credit to give.
+            played_ms: self.clamped().played_ms.max(other.clamped().played_ms),
             watched,
             updated_at: newer.updated_at,
         }
+        .clamped()
     }
 }
 
@@ -112,6 +138,7 @@ mod tests {
     fn progress(position: Option<u32>, watched: Option<i64>, at: i64) -> EpisodeProgress {
         EpisodeProgress {
             position: position.map(|p| PlaybackPosition::from_millis(p.into(), 1_000_000).unwrap()),
+            played_ms: None,
             watched: watched.map(|w| Watched {
                 at: Timestamp::from_millis(w),
             }),
@@ -150,6 +177,49 @@ mod tests {
         assert_eq!(a.merge(b).watched, a.watched);
         assert_eq!(a.merge(b).position, b.position);
         assert_eq!(b.merge(a).position, a.position);
+    }
+
+    fn with_played(mut p: EpisodeProgress, played: Option<u32>) -> EpisodeProgress {
+        p.played_ms = played;
+        p
+    }
+
+    #[test]
+    fn the_larger_played_time_is_kept_whichever_record_is_newer() {
+        let old = with_played(progress(Some(900_000), None, 10), Some(800_000));
+        let new = with_played(progress(Some(5_000), None, 20), Some(4_000));
+        assert_eq!(old.merge(new).played_ms, Some(800_000));
+        assert_eq!(new.merge(old).played_ms, Some(800_000));
+        let none = progress(Some(5_000), None, 30);
+        assert_eq!(none.merge(old).played_ms, Some(800_000));
+        assert_eq!(old.merge(none).played_ms, Some(800_000));
+    }
+
+    #[test]
+    fn played_time_is_held_to_the_duration_and_needs_a_position() {
+        let long = with_played(progress(Some(1), None, 10), Some(2_000_000));
+        assert_eq!(long.clamped().played_ms, Some(1_000_000));
+        let exact = with_played(progress(Some(1), None, 10), Some(1_000_000));
+        assert_eq!(exact.clamped(), exact);
+        let short = with_played(progress(Some(1), None, 10), Some(999_999));
+        assert_eq!(short.clamped(), short);
+        let bare = with_played(progress(None, Some(5), 10), Some(7));
+        assert_eq!(bare.clamped().played_ms, None);
+        assert_eq!(
+            bare.merge(progress(None, None, 5)).played_ms,
+            None,
+            "nothing bounds played time without a position"
+        );
+        assert_eq!(
+            bare.merge(progress(Some(3), None, 5)).played_ms,
+            None,
+            "nor does the other record's position lend it one"
+        );
+        assert_eq!(
+            long.merge(progress(None, None, 5)).played_ms,
+            Some(1_000_000),
+            "the merge is clamped too"
+        );
     }
 
     #[test]

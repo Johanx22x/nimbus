@@ -30,11 +30,12 @@
 mod tests;
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
+use domain::download::DownloadPurpose;
 use domain::ids::{DownloadId, WorkId};
 use fluent_bundle::FluentArgs;
 use gpui::{
@@ -442,6 +443,8 @@ impl FileSelection {
             work_title: self.open.title.clone(),
             feed: Some(self.open.picked.feed.as_str().to_owned()),
             release_title: self.open.picked.release.item.title.clone(),
+            purpose: DownloadPurpose::Download,
+            anime: BTreeMap::new(),
         };
         self.starting = true;
         self.error = None;

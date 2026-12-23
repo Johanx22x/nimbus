@@ -75,5 +75,6 @@ pub use error::{Error, Result};
 pub use library::ScanReport;
 pub use lock::WriterLock;
 pub use outbox::Enqueued;
+pub use playback::EpisodeRef;
 pub use progress::Queue;
 pub use store::{Options, Store};

@@ -122,6 +122,12 @@ pub enum Event {
     /// An entry edit did not stay. An [`Event::Entries`] without it
     /// follows.
     EditRefused(super::entry::EditRefusal),
+    /// The player was looked for: ready to play, or why not.
+    Player(super::PlayerState),
+    /// What plays, after each change of the player's state.
+    NowPlaying(Arc<super::playback::NowPlaying>),
+    /// An episode could not be played.
+    PlayFailed(Arc<super::playback::PlaybackError>),
 }
 
 /// When the next pass is due, if one is.

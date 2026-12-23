@@ -21,6 +21,8 @@ path = "src/main.rs"
 domain = { path = "../domain" }
 fetch = { path = "../fetch" }
 parser = { path = "../parser" }
+# The mpv player behind the `Player` trait (M3).
+player = { path = "../player" }
 pixels = { path = "../pixels" }
 reader = { path = "../reader" }
 sources = { path = "../sources" }
@@ -62,6 +64,8 @@ zeroize = "1"
 
 [dev-dependencies]
 gpui = { version = "=0.3.0", features = ["test-support"] }
+# Property tests of the release grouping and the file selection.
+proptest = "1.12.0"
 tempfile = "3"
 tracker = { path = "../tracker", features = ["test-support"] }
 # The in-memory engine and feed the download service tests run on.
@@ -71,6 +75,9 @@ fluent-syntax = "0.12"
 # Tests break the outbox table through a second connection to check that
 # progress and its update are written in one transaction.
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+# Real piece hashes for the torrents the stream tests serve; already in
+# the tree through the torrent crate.
+sha1 = "0.11"
 
 [lints]
 workspace = true
