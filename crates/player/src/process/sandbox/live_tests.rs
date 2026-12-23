@@ -32,6 +32,10 @@ use super::super::{LaunchOptions, MpvProcess, Output};
 use super::{Access, Sandbox, mechanism};
 
 const PYTHON: &str = "/usr/bin/python3";
+
+/// Numbers the abstract sockets: unique per test, also when tests share
+/// a process (`cargo test`).
+static NEXT: AtomicU32 = AtomicU32::new(0);
 const WAIT: Duration = Duration::from_secs(10);
 
 /// What the stub does: each probe is a name, a kind and its arguments.
@@ -131,8 +135,6 @@ impl World {
         fs::write(&episode, [0x1a, 0x45, 0xdf, 0xa3]).unwrap();
         fs::write(media.join("Example Show - 01.ass"), "[Script Info]\n").unwrap();
         let listen = |path: PathBuf| UnixListener::bind(path).unwrap();
-        // Unique per test, also when tests share a process (`cargo test`).
-        static NEXT: AtomicU32 = AtomicU32::new(0);
         let abstract_name = format!(
             "teno-sandbox-test-{}-{}",
             std::process::id(),
