@@ -30,7 +30,7 @@
 //!   kinds rejected. A message has exactly one meaning, and what it
 //!   cannot express (plane indices, per-plane modifiers, protocol flags,
 //!   a second `create`) the helper cannot get wrong.
-//! - [`validate`] decides, from the parsed frame, facts Teno gathers
+//! - [`validate`](mod@validate) decides, from the parsed frame, facts Teno gathers
 //!   about the fds itself and the compositor's feedback, whether the
 //!   buffer is one the compositor can take without a protocol error. Its
 //!   output, [`ValidatedFrame`], cannot be built any other way, so the
@@ -45,7 +45,7 @@
 //!
 //! # No I/O in the core
 //!
-//! [`wire`] and [`validate`] are pure: they take bytes and facts and
+//! [`wire`] and [`validate`](mod@validate) are pure: they take bytes and facts and
 //! return values, so they are fuzzed and mutation-tested without a
 //! socket or a GPU. Only [`channel`] makes system calls, all through
 //! rustix's safe API.

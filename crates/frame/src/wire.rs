@@ -44,7 +44,7 @@
 //! same, reserved bytes and unused array entries must be zero, and an
 //! unknown magic, version, kind or error code is an error. Parsing only
 //! checks the encoding; whether a frame's values are acceptable is
-//! [`crate::validate`]'s job.
+//! [`validate`](mod@crate::validate)'s job.
 //!
 //! **Versions.** Both hellos keep this layout in every future version,
 //! so peers of different versions can always read each other's hello.
@@ -121,7 +121,7 @@ pub struct FormatPair {
 
 /// The pairs the helper may allocate in, best first, and the device to
 /// allocate on: the compositor's feedback intersected with Teno's
-/// allow-list (built by [`FormatList::from_feedback`](crate::validate)).
+/// allow-list (built by [`FormatList::from_feedback`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormatList {
     pub(crate) main_device: u64,
