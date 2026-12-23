@@ -37,6 +37,8 @@ struct FakeControl {
     engine: FakeEngine,
     calls: Mutex<Vec<NetworkSettings>>,
     root: Mutex<PathBuf>,
+    anime_root: Mutex<Option<PathBuf>>,
+    cache_root: Option<PathBuf>,
     in_use: Mutex<bool>,
     /// The engine refuses every change.
     refuse: Mutex<bool>,
@@ -65,6 +67,22 @@ impl NetworkControl for FakeControl {
         }
         *self.root.lock().unwrap() = root;
         Ok(())
+    }
+
+    fn anime_engine_root(&self) -> Option<PathBuf> {
+        self.anime_root.lock().unwrap().clone()
+    }
+
+    fn set_anime_engine_root(&self, root: PathBuf) -> Result<(), DownloadError> {
+        if *self.in_use.lock().unwrap() {
+            return Err(DownloadError::RootInUse);
+        }
+        *self.anime_root.lock().unwrap() = Some(root);
+        Ok(())
+    }
+
+    fn cache_root(&self) -> Option<PathBuf> {
+        self.cache_root.clone()
     }
 }
 
@@ -111,6 +129,8 @@ fn open_saved<'a>(cx: &'a mut TestAppContext, saved: Option<&str>) -> Screen<'a>
         engine: FakeEngine::new(),
         calls: Mutex::new(Vec::new()),
         root: Mutex::new(dir.path().join("Manga").join(".engine")),
+        anime_root: Mutex::new(Some(dir.path().join("Anime").join(".engine"))),
+        cache_root: Some(dir.path().join("cache").join("stream")),
         in_use: Mutex::new(false),
         refuse: Mutex::new(false),
     });
@@ -391,6 +411,8 @@ fn a_number_still_waiting_is_kept_when_the_section_goes(cx: &mut TestAppContext)
         engine: FakeEngine::new(),
         calls: Mutex::new(Vec::new()),
         root: Mutex::new(dir.path().join(".engine")),
+        anime_root: Mutex::new(None),
+        cache_root: None,
         in_use: Mutex::new(false),
         refuse: Mutex::new(false),
     });
@@ -581,16 +603,22 @@ fn a_new_folder_takes_new_downloads_and_waits_for_old_ones(cx: &mut TestAppConte
     });
     s.cx.run_until_parked();
     assert_eq!(
-        s.network.read_with(s.cx, |n, _| n.folder_error()),
+        s.network
+            .read_with(s.cx, |n, _| n.folder_error(Folder::Manga)),
         Some(FolderProblem::InUse)
     );
     assert!(s.drawn("network-folder-error").is_some());
     assert_eq!(s.saved().library.downloads_folder, None, "unchanged");
 
     *s.control.in_use.lock().unwrap() = false;
-    s.network.update(s.cx, |n, cx| n.use_folder(&books, cx));
+    s.network
+        .update(s.cx, |n, cx| n.use_folder(Folder::Manga, &books, cx));
     s.cx.run_until_parked();
-    assert_eq!(s.network.read_with(s.cx, |n, _| n.folder_error()), None);
+    assert_eq!(
+        s.network
+            .read_with(s.cx, |n, _| n.folder_error(Folder::Manga)),
+        None
+    );
     assert_eq!(s.saved().library.downloads_folder, Some(books.clone()));
     assert_eq!(s.control.engine_root(), books.join(".engine"));
     assert_eq!(s.calls(), 0, "a folder is not a network change");
@@ -605,10 +633,12 @@ fn a_new_folder_takes_new_downloads_and_waits_for_old_ones(cx: &mut TestAppConte
         (PathBuf::from("relative"), FolderProblem::NotAbsolute),
         (s.dir.path().join("missing"), FolderProblem::NotAFolder),
     ] {
-        s.network.update(s.cx, |n, cx| n.use_folder(&path, cx));
+        s.network
+            .update(s.cx, |n, cx| n.use_folder(Folder::Manga, &path, cx));
         s.cx.run_until_parked();
         assert_eq!(
-            s.network.read_with(s.cx, |n, _| n.folder_error()),
+            s.network
+                .read_with(s.cx, |n, _| n.folder_error(Folder::Manga)),
             Some(problem),
             "{path:?}"
         );
@@ -619,14 +649,169 @@ fn a_new_folder_takes_new_downloads_and_waits_for_old_ones(cx: &mut TestAppConte
     let gone = Volatile::from_mountinfo("", vec![books.clone()]);
     s.network.update(s.cx, |n, cx| {
         n.set_volatile(gone);
-        n.use_folder(&books, cx);
+        n.use_folder(Folder::Manga, &books, cx);
     });
     s.cx.run_until_parked();
     assert_eq!(
-        s.network.read_with(s.cx, |n, _| n.folder_error()),
+        s.network
+            .read_with(s.cx, |n, _| n.folder_error(Folder::Manga)),
         Some(FolderProblem::Volatile)
     );
     assert!(s.drawn("network-folder-error").is_some());
+}
+
+/// The anime folder row, under the manga one: it moves the anime root
+/// only, under the same rules, and never onto or into the manga folder.
+#[gpui::test]
+fn the_anime_folder_has_its_own_row(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    assert!(s.drawn("network-folder-path").is_some());
+    assert!(s.drawn("network-anime-folder-path").is_some());
+    let manga = s.drawn("network-folder-path").unwrap();
+    let anime = s.drawn("network-anime-folder-path").unwrap();
+    assert!(anime.top() > manga.top(), "anime goes under manga");
+    let shows = s.dir.path().join("Shows");
+    std::fs::create_dir(&shows).unwrap();
+    let shows = shows.canonicalize().unwrap();
+
+    s.click("network-anime-folder-change");
+    assert!(s.cx.did_prompt_for_paths());
+    let chosen = shows.clone();
+    s.cx.simulate_path_prompt_response(move |o| {
+        assert!(o.directories && !o.files && !o.multiple);
+        Some(vec![chosen])
+    });
+    s.cx.run_until_parked();
+    assert_eq!(
+        s.network
+            .read_with(s.cx, |n, _| n.folder_error(Folder::Anime)),
+        None
+    );
+    assert_eq!(
+        s.saved().library.anime_downloads_folder,
+        Some(shows.clone())
+    );
+    assert_eq!(s.control.anime_engine_root(), Some(shows.join(".engine")));
+    assert_eq!(s.saved().library.downloads_folder, None, "manga unchanged");
+    assert_eq!(
+        s.control.engine_root(),
+        s.dir.path().join("Manga").join(".engine")
+    );
+
+    // While downloads use it, it stays.
+    let later = s.dir.path().join("Later");
+    std::fs::create_dir(&later).unwrap();
+    *s.control.in_use.lock().unwrap() = true;
+    s.network
+        .update(s.cx, |n, cx| n.use_folder(Folder::Anime, &later, cx));
+    s.cx.run_until_parked();
+    assert_eq!(
+        s.network
+            .read_with(s.cx, |n, _| n.folder_error(Folder::Anime)),
+        Some(FolderProblem::InUse)
+    );
+    assert!(s.drawn("network-anime-folder-error").is_some());
+    assert!(s.drawn("network-folder-error").is_none(), "only its row");
+    assert_eq!(
+        s.saved().library.anime_downloads_folder,
+        Some(shows.clone())
+    );
+    *s.control.in_use.lock().unwrap() = false;
+
+    // The two folders never hold one another, either way round.
+    let books = s.dir.path().join("Books");
+    std::fs::create_dir_all(books.join("Shows")).unwrap();
+    let books = books.canonicalize().unwrap();
+    s.network
+        .update(s.cx, |n, cx| n.use_folder(Folder::Manga, &books, cx));
+    s.cx.run_until_parked();
+    assert_eq!(s.saved().library.downloads_folder, Some(books.clone()));
+    for (path, problem) in [
+        (books.clone(), FolderProblem::OverlapsManga),
+        (books.join("Shows"), FolderProblem::OverlapsManga),
+        (
+            s.dir.path().canonicalize().unwrap(),
+            FolderProblem::OverlapsManga,
+        ),
+    ] {
+        s.network
+            .update(s.cx, |n, cx| n.use_folder(Folder::Anime, &path, cx));
+        s.cx.run_until_parked();
+        assert_eq!(
+            s.network
+                .read_with(s.cx, |n, _| n.folder_error(Folder::Anime)),
+            Some(problem),
+            "{path:?}"
+        );
+    }
+    s.network
+        .update(s.cx, |n, cx| n.use_folder(Folder::Manga, &shows, cx));
+    s.cx.run_until_parked();
+    assert_eq!(
+        s.network
+            .read_with(s.cx, |n, _| n.folder_error(Folder::Manga)),
+        Some(FolderProblem::OverlapsAnime)
+    );
+    assert_eq!(s.saved().library.anime_downloads_folder, Some(shows));
+    assert_eq!(s.saved().library.downloads_folder, Some(books));
+}
+
+/// The engine refuses to start on a library folder that holds the
+/// stream cache or sits in it (`torrent`'s root check), and then no
+/// download runs at all: neither folder may be one.
+#[gpui::test]
+fn no_folder_holds_the_stream_cache_or_sits_in_it(cx: &mut TestAppContext) {
+    let s = open(cx);
+    let cache = s.dir.path().join("cache");
+    std::fs::create_dir(&cache).unwrap();
+    let cache = cache.canonicalize().unwrap();
+    let inside = cache.join("stream").join("inside");
+    for which in Folder::ALL {
+        // The cache root need not exist yet to be held.
+        let _ = std::fs::remove_dir_all(cache.join("stream"));
+        let held = cache.clone();
+        s.network
+            .update(s.cx, |n, cx| n.use_folder(which, &held, cx));
+        s.cx.run_until_parked();
+        assert_eq!(
+            s.network.read_with(s.cx, |n, _| n.folder_error(which)),
+            Some(FolderProblem::OverlapsCache),
+            "{which:?} holding the cache"
+        );
+        std::fs::create_dir_all(&inside).unwrap();
+        for path in [cache.join("stream"), inside.clone()] {
+            s.network
+                .update(s.cx, |n, cx| n.use_folder(which, &path, cx));
+            s.cx.run_until_parked();
+            assert_eq!(
+                s.network.read_with(s.cx, |n, _| n.folder_error(which)),
+                Some(FolderProblem::OverlapsCache),
+                "{which:?} {path:?}"
+            );
+        }
+    }
+    assert_eq!(s.saved().library.downloads_folder, None);
+    assert_eq!(s.saved().library.anime_downloads_folder, None);
+    assert_eq!(
+        s.control.anime_engine_root(),
+        Some(s.dir.path().join("Anime").join(".engine")),
+        "the engine root did not move"
+    );
+    assert_eq!(
+        s.control.engine_root(),
+        s.dir.path().join("Manga").join(".engine")
+    );
+    // A folder beside the cache is fine.
+    let beside = s.dir.path().join("Shows");
+    std::fs::create_dir(&beside).unwrap();
+    s.network
+        .update(s.cx, |n, cx| n.use_folder(Folder::Anime, &beside, cx));
+    s.cx.run_until_parked();
+    assert_eq!(
+        s.network
+            .read_with(s.cx, |n, _| n.folder_error(Folder::Anime)),
+        None
+    );
 }
 
 #[gpui::test]
@@ -636,12 +821,12 @@ fn without_a_picker_a_path_can_be_typed(cx: &mut TestAppContext) {
     std::fs::create_dir(&books).unwrap();
     assert!(s.drawn("network-folder-typed").is_none());
     s.network.update(s.cx, |n, cx| {
-        n.folder_error = Some(FolderProblem::NoPicker);
-        n.typing = true;
-        cx.notify();
+        n.no_picker(Folder::Manga, cx);
     });
     assert!(s.drawn("network-folder-typed").is_some());
-    let field = s.network.read_with(s.cx, |n, _| n.path_field().clone());
+    let field = s
+        .network
+        .read_with(s.cx, |n, _| n.path_field(Folder::Manga).clone());
     let typed = books.display().to_string();
     field.update(s.cx, |f, cx| f.insert(&typed, cx));
     s.click("network-folder-use");

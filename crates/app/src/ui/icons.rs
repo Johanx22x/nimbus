@@ -96,11 +96,25 @@ pub enum Icon {
     Meh,
     /// Disliked.
     Frown,
+    /// Stop playing.
+    Stop,
+    /// The episode before.
+    Previous,
+    /// The episode after.
+    Next,
+    /// The subtitle track.
+    Subtitles,
+    /// The audio track.
+    Audio,
+    /// More actions.
+    More,
+    /// Something is on its way.
+    Loading,
 }
 
 impl Icon {
     /// Every icon, for the asset table and its tests.
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 47] = [
         Self::Home,
         Self::Library,
         Self::Discover,
@@ -141,6 +155,13 @@ impl Icon {
         Self::Smile,
         Self::Meh,
         Self::Frown,
+        Self::Stop,
+        Self::Previous,
+        Self::Next,
+        Self::Subtitles,
+        Self::Audio,
+        Self::More,
+        Self::Loading,
     ];
 
     /// The asset path GPUI loads it from.
@@ -187,6 +208,13 @@ impl Icon {
             Self::Smile => "icons/smile.svg",
             Self::Meh => "icons/meh.svg",
             Self::Frown => "icons/frown.svg",
+            Self::Stop => "icons/square.svg",
+            Self::Previous => "icons/skip-back.svg",
+            Self::Next => "icons/skip-forward.svg",
+            Self::Subtitles => "icons/captions.svg",
+            Self::Audio => "icons/audio-lines.svg",
+            Self::More => "icons/ellipsis.svg",
+            Self::Loading => "icons/loader-circle.svg",
         }
     }
 
@@ -239,6 +267,13 @@ impl Icon {
             Self::Smile => file!("smile"),
             Self::Meh => file!("meh"),
             Self::Frown => file!("frown"),
+            Self::Stop => file!("square"),
+            Self::Previous => file!("skip-back"),
+            Self::Next => file!("skip-forward"),
+            Self::Subtitles => file!("captions"),
+            Self::Audio => file!("audio-lines"),
+            Self::More => file!("ellipsis"),
+            Self::Loading => file!("loader-circle"),
         }
     }
 }

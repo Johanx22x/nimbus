@@ -22,6 +22,9 @@ pub(crate) struct Plan<'a> {
     /// Absolute, UTF-8, no control characters (checked by the caller).
     pub(crate) screenshot_dir: &'a str,
     pub(crate) own_config: bool,
+    /// Hardware decoding where mpv knows it to be safe; off decodes in
+    /// software.
+    pub(crate) hwdec: bool,
     pub(crate) output: Output,
     pub(crate) log_file: bool,
 }
@@ -194,11 +197,15 @@ pub(crate) fn security_flags(plan: &Plan<'_>) -> Vec<Flag> {
             arg: format!("--reset-on-next-file={}", RESET_PER_FILE.join(",")),
             expect: Scalar::List(RESET_PER_FILE.iter().map(|&o| o.to_owned()).collect()),
         },
-        // Hardware decoding only where mpv knows it to be safe.
-        Flag {
-            name: OptionName::new("options/hwdec"),
-            arg: "--hwdec=auto-safe".to_owned(),
-            expect: Scalar::List(vec!["auto-safe".to_owned()]),
+        // Hardware decoding only where mpv knows it to be safe, or none
+        // (a setting, ADR 0022).
+        {
+            let hwdec = if plan.hwdec { "auto-safe" } else { "no" };
+            Flag {
+                name: OptionName::new("options/hwdec"),
+                arg: format!("--hwdec={hwdec}"),
+                expect: Scalar::List(vec![hwdec.to_owned()]),
+            }
         },
         text(
             OptionName::new("options/wayland-app-id"),

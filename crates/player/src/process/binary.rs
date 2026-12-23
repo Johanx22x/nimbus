@@ -193,11 +193,7 @@ impl MpvBinary {
         configured: Option<&Path>,
         search_path: Option<&OsStr>,
     ) -> Result<Self, FindError> {
-        let candidate = match configured.filter(|p| !p.as_os_str().is_empty()) {
-            Some(path) if !path.is_absolute() => return Err(FindError::NotAbsolute),
-            Some(path) => path.to_path_buf(),
-            None => search_path.and_then(look_up).ok_or(FindError::NotFound)?,
-        };
+        let candidate = Self::candidate(configured, search_path)?;
         let path = std::fs::canonicalize(&candidate).map_err(|_| FindError::NotFound)?;
         check_binary(&path)?;
         let version = read_version(&path)?;
@@ -205,6 +201,26 @@ impl MpvBinary {
             return Err(FindError::TooOld(version));
         }
         Ok(Self { path, version })
+    }
+
+    /// The file [`MpvBinary::find_in`] would check, without checking it
+    /// or starting it: the configured path, or the first executable
+    /// `mpv` on `search_path`. For showing which mpv a failed check was
+    /// about (the settings' "too old" row).
+    ///
+    /// # Errors
+    ///
+    /// [`FindError::NotAbsolute`] for a relative configured path,
+    /// [`FindError::NotFound`] when `PATH` holds no `mpv`.
+    pub fn candidate(
+        configured: Option<&Path>,
+        search_path: Option<&OsStr>,
+    ) -> Result<PathBuf, FindError> {
+        match configured.filter(|p| !p.as_os_str().is_empty()) {
+            Some(path) if !path.is_absolute() => Err(FindError::NotAbsolute),
+            Some(path) => Ok(path.to_path_buf()),
+            None => search_path.and_then(look_up).ok_or(FindError::NotFound),
+        }
     }
 
     /// The absolute, canonical path.

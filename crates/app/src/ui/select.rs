@@ -140,9 +140,9 @@ impl Select {
         cx.notify();
     }
 
-    /// The options, for tests.
-    #[cfg(test)]
-    pub(crate) fn options(&self) -> &[SharedString] {
+    /// The options.
+    #[must_use]
+    pub fn options(&self) -> &[SharedString] {
         &self.options
     }
 

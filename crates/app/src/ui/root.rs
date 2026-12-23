@@ -88,6 +88,10 @@ pub struct AppRoot {
     dialog: Option<Entity<ListDialog>>,
     /// The dialog of changes made on both sides, when open.
     conflicts: Option<Entity<ConflictDialog>>,
+    /// The "mpv needed" dialog Play opens when no mpv can be started.
+    mpv_needed: Option<Entity<super::settings::player::MpvNeeded>>,
+    /// The services' count of Plays without mpv, as last seen.
+    mpv_needed_seen: u64,
     /// The "Edit entry" dialog, when open, and the work it edits.
     entry_dialog: Option<(Entity<EntryDialog>, tracker::sync::WorkKey)>,
     /// "Find volumes", when open, and the screen it was opened on.
@@ -115,6 +119,8 @@ pub struct AppRoot {
     /// The sync, connection and download indicator, in the sidebar.
     activity: Entity<ActivityIndicator>,
     sidebar: Entity<Sidebar>,
+    /// What plays in mpv, under the screen.
+    now_playing: Entity<super::now_playing::NowPlayingBar>,
 }
 
 impl AppRoot {
@@ -345,6 +351,7 @@ impl AppRoot {
         .detach();
         let sidebar = cx.new(|cx| Sidebar::new(activity.clone(), cx));
         Self::follow_navigation(&sidebar, cx);
+        let now_playing = cx.new(|cx| super::now_playing::NowPlayingBar::new(services.clone(), cx));
         // The mini reader sits beside the sidebar's edge, which moves
         // while the sidebar folds or opens.
         cx.observe(&sidebar, |this, _, cx| {
@@ -387,7 +394,15 @@ impl AppRoot {
             cx.notify();
         })
         .detach();
-        cx.observe(&services, |_, _, cx| cx.notify()).detach();
+        cx.observe_in(&services, window, |this, services, window, cx| {
+            let needed = services.read(cx).mpv_needed();
+            if needed != this.mpv_needed_seen {
+                this.mpv_needed_seen = needed;
+                this.open_mpv_needed(window, cx);
+            }
+            cx.notify();
+        })
+        .detach();
         Self::follow_navigation(&home, cx);
         // "View all" of Home's "Trending now": Discover's trending list,
         // nothing narrowing it, on the tab it shows. The Navigate the
@@ -466,6 +481,8 @@ impl AppRoot {
             inbox,
             dialog: None,
             conflicts: None,
+            mpv_needed: None,
+            mpv_needed_seen: 0,
             entry_dialog: None,
             find: None,
             find_from: None,
@@ -480,6 +497,7 @@ impl AppRoot {
             notice: None,
             activity,
             sidebar,
+            now_playing,
         };
         // Home starts hidden behind the first run.
         this.sync_screen(cx);
@@ -530,6 +548,12 @@ impl AppRoot {
     #[must_use]
     pub fn palette(&self) -> Option<&Entity<Palette>> {
         self.palette.as_ref()
+    }
+
+    /// The Now playing bar.
+    #[must_use]
+    pub fn now_playing(&self) -> &Entity<super::now_playing::NowPlayingBar> {
+        &self.now_playing
     }
 
     /// The activity indicator.
@@ -629,6 +653,36 @@ impl AppRoot {
         )
         .detach();
         self.dialog = Some(dialog);
+        cx.notify();
+    }
+
+    /// Opens the "mpv needed" dialog, for the player's state now.
+    fn open_mpv_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use super::settings::player::{MpvNeeded, MpvNeededEvent};
+        if self.mpv_needed.is_some() {
+            return;
+        }
+        let state = crate::services::mpv::MpvState::from_player(
+            self.services.read(cx).player_state(),
+            None,
+        );
+        let dialog = cx.new(|cx| MpvNeeded::new(state, window, cx));
+        cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &MpvNeededEvent, window, cx| {
+                this.mpv_needed = None;
+                if *event == MpvNeededEvent::OpenSettings {
+                    this.settings
+                        .update(cx, |s, cx| s.show(super::settings::Section::Player, cx));
+                    this.navigate(Route::Settings, cx);
+                }
+                window.focus(&this.focus, cx);
+                cx.notify();
+            },
+        )
+        .detach();
+        self.mpv_needed = Some(dialog);
         cx.notify();
     }
 
@@ -1140,6 +1194,22 @@ impl AppRoot {
                     .child(dialog),
             )
         })
+        .when_some(self.mpv_needed.clone(), |d, dialog| {
+            d.child(
+                div()
+                    .id("mpv-needed-backdrop")
+                    .debug_selector(|| "mpv-needed-backdrop".into())
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(theme.layout.page_pad.0)
+                    .bg(theme.colors.backdrop)
+                    .occlude()
+                    .child(dialog),
+            )
+        })
         .when_some(self.conflicts.clone(), |d, dialog| {
             d.child(
                 div()
@@ -1319,7 +1389,7 @@ impl Render for AppRoot {
         let reading_notice = self.reading.update(cx, |r, cx| r.notice(cx));
         // Docked, a column after the screen; full or mini, over everything
         // but dialogs and the palette.
-        let sidebar = self.sidebar.read(cx).shown_width(window, cx);
+        let sidebar = self.lay_out_column(window, cx);
         let reader = self.reading.update(cx, |r, cx| r.layer(sidebar, cx));
         let screen = self.screen(cx);
         let undo = self.undo_layer(&theme, cx);
@@ -1371,6 +1441,7 @@ impl Render for AppRoot {
                     })
                     .children(reading_notice)
                     .child(div().flex_1().min_h_0().child(screen))
+                    .child(self.now_playing.clone())
                     .children(undo),
             )
             .when_some(reader, |d, (_, reader)| d.child(reader))
@@ -1394,6 +1465,17 @@ impl Render for AppRoot {
                 d.child(Self::palette_overlay(palette, &theme, window, cx))
             })
             .into_any_element()
+    }
+}
+
+impl AppRoot {
+    /// The sidebar's width this frame; the content column beside it is
+    /// what the Now playing bar is sized to.
+    fn lay_out_column(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Pixels {
+        let sidebar = self.sidebar.read(cx).shown_width(window, cx);
+        let column = window.viewport_size().width - sidebar;
+        self.now_playing.update(cx, |b, _| b.set_column(column));
+        sidebar
     }
 }
 

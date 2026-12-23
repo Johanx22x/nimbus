@@ -207,7 +207,9 @@ fn the_next_play_resumes_where_it_stopped() {
         let Call::Open { start, .. } = fx.last_open() else {
             unreachable!()
         };
-        start.map(MediaTime::as_secs)
+        let start = start.map(MediaTime::as_secs);
+        assert_eq!(fx.playback.current().resumed, start.is_some(), "{position}");
+        start
     };
     assert_eq!(resume(600_000), Some(600.0));
     assert_eq!(resume(1_430_000), None, "in the credits");
@@ -661,8 +663,13 @@ fn followed_the_bar_hears_what_plays_until_the_player_closes() {
     playback.play_chapter(one, "Example Anime - 1").unwrap();
     fx.player.advance(Duration::from_secs(2));
     let wait = Duration::from_secs(5);
-    let playing = rx.recv_timeout(wait).unwrap();
+    // A state from before the load is reported may come first: wait for
+    // the one that names the episode.
+    let playing = std::iter::from_fn(|| rx.recv_timeout(wait).ok())
+        .find(|n| n.episode.is_some())
+        .expect("the episode reported");
     assert_eq!(playing.episode, Some(Episode::Chapter(one)));
+    assert_eq!(playing.next, Some(fx.episodes()[1]));
     playback.stop();
     let ended = std::iter::from_fn(|| rx.recv_timeout(wait).ok())
         .find(|n| n.episode.is_none())
@@ -671,4 +678,173 @@ fn followed_the_bar_hears_what_plays_until_the_player_closes() {
     assert!(fx.saved(one).is_some());
     playback.quit();
     thread.join().unwrap();
+}
+
+/// Next plays the following episode, titled with its work and number,
+/// and nothing after the last.
+#[test]
+fn next_plays_the_following_episode() {
+    let fx = Fixture::new();
+    let [one, two] = fx.episodes()[..] else {
+        panic!("two episodes");
+    };
+    assert_eq!(fx.playback.play_next().unwrap(), None, "nothing plays");
+    fx.play(one);
+    fx.player.script(FakeMedia::lasting(1440.0));
+    assert!(fx.playback.play_next().unwrap().is_some());
+    assert_eq!(fx.playback.playing(), Some(Episode::Chapter(two)));
+    let Call::Open { title, .. } = fx.last_open() else {
+        unreachable!()
+    };
+    assert_eq!(title, "Example Anime – 2");
+    assert_eq!(fx.playback.play_next().unwrap(), None, "the last one");
+}
+
+/// What plays names the next episode's number; a first play resumed
+/// nothing.
+#[test]
+fn what_plays_names_the_next_number() {
+    let fx = Fixture::new();
+    let [one, two] = fx.episodes()[..] else {
+        panic!("two episodes");
+    };
+    fx.play(one);
+    let now = fx.playback.current();
+    assert_eq!(now.next, Some(two));
+    assert_eq!(now.next_number.map(|n| n.to_string()), Some("2".into()));
+    assert!(!now.resumed);
+    assert!(!now.cached, "a library file");
+    fx.play(two);
+    let now = fx.playback.current();
+    assert_eq!((now.next, now.next_number), (None, None));
+}
+
+fn lang(tag: &str) -> Lang {
+    parser::languages::from_tag(tag).unwrap()
+}
+
+/// A track's language comes from its tag, with a variant its title
+/// names; a title alone can name it.
+#[test]
+fn a_track_has_the_language_its_tag_and_title_say() {
+    let es = lang("es");
+    let latino = lang("es-419");
+    assert_eq!(track_lang(Some("spa"), None), Some(es));
+    assert_eq!(track_lang(Some("spa"), Some("Latino")), Some(latino));
+    assert_eq!(
+        track_lang(Some("spa"), Some("Español (Latino)")),
+        Some(latino)
+    );
+    assert_eq!(track_lang(None, Some("English")), Some(lang("en")));
+    assert_eq!(
+        track_lang(Some("jpn"), Some("English commentary")),
+        Some(lang("ja"))
+    );
+    assert_eq!(track_lang(None, Some("Stereo")), None);
+}
+
+fn spanish_tracks() -> TrackList {
+    let track = |id: u16, kind, lang: &str, title: Option<&str>, selected| Track {
+        id: TrackId::new(id).unwrap(),
+        kind,
+        lang: Some(lang.into()),
+        title: title.map(Into::into),
+        default: false,
+        forced: false,
+        external: false,
+        selected,
+    };
+    TrackList {
+        tracks: vec![
+            track(1, TrackKind::Audio, "jpn", None, false),
+            track(2, TrackKind::Audio, "spa", Some("Latino"), true),
+            track(1, TrackKind::Sub, "eng", None, true),
+            track(2, TrackKind::Sub, "spa", Some("Castellano"), false),
+            track(3, TrackKind::Sub, "spa", Some("Latino"), false),
+        ],
+        truncated: false,
+    }
+}
+
+/// The wanted languages pick the first one a track has: the variant
+/// asked for first, then any variant of the language.
+#[test]
+fn the_wanted_languages_pick_a_track() {
+    let t = spanish_tracks();
+    let pick = |kind, wanted: &[&str]| {
+        let wanted: Vec<Lang> = wanted.iter().map(|w| lang(w)).collect();
+        preferred(&t, kind, &wanted).map(TrackId::get)
+    };
+    assert_eq!(pick(TrackKind::Sub, &["es-419"]), Some(3));
+    assert_eq!(pick(TrackKind::Sub, &["es-ES"]), Some(2));
+    assert_eq!(pick(TrackKind::Sub, &["pt", "es-419"]), Some(3));
+    assert_eq!(pick(TrackKind::Sub, &["es-419", "en"]), Some(3));
+    assert_eq!(pick(TrackKind::Sub, &["en", "es-419"]), Some(1));
+    assert_eq!(pick(TrackKind::Audio, &["ja"]), Some(1));
+    assert_eq!(pick(TrackKind::Audio, &["es"]), Some(2), "any variant");
+    assert_eq!(pick(TrackKind::Sub, &["fr"]), None);
+    assert_eq!(pick(TrackKind::Sub, &[]), None);
+}
+
+/// With nothing saved for the work, Settings → Player's languages pick
+/// the tracks; what already plays is not asked for again.
+#[test]
+fn settings_pick_the_tracks_of_a_work_with_none_saved() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    fx.playback.set_settings(PlaySettings {
+        audio: vec![lang("ja")],
+        subtitles: vec![lang("es-419"), lang("en")],
+        ..PlaySettings::default()
+    });
+    fx.player
+        .script(FakeMedia::lasting(1440.0).with_tracks(spanish_tracks()));
+    fx.playback.play_chapter(one, "Example Anime - 1").unwrap();
+    fx.pump(Duration::from_secs(1));
+    assert_eq!(
+        fx.track_calls(),
+        vec![Control::AudioTrack(id(1)), Control::SubtitleTrack(id(3))]
+    );
+}
+
+/// Subtitles off in Settings → Player turns them off; Japanese audio
+/// already playing is left alone.
+#[test]
+fn settings_can_turn_subtitles_off() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    fx.playback.set_settings(PlaySettings {
+        subtitles_on: false,
+        ..PlaySettings::default()
+    });
+    fx.play_with_tracks(one);
+    assert_eq!(
+        fx.track_calls(),
+        vec![Control::SubtitleTrack(TrackSelection::Off)]
+    );
+}
+
+/// The watched share of Settings → Player is the one mpv's clock counts
+/// to; what plays says whether the next episode follows.
+#[test]
+fn settings_set_the_watched_share_and_auto_next() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    fx.playback.set_settings(PlaySettings {
+        watched_at: WatchedThreshold::new(0.5).unwrap(),
+        auto_next: false,
+        ..PlaySettings::default()
+    });
+    fx.play(one);
+    assert!(!fx.playback.current().auto_next);
+    fx.pump(Duration::from_secs(700));
+    let watched = |fx: &Fixture| {
+        fx.store
+            .episode_progress(one)
+            .unwrap()
+            .and_then(|p| p.watched)
+    };
+    assert!(watched(&fx).is_none(), "not half yet");
+    fx.pump(Duration::from_secs(40));
+    assert!(watched(&fx).is_some(), "past half");
 }
