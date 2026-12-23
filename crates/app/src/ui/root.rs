@@ -353,7 +353,7 @@ impl AppRoot {
             // Change opens this list again, by hand, for the episode.
             self.picked_from = Some(OpenFindEpisodes {
                 episode: pick.episode.or(request.episode),
-                unsure: false,
+                unsure: None,
                 auto: None,
                 ..request.clone()
             });
@@ -2207,7 +2207,7 @@ mod tests {
             format: None,
             episodes: Some(12),
             episode: None,
-            unsure: false,
+            unsure: None,
             auto: None,
             from: None,
         };
@@ -2529,7 +2529,9 @@ mod tests {
         )]);
         // Opened as unsure, as a one-click with no sure pick does: Change
         // later opens it as asked for.
-        let (root, cx) = root_with_find_episodes_for(&feeds, cx, |open| open.unsure = true);
+        let (root, cx) = root_with_find_episodes_for(&feeds, cx, |open| {
+            open.unsure = Some(crate::feeds::find::anime::play::NeedsChoice::NotExact);
+        });
         cx.run_until_parked();
         let press = |selector: &'static str, cx: &mut gpui::VisualTestContext| {
             let at = cx.debug_bounds(selector).expect(selector);
@@ -2597,7 +2599,7 @@ mod tests {
         root.read_with(cx, |r, cx| {
             let panel = r.find_episodes().expect("the list opened again");
             let asked = panel.read(cx).request();
-            assert!(asked.auto.is_none() && !asked.unsure, "by hand");
+            assert!(asked.auto.is_none() && asked.unsure.is_none(), "by hand");
             assert_eq!(asked.episode, domain::episode::EpisodeNumber::whole(4));
             assert!(!r.unattended(cx));
         });

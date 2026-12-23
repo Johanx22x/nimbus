@@ -389,7 +389,7 @@ fn play_on_an_episode_not_on_disk_asks_for_a_pick_and_find_for_the_list(cx: &mut
     assert_eq!(finds[0].title, "Kite Season");
     assert_eq!(finds[1].episode, EpisodeNumber::whole(6));
     assert_eq!(finds[1].auto, None, "Find opens the list");
-    assert!(!finds[1].unsure);
+    assert!(finds[1].unsure.is_none());
 }
 
 #[gpui::test]

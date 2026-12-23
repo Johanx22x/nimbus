@@ -1137,7 +1137,13 @@ find-lang-korean = KO
 
 work-find-episodes = Find episodes
 find-ep-title = Find episodes
-find-ep-unsure = No sure match
+find-ep-why-no-release = No release for this episode
+find-ep-why-weak-title = Title not a sure match
+find-ep-why-not-exact = Episode not a sure match
+find-ep-why-not-regular = Not regular episodes
+find-ep-why-not-playable = Not playable
+find-ep-why-few-seeders = Fewer seeders than you set
+find-ep-why-no-language = No release in your subtitle languages
 find-ep-episode-placeholder = Episode
 find-ep-episode = Episode { $number }
 play-untitled = Video

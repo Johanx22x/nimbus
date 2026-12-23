@@ -449,3 +449,71 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn a_release_naming_no_language_counts_as_english_subtitles() {
+    // English subtitles are rarely tagged: a name that says no language
+    // at all plays for a user who lists English, at English's place.
+    let untagged = [("[Example Subs] Example Anime - 01-12 [HEVC][DVD]", 25)];
+    assert_eq!(
+        pick(&untagged, &prefs(&[LATINO, ES, EN]), None).unwrap(),
+        untagged[0].0
+    );
+    let r = results(SEASON_1, &untagged);
+    let PlayChoice::Pick(p) =
+        pick_for_play(&r, &on(SEASON_1), ep(3), &prefs(&[LATINO, ES, EN]), None)
+    else {
+        panic!("a pick");
+    };
+    assert_eq!(p.subtitles, Some(EN));
+    assert!(p.batch);
+    // Not for a user who lists no English.
+    assert_eq!(
+        pick(&untagged, &prefs(&[LATINO, ES]), None),
+        Err(NeedsChoice::NoLanguage)
+    );
+    assert_eq!(
+        pick(&untagged, &prefs(&[ES]), None),
+        Err(NeedsChoice::NoLanguage)
+    );
+    // An explicit Spanish match listed first still wins, whatever the
+    // seeders; listed after English, English wins.
+    let both = [
+        untagged[0],
+        ("[Other Subs] Example Anime - 03 [1080p][Sub ES]", 6),
+    ];
+    assert_eq!(
+        pick(&both, &prefs(&[LATINO, ES, EN]), None).unwrap(),
+        both[1].0
+    );
+    assert_eq!(pick(&both, &prefs(&[EN, ES]), None).unwrap(), both[0].0);
+    // A name tagging another language and not English stays out.
+    for other in [
+        "[Example Subs] Example Anime - 03 [1080p][Sub FR]",
+        "[Example Subs] Example Anime - 03 [1080p][FR]",
+        "[Example Subs] Example Anime - 03 [1080p][Dub FR]",
+        "[Example Subs] Example Anime - 03 [1080p][Audio JP]",
+        "[Example Subs] Example Anime - 03 [1080p][MultiSubs]",
+        "[Example Subs] Example Anime - 03 [1080p][RAW]",
+        "[Example Subs] Example Anime - 03 [1080p][Dual Audio]",
+    ] {
+        assert_eq!(
+            pick(&[(other, 50)], &prefs(&[EN]), None),
+            Err(NeedsChoice::NoLanguage),
+            "{other}"
+        );
+    }
+}
+
+#[test]
+fn an_extra_read_as_episodes_is_not_regular() {
+    // Whatever the reading, a name that says it is an extra never plays
+    // on its own on a series page.
+    let wish = prefs(&[EN]);
+    let mut r = results(SEASON_1, &[("[A] Example Anime - 03 [1080p][Sub EN]", 50)]);
+    r.found[0].name.kind = Kind::Special;
+    assert_eq!(
+        pick_for_play(&r, &on(SEASON_1), ep(3), &wish, None),
+        PlayChoice::NeedsChoice(NeedsChoice::NotRegular)
+    );
+}
