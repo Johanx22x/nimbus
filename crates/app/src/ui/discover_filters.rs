@@ -1258,30 +1258,20 @@ impl DiscoverView {
         focusable(el, theme).child(label).into_any_element()
     }
 
-    fn cell_label(label: SharedString, hint: Option<SharedString>, theme: &Theme) -> AnyElement {
+    fn cell_label(label: SharedString, theme: &Theme) -> AnyElement {
         div()
             .h(LABEL_H)
-            .flex()
-            .justify_between()
-            .gap(theme.spacing.sm)
             .text_size(theme.text.caption)
             .line_height(relative(theme.line.card))
             .font_weight(theme.weights.semibold)
             .text_color(theme.colors.text_sub)
-            .child(div().min_w_0().truncate().child(label))
-            .children(hint.map(|h| {
-                div()
-                    .flex_none()
-                    .font_weight(theme.weights.medium)
-                    .text_color(theme.colors.text_muted)
-                    .child(h)
-            }))
+            .truncate()
+            .child(label)
             .into_any_element()
     }
 
     fn chip_group(
         label: SharedString,
-        hint: SharedString,
         rows: &[Range<usize>],
         chips: Vec<AnyElement>,
         width: Pixels,
@@ -1304,7 +1294,7 @@ impl DiscoverView {
             .flex()
             .flex_col()
             .gap(CELL_GAP)
-            .child(Self::cell_label(label, Some(hint), theme))
+            .child(Self::cell_label(label, theme))
             .child(div().flex().flex_col().gap(OPTION_GAP).children(rows))
             .into_any_element()
     }
@@ -1332,7 +1322,6 @@ impl DiscoverView {
         }
         Self::chip_group(
             cx.t("discover-country"),
-            cx.t("discover-country-hint"),
             &plan.country_rows,
             chips,
             plan.cell,
@@ -1360,7 +1349,6 @@ impl DiscoverView {
             .collect();
         Self::chip_group(
             cx.t("discover-sources"),
-            cx.t("discover-sources-hint"),
             &plan.source_rows,
             chips,
             width,
@@ -1577,7 +1565,7 @@ impl DiscoverView {
             .flex()
             .flex_col()
             .gap(CELL_GAP)
-            .child(Self::cell_label(cx.t("discover-presence"), None, &theme))
+            .child(Self::cell_label(cx.t("discover-presence"), &theme))
             .child(switch)
             .into_any_element()
     }
