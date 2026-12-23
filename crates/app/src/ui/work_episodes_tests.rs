@@ -231,12 +231,13 @@ fn kite_on_disk<'a>(
 struct Requests {
     finds: Vec<OpenFindEpisodes>,
     mpv: usize,
+    here: usize,
 }
 
 impl Rig<'_> {
     fn listen(&mut self) -> Rc<RefCell<Requests>> {
         let asked: Rc<RefCell<Requests>> = Rc::default();
-        let (a, b) = (asked.clone(), asked.clone());
+        let (a, b, c) = (asked.clone(), asked.clone(), asked.clone());
         self.cx.update(|_, cx| {
             cx.subscribe(&self.view, move |_, open: &OpenFindEpisodes, _| {
                 a.borrow_mut().finds.push(open.clone());
@@ -244,6 +245,10 @@ impl Rig<'_> {
             .detach();
             cx.subscribe(&self.view, move |_, _: &MpvNeeded, _| {
                 b.borrow_mut().mpv += 1;
+            })
+            .detach();
+            cx.subscribe(&self.view, move |_, _: &PlayingHere, _| {
+                c.borrow_mut().here += 1;
             })
             .detach();
         });
@@ -357,6 +362,7 @@ fn play_on_disk_goes_to_the_player_which_says_why_it_failed(cx: &mut TestAppCont
     rig.click("work-row-play-3");
     rig.draw();
     assert_eq!(asked.borrow().mpv, 0);
+    assert_eq!(asked.borrow().here, 1, "a one-click Play picking gives way");
     // The file is not there: the player's service says so.
     assert!(services.read_with(rig.cx, |s, _| s.play_failed().is_some()));
     assert!(rig.has("work-play-notice"));
@@ -370,6 +376,7 @@ fn play_on_an_episode_not_on_disk_asks_for_a_pick_and_find_for_the_list(cx: &mut
     rig.player_ready(&disk);
     rig.click("work-row-play-5");
     rig.click("work-row-find-6");
+    assert_eq!(asked.borrow().here, 0, "nothing plays here yet");
     let finds = &asked.borrow().finds;
     assert_eq!(finds.len(), 2);
     assert_eq!(finds[0].episode, EpisodeNumber::whole(5));

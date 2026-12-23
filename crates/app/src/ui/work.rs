@@ -351,6 +351,11 @@ pub(crate) enum Asked {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MpvNeeded;
 
+/// Play on a work page plays a file on disk or a cached stream: a
+/// one-click Play still picking on its own gives way to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayingHere;
+
 /// How one-click Play picks a release: the defaults for the UI language,
 /// until Settings → Player keeps the user's own.
 fn play_prefs(cx: &gpui::App) -> crate::feeds::find::anime::play::PlayPrefs {
@@ -464,6 +469,7 @@ impl EventEmitter<ReadChapter> for WorkView {}
 impl EventEmitter<super::find_volumes::OpenFindVolumes> for WorkView {}
 impl EventEmitter<super::find_episodes::OpenFindEpisodes> for WorkView {}
 impl EventEmitter<MpvNeeded> for WorkView {}
+impl EventEmitter<PlayingHere> for WorkView {}
 
 impl WorkView {
     /// A page with nothing open.
@@ -1452,6 +1458,9 @@ impl WorkView {
         }
         self.asked = Asked::Played;
         let title = self.play_title(play, cx);
+        if !matches!(play, Play::Episode(_)) {
+            cx.emit(PlayingHere);
+        }
         match play {
             Play::Chapter(chapter) => {
                 self.services

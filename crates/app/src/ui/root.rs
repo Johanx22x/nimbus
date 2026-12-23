@@ -654,6 +654,14 @@ impl AppRoot {
         Self::follow_find_episodes(&work, window, cx);
         cx.subscribe(&work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
+        // What the page plays now wins over a one-click Play still
+        // picking on its own, whose pick would replace it.
+        cx.subscribe(&work, |this, _, _: &super::work::PlayingHere, cx| {
+            if this.unattended(cx) {
+                this.close_find(cx);
+            }
+        })
+        .detach();
         cx.subscribe_in(
             &work,
             window,
@@ -2113,6 +2121,17 @@ mod tests {
         assert!(root.read_with(cx, |r, _| r.file_selection().is_none()));
         assert!(cx.debug_bounds("find-backdrop").is_some());
         assert!(cx.debug_bounds("find-ep-unsure").is_some());
+    }
+
+    #[gpui::test]
+    fn playing_from_the_page_ends_a_one_click_still_picking(cx: &mut TestAppContext) {
+        let (root, cx) = one_click("[Example Subs] Example Anime - 04 [1080p][Sub EN]", 30, cx);
+        let work = root.read_with(cx, |r, _| r.work.clone());
+        work.update(cx, |_, cx| cx.emit(crate::ui::work::PlayingHere));
+        cx.run_until_parked();
+        // Its pick would replace the episode the user just started.
+        assert!(root.read_with(cx, |r, _| r.find_episodes().is_none()));
+        assert!(root.read_with(cx, |r, _| r.file_selection().is_none()));
     }
 
     #[gpui::test]
