@@ -5,12 +5,13 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # Feeds and downloads
 
-Teno can download manga volumes over BitTorrent from feeds that you
-add. It ships no feeds, suggests none and has no built-in sources
+Teno can download manga volumes and anime episodes over BitTorrent
+from feeds that you add. Playing and streaming anime is in
+[Playing and streaming episodes](playing-and-streaming.md). It ships no feeds, suggests none and has no built-in sources
 (ADR 0004). You choose where releases come from, and you are
 responsible for having the right to download what you pick.
 
-The addresses on this page are made up. `feed.example.test` is not a
+The addresses on this page are made up. `feeds.example` is not a
 real site.
 
 ## Add a feed
@@ -53,8 +54,8 @@ for literal braces. An unknown placeholder is refused.
 Examples:
 
 ```text
-https://feed.example.test/rss?q={query}
-https://feed.example.test/api?t=search&q={query}&cat={category}&apikey={apikey}
+https://feeds.example/rss?q={query}
+https://feeds.example/api?t=search&q={query}&cat={category}&apikey={apikey}
 ```
 
 A template without `{query}` is a plain feed. Teno fetches it as it is
@@ -110,7 +111,9 @@ already, and shows the name of its best release as the feed gave it
 When the name says a language, such as `[EN]`, `English` or `Raw`, a
 small chip shows it; when it says none, there is no chip, as Teno does
 not guess. Weak matches stay hidden until you choose **Show weak
-matches**. Teno never downloads anything on its own. You always pick.
+matches**. Teno never downloads a volume on its own. You always pick.
+(For anime, one-click **Play** can pick a release for you; see
+[One-click Play](playing-and-streaming.md#one-click-play).)
 
 An item is kept only if it has a magnet link, a torrent link on the
 feed's own address, an `https` link to a `.torrent` file, or an info
@@ -140,9 +143,11 @@ see, with a link to the network settings.
 
 ## Where downloads go
 
-Downloads go to the downloads folder, `~/Manga` unless you change it in
-**Settings → Network and downloads**. That folder is a normal library
-folder and may also hold your own files.
+Manga downloads go to the manga folder, `~/Manga` unless you change it
+in **Settings → Network and downloads** (**Manga folder**). Anime
+downloads go to the anime folder, `~/Anime` unless you change it there
+(**Anime folder**). Both are normal library folders and may also hold
+your own files.
 
 - While a torrent downloads and seeds, its files are kept in
   `.engine` inside that folder, a hidden folder for Teno only.
@@ -150,6 +155,10 @@ folder and may also hold your own files.
   into a folder named after the work, as `<work> v01.cbz` and so on.
   On file systems that support it (Btrfs, XFS) the copy shares the
   engine's blocks and takes no extra space.
+- An anime episode is placed only if it is really Matroska, WebM or
+  MP4, as `<work>/Season 02/<work> - S02E05.mkv` (without the season
+  folder when no season is known; extras go in `Specials`). Its
+  subtitle and audio files go beside it under the same name.
 - A RAR, 7z or tar archive is turned into a `.cbz` of its pages when it
   is added to the library; the downloaded archive itself is kept as it
   is, for seeding. `bsdtar` reads the archive in a separate program,
@@ -166,8 +175,7 @@ folder and may also hold your own files.
 - Teno deletes only files it placed itself, and only if they are
   unchanged.
 
-You can change the downloads folder only when no download is using the
-current one.
+You can change a folder only when no download is using it.
 
 ## Seeding
 
@@ -203,7 +211,9 @@ does not hide it, and has no proxy setting yet.
 ## What Teno never does
 
 - Ship, suggest or name a feed, site, indexer or release group.
-- Download anything you did not pick.
+- Download anything you did not pick. One-click **Play** for anime
+  streams a release it picked by your settings; turn on **Always let
+  me choose** to pick every time.
 - Write an API key to a file or a log.
 - Overwrite your files, or delete files it did not place.
 - Hide your IP address.
