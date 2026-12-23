@@ -22,7 +22,7 @@ use super::rules::{Grant, Rules};
 
 /// The rights each grant gives, before they are cut to what a file
 /// (not a folder) can take.
-fn rights(grant: Grant) -> BitFlags<AccessFs> {
+pub(super) fn rights(grant: Grant) -> BitFlags<AccessFs> {
     let read = AccessFs::ReadFile | AccessFs::ReadDir;
     match grant {
         Grant::Read | Grant::Kernel => read,

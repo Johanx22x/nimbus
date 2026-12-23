@@ -391,12 +391,14 @@ fn media_folders_are_granted_whole_only_when_safe() {
         ]
     );
     assert_eq!(access.ports(), &BTreeSet::from([41_000]));
-    // Paths never show in its `Debug`.
+    // Paths never show in its `Debug`; how many there are does.
     let shown = format!("{access:?}");
     assert!(
         !shown.contains("Example") && !shown.contains("someone"),
         "{shown}"
     );
+    assert!(shown.starts_with("Access {"), "{shown}");
+    assert!(shown.contains("41000"), "{shown}");
 }
 
 #[test]
@@ -628,6 +630,43 @@ fn the_bubblewrap_check_refuses_what_does_not_run_true() {
         assert_eq!(
             probe_within(&hangs, Duration::ZERO),
             Err(SandboxError::Bubblewrap)
+        );
+    }
+}
+
+#[test]
+fn each_grant_carries_its_own_rights() {
+    use super::landlock::rights;
+    use ::landlock::AccessFs as Fs;
+    let read = Fs::ReadFile | Fs::ReadDir;
+    assert_eq!(rights(Grant::Read), read);
+    assert_eq!(rights(Grant::Kernel), read);
+    assert_eq!(rights(Grant::Exec), read | Fs::Execute);
+    assert_eq!(rights(Grant::Device), read | Fs::WriteFile | Fs::IoctlDev);
+    assert_eq!(rights(Grant::Shots), Fs::WriteFile | Fs::MakeReg);
+    assert_eq!(
+        rights(Grant::Private),
+        read | Fs::WriteFile
+            | Fs::MakeReg
+            | Fs::MakeDir
+            | Fs::RemoveFile
+            | Fs::RemoveDir
+            | Fs::Truncate
+            | Fs::Refer
+    );
+    assert_eq!(rights(Grant::Socket), Fs::ResolveUnix);
+    // Nothing but the run folder may run, remove or rename.
+    for grant in [
+        Grant::Read,
+        Grant::Kernel,
+        Grant::Device,
+        Grant::Shots,
+        Grant::Socket,
+    ] {
+        let r = rights(grant);
+        assert!(
+            !r.intersects(Fs::Execute | Fs::RemoveFile | Fs::RemoveDir | Fs::Refer),
+            "{grant:?}"
         );
     }
 }
