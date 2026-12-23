@@ -180,6 +180,18 @@ activity-covers-left = { $count } left
 work-back-tooltip = Back to { $place } (Alt+←)
 work-no-volume = Without a volume
 work-row-on-disk = On disk
+work-row-cached = Cached
+work-row-next-at = Next · { $time }
+work-row-streaming = Streaming
+work-row-streaming-at = Streaming · { $percent }%
+work-play-episode = Play episode { $number }
+work-continue-episode = Continue episode { $number }
+work-play-failed-not-found = This episode is no longer on disk
+work-play-failed-not-playable = This file cannot be played
+work-play-failed-player = mpv could not play the episode
+work-play-failed-store = The library could not be read
+work-play-failed-stream = The episode could not be streamed
+work-mpv-needed = mpv is needed to play video
 work-stat-read = chapters read
 work-stat-watched = episodes watched
 work-stat-on-disk = { $count ->
@@ -1029,6 +1041,7 @@ download-failed-no-space = There was not enough free space on the disk.
 download-failed-engine = The download engine stopped it.
 download-error-no-space = Not enough free space: it needs { $needed } and { $available } is free, and { $margin } must stay free.
 download-error-already-added = This torrent is already in your downloads.
+download-error-in-library = This torrent is done and in your library: play it from there.
 download-error-not-found = That download is gone.
 download-error-feed-gone = The feed this came from was deleted or turned off, so the torrent cannot be fetched.
 download-error-not-now = That cannot be done with the download as it is now.
@@ -1119,6 +1132,42 @@ find-lang-italian = IT
 find-lang-portuguese = PT
 find-lang-chinese = ZH
 find-lang-korean = KO
+
+## Find episodes (flows G3 and G4)
+
+work-find-episodes = Find episodes
+find-ep-title = Find episodes
+find-ep-unsure = No sure match
+find-ep-episode-placeholder = Episode
+find-ep-episode = Episode { $number }
+play-untitled = Video
+find-ep-episodes = Episodes { $from }–{ $to }
+find-ep-season = Season { $season }
+find-ep-season-episode = Season { $season } · Episode { $number }
+find-ep-season-episodes = Season { $season } · Episodes { $from }–{ $to }
+find-ep-no-number = No episode number
+find-ep-special = Special
+find-ep-ova = OVA
+find-ep-movie = Film
+find-ep-recap = Recap
+find-ep-batch = Batch
+find-ep-watched = Watched
+find-ep-watching = Watching · { $time }
+find-ep-likely = Likely
+find-ep-ambiguous = Ambiguous
+find-ep-download = Download
+find-ep-play = Play
+find-ep-no-feeds = No anime feeds
+find-ep-feeds-off = Every anime feed is turned off
+find-tag-audio = Audio { $lang }
+find-tag-dub = Dub { $lang }
+find-tag-sub = Sub { $lang }
+find-tag-dual-audio = Dual audio
+find-tag-multi-audio = Multi audio
+find-tag-multi-subs = Multi subs
+find-variant-castellano = Castellano
+find-variant-latino = Latino
+find-variant-brazilian = BR
 
 download-error-root-in-use = Downloads still use the current folder. Finish or remove them first.
 
@@ -1264,6 +1313,30 @@ files-ignored = { $count ->
 files-free = { $size } free
 files-download = Download
 files-unavailable = Downloads need the library database, which could not be opened.
+files-ep-title = Choose an episode
+files-ep-selected = { $count ->
+    [one] 1 episode · { $size }
+   *[other] { $count } episodes · { $size }
+}
+files-ep-download = { $count ->
+    [one] Download 1 episode
+   *[other] Download { $count } episodes
+}
+files-ep-play = Play episode { $number }
+files-ep-play-plain = Play
+files-ep-chosen = Episode { $number } · { $size }
+files-ep-subtitles = Subtitles
+files-ep-audio = Audio
+files-ep-fonts = Fonts
+files-ep-font-files = { $count ->
+    [one] 1 file
+   *[other] { $count } files
+}
+files-ep-not-playable = Not playable
+files-ep-next = Next
+files-ep-creditless-opening = Creditless opening
+files-ep-creditless-ending = Creditless ending
+files-ep-preview = Preview
 notice-download-title = Before your first download
 notice-download-ip = The peers and trackers of every torrent can see your IP address. { -app-name } does not hide it.
 notice-download-seed-both = Each download is shared until a ratio of { $ratio } or { $hours } hours, whichever comes first.

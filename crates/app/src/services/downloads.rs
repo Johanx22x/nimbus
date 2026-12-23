@@ -75,6 +75,11 @@
 //!   that is done. A crash halfway through finishes the same way on
 //!   the next start.
 //!
+//! - **One download per torrent**: a start of an anime torrent that is
+//!   a download already joins it, adding the files it skips, and a
+//!   Download on a cached one keeps it (`join.rs`). Nothing held is
+//!   fetched again, and nothing the user has is dropped.
+//!
 //! - **A new downloads folder takes new downloads only**
 //!   ([`DownloadService::set_engine_root`]): the engine root moves only
 //!   while the engine is stopped and every download is done, so no
@@ -119,6 +124,7 @@ use crate::i18n::I18n;
 
 mod cache;
 mod episodes;
+mod join;
 mod stream;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -750,6 +756,9 @@ pub enum DownloadError {
     },
     /// The torrent is already a download.
     AlreadyAdded(DownloadId),
+    /// The torrent is a download done: its files are in the library
+    /// only, and nothing of it can be streamed or added to.
+    InLibrary(DownloadId),
     /// No such download.
     NotFound,
     /// The metadata is not the torrent of the source.
@@ -785,6 +794,7 @@ impl fmt::Display for DownloadError {
                 "not enough free space: {needed} bytes needed, {available} free"
             ),
             Self::AlreadyAdded(id) => write!(f, "already downloading as {id}"),
+            Self::InLibrary(id) => write!(f, "already in the library as {id}"),
             Self::NotFound => f.write_str("no such download"),
             Self::Mismatch => f.write_str("the metadata is not the source's torrent"),
             Self::InvalidSelection => f.write_str("invalid file selection"),
@@ -843,6 +853,7 @@ impl DownloadError {
                 no_space(*needed, *available)
             }
             Self::AlreadyAdded(_) => "download-error-already-added",
+            Self::InLibrary(_) => "download-error-in-library",
             Self::NotFound => "download-error-not-found",
             Self::FeedGone => "download-error-feed-gone",
             Self::FolderUnavailable => "download-error-folder-unavailable",
@@ -1429,11 +1440,19 @@ impl DownloadService {
     /// a crash between the two finishes it on the next start. When the
     /// engine refuses it, nothing is kept.
     ///
+    /// An anime torrent that is a download already is not started again:
+    /// the start joins that download, adding the files it skips, and a
+    /// Download on a cached one keeps it (see `join.rs`). Its id is
+    /// returned.
+    ///
     /// # Errors
     ///
     /// [`DownloadError::Mismatch`], [`DownloadError::InvalidSelection`],
-    /// [`DownloadError::AlreadyAdded`], [`DownloadError::NoSpace`], or
-    /// what the engine or the database failed with.
+    /// [`DownloadError::AlreadyAdded`] for a manga torrent that is a
+    /// download already, [`DownloadError::InLibrary`] for an anime one
+    /// done, [`DownloadError::NotResumable`] for one failed or on its
+    /// way in, [`DownloadError::NoSpace`], or what the engine or the
+    /// database failed with.
     pub fn start(&self, request: StartRequest) -> Result<DownloadId, DownloadError> {
         let StartRequest {
             source,
@@ -1508,7 +1527,11 @@ impl DownloadService {
             result
         };
         self.run(after);
-        result
+        let (id, keep) = result?;
+        if keep {
+            self.promote(id)?;
+        }
+        Ok(id)
     }
 
     fn start_locked(
@@ -1519,10 +1542,14 @@ impl DownloadService {
         files: Vec<NewFile>,
         metainfo: Metainfo,
         selected: Vec<usize>,
-    ) -> Result<DownloadId, DownloadError> {
+    ) -> Result<(DownloadId, bool), DownloadError> {
         let hash = new.info_hash;
         if let Some(id) = inner.id_of(hash) {
-            return Err(DownloadError::AlreadyAdded(id));
+            if new.kind != MediaKind::Anime {
+                return Err(DownloadError::AlreadyAdded(id));
+            }
+            let keep = self.join_locked(inner, after, id, new.purpose, &files)?;
+            return Ok((id, keep));
         }
         let stored = self.store.downloads()?;
         let root = match new.purpose {
@@ -1593,7 +1620,7 @@ impl DownloadService {
         if let Some(download) = self.store.download(id)? {
             inner.rows.insert(id, Tracked::new(download));
         }
-        Ok(id)
+        Ok((id, false))
     }
 
     /// The engine root, created for the first download only, before it

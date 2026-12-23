@@ -144,6 +144,7 @@ impl EventEmitter<Navigate> for RemoteWorkView {}
 impl EventEmitter<super::discover::OpenDiscover> for RemoteWorkView {}
 impl EventEmitter<OpenEntryDialog> for RemoteWorkView {}
 impl EventEmitter<super::find_volumes::OpenFindVolumes> for RemoteWorkView {}
+impl EventEmitter<super::find_episodes::OpenFindEpisodes> for RemoteWorkView {}
 
 impl TrackedHost for RemoteWorkView {
     fn tracked(&mut self) -> &mut Tracked {
@@ -612,32 +613,68 @@ impl RemoteWorkView {
             )
             .when_some(lists.note, ParentElement::child)
             .when_some(lists.refusal, ParentElement::child)
-            .when(d.card.media.kind == RemoteKind::Manga, |el| {
-                let open = super::find_volumes::OpenFindVolumes {
-                    title: shown_title,
-                    titles: crate::services::match_titles::MatchTitles::of(&d.card.media),
-                    local: None,
-                    remote: Some(RemoteKey {
-                        kind: d.card.media.kind,
-                        id: d.card.media.id,
-                    }),
-                    from: Some(lists.find_focus.clone()),
-                };
-                el.child(
-                    div().flex().child(
-                        action_button(
-                            "remote-work-find",
-                            cx.t("work-find-volumes"),
-                            ButtonKind::Secondary,
-                            cx,
-                        )
-                        .debug_selector(|| "work-find-volumes".into())
-                        .track_focus(&lists.find_focus)
-                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(open.clone()))),
-                    ),
-                )
-            })
+            .child(Self::find_button(d, shown_title, &lists.find_focus, cx))
             .children(synopsis)
+            .into_any_element()
+    }
+
+    /// "Find volumes" for a manga, "Find episodes" for an anime: the
+    /// work's titles, and its entry.
+    fn find_button(
+        d: &MediaDetails,
+        title: String,
+        focus: &gpui::FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let titles = crate::services::match_titles::MatchTitles::of(&d.card.media);
+        let remote = Some(RemoteKey {
+            kind: d.card.media.kind,
+            id: d.card.media.id,
+        });
+        let button = match d.card.media.kind {
+            RemoteKind::Manga => {
+                let open = super::find_volumes::OpenFindVolumes {
+                    title,
+                    titles,
+                    local: None,
+                    remote,
+                    from: Some(focus.clone()),
+                };
+                action_button(
+                    "remote-work-find",
+                    cx.t("work-find-volumes"),
+                    ButtonKind::Secondary,
+                    cx,
+                )
+                .debug_selector(|| "work-find-volumes".into())
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(open.clone())))
+            }
+            RemoteKind::Anime => {
+                let open = super::find_episodes::OpenFindEpisodes {
+                    title,
+                    titles,
+                    local: None,
+                    remote,
+                    format: d.card.format,
+                    episodes: d.card.media.episodes,
+                    episode: None,
+                    unsure: false,
+                    auto: None,
+                    from: Some(focus.clone()),
+                };
+                action_button(
+                    "remote-work-find-episodes",
+                    cx.t("work-find-episodes"),
+                    ButtonKind::Secondary,
+                    cx,
+                )
+                .debug_selector(|| "work-find-episodes".into())
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(open.clone())))
+            }
+        };
+        div()
+            .flex()
+            .child(button.track_focus(focus))
             .into_any_element()
     }
 

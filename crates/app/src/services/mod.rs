@@ -1480,6 +1480,13 @@ impl Services {
             .find(|e| e.media.kind == key.kind && e.media.id == key.id)
     }
 
+    /// The tracker's progress of every anime on the lists of the account
+    /// signed in now, by entry: what "Find episodes" counts as watched.
+    #[must_use]
+    pub fn anime_progress(&self) -> Vec<(tracker::RemoteId, u32)> {
+        anime_progress(&self.remote, self.account())
+    }
+
     /// Whether the add action may be offered for `media`, and for whose
     /// lists; why not otherwise.
     ///
@@ -1701,6 +1708,24 @@ impl Services {
     }
 }
 
+/// The progress of every anime on `lists`, by entry, when they are the
+/// lists of `account`; none for lists kept from another account or read
+/// signed out.
+fn anime_progress(
+    lists: &RemoteSnapshot,
+    account: Option<UserId>,
+) -> Vec<(tracker::RemoteId, u32)> {
+    if lists.owner.is_none() || lists.owner != account {
+        return Vec::new();
+    }
+    lists
+        .entries
+        .iter()
+        .filter(|e| e.media.kind == tracker::MediaKind::Anime)
+        .map(|e| (e.media.id, e.progress.count))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1714,6 +1739,35 @@ mod tests {
         session::{Fixed, SessionState},
         sync::tests as fixtures,
     };
+
+    #[test]
+    fn anime_progress_is_the_signed_in_accounts_only() {
+        use tracker::{ListStatus, MediaKind as RKind, fake};
+        let lists = RemoteSnapshot {
+            entries: vec![
+                fake::entry(RKind::Anime, 1, "Example Anime", ListStatus::Current, 4),
+                fake::entry(RKind::Manga, 2, "Example Manga", ListStatus::Current, 9),
+                fake::entry(RKind::Anime, 3, "Example Anime 2", ListStatus::Planning, 0),
+            ],
+            owner: Some(UserId(7)),
+            ..RemoteSnapshot::default()
+        };
+        assert_eq!(
+            anime_progress(&lists, Some(UserId(7))),
+            [(tracker::RemoteId(1), 4), (tracker::RemoteId(3), 0)]
+        );
+        assert_eq!(
+            anime_progress(&lists, Some(UserId(8))),
+            Vec::new(),
+            "another account's"
+        );
+        assert_eq!(anime_progress(&lists, None), Vec::new(), "signed out");
+        let unowned = RemoteSnapshot {
+            owner: None,
+            ..lists
+        };
+        assert_eq!(anime_progress(&unowned, None), Vec::new());
+    }
 
     #[gpui::test]
     fn an_account_gone_takes_its_kept_answers_with_it(cx: &mut TestAppContext) {

@@ -872,6 +872,88 @@ fn another_episode_of_a_cached_batch_is_selected_in_place() {
 }
 
 #[test]
+fn files_added_later_are_recorded_with_what_they_are() {
+    let f = Fixture::new();
+    // Episode 2 and its subtitles were not chosen: no role recorded.
+    let mut files = batch();
+    for file in &mut files {
+        if matches!(file.index, 2 | 3) {
+            file.anime = None;
+        }
+    }
+    let id = f
+        .store
+        .download_add(
+            &new_download(7, MediaKind::Anime, DownloadPurpose::Cache),
+            files,
+        )
+        .unwrap()
+        .id;
+    // A companion naming a file that is no video: refused, nothing kept.
+    assert!(matches!(
+        f.store.download_select_anime_files(
+            id,
+            &[(3, Some(anime(FileRole::Subtitle, Some(2), Some(2))))]
+        ),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        f.store
+            .download_select_anime_files(id, &[(3, Some(anime(FileRole::Video, Some(0), None)))]),
+        Err(Error::Invalid(_))
+    ));
+    let stored = f.store.download_files(id).unwrap();
+    assert!(!stored[3].selected && stored[3].anime.is_none());
+    assert_eq!(f.store.download(id).unwrap().unwrap().selected_bytes, 1_015);
+    // The companion before its video: recorded after it.
+    f.store
+        .download_select_anime_files(
+            id,
+            &[
+                (3, Some(anime(FileRole::Subtitle, Some(2), Some(2)))),
+                (2, Some(anime(FileRole::Video, None, Some(2)))),
+                // One recorded already keeps what it was.
+                (0, Some(anime(FileRole::Audio, None, None))),
+            ],
+        )
+        .unwrap();
+    let stored = f.store.download_files(id).unwrap();
+    assert!(stored.iter().all(|f| f.selected));
+    assert_eq!(stored[0].anime, Some(anime(FileRole::Video, None, Some(1))));
+    assert_eq!(stored[2].anime, Some(anime(FileRole::Video, None, Some(2))));
+    assert_eq!(
+        stored[3].anime,
+        Some(anime(FileRole::Subtitle, Some(2), Some(2)))
+    );
+    assert_eq!(f.store.download(id).unwrap().unwrap().selected_bytes, 3_035);
+    // A manga download has no roles.
+    let manga = f
+        .store
+        .download_add(
+            &new_download(8, MediaKind::Manga, DownloadPurpose::Download),
+            vec![NewFile {
+                index: 0,
+                rel_path: PathBuf::from("v01.cbz"),
+                size: 10,
+                selected: false,
+                volumes: None,
+                anime: None,
+            }],
+        )
+        .unwrap()
+        .id;
+    assert!(matches!(
+        f.store
+            .download_select_anime_files(manga, &[(0, Some(anime(FileRole::Video, None, None)))]),
+        Err(Error::Invalid(_))
+    ));
+    f.store
+        .download_select_anime_files(manga, &[(0, None)])
+        .unwrap();
+    assert!(f.store.download_files(manga).unwrap()[0].selected);
+}
+
+#[test]
 fn a_cached_stream_is_never_placed_until_promoted() {
     let f = Fixture::new();
     let id = add(&f.store, 1, DownloadPurpose::Cache);

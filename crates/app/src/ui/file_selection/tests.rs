@@ -76,6 +76,14 @@ impl Downloads {
         let mut setup = Setup::new(store.clone(), root, notify);
         setup.launcher = Arc::clone(&launcher) as Arc<dyn Launch>;
         setup.network.dht = true;
+        // Anime downloads and the stream cache, each with its root.
+        let anime = dir.path().join("Anime");
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&anime).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        setup.anime_engine_root = Some(anime.join(".engine"));
+        setup.cache_root = Some(cache);
+        setup.tracker = Some(domain::tracker::TrackerKey::new("fake").unwrap());
         let service = DownloadService::new(setup);
         Self {
             dir,
@@ -281,6 +289,7 @@ fn a_magnet_is_read_then_the_chosen_files_start_once(cx: &mut TestAppContext) {
         }),
         local: None,
         title: Some("Example Manga".to_owned()),
+        anime: None,
     };
     let mut d = open(request, backend(&feeds, &downloads, roomy), cx);
     d.choosing();
@@ -350,6 +359,7 @@ fn cancel_during_the_wait_closes_and_ends_it(cx: &mut TestAppContext) {
                     work: None,
                     local: None,
                     title: Some("Example Manga".to_owned()),
+                    anime: None,
                 },
                 backend,
                 window,
@@ -394,6 +404,7 @@ fn a_magnet_with_nowhere_to_ask_is_said_in_our_words(cx: &mut TestAppContext) {
             work: None,
             local: None,
             title: Some("Example Manga".to_owned()),
+            anime: None,
         },
         backend(&feeds, &downloads, roomy),
         cx,
@@ -442,6 +453,7 @@ fn the_library_decides_what_starts_chosen(cx: &mut TestAppContext) {
             work: None,
             local: Some(work),
             title: Some("Example Manga".to_owned()),
+            anime: None,
         },
         backend(&feeds, &downloads, roomy),
         cx,
@@ -477,6 +489,7 @@ fn the_parts_of_a_magnet_link_left_out_are_counted_in_one_line(cx: &mut TestAppC
             work: None,
             local: None,
             title: Some("Example Manga".to_owned()),
+            anime: None,
         },
         backend(&feeds, &downloads, roomy),
         cx,
@@ -507,6 +520,7 @@ fn a_whole_magnet_link_says_nothing_of_parts(cx: &mut TestAppContext) {
             work: None,
             local: None,
             title: Some("Example Manga".to_owned()),
+            anime: None,
         },
         backend(&feeds, &downloads, roomy),
         cx,
@@ -532,6 +546,7 @@ fn a_rar_file_is_chosen_when_it_can_be_repacked(cx: &mut TestAppContext) {
             work: None,
             local: None,
             title: Some("Example Manga".to_owned()),
+            anime: None,
         },
         repacking,
         cx,
@@ -557,6 +572,7 @@ fn unreadable_files_cannot_be_chosen_even_by_select_all(cx: &mut TestAppContext)
             work: None,
             local: None,
             title: Some("Example Manga".to_owned()),
+            anime: None,
         },
         backend(&feeds, &downloads, roomy),
         cx,
@@ -588,6 +604,7 @@ fn too_little_room_is_said_inline_and_blocks_the_start(cx: &mut TestAppContext) 
             work: None,
             local: None,
             title: Some("Example Manga".to_owned()),
+            anime: None,
         },
         backend(&feeds, &downloads, tight),
         cx,
@@ -628,6 +645,7 @@ fn the_first_download_shows_the_notice_once(cx: &mut TestAppContext) {
         work: None,
         local: None,
         title: Some("Example Manga".to_owned()),
+        anime: None,
     };
     let backend = backend(&feeds, &downloads, roomy);
     let mut d = open(request(&first), backend.clone(), cx);
@@ -712,6 +730,7 @@ fn the_notice_leads_to_the_network_settings(cx: &mut TestAppContext) {
             work: None,
             local: None,
             title: Some("Example Manga".to_owned()),
+            anime: None,
         },
         backend(&feeds, &downloads, roomy),
         cx,
@@ -776,6 +795,7 @@ fn a_torrent_file_comes_through_its_own_feed(cx: &mut TestAppContext) {
             work: None,
             local: None,
             title: Some("Example Manga".to_owned()),
+            anime: None,
         },
         backend(&feeds, &downloads, roomy),
         cx,
@@ -812,6 +832,7 @@ fn a_feed_that_is_gone_or_a_missing_library_is_said(cx: &mut TestAppContext) {
         work: None,
         local: None,
         title: Some("Example Manga".to_owned()),
+        anime: None,
     };
     let mut d = open(request.clone(), backend(&feeds, &downloads, roomy), cx);
     d.settle("failed", |v| matches!(v.step(), Step::Failed(_)));
@@ -860,6 +881,7 @@ fn thousands_of_files_draw_only_the_rows_in_view(cx: &mut TestAppContext) {
             work: None,
             local: None,
             title: Some("Example Manga".to_owned()),
+            anime: None,
         },
         backend(&feeds, &downloads, roomy),
         cx,
@@ -909,6 +931,7 @@ fn a_listed_torrent_draws_no_frame_while_idle(cx: &mut TestAppContext) {
             work: None,
             local: None,
             title: Some("Example Manga".to_owned()),
+            anime: None,
         },
         backend(&feeds, &downloads, roomy),
         cx,
@@ -937,6 +960,7 @@ fn the_dialog_is_centred_and_fits_from_360_to_2560(cx: &mut TestAppContext) {
         work: None,
         local: None,
         title: Some("Example Manga".to_owned()),
+        anime: None,
     };
     let mut d = open(request, backend(&feeds, &downloads, roomy), cx);
     d.choosing();
@@ -964,5 +988,625 @@ fn the_dialog_is_centred_and_fits_from_360_to_2560(cx: &mut TestAppContext) {
                 "{w}: {part} inside the dialog"
             );
         }
+    }
+}
+
+// The anime file selection (flows G3 and G4).
+
+mod anime {
+    use domain::download::{DownloadPurpose, FileRole};
+    use parser::episode_match::EntryHoldings;
+    use tracker::MediaFormat;
+
+    use super::*;
+    use crate::services::{
+        anime::{AnimeHoldings, Episodes},
+        selection::anime::Mode,
+    };
+
+    const ENTRY: tracker::RemoteId = tracker::RemoteId(1);
+
+    fn ep(n: u32) -> EpisodeNumber {
+        EpisodeNumber::whole(n).unwrap()
+    }
+
+    /// A batch: episodes 3, 5 (with two subtitles) and 6, two fonts, a
+    /// creditless opening in a container M3 does not play, and a note.
+    fn batch(seed: u8) -> Metainfo {
+        Metainfo::from_torrent(&torrent_bytes(
+            "Example Anime",
+            &[
+                ("Example Anime - 03.mkv", 3000),
+                ("Example Anime - 05.mkv", 5000),
+                ("Example Anime - 05.en.ass", 50),
+                ("Example Anime - 05.es-419.ass", 40),
+                ("Example Anime - 06.mkv", 6000),
+                ("Fonts/Example Sans.ttf", 300),
+                ("Fonts/Example Serif.otf", 200),
+                ("Example Anime - NCOP.avi", 900),
+                ("readme.txt", 10),
+            ],
+            seed,
+        ))
+        .unwrap()
+    }
+
+    /// One episode and its subtitles.
+    fn single(seed: u8) -> Metainfo {
+        Metainfo::from_torrent(&torrent_bytes(
+            "Example Anime",
+            &[
+                ("Example Anime - 04.mkv", 4000),
+                ("Example Anime - 04.en.ass", 30),
+            ],
+            seed,
+        ))
+        .unwrap()
+    }
+
+    /// The pick of `m` for `mode`, episode 3 on disk.
+    fn request(
+        feed: &crate::feeds::FeedId,
+        m: &Metainfo,
+        mode: Mode,
+        wanted: Option<EpisodeNumber>,
+    ) -> OpenFiles {
+        let mut picked = magnet_pick(feed, m);
+        picked.release.item.title = "[Example Subs] Example Anime (01-12)".into();
+        let mut have = AnimeHoldings::default();
+        have.entries.push((
+            ENTRY,
+            EntryHoldings {
+                owned: [ep(3)].into(),
+                watched: 0,
+            },
+        ));
+        OpenFiles {
+            picked,
+            have: Holdings::default(),
+            work: Some(tracker::sync::WorkKey {
+                kind: tracker::MediaKind::Anime,
+                id: ENTRY,
+            }),
+            local: None,
+            title: Some("Example Anime".to_owned()),
+            anime: Some(Box::new(AnimeFiles {
+                mode,
+                episodes: Episodes::new(ENTRY, Some(MediaFormat::Tv), Some(12), None),
+                have,
+                reading: None,
+                wanted,
+                auto: false,
+            })),
+        }
+    }
+
+    fn rows(d: &mut Dialog<'_>) -> Vec<AnimeRow> {
+        d.view.read_with(d.cx, |v, _| v.anime_rows().to_vec())
+    }
+
+    fn chosen_videos(d: &mut Dialog<'_>) -> Vec<bool> {
+        d.view.read_with(d.cx, |v, _| {
+            let c = v.anime_choice().unwrap();
+            (0..c.videos().len()).map(|i| c.is_chosen(i)).collect()
+        })
+    }
+
+    fn footer(d: &mut Dialog<'_>) -> (String, String) {
+        d.view.read_with(d.cx, |v, cx| {
+            let (count, bytes) = v.chosen();
+            let (summary, label) = v.footer_text(count, bytes, cx);
+            (summary.unwrap().to_string(), label.unwrap().to_string())
+        })
+    }
+
+    #[gpui::test]
+    fn a_batch_lists_videos_with_their_companions_to_download(cx: &mut TestAppContext) {
+        globals(cx, true);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = batch(1);
+        downloads.publish(&m);
+        let mut d = open(
+            request(&feed, &m, Mode::Download, None),
+            backend(&feeds, &downloads, roomy),
+            cx,
+        );
+        d.choosing();
+        assert_eq!(
+            rows(&mut d),
+            [
+                AnimeRow::Video(0),
+                AnimeRow::Video(1),
+                AnimeRow::Companion(1, 0),
+                AnimeRow::Companion(1, 1),
+                AnimeRow::Video(2),
+                AnimeRow::Fonts,
+                AnimeRow::Unplayable(0),
+                AnimeRow::Unplayable(1),
+            ]
+        );
+        // Episode 3 is on disk: left out, with its badge.
+        assert_eq!(chosen_videos(&mut d), [false, true, true]);
+        assert!(d.drawn("files-badge-0"), "on disk");
+        assert!(
+            d.drawn("files-badge-6") && d.drawn("files-badge-7"),
+            "not playable"
+        );
+        assert!(d.drawn("files-all") && d.drawn("files-free"));
+        assert_eq!(
+            footer(&mut d),
+            (
+                "2 episodes · 11.3 KiB".to_owned(),
+                "Download 2 episodes".to_owned()
+            )
+        );
+        // A companion follows its video: a click on it does nothing; one
+        // on a video takes it.
+        d.click("files-row-2");
+        assert_eq!(chosen_videos(&mut d), [false, true, true]);
+        d.click("files-row-6");
+        d.click("files-row-0");
+        assert_eq!(chosen_videos(&mut d), [true, true, true]);
+        d.click("files-none");
+        assert_eq!(chosen_videos(&mut d), [false, false, false]);
+        d.click("files-all");
+        d.click("files-row-0");
+        assert_eq!(chosen_videos(&mut d), [false, true, true]);
+
+        d.click("files-download");
+        d.settle("started", |v| v.started);
+        let events = d.events.borrow().clone();
+        let [FilesEvent::Started(id)] = events.as_slice() else {
+            panic!("one start: {events:?}");
+        };
+        let stored = downloads.store.download(*id).unwrap().unwrap();
+        assert_eq!(stored.purpose, DownloadPurpose::Download);
+        let files = downloads.store.download_files(*id).unwrap();
+        let selected: Vec<bool> = files.iter().map(|f| f.selected).collect();
+        assert_eq!(
+            selected,
+            [false, true, true, true, true, true, true, false, false]
+        );
+        let roles: Vec<_> = files
+            .iter()
+            .map(|f| f.anime.map(|a| (a.role, a.companion_of)))
+            .collect();
+        assert_eq!(roles[1], Some((FileRole::Video, None)));
+        assert_eq!(roles[2], Some((FileRole::Subtitle, Some(1))));
+        assert_eq!(roles[5], Some((FileRole::Font, None)));
+        let five = files[1].anime.unwrap();
+        assert_eq!(
+            five.episodes,
+            Some(domain::episode::EpisodeRange::single(ep(5)))
+        );
+    }
+
+    #[gpui::test]
+    fn play_chooses_one_episode_and_streams_it_with_what_goes_with_it(cx: &mut TestAppContext) {
+        globals(cx, true);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = batch(2);
+        downloads.publish(&m);
+        let mut d = open(
+            request(&feed, &m, Mode::Play, Some(ep(5))),
+            backend(&feeds, &downloads, roomy),
+            cx,
+        );
+        d.choosing();
+        assert_eq!(chosen_videos(&mut d), [false, true, false]);
+        // The fonts come under the chosen episode; no choosing all.
+        assert_eq!(
+            rows(&mut d),
+            [
+                AnimeRow::Video(0),
+                AnimeRow::Video(1),
+                AnimeRow::Companion(1, 0),
+                AnimeRow::Companion(1, 1),
+                AnimeRow::Fonts,
+                AnimeRow::Video(2),
+                AnimeRow::Unplayable(0),
+                AnimeRow::Unplayable(1),
+            ]
+        );
+        assert!(!d.drawn("files-all") && !d.drawn("files-none"));
+        assert_eq!(footer(&mut d).1, "Play episode 5");
+        // Another episode instead: the fonts follow it.
+        d.click("files-row-5");
+        assert_eq!(chosen_videos(&mut d), [false, false, true]);
+        assert_eq!(rows(&mut d)[5], AnimeRow::Fonts);
+        let (summary, label) = footer(&mut d);
+        assert!(summary.starts_with("Episode 6 · "), "{summary}");
+        assert_eq!(label, "Play episode 6");
+        // The chosen one stays chosen.
+        d.click("files-row-4");
+        assert_eq!(chosen_videos(&mut d), [false, false, true]);
+
+        d.click("files-download");
+        d.settle("started", |v| v.started);
+        let events = d.events.borrow().clone();
+        let [FilesEvent::Play(started)] = events.as_slice() else {
+            panic!("one play: {events:?}");
+        };
+        assert_eq!(started.files.video, 4);
+        assert_eq!(started.files.episode, Some(ep(6)));
+        assert_eq!(started.files.companions, Vec::new());
+        assert_eq!(started.files.fonts, [5, 6]);
+        assert_eq!(started.work_title.as_deref(), Some("Example Anime"));
+        let title = d.cx.update(|_, cx| started.title(cx));
+        assert_eq!(title, "Example Anime · Episode 6");
+        let stored = downloads.store.download(started.download).unwrap().unwrap();
+        assert_eq!(stored.purpose, DownloadPurpose::Cache);
+        let files = downloads.store.download_files(started.download).unwrap();
+        let selected: Vec<usize> = files
+            .iter()
+            .filter(|f| f.selected)
+            .map(|f| usize::try_from(f.index).unwrap())
+            .collect();
+        assert_eq!(selected, [4, 5, 6], "only that episode and the fonts");
+    }
+
+    #[gpui::test]
+    fn play_on_one_video_starts_once_it_is_read(cx: &mut TestAppContext) {
+        globals(cx, true);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = single(3);
+        downloads.publish(&m);
+        let mut d = open(
+            request(&feed, &m, Mode::Play, None),
+            backend(&feeds, &downloads, roomy),
+            cx,
+        );
+        d.settle("started", |v| v.started);
+        assert_eq!(d.starts(), 1);
+        let events = d.events.borrow().clone();
+        let [FilesEvent::Play(started)] = events.as_slice() else {
+            panic!("one play: {events:?}");
+        };
+        assert_eq!(started.files.video, 0);
+        assert_eq!(started.files.episode, Some(ep(4)));
+        let played = started.companions();
+        assert_eq!(played.len(), 1);
+        assert_eq!(played[0].file, 1);
+        assert_eq!(played[0].role, domain::library::CompanionRole::Subtitle);
+        assert_eq!(played[0].language.as_deref(), Some("en"));
+        assert_eq!(played[0].label, None);
+        // Never the release's name (ADR 0022): with no work title the
+        // episode alone, a blank one as none; with no episode, the work
+        // alone.
+        let mut plain = (**started).clone();
+        plain.work_title = None;
+        assert_eq!(d.cx.update(|_, cx| plain.title(cx)), "Episode 4");
+        plain.work_title = Some("  ".into());
+        assert_eq!(d.cx.update(|_, cx| plain.title(cx)), "Episode 4");
+        plain.work_title = Some("Example Anime".into());
+        plain.files.episode = None;
+        assert_eq!(d.cx.update(|_, cx| plain.title(cx)), "Example Anime");
+        plain.work_title = None;
+        assert_eq!(d.cx.update(|_, cx| plain.title(cx)), "Video");
+        assert_eq!(
+            started
+                .files
+                .companions
+                .iter()
+                .map(|c| c.file)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+    }
+
+    #[gpui::test]
+    fn the_first_play_shows_the_notice_first(cx: &mut TestAppContext) {
+        globals(cx, false);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = single(4);
+        downloads.publish(&m);
+        let mut d = open(
+            request(&feed, &m, Mode::Play, None),
+            backend(&feeds, &downloads, roomy),
+            cx,
+        );
+        d.settle("the notice", |v| *v.step() == Step::Notice);
+        assert_eq!(d.starts(), 0);
+        d.click("files-continue");
+        d.settle("started", |v| v.started);
+        assert!(matches!(
+            d.events.borrow().as_slice(),
+            [FilesEvent::Play(_)]
+        ));
+    }
+
+    #[gpui::test]
+    fn a_play_title_names_the_choice(cx: &mut TestAppContext) {
+        globals(cx, true);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = batch(5);
+        downloads.publish(&m);
+        let mut d = open(
+            request(&feed, &m, Mode::Play, None),
+            backend(&feeds, &downloads, roomy),
+            cx,
+        );
+        d.choosing();
+        // No episode wanted, none watched: the first not on disk.
+        assert_eq!(chosen_videos(&mut d), [false, true, false]);
+        let title = d.view.read_with(d.cx, |v, cx| {
+            cx.t(if v.playing() {
+                "files-ep-title"
+            } else {
+                "files-title"
+            })
+            .to_string()
+        });
+        assert_eq!(title, "Choose an episode");
+        assert!(d.drawn("files-title"));
+    }
+
+    #[gpui::test]
+    fn at_360_px_the_rows_fit(cx: &mut TestAppContext) {
+        globals(cx, true);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = batch(6);
+        downloads.publish(&m);
+        let mut d = open(
+            request(&feed, &m, Mode::Download, None),
+            backend(&feeds, &downloads, roomy),
+            cx,
+        );
+        d.cx.simulate_resize(size(px(360.0), px(800.0)));
+        d.choosing();
+        let dialog = d.cx.debug_bounds("file-selection").unwrap();
+        assert!(dialog.left() >= px(0.0) && dialog.right() <= px(360.0));
+        for ix in [0, 1, 2] {
+            let row = d.cx.debug_bounds(leak(&format!("files-row-{ix}"))).unwrap();
+            assert!(row.right() <= dialog.right(), "{ix}: {row:?}");
+        }
+        // A companion sits in from its video.
+        let video = d.cx.debug_bounds("files-row-1").unwrap();
+        let companion = d.cx.debug_bounds("files-row-2").unwrap();
+        assert!(companion.left() > video.left());
+    }
+
+    #[test]
+    fn rows_put_the_fonts_by_the_mode() {
+        let m = batch(7);
+        let on = Episodes::new(ENTRY, Some(MediaFormat::Tv), Some(12), None);
+        let have = AnimeHoldings::default();
+        let context = crate::services::selection::anime::Context {
+            episodes: &on,
+            have: &have,
+            release: None,
+        };
+        let play = AnimeChoice::play(&m, context, Some(ep(3)));
+        assert_eq!(anime_rows(&play)[1], AnimeRow::Fonts);
+        let download = AnimeChoice::download(&m, context);
+        let rows = anime_rows(&download);
+        assert_eq!(rows[5], AnimeRow::Fonts);
+        assert_eq!(rows.iter().filter(|r| **r == AnimeRow::Fonts).count(), 1);
+        // No fonts, no row.
+        let none = AnimeChoice::download(&single(8), context);
+        assert!(!anime_rows(&none).contains(&AnimeRow::Fonts));
+    }
+
+    /// One-click Play's pick, wanting `wanted`.
+    fn auto_request(
+        feed: &crate::feeds::FeedId,
+        m: &Metainfo,
+        wanted: Option<EpisodeNumber>,
+    ) -> OpenFiles {
+        let mut r = request(feed, m, Mode::Play, wanted);
+        if let Some(a) = r.anime.as_mut() {
+            a.auto = true;
+        }
+        r
+    }
+
+    #[gpui::test]
+    fn one_click_play_starts_the_wanted_episode_of_a_batch_unseen(cx: &mut TestAppContext) {
+        globals(cx, true);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = batch(2);
+        downloads.publish(&m);
+        let mut d = open(
+            auto_request(&feed, &m, Some(ep(5))),
+            backend(&feeds, &downloads, roomy),
+            cx,
+        );
+        assert!(d.view.read_with(d.cx, |v, _| v.unattended()), "reading");
+        d.settle("started", |v| v.started);
+        assert!(d.view.read_with(d.cx, |v, _| v.unattended()), "started");
+        let events = d.events.borrow().clone();
+        let [FilesEvent::Play(started)] = events.as_slice() else {
+            panic!("one play: {events:?}");
+        };
+        assert_eq!(started.files.episode, Some(ep(5)));
+    }
+
+    #[gpui::test]
+    fn one_click_play_shows_the_files_when_the_episode_is_not_there(cx: &mut TestAppContext) {
+        globals(cx, true);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = batch(2);
+        downloads.publish(&m);
+        let mut d = open(
+            auto_request(&feed, &m, Some(ep(9))),
+            backend(&feeds, &downloads, roomy),
+            cx,
+        );
+        d.choosing();
+        assert_eq!(d.starts(), 0);
+        assert!(!d.view.read_with(d.cx, |v, _| v.unattended()));
+    }
+
+    #[gpui::test]
+    fn one_click_play_shows_the_notice_the_first_time(cx: &mut TestAppContext) {
+        globals(cx, false);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = batch(2);
+        downloads.publish(&m);
+        let mut d = open(
+            auto_request(&feed, &m, Some(ep(5))),
+            backend(&feeds, &downloads, roomy),
+            cx,
+        );
+        d.settle("the notice", |v| *v.step() == Step::Notice);
+        assert!(!d.view.read_with(d.cx, |v, _| v.unattended()));
+        assert_eq!(d.starts(), 0);
+    }
+
+    #[gpui::test]
+    fn focus_stays_on_the_episode_chosen_to_play_when_its_row_moves(cx: &mut TestAppContext) {
+        globals(cx, true);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = batch(9);
+        downloads.publish(&m);
+        let mut d = open(
+            request(&feed, &m, Mode::Play, Some(ep(5))),
+            backend(&feeds, &downloads, roomy),
+            cx,
+        );
+        d.choosing();
+        // Episode 6 is row 5, after the fonts under episode 5. Choosing it
+        // moves the fonts under it, and it up to row 4: focus goes with
+        // it, not to the fonts row, which takes none.
+        assert_eq!(rows(&mut d)[5], AnimeRow::Video(2));
+        d.click("files-row-5");
+        assert_eq!(chosen_videos(&mut d), [false, false, true]);
+        assert_eq!(rows(&mut d)[4], AnimeRow::Video(2));
+        let at = d.cx.update(|window, cx| d.view.read(cx).focused(window));
+        assert_eq!(at, Some(4));
+        // And Tab goes on from there.
+        d.cx.simulate_keystrokes("shift-tab");
+        d.cx.run_until_parked();
+        let at = d.cx.update(|window, cx| d.view.read(cx).focused(window));
+        assert_eq!(at, Some(1));
+    }
+
+    /// The first event of a dialog for `mode` on `m`, `wanted` chosen,
+    /// once it started.
+    fn start_once(
+        cx: &mut TestAppContext,
+        feeds: &Feeds,
+        feed: &crate::feeds::FeedId,
+        downloads: &Downloads,
+        m: &Metainfo,
+        mode: Mode,
+        wanted: Option<EpisodeNumber>,
+    ) -> FilesEvent {
+        let mut d = open(
+            request(feed, m, mode, wanted),
+            backend(feeds, downloads, roomy),
+            cx,
+        );
+        d.choosing();
+        d.click("files-download");
+        d.settle("started", |v| v.started || v.error.is_some());
+        let error = d.view.read_with(d.cx, |v, _| v.error.clone());
+        assert_eq!(error, None, "no error");
+        let events = d.events.borrow().clone();
+        let [event] = events.as_slice() else {
+            panic!("one event: {events:?}");
+        };
+        event.clone()
+    }
+
+    fn selected(downloads: &Downloads, id: DownloadId) -> Vec<u32> {
+        downloads
+            .store
+            .download_files(id)
+            .unwrap()
+            .iter()
+            .filter(|f| f.selected)
+            .map(|f| f.index)
+            .collect()
+    }
+
+    #[gpui::test]
+    fn play_on_another_episode_of_a_cached_batch_joins_its_download(cx: &mut TestAppContext) {
+        globals(cx, true);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = batch(10);
+        downloads.publish(&m);
+        let FilesEvent::Play(first) =
+            start_once(cx, &feeds, &feed, &downloads, &m, Mode::Play, Some(ep(5)))
+        else {
+            panic!("a play");
+        };
+        assert_eq!(selected(&downloads, first.download), [1, 2, 3, 5, 6]);
+        let FilesEvent::Play(next) =
+            start_once(cx, &feeds, &feed, &downloads, &m, Mode::Play, Some(ep(6)))
+        else {
+            panic!("a play");
+        };
+        assert_eq!(next.download, first.download, "the same download");
+        assert_eq!(next.files.video, 4);
+        assert_eq!(selected(&downloads, next.download), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(downloads.store.downloads().unwrap().len(), 1);
+        let files = downloads.store.download_files(next.download).unwrap();
+        let six = files[4].anime.expect("its role recorded");
+        assert_eq!(six.role, FileRole::Video);
+        assert_eq!(
+            six.episodes,
+            Some(domain::episode::EpisodeRange::single(ep(6)))
+        );
+        // The same episode again: played from what is there.
+        let FilesEvent::Play(again) =
+            start_once(cx, &feeds, &feed, &downloads, &m, Mode::Play, Some(ep(5)))
+        else {
+            panic!("a play");
+        };
+        assert_eq!(again.download, first.download);
+        assert_eq!(again.files.video, 1);
+        assert_eq!(selected(&downloads, again.download), [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[gpui::test]
+    fn download_of_a_cached_batch_keeps_it(cx: &mut TestAppContext) {
+        globals(cx, true);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = batch(11);
+        downloads.publish(&m);
+        // The anime folder there from the start: the engine here keeps
+        // nothing over a restart, which a root made later would cause.
+        std::fs::create_dir_all(downloads.dir.path().join("Anime").join(".engine")).unwrap();
+        let FilesEvent::Play(played) =
+            start_once(cx, &feeds, &feed, &downloads, &m, Mode::Play, Some(ep(5)))
+        else {
+            panic!("a play");
+        };
+        // Episodes 5 and 6 chosen, 3 on disk.
+        let FilesEvent::Started(id) =
+            start_once(cx, &feeds, &feed, &downloads, &m, Mode::Download, None)
+        else {
+            panic!("a start");
+        };
+        assert_eq!(id, played.download, "the same download");
+        let stored = downloads.store.download(id).unwrap().unwrap();
+        assert_eq!(stored.purpose, DownloadPurpose::Download, "kept");
+        assert_eq!(selected(&downloads, id), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(downloads.store.downloads().unwrap().len(), 1);
     }
 }
