@@ -415,6 +415,8 @@ impl HomeView {
     pub(crate) fn set_clock(&mut self, wall: SystemTime, cx: &mut Context<Self>) {
         self.clock = Some((wall, cx.background_executor().now()));
         self.rebuild(cx);
+        // What is on screen was drawn by the system clock.
+        cx.notify();
     }
 
     /// Frames Home drew, for tests.
@@ -3153,7 +3155,17 @@ mod tests {
     /// nothing redraws it in between.
     #[gpui::test]
     fn the_countdown_ticks_once_a_minute_and_idles_between(cx: &mut TestAppContext) {
-        let wall = SystemTime::now();
+        // Today's local noon: the real time would put Home's midnight
+        // rebuild inside the minutes this test counts frames over.
+        let tz = jiff::tz::TimeZone::system();
+        let noon = jiff::Timestamp::now()
+            .to_zoned(tz.clone())
+            .date()
+            .at(12, 0, 0, 0)
+            .to_zoned(tz)
+            .unwrap()
+            .timestamp();
+        let wall = SystemTime::from(noon);
         let at = wall + Duration::from_mins(130);
         let entries = vec![entry(RKind::Anime, 1, ListStatus::Current, 3)];
         let (view, cx) = arranged(entries, vec![on_air(1, 4, at)], wall, 1600.0, cx);
