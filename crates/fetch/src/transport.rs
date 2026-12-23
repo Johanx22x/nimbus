@@ -9,6 +9,7 @@
 //!
 //! - HTTPS only, enforced by ureq as well as by the URL checks;
 //! - redirects are returned as is, so the fetcher decides;
+//! - no proxy from the environment;
 //! - no cookie store (ureq's `cookies` feature is off) and no
 //!   decompression (no `gzip` feature), so a compressed bomb cannot grow;
 //! - connect and per-read timeouts, and a total deadline per fetch that
@@ -82,6 +83,11 @@ impl Ureq {
         let config = ureq::Agent::config_builder()
             .tls_config(tls)
             .https_only(https_only)
+            // ureq reads a proxy from the environment by default
+            // (`HTTPS_PROXY`, `ALL_PROXY`, ...); the proxy would then
+            // resolve and connect, and the host checks would apply to a
+            // host nobody vetted.
+            .proxy(None)
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_resolve(Some(cap(limits.connect_timeout)))

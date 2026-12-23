@@ -19,25 +19,27 @@ spike has proposed a change that the maintainer has not decided yet.
 |---|---|---|---|
 | GPUI, gpui_platform | Apache-2.0 | UI framework | in use (app) |
 | GPUI Kit | Apache-2.0 | UI components | planned (S1); evaluated for the app shell and not adopted yet: its styled components would pre-empt the M1 design, and it brings its own i18n and many dependencies |
-| librqbit | Apache-2.0 | BitTorrent engine | planned (S3) |
+| librqbit (and its own crates: librqbit-core, -dht, -bencode, -peer-protocol, -tracker-comms, -utp and others) | Apache-2.0 | BitTorrent engine (`torrent::Session`), version 9.1.0 pinned, with only the `rust-tls` feature: SHA-1 and HTTPS trackers on rustls and aws-lc-rs, no openssl. Brings reqwest, governor, dashmap and axum (through axum-extra) among others; the HTTP API is off | in use (`torrent`) |
+| tokio | MIT | The engine's own runtime, which librqbit needs (already in the tree through it) | in use (`torrent`) |
 | anitomy-ng | MPL-2.0 | Anime release-name parsing; manga release names use our own parser (`parser::release`, ADR 0021) | planned (M3) |
 | rusqlite, libsqlite3-sys (bundled SQLite) | MIT; SQLite is public domain | Storage (`storage` crate) | in use (M1) |
 | rusqlite_migration | Apache-2.0 | Schema migrations (`storage` crate) | in use (M1) |
 | image | MIT OR Apache-2.0 | Image decoding (JPEG, PNG, WebP, GIF) | in use (`reader`, app) |
 | fast_image_resize | MIT OR Apache-2.0 | Downscaling pages | in use (`reader`) |
-| zip | MIT | CBZ and EPUB archives; writing the generated test CBZ | in use (`reader`; app tests and the `reader-view` example) |
+| zip | MIT | CBZ and EPUB archives; writing the generated test CBZ | in use (`reader`; app and `torrent` tests, and the `reader-view` example) |
 | rbook | Apache-2.0 | EPUB package parsing | in use (`reader`) |
 | quick-xml | MIT | Scanning EPUB page markup for images; reading RSS, Atom and Torznab feeds (ADR 0017) | in use (`reader`, `sources`) |
 | thiserror | MIT OR Apache-2.0 | Error types | in use (`reader`, `fetch`, `sources`) |
 | libc | MIT OR Apache-2.0 | Opening folder pages without following links or blocking | in use (`reader`) |
 | oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak), ADR 0006; feed API keys, ADR 0018 | in use (`tracker`, app) |
 | futures-lite | Apache-2.0 OR MIT | Runs oo7's async calls to completion | in use (`tracker`, app) |
-| ureq | MIT OR Apache-2.0 | Blocking HTTPS client for the tracker API and cover images | in use (`tracker`, `fetch`) |
+| ureq | MIT OR Apache-2.0 | Blocking HTTPS client for the tracker API, cover images and feeds | in use (`tracker`, `fetch`, `sources`) |
 | url | MIT OR Apache-2.0 | Validating feed URL templates and feed links (already in the tree through ureq) | in use (`sources`) |
-| icu_normalizer | Unicode-3.0 | NFKC normalisation, so torrent paths that a file system would merge (case, NFC and NFD, compatibility forms) are refused as collisions. Already in the tree through url's IDNA support | in use (`torrent`) |
-| rustls | Apache-2.0 OR ISC OR MIT | TLS | in use (`tracker`, `fetch`) |
-| aws-lc-rs, aws-lc-sys | ISC AND (Apache-2.0 OR ISC); aws-lc-sys adds Apache-2.0, MIT, BSD-3-Clause and choices including MIT-0 | rustls crypto provider | in use (`tracker`, `fetch`) |
-| rustls-platform-verifier | MIT OR Apache-2.0 | Certificate checks against the system CA store | in use (`tracker`, `fetch`) |
+| icu_normalizer | Unicode-3.0 | NFKC normalisation, so torrent paths that a file system would merge (case, NFC and NFD, compatibility forms) are refused as collisions; release titles compared with a work's titles (ADR 0021). Already in the tree through url's IDNA support | in use (`torrent`, `parser`) |
+| icu_properties | Unicode-3.0 | Unicode general categories, so marks stay in their word when release titles are compared (ADR 0021). Already in the tree through icu_normalizer | in use (`parser`) |
+| rustls | Apache-2.0 OR ISC OR MIT | TLS | in use (`tracker`, `fetch`, `sources`) |
+| aws-lc-rs, aws-lc-sys | ISC AND (Apache-2.0 OR ISC); aws-lc-sys adds Apache-2.0, MIT, BSD-3-Clause and choices including MIT-0 | rustls crypto provider | in use (`tracker`, `fetch`, `sources`) |
+| rustls-platform-verifier | MIT OR Apache-2.0 | Certificate checks against the system CA store | in use (`tracker`, `fetch`, `sources`) |
 | sha2 | MIT OR Apache-2.0 | Image cache file names and content checks (`fetch`); content hashes of scanned chapter files, so a moved file keeps its progress (app); v2 info hashes (`torrent`). Already in the tree through oo7 | in use (`fetch`, app, `torrent`) |
 | sha1 | MIT OR Apache-2.0 | v1 info hashes of .torrent files and fetched metadata. sha2's RustCrypto sibling, on the same `digest` crate, so it adds one package | in use (`torrent`) |
 | serde_json | MIT OR Apache-2.0 | GraphQL request and response bodies; the list-edit dry run shown before confirming | in use (`tracker`, app) |
@@ -51,8 +53,8 @@ spike has proposed a change that the maintainer has not decided yet.
 | tracing, tracing-subscriber | MIT | Logs | in use (app) |
 | zbus | MIT | Single instance and link handoff over D-Bus (`org.freedesktop.Application`); reduce-motion preference from the Settings portal | in use (app) |
 | fluent-bundle, unic-langid | Apache-2.0 OR MIT | UI strings (Fluent) and language tags | in use (app) |
-| async-channel | Apache-2.0 OR MIT | Hands D-Bus, socket and worker events to the UI thread | in use (app) |
-| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`) | in use (app, `reader`) |
+| async-channel | Apache-2.0 OR MIT | Hands D-Bus, socket and worker events to the UI thread; the engine's stats stream | in use (app, `torrent`) |
+| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`); the engine root's owner check (`getuid`) | in use (app, `reader`, `torrent`) |
 | jiff | Unlicense OR MIT | Local days and times on Home: today, the seven days of "This week", airing times in the system time zone (already in the tree through GPUI); feed dates (RFC 2822, RFC 3339) | in use (app, `sources`) |
 | libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
 
@@ -71,8 +73,8 @@ bytes, and needs what general decoders do not promise together: a
 nesting cap enforced before recursion, a cap on the number of values,
 canonical integers and lengths, refused repeated keys, and the raw bytes
 of the info dictionary for the info hash. librqbit's own decoder
-(librqbit-bencode, Apache-2.0) comes with the engine in a later pull
-request and still parses what the engine receives; it is not used for the
+(librqbit-bencode, Apache-2.0) comes with the engine and still parses
+what the engine receives; it is not used for the
 check, which must not depend on the code it protects. Other bencode
 crates on crates.io were not evaluated for this pull request: no
 dependency was needed.
@@ -117,7 +119,7 @@ the About section's licence list leaves them out
 | Component | Licence | Use | Status |
 |---|---|---|---|
 | proptest | MIT OR Apache-2.0 | Property tests | in use (`parser`, `reader`, `sources` tests) |
-| tempfile | MIT OR Apache-2.0 | Temporary folders and files | in use (app, `fetch`, `reader`, `storage` tests) |
+| tempfile | MIT OR Apache-2.0 | Temporary folders and files | in use (app, `fetch`, `reader`, `storage`, `torrent` tests) |
 | fluent-syntax | Apache-2.0 OR MIT | Reads the Fluent files, to check that every locale has the same message ids | in use (app tests) |
 | libfuzzer-sys | (MIT OR Apache-2.0) AND NCSA | Runs the fuzz targets; bundles LLVM's libFuzzer, which is NCSA | in use (`fuzz/`, its own workspace, never built into the app) |
 | arbitrary | MIT OR Apache-2.0 | Pulled in by libfuzzer-sys | in use (`fuzz/`) |

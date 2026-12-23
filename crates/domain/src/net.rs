@@ -11,10 +11,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Whether `ip` is this machine or a network that is not the internet:
 /// unspecified, loopback, private (RFC 1918), shared (RFC 6598), link
-/// local, broadcast or multicast for IPv4; unspecified, loopback, unique
-/// local (`fc00::/7`), link local, site local or multicast for IPv6, and
-/// any IPv4 address mapped into IPv6 (`::ffff:0:0/96`, the NAT64 prefix
-/// `64:ff9b::/96`) that is one of the IPv4 ones.
+/// local, IETF protocol assignments (`192.0.0.0/24`), benchmarking
+/// (`198.18.0.0/15`), reserved (`240.0.0.0/4`, broadcast included) or
+/// multicast for IPv4; unspecified, loopback, the deprecated
+/// IPv4-compatible and IPv4-translated forms (`::/96`,
+/// `::ffff:0:0:0/96`), unique local (`fc00::/7`), link local, site local
+/// or multicast for IPv6, and any IPv4 address carried in IPv6 (mapped,
+/// `::ffff:0:0/96`; the NAT64 prefix `64:ff9b::/96`; 6to4, `2002::/16`)
+/// that is one of the IPv4 ones.
 #[must_use]
 pub fn is_local_ip(ip: IpAddr) -> bool {
     match ip {
@@ -29,10 +33,15 @@ fn is_local_v4(ip: Ipv4Addr) -> bool {
         || ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
-        || ip.is_broadcast()
         || ip.is_multicast()
         // Shared address space, 100.64.0.0/10 (carrier-grade NAT).
         || (a == 100 && (b & 0xc0) == 64)
+        // IETF protocol assignments, 192.0.0.0/24.
+        || ip.octets()[..3] == [192, 0, 0]
+        // Benchmarking, 198.18.0.0/15: often a lab or VPN network.
+        || (a == 198 && (b & 0xfe) == 18)
+        // Reserved, 240.0.0.0/4, with the broadcast address.
+        || a >= 240
 }
 
 fn is_local_v6(ip: &Ipv6Addr) -> bool {
@@ -40,13 +49,22 @@ fn is_local_v6(ip: &Ipv6Addr) -> bool {
         return is_local_v4(v4);
     }
     let segments = ip.segments();
+    let v4 = |hi: u16, lo: u16| {
+        let [o1, o2] = hi.to_be_bytes();
+        let [o3, o4] = lo.to_be_bytes();
+        Ipv4Addr::new(o1, o2, o3, o4)
+    };
     if segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-        let [o1, o2] = segments[6].to_be_bytes();
-        let [o3, o4] = segments[7].to_be_bytes();
-        return is_local_v4(Ipv4Addr::new(o1, o2, o3, o4));
+        return is_local_v4(v4(segments[6], segments[7]));
     }
-    ip.is_unspecified()
-        || ip.is_loopback()
+    // 6to4: the IPv4 address of the relay's other end follows 2002::.
+    if segments[0] == 0x2002 {
+        return is_local_v4(v4(segments[1], segments[2]));
+    }
+    // IPv4-compatible (`::a.b.c.d`, `::` and `::1` among them) and
+    // IPv4-translated (`::ffff:0:a.b.c.d`): deprecated, never the internet.
+    segments[..6] == [0; 6]
+        || segments[..6] == [0, 0, 0, 0, 0xffff, 0]
         || ip.is_multicast()
         || (segments[0] & 0xfe00) == 0xfc00
         || (segments[0] & 0xffc0) == 0xfe80
@@ -128,6 +146,15 @@ mod tests {
             "[fe80::1]",
             "[::ffff:192.168.0.1]",
             "[64:ff9b::7f00:1]",
+            "192.0.0.8",
+            "198.18.0.1",
+            "198.19.255.254",
+            "240.0.0.1",
+            "[::127.0.0.1]",
+            "[::8.8.8.8]",
+            "[::ffff:0:127.0.0.1]",
+            "[2002:c0a8:101::1]",
+            "[2002:7f00:1::]",
             "localhost",
             "LOCALHOST.",
             "tracker.localhost",
@@ -147,6 +174,11 @@ mod tests {
             "100.128.0.1",
             "[2001:db8::1]",
             "[::ffff:8.8.8.8]",
+            "[2002:cb00:7107::1]",
+            "198.17.255.255",
+            "198.20.0.0",
+            "192.0.1.1",
+            "223.255.255.254",
             "notlocal.example",
             "mylocal.example",
             "xlocalhost.example",

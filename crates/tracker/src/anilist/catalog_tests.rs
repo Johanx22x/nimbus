@@ -108,6 +108,36 @@ fn long_titles_and_genre_floods_are_cut() {
 }
 
 #[test]
+fn a_work_page_carries_its_synonyms_into_the_cache() {
+    let mut m = card_json(5, false, None);
+    m["type"] = json!("MANGA");
+    m["synonyms"] = json!([
+        "Example Manga",
+        null,
+        "The Example\u{202e} Book",
+        "\u{200b}",
+        "Example\nTales"
+    ]);
+    let body = json!({ "data": { "Media": m } }).to_string();
+    let (c, server) = client(vec![Canned::json(200, &body)]);
+    let d = c
+        .media_details(None, MediaKind::Manga, RemoteId(5), AdultContent::Exclude)
+        .unwrap();
+    assert!(
+        sent(&server, 0)["query"]
+            .as_str()
+            .unwrap()
+            .contains(" synonyms ")
+    );
+    let synonyms = ["Example Manga", "The Example Book", "Example Tales"];
+    assert_eq!(d.card.media.synonyms, synonyms);
+    // The catalogue cache keeps pages as their serialised form.
+    let kept: crate::MediaDetails =
+        serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+    assert_eq!(kept.card.media.synonyms, synonyms);
+}
+
+#[test]
 fn a_work_page_is_read_whole() {
     let (c, server) = client(vec![Canned::json(200, &details_json())]);
     let d = c
