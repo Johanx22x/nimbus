@@ -120,9 +120,13 @@ minute. You can cancel.
 
 - Each file shows the volume or chapter numbers read from its name, and
   its size.
-- Files the reader can open (`.cbz`, `.zip`, `.epub`, folders of
-  images) that your library lacks start selected. If two files cover
+- Files the reader can open (`.cbz`, `.zip`, `.epub`, `.pdf`, folders
+  of images) that your library lacks start selected. If two files cover
   the same numbers, only the first is selected.
+- RAR, 7z and tar archives (`.cbr`, `.rar`, `.cb7`, `.7z`, `.cbt`,
+  `.tar`) are selected the same way when the program `bsdtar` is
+  installed (on most systems it comes with the `libarchive` package).
+  Without it they are marked **Needs bsdtar** and cannot be selected.
 - Other files are marked **Not readable** and cannot be selected.
 - The bottom of the list shows what is selected and the free space on
   the downloads disk. A download needs its size plus 1 GiB free.
@@ -142,6 +146,15 @@ folder and may also hold your own files.
   into a folder named after the work, as `<work> v01.cbz` and so on.
   On file systems that support it (Btrfs, XFS) the copy shares the
   engine's blocks and takes no extra space.
+- A RAR, 7z or tar archive is turned into a `.cbz` of its pages when it
+  is added to the library; the downloaded archive itself is kept as it
+  is, for seeding. `bsdtar` reads the archive in a separate program,
+  inside a sandbox when `bwrap` (bubblewrap) is installed. Files in it
+  that are not pages are left out. An archive that is really a ZIP is
+  simply copied as a `.cbz`. If `bsdtar` is missing by then, the
+  download waits and says so; install it and choose **Retry**.
+- RAR, 7z and tar files you put in your library folders yourself are
+  not read; a `.cbr` that is really a ZIP is.
 - Teno never overwrites a file. If a name is taken, it adds ` (2)`.
 - If you downloaded from a tracker work's page, the work is linked to
   that tracker entry, so reading progress syncs as usual. The work is

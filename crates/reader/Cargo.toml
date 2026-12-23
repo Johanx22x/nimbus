@@ -3,7 +3,7 @@
 
 [package]
 name = "reader"
-description = "Page providers for CBZ, EPUB and folders: decoding and prefetch. No UI."
+description = "Page providers for CBZ, EPUB, PDF and folders: decoding and prefetch. No UI."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,17 @@ publish.workspace = true
 # (see docs/third-party.md).
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 fast_image_resize = { version = "6.2.0", default-features = false, features = ["std"] }
+# Finds the streams of a PDF for the bomb guard; already in the tree through
+# hayro-syntax and many others.
+memchr = "2.8.4"
+# The PDF stream bomb guard counts what a Flate stream inflates to without
+# keeping it, on the backend zip already uses (ADR 0027).
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+# PDF parsing and rendering, pure Rust with no unsafe code (ADR 0027). Its
+# hayro-syntax parser is used directly too, through the re-export, so there
+# is one PDF parser in the tree. No embedded standard fonts or CMaps: they
+# carry notices of their own, and manga pages are images.
+hayro = { version = "0.10.0", default-features = false }
 quick-xml = "0.42.0"
 rbook = { version = "0.7.13", default-features = false, features = ["threadsafe"] }
 thiserror = "2.0.21"

@@ -3,9 +3,10 @@
 
 //! The page-source trait shared by every book format.
 
+use std::ops::Range;
 use std::sync::Arc;
 
-use crate::ReaderError;
+use crate::{ReaderError, TargetSize};
 
 /// One page of a book, in reading order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +45,27 @@ pub trait PageSource: Send + Sync {
     /// [`ReaderError::PageOutOfRange`] for a bad index; I/O, size and
     /// archive errors otherwise.
     fn read_page(&self, index: usize) -> Result<Vec<u8>, ReaderError>;
+
+    /// Reads page `index` for display within `target`. A source that draws
+    /// its pages (a PDF page that is not one scanned image) renders it at
+    /// that size, so a zoomed page can be drawn sharper; every other
+    /// source returns the stored bytes, as [`PageSource::read_page`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageSource::read_page`].
+    fn read_page_at(&self, index: usize, target: TargetSize) -> Result<Vec<u8>, ReaderError> {
+        let _ = target;
+        self.read_page(index)
+    }
+
+    /// Tells the source which pages the reader still wants. A source that
+    /// renders pages drops work it has not started for the others once
+    /// asked for them before this call; they fail with
+    /// [`ReaderError::Cancelled`]. Nothing for other sources.
+    fn want(&self, pages: Range<usize>) {
+        let _ = pages;
+    }
 
     /// The page direction the book declares, if any.
     fn direction(&self) -> Option<Direction> {

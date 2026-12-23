@@ -1896,6 +1896,7 @@ fn a_download_goes_from_the_engine_into_the_library_and_out_again() {
         engine_root: dir.path().join("Manga/.engine"),
         disk: Arc::new(Roomy),
         scanned: Arc::new(|| {}),
+        repackers: Arc::new(|| None),
     });
     let fx = Fixture::on_with(dir, store, Arc::clone(&placement) as Arc<dyn LibraryCopy>);
     placement.attach(&fx.service);

@@ -204,6 +204,7 @@ fn backend(feeds: &Feeds, downloads: &Downloads, free_space: fn(&Path) -> Option
         downloads: Some(Arc::clone(&downloads.service)),
         folder: Some(downloads.folder()),
         free_space,
+        repacks: || false,
     }
 }
 
@@ -508,6 +509,33 @@ fn a_whole_magnet_link_says_nothing_of_parts(cx: &mut TestAppContext) {
     );
     d.choosing();
     assert!(!d.drawn("files-ignored"));
+}
+
+#[gpui::test]
+fn a_rar_file_is_chosen_when_it_can_be_repacked(cx: &mut TestAppContext) {
+    globals(cx, true);
+    let feeds = Feeds::new();
+    let (feed, _) = feeds.add("Feed A", PLAIN);
+    let downloads = Downloads::new();
+    let m = volumes(9);
+    downloads.publish(&m);
+    let mut repacking = backend(&feeds, &downloads, roomy);
+    repacking.repacks = || true;
+    let mut d = open(
+        OpenFiles {
+            picked: magnet_pick(&feed, &m),
+            have: Holdings::default(),
+            work: None,
+            local: None,
+            title: Some("Example Manga".to_owned()),
+        },
+        repacking,
+        cx,
+    );
+    d.choosing();
+    assert_eq!(d.chosen(), [true, true, true, false]);
+    let size = d.view.read_with(d.cx, |v, _| v.choice().unwrap().bytes());
+    assert_eq!(size, 6000, "the archive's own size");
 }
 
 #[gpui::test]

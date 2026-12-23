@@ -1053,6 +1053,7 @@ download-error-engine = El motor de descargas falló. Vuelve a intentarlo.
 download-held-folder-unavailable = La carpeta de descargas no está, como cuando su disco no está conectado. Seguirá cuando vuelva la carpeta.
 download-held-no-space = No hay espacio libre suficiente para añadir sus archivos a la biblioteca: deben quedar { $margin } libres. Libera espacio; se vuelve a intentar al iniciar de nuevo o cuando lo reintentes.
 download-held-not-placed = Todavía no se pudieron añadir sus archivos a la biblioteca. Se vuelve a intentar al iniciar de nuevo o cuando lo reintentes.
+download-held-needs-bsdtar = Algunos de sus archivos son RAR, 7z o tar, y hace falta bsdtar para añadirlos a la biblioteca. Instala bsdtar y vuelve a intentarlo.
 download-error-folder-unavailable = La carpeta de descargas no está, como cuando su disco no está conectado. Conéctalo y vuelve a intentarlo.
 download-failed-files-missing = Se borraron o cambiaron algunos de sus archivos, así que no se volvió a descargar. Quítala, o añádela de nuevo para empezar otra vez.
 
@@ -1238,6 +1239,7 @@ files-back = Volver
 files-all = Elegir todos
 files-none = No elegir ninguno
 files-not-readable = No se puede leer
+files-needs-bsdtar = Necesita bsdtar
 files-selected = { $count ->
     [one] 1 archivo, { $size }
    *[other] { $count } archivos, { $size }

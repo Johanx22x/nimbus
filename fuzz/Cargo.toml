@@ -39,9 +39,11 @@ ignored = ["gpui"]
 # Its own workspace, so it is not a member of the one above.
 [workspace]
 
-# The same patched tracker client as the main workspace (ADR 0029).
+# The same patched tracker client (ADR 0029) and PDF parser (ADR 0027) as
+# the main workspace.
 [patch.crates-io]
 librqbit-tracker-comms = { path = "../vendor/librqbit-tracker-comms" }
+hayro-syntax = { path = "../vendor/hayro-syntax" }
 
 [profile.release]
 debug = 1
@@ -147,6 +149,13 @@ bench = false
 [[bin]]
 name = "placement_name"
 path = "fuzz_targets/placement_name.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pdf"
+path = "fuzz_targets/pdf.rs"
 test = false
 doc = false
 bench = false
