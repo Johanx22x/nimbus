@@ -1374,6 +1374,8 @@ now-playing-keep = Keep
 now-playing-next-episode = Next: Episode { $number }
 now-playing-play-now = Play now
 now-playing-change = Change
+now-playing-finding = Finding a release for Episode { $number }
+now-playing-finding-any = Finding a release
 
 ## Settings → Player
 

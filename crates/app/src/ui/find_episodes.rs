@@ -506,6 +506,14 @@ impl FindEpisodes {
         }
     }
 
+    /// One-click Play gives way to the user: the dialog shows, and
+    /// nothing is picked on its own.
+    pub fn choose_by_hand(&mut self, cx: &mut Context<Self>) {
+        self.request.auto = None;
+        cx.emit(FindEpisodesEvent::Choose);
+        cx.notify();
+    }
+
     /// One-click Play is still picking a release: the dialog is not shown.
     #[must_use]
     pub fn picking(&self) -> bool {

@@ -1382,6 +1382,8 @@ now-playing-keep = Conservar
 now-playing-next-episode = Siguiente: episodio { $number }
 now-playing-play-now = Reproducir ya
 now-playing-change = Cambiar
+now-playing-finding = Buscando una publicación del episodio { $number }
+now-playing-finding-any = Buscando una publicación
 
 ## Ajustes → Reproductor
 

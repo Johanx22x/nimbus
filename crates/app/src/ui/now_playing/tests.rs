@@ -979,3 +979,83 @@ fn a_picked_stream_fits_at_360(cx: &mut TestAppContext) {
 fn a_picked_stream_fits_at_2560(cx: &mut TestAppContext) {
     a_picked_stream_fits_at(2560.0, cx);
 }
+
+/// While one-click Play picks, the bar says which episode for.
+#[gpui::test]
+fn finding_says_the_episode(cx: &mut TestAppContext) {
+    init(cx);
+    cx.update(|cx| {
+        let words = |n| {
+            finding_words(n, cx)
+                .replace(['\u{2068}', '\u{2069}'], "")
+                .clone()
+        };
+        assert_eq!(
+            words(domain::episode::EpisodeNumber::whole(5)),
+            "Finding a release for Episode 5"
+        );
+        assert_eq!(words(None), "Finding a release");
+    });
+}
+
+/// The bar alone in a window `width` wide, over services with nothing
+/// playing: what the root tells it is set by hand.
+fn bar_alone(
+    width: f32,
+    cx: &mut TestAppContext,
+) -> (Entity<NowPlayingBar>, &mut VisualTestContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let (bar, cx) = cx.add_window_view(|_, cx| NowPlayingBar::new(services, cx));
+    cx.simulate_resize(gsize(px(width), px(400.0)));
+    bar.update(cx, |b, cx| {
+        b.set_column(px(width));
+        b.set_finding(Some(Finding {
+            title: "Example Anime".into(),
+            episode: domain::episode::EpisodeNumber::whole(4),
+        }));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    (bar, cx)
+}
+
+/// What the bar asked of its host, in order.
+fn asked_of(
+    bar: &Entity<NowPlayingBar>,
+    cx: &mut VisualTestContext,
+) -> std::rc::Rc<std::cell::RefCell<Vec<NowPlayingEvent>>> {
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = seen.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(bar, move |_, event: &NowPlayingEvent, _| {
+            log.borrow_mut().push(*event);
+        })
+        .detach();
+    });
+    seen
+}
+
+/// While one-click Play picks, the bar shows a spinner, the work and
+/// what it finds, over what plays; Change asks for the list instead,
+/// Cancel to stop.
+#[gpui::test]
+fn finding_offers_the_list_and_cancel(cx: &mut TestAppContext) {
+    let (bar, cx) = bar_alone(1280.0, cx);
+    let asked = asked_of(&bar, cx);
+    assert!(cx.debug_bounds("now-playing-title").is_some());
+    assert!(cx.debug_bounds("now-playing-phase").is_some());
+    assert!(cx.debug_bounds("now-playing-play").is_none());
+    click(cx, "now-playing-change");
+    click(cx, "now-playing-cancel");
+    assert_eq!(
+        *asked.borrow(),
+        [NowPlayingEvent::ChooseInstead, NowPlayingEvent::CancelFind]
+    );
+    bar.update(cx, |b, cx| {
+        b.set_finding(None);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("now-playing").is_none(), "nothing plays");
+}

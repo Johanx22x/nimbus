@@ -22,6 +22,7 @@
 //!
 //! It shows while mpv has a file loaded, and goes when the file ends.
 
+use domain::episode::EpisodeNumber;
 use domain::ids::DownloadId;
 use gpui::{
     AnimationExt as _, App, AppContext as _, Context, Entity, EventEmitter,
@@ -67,6 +68,19 @@ pub enum NowPlayingEvent {
     /// Change: open the release list of the episode shown, to play
     /// another release in its place.
     Change,
+    /// Change while one-click Play picks: show its list instead.
+    ChooseInstead,
+    /// Cancel while one-click Play picks: stop picking.
+    CancelFind,
+}
+
+/// One-click Play picking a release, as the root tells the bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    /// The work's title, as its page shows it.
+    pub title: String,
+    /// The episode wanted, when known.
+    pub episode: Option<EpisodeNumber>,
 }
 
 /// The bar. The root view owns one.
@@ -97,6 +111,8 @@ pub struct NowPlayingBar {
     /// The download whose release list the root can open again: Change
     /// shows while it plays or loads.
     change: Option<DownloadId>,
+    /// One-click Play picking a release, while it does.
+    finding: Option<Finding>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -160,6 +176,7 @@ impl NowPlayingBar {
             keep_answered: false,
             ticker: None,
             change: None,
+            finding: None,
             _subscriptions: subscriptions,
         }
     }
@@ -262,6 +279,11 @@ impl NowPlayingBar {
     /// The root can open the release list of `download` again, if any.
     pub fn set_change(&mut self, download: Option<DownloadId>) {
         self.change = download;
+    }
+
+    /// One-click Play is picking a release, or no longer.
+    pub fn set_finding(&mut self, finding: Option<Finding>) {
+        self.finding = finding;
     }
 
     /// Change, while the stream of `download` plays or loads and the
@@ -418,8 +440,6 @@ impl NowPlayingBar {
     /// A stream on its way to mpv: its title, its pick line, where the
     /// wait stands, Change and Cancel.
     fn loading(&self, loading: &Loading, cx: &mut Context<Self>) -> gpui::Div {
-        let theme = Theme::get(cx).clone();
-        let c = theme.colors;
         let change = self.change_button(Some(loading.download), cx);
         let pick = loading.release.as_ref().and_then(|r| pick_line(r, cx));
         let cancel = super::ghost_button(
@@ -427,52 +447,45 @@ impl NowPlayingBar {
             cx.t("now-playing-cancel"),
             cx,
             cx.listener(|this, _, _, cx| this.services.read(cx).cancel_loading()),
-        );
-        div()
-            .debug_selector(|| "now-playing".into())
-            .w_full()
-            .max_w(px(MAX_WIDTH))
-            .p(theme.spacing.md)
-            .rounded(theme.radii.xl)
-            .bg(c.surface_raised)
-            .shadow(theme.shadows.hero.clone())
-            .flex()
-            .items_center()
-            .gap(theme.spacing.md)
-            .child(spinner(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .debug_selector(|| "now-playing-title".into())
-                            .text_size(theme.text.body)
-                            .font_weight(theme.weights.semibold)
-                            .text_color(c.text)
-                            .truncate()
-                            .child(SharedString::from(loading.title.clone())),
-                    )
-                    .children(pick.map(|p| pick_row(p, cx)))
-                    .child(
-                        div()
-                            .debug_selector(|| "now-playing-phase".into())
-                            .text_size(theme.text.small)
-                            .text_color(c.text_sub)
-                            .truncate()
-                            .child(phase_words(loading.status.as_ref(), cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .gap(theme.spacing.sm)
-                    .children(change)
-                    .child(cancel),
-            )
+        )
+        .into_any_element();
+        let phase = phase_row(phase_words(loading.status.as_ref(), cx), cx);
+        status_bar(
+            spinner(cx),
+            loading.title.clone().into(),
+            pick,
+            phase,
+            change.into_iter().chain([cancel]).collect(),
+            cx,
+        )
+    }
+
+    /// One-click Play picking a release: the work, "Finding a release
+    /// for Episode 5", Change (the list instead) and Cancel.
+    fn finding(finding: &Finding, cx: &mut Context<Self>) -> gpui::Div {
+        let words = finding_words(finding.episode, cx);
+        let change = super::ghost_button(
+            "now-playing-change",
+            cx.t("now-playing-change"),
+            cx,
+            cx.listener(|_, _, _, cx| cx.emit(NowPlayingEvent::ChooseInstead)),
+        )
+        .into_any_element();
+        let cancel = super::ghost_button(
+            "now-playing-cancel",
+            cx.t("now-playing-cancel"),
+            cx,
+            cx.listener(|_, _, _, cx| cx.emit(NowPlayingEvent::CancelFind)),
+        )
+        .into_any_element();
+        status_bar(
+            spinner(cx),
+            finding.title.clone().into(),
+            None,
+            phase_row(words, cx),
+            vec![change, cancel],
+            cx,
+        )
     }
 
     fn send(&self, control: Control, cx: &App) {
@@ -756,14 +769,21 @@ impl Render for NowPlayingBar {
         let now = self.services.read(cx).now_playing().cloned();
         let theme = Theme::get(cx).clone();
         let width = (self.column - theme.spacing.lg * 2.0).min(px(MAX_WIDTH));
-        let bar = match now {
+        let finding = self.finding.clone();
+        let bar = match (finding, now) {
+            // What one-click Play picks comes next: it shows over all.
+            (Some(finding), _) => Self::finding(&finding, cx),
             // A stream on its way shows over what still plays: the
             // release chosen replaces it once it loads.
-            Some(NowPlaying {
-                loading: Some(loading),
-                ..
-            }) => self.loading(&loading, cx),
-            Some(now) if now.episode.is_some() && now.snapshot.loaded => match self.next_at {
+            (
+                None,
+                Some(NowPlaying {
+                    loading: Some(loading),
+                    ..
+                }),
+            ) => self.loading(&loading, cx),
+            (None, Some(now)) if now.episode.is_some() && now.snapshot.loaded => match self.next_at
+            {
                 Some(when) => Self::countdown(&now, when, cx),
                 None if self.asks_keep(&now) => Self::ask_keep(cx),
                 None => self.bar(&now, width, cx),
@@ -857,6 +877,81 @@ fn pick_line(release: &Release, cx: &App) -> Option<SharedString> {
         cx.t_args("find-seeders", &args)
     }));
     (!parts.is_empty()).then(|| parts.join(" · ").into())
+}
+
+/// A bar that waits or tells: `lead` (a spinner, a tag), the title,
+/// the pick line, `line` under them, and `buttons` on the right.
+fn status_bar(
+    lead: gpui::AnyElement,
+    title: SharedString,
+    pick: Option<SharedString>,
+    line: gpui::Div,
+    buttons: Vec<gpui::AnyElement>,
+    cx: &App,
+) -> gpui::Div {
+    let theme = Theme::get(cx).clone();
+    let c = theme.colors;
+    div()
+        .debug_selector(|| "now-playing".into())
+        .w_full()
+        .max_w(px(MAX_WIDTH))
+        .p(theme.spacing.md)
+        .rounded(theme.radii.xl)
+        .bg(c.surface_raised)
+        .shadow(theme.shadows.hero.clone())
+        .flex()
+        .items_center()
+        .gap(theme.spacing.md)
+        .child(lead)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .debug_selector(|| "now-playing-title".into())
+                        .text_size(theme.text.body)
+                        .font_weight(theme.weights.semibold)
+                        .text_color(c.text)
+                        .truncate()
+                        .child(title),
+                )
+                .children(pick.map(|p| pick_row(p, cx)))
+                .child(line),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .gap(theme.spacing.sm)
+                .children(buttons),
+        )
+}
+
+/// What one-click Play does while it picks: "Finding a release for
+/// Episode 5".
+fn finding_words(episode: Option<EpisodeNumber>, cx: &App) -> SharedString {
+    match episode {
+        Some(n) => {
+            let mut args = fluent_bundle::FluentArgs::new();
+            args.set("number", n.to_string());
+            cx.t_args("now-playing-finding", &args)
+        }
+        None => cx.t("now-playing-finding-any"),
+    }
+}
+
+/// Where a wait stands, under the title.
+fn phase_row(words: SharedString, cx: &App) -> gpui::Div {
+    let theme = Theme::get(cx);
+    div()
+        .debug_selector(|| "now-playing-phase".into())
+        .text_size(theme.text.small)
+        .text_color(theme.colors.text_sub)
+        .truncate()
+        .child(words)
 }
 
 /// The pick line as drawn: muted, on one line.

@@ -524,6 +524,20 @@ impl AppRoot {
         }
     }
 
+    /// What one-click Play is picking, while it is: the bar says so.
+    fn finding(&self, cx: &App) -> Option<super::now_playing::Finding> {
+        let Some((Finder::Episodes(panel), _)) = &self.find else {
+            return None;
+        };
+        self.unattended(cx).then(|| {
+            let asked = panel.read(cx).request();
+            super::now_playing::Finding {
+                title: asked.title.clone(),
+                episode: asked.episode,
+            }
+        })
+    }
+
     /// One-click Play is picking a release or reading its files on its
     /// own: neither dialog is shown.
     #[must_use]
@@ -633,6 +647,21 @@ impl AppRoot {
             window,
             |this, _, event: &super::now_playing::NowPlayingEvent, window, cx| match event {
                 super::now_playing::NowPlayingEvent::Change => this.change_release(window, cx),
+                // The bar showed one-click Play picking: what it picks
+                // is given up, or its list shown, even if it has just
+                // ended.
+                super::now_playing::NowPlayingEvent::CancelFind => {
+                    if let Some((Finder::Episodes(_), _)) = &this.find {
+                        this.find_from = None;
+                        this.close_find(cx);
+                    }
+                }
+                super::now_playing::NowPlayingEvent::ChooseInstead => {
+                    if let Some((Finder::Episodes(panel), _)) = &this.find {
+                        this.files = None;
+                        panel.update(cx, FindEpisodes::choose_by_hand);
+                    }
+                }
             },
         )
         .detach();
@@ -1783,9 +1812,11 @@ impl AppRoot {
         let sidebar = self.sidebar.read(cx).shown_width(window, cx);
         let column = window.viewport_size().width - sidebar;
         let change = self.change.as_ref().map(|(download, _)| *download);
+        let finding = self.finding(cx);
         self.now_playing.update(cx, |b, _| {
             b.set_column(column);
             b.set_change(change);
+            b.set_finding(finding);
         });
         sidebar
     }
@@ -2141,11 +2172,24 @@ mod tests {
         cx: &'a mut TestAppContext,
         asked: impl FnOnce(&mut OpenFindEpisodes),
     ) -> (Entity<AppRoot>, &'a mut gpui::VisualTestContext) {
+        root_with_find_episodes_at(feeds, None, cx, asked)
+    }
+
+    /// [`root_with_find_episodes_for`] in a window `width` wide.
+    fn root_with_find_episodes_at<'a>(
+        feeds: &crate::feeds::find::tests::Feeds,
+        width: Option<f32>,
+        cx: &'a mut TestAppContext,
+        asked: impl FnOnce(&mut OpenFindEpisodes),
+    ) -> (Entity<AppRoot>, &'a mut gpui::VisualTestContext) {
         init(cx);
         cx.update(|cx| cx.set_global(feeds.service.clone()));
         let images = cx.new(|_| ImageCache::new(1024 * 1024));
         let (root, cx) =
             cx.add_window_view(|window, cx| AppRoot::new(images, services(cx), window, cx));
+        if let Some(width) = width {
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(800.0)));
+        }
         cx.run_until_parked();
         let key = tracker::sync::WorkKey {
             kind: RKind::Anime,
@@ -2201,6 +2245,17 @@ mod tests {
         seeders: u8,
         cx: &'a mut TestAppContext,
     ) -> (Entity<AppRoot>, &'a mut gpui::VisualTestContext) {
+        one_click_at(release, seeders, None, cx)
+    }
+
+    /// [`one_click`] in a window `width` wide. It is picking until the
+    /// test lets the executor run.
+    fn one_click_at<'a>(
+        release: &str,
+        seeders: u8,
+        width: Option<f32>,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<AppRoot>, &'a mut gpui::VisualTestContext) {
         use crate::feeds::{
             FeedMedia,
             find::tests::{Feeds, PLAIN},
@@ -2208,7 +2263,7 @@ mod tests {
         let feeds = Feeds::new();
         let (_, a) = feeds.add_for("Anime Feed", PLAIN, &[FeedMedia::Anime]);
         a.put([sources::fake::release("x", release, seeders)]);
-        let (root, cx) = root_with_find_episodes_for(&feeds, cx, |open| {
+        let (root, cx) = root_with_find_episodes_at(&feeds, width, cx, |open| {
             open.episode = domain::episode::EpisodeNumber::whole(4);
             open.format = Some(tracker::MediaFormat::Tv);
             open.auto = Some(crate::feeds::find::anime::play::PlayPrefs::default());
@@ -2252,6 +2307,112 @@ mod tests {
         assert_eq!(auto, Some((true, domain::episode::EpisodeNumber::whole(4))));
         draw_until(&root, cx, |r, cx| !r.unattended(cx));
         assert!(cx.debug_bounds("find-backdrop").is_some());
+    }
+
+    /// One-click Play for episode 4, picking, in a window `width` wide.
+    fn one_click_picking(
+        width: f32,
+        cx: &mut TestAppContext,
+    ) -> (Entity<AppRoot>, &mut gpui::VisualTestContext) {
+        one_click_at(
+            "[Example Subs] Example Anime - 04 [1080p][Sub EN]",
+            30,
+            Some(width),
+            cx,
+        )
+    }
+
+    /// While one-click Play picks, the bar says what for, with a
+    /// spinner; its Cancel stops the pick. The bar's events go straight
+    /// to the root here: a click lets the executor run, and the search
+    /// would end first.
+    #[gpui::test]
+    fn the_bar_says_one_click_play_is_finding(cx: &mut TestAppContext) {
+        use super::super::now_playing::{Finding, NowPlayingEvent};
+        let (root, cx) = one_click_picking(1440.0, cx);
+        let finding = root.read_with(cx, AppRoot::finding);
+        assert_eq!(
+            finding,
+            Some(Finding {
+                title: "Example Anime".into(),
+                episode: domain::episode::EpisodeNumber::whole(4),
+            })
+        );
+        assert!(cx.debug_bounds("now-playing-phase").is_some());
+        assert!(cx.debug_bounds("now-playing-change").is_some());
+        assert!(cx.debug_bounds("now-playing-cancel").is_some());
+        let bar = root.read_with(cx, |r, _| r.now_playing().clone());
+        bar.update(cx, |_, cx| cx.emit(NowPlayingEvent::CancelFind));
+        assert!(root.read_with(cx, |r, _| r.find_episodes().is_none()));
+        cx.run_until_parked();
+        assert!(root.read_with(cx, |r, cx| r.finding(cx).is_none()));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("now-playing").is_none(), "nothing plays");
+    }
+
+    /// The bar that says one-click Play is finding fits its column at
+    /// `width`, centred and capped, with its buttons in it.
+    fn finding_fits_at(width: f32, cx: &mut TestAppContext) {
+        // Picking until the executor runs: the frame drawn shows it.
+        let (_root, cx) = one_click_picking(width, cx);
+        let bar = cx.debug_bounds("now-playing").expect("the bar");
+        let screen = cx.debug_bounds("screen").expect("the screen");
+        let inside = |b: gpui::Bounds<gpui::Pixels>, o: gpui::Bounds<gpui::Pixels>| {
+            let e = gpui::px(0.5);
+            b.left() >= o.left() - e
+                && b.right() <= o.right() + e
+                && b.top() >= o.top() - e
+                && b.bottom() <= o.bottom() + e
+        };
+        assert!(inside(bar, screen), "{width}: {bar:?} {screen:?}");
+        assert!(bar.size.width <= gpui::px(super::super::now_playing::MAX_WIDTH + 0.5));
+        let (left, right) = (bar.left() - screen.left(), screen.right() - bar.right());
+        assert!((left - right).abs() < gpui::px(2.0), "{left:?} {right:?}");
+        for id in [
+            "now-playing-title",
+            "now-playing-phase",
+            "now-playing-change",
+            "now-playing-cancel",
+        ] {
+            let b = cx.debug_bounds(id).expect(id);
+            assert!(inside(b, bar), "{width}: {id} {b:?} out of {bar:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn finding_fits_at_360(cx: &mut TestAppContext) {
+        finding_fits_at(360.0, cx);
+    }
+
+    #[gpui::test]
+    fn finding_fits_at_2560(cx: &mut TestAppContext) {
+        finding_fits_at(2560.0, cx);
+    }
+
+    /// Change while one-click Play picks shows its list instead: the
+    /// same search, and nothing picked on its own.
+    #[gpui::test]
+    fn change_while_finding_shows_the_list(cx: &mut TestAppContext) {
+        use super::super::now_playing::NowPlayingEvent;
+        let (root, cx) = one_click_picking(1440.0, cx);
+        let first = root.read_with(cx, |r, _| r.find_episodes().cloned().unwrap());
+        assert!(first.read_with(cx, |p, _| p.picking()));
+        let bar = root.read_with(cx, |r, _| r.now_playing().clone());
+        bar.update(cx, |_, cx| cx.emit(NowPlayingEvent::ChooseInstead));
+        assert!(!first.read_with(cx, |p, _| p.picking()), "by hand now");
+        assert!(!root.read_with(cx, AppRoot::unattended));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let now = root.read_with(cx, |r, _| r.find_episodes().cloned().unwrap());
+        assert_eq!(now.entity_id(), first.entity_id(), "the same search");
+        assert!(now.read_with(cx, |p, _| p.request().auto.is_none()));
+        assert!(cx.debug_bounds("find-backdrop").is_some());
+        assert!(cx.debug_bounds("find-ep-unsure").is_none(), "asked for");
+        assert!(cx.debug_bounds("now-playing").is_none());
     }
 
     #[gpui::test]
