@@ -1,0 +1,64 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The frame protocol between Teno and the player helper (ADR 0032).
+//!
+//! The helper is a sandboxed process that runs libmpv headless, renders
+//! each video frame into a dmabuf and hands it to Teno over a
+//! `SOCK_SEQPACKET` socketpair (ADR 0031, docs/spikes/s5d.md). Teno
+//! attaches the buffer to a Wayland subsurface **on its own Wayland
+//! connection**, the one GPUI draws the whole window on.
+//!
+//! # The threat: the helper is untrusted
+//!
+//! The helper parses hostile media: demuxers, decoders and subtitle
+//! renderers run there so that they do not run in the process that
+//! holds the tracker token and the feed keys. So Teno must assume the
+//! helper has been taken over and sends whatever it likes: any bytes,
+//! any number of fds of any kind, any rate.
+//!
+//! Secrets are not what is at stake here; the sandbox keeps them out of
+//! reach. Availability is. `linux-dmabuf-v1` lets the compositor answer
+//! bad buffer parameters with a **fatal protocol error**, which closes
+//! the whole connection, and GPUI's window and Teno with it. S5d
+//! measured that every such error the helper could cause is fatal on
+//! niri, even with the asynchronous `create`. So nothing the helper
+//! says reaches a Wayland request until Teno has checked it:
+//!
+//! - [`wire`] parses messages strictly: fixed sizes, little-endian,
+//!   every reserved byte zero, no trailing bytes, unknown versions and
+//!   kinds rejected. A message has exactly one meaning, and what it
+//!   cannot express (plane indices, per-plane modifiers, protocol flags,
+//!   a second `create`) the helper cannot get wrong.
+//! - [`validate`](mod@validate) decides, from the parsed frame, facts Teno gathers
+//!   about the fds itself and the compositor's feedback, whether the
+//!   buffer is one the compositor can take without a protocol error. Its
+//!   output, [`ValidatedFrame`], cannot be built any other way, so the
+//!   importer cannot be handed an unchecked frame.
+//! - [`channel`] moves the bytes and fds. Truncated data or fds end the
+//!   session, every received fd is close-on-exec from the start, and
+//!   fds on a message that carries none are an error.
+//!
+//! What remains outside any client's control (a driver or compositor
+//! crash from a legal buffer, garbage pictures from a misdescribed but
+//! in-bounds buffer) is listed in s5d.md, "What remains a risk".
+//!
+//! # No I/O in the core
+//!
+//! [`wire`] and [`validate`](mod@validate) are pure: they take bytes and facts and
+//! return values, so they are fuzzed and mutation-tested without a
+//! socket or a GPU. Only [`channel`] makes system calls, all through
+//! rustix's safe API.
+
+#![forbid(unsafe_code)]
+
+pub mod channel;
+pub mod validate;
+pub mod wire;
+
+pub use validate::{
+    FdFacts, Feedback, ReceivedFd, Reject, Request, Tranche, ValidPlane, ValidatedFrame, validate,
+};
+pub use wire::{
+    ErrorCode, FormatList, FormatPair, FrameReady, ParseError, Plane, Size, ToHelper, ToTeno,
+};
