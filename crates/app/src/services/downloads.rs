@@ -783,6 +783,7 @@ impl DownloadError {
 fn engine_message_id(e: &EngineError) -> &'static str {
     match e {
         EngineError::Metainfo(_) | EngineError::Mismatch(_) => "download-error-bad-torrent",
+        EngineError::PrivateMismatch => "download-error-private-mismatch",
         EngineError::Unsupported(_) => "download-error-unsupported",
         EngineError::NoPeerSource => "download-error-no-peers",
         EngineError::MetadataTimeout => "download-error-metadata-timeout",
@@ -849,6 +850,9 @@ pub struct Live {
     /// Whether the torrent is private (BEP 27), which by default has no
     /// ratio limit ([`SeedLimits::default_for`]).
     pub private: bool,
+    /// It has no ratio limit only because it is private
+    /// ([`torrent::Stats::ratio_waived`]).
+    pub ratio_waived: bool,
 }
 
 impl From<&Stats> for Live {
@@ -862,6 +866,7 @@ impl From<&Stats> for Live {
             seeding_time: s.seeding_time,
             seed_limits: s.seed_limits,
             private: s.private,
+            ratio_waived: s.ratio_waived,
         }
     }
 }
@@ -1036,6 +1041,9 @@ impl Tracked {
 struct Running {
     engine: Arc<dyn Engine>,
     generation: u64,
+    /// The stream the stats thread reads, for
+    /// [`DownloadService::pump_now`] to drop what it outdates.
+    stats: Option<async_channel::Receiver<Vec<Stats>>>,
 }
 
 #[derive(Default)]
@@ -1117,6 +1125,8 @@ pub struct DownloadService {
     interval: Duration,
     inner: Mutex<Inner>,
     links_changed: LinksChanged,
+    /// [`DownloadService::pumps`].
+    pumped: Mutex<u64>,
     me: Weak<Self>,
 }
 
@@ -1143,6 +1153,7 @@ impl DownloadService {
                 },
                 ..Inner::default()
             }),
+            pumped: Mutex::new(0),
             me: me.clone(),
         })
     }
@@ -1628,7 +1639,10 @@ impl DownloadService {
     /// which sync then does not undo by matching titles
     /// ([`storage::Store::unlink_by_user`]). Then the conflict is no longer shown, and the library is read
     /// again when the link changed. A new link starts with no tracker
-    /// state: the next sync mirrors the entry into it.
+    /// state, and what was queued for the old entry is dropped: the next
+    /// sync treats the work as linked just now (ADR 0016), so its reading
+    /// catches up an untouched planned entry by itself and is asked about
+    /// over any other.
     ///
     /// # Errors
     ///
@@ -1899,9 +1913,13 @@ impl DownloadService {
         inner.engine = Some(Running {
             engine: Arc::clone(&engine),
             generation,
+            stats: None,
         });
         self.align(inner, after, engine.as_ref());
-        self.spawn_pump(engine.as_ref(), generation);
+        let stats = self.spawn_pump(engine.as_ref(), generation);
+        if let Some(running) = inner.engine.as_mut() {
+            running.stats = Some(stats);
+        }
         Ok(engine)
     }
 
@@ -2034,23 +2052,48 @@ impl DownloadService {
     }
 
     /// Follows the engine's numbers on a thread of its own, until the
-    /// engine stops.
-    fn spawn_pump(&self, engine: &dyn Engine, generation: u64) {
+    /// engine stops. Returns the stream it reads.
+    ///
+    /// A snapshot received before a [`DownloadService::pump_now`] is older
+    /// than the one that applied: it is dropped, never applied after it,
+    /// where a stale "downloading" would fail a complete download as
+    /// missing its files.
+    fn spawn_pump(
+        &self,
+        engine: &dyn Engine,
+        generation: u64,
+    ) -> async_channel::Receiver<Vec<Stats>> {
         let rx = engine.subscribe();
+        let stream = rx.clone();
         let me = self.me.clone();
         let spawned = std::thread::Builder::new()
             .name("download-stats".into())
             .spawn(move || {
-                while let Ok(stats) = rx.recv_blocking() {
+                // Not held while waiting: the service may go meanwhile.
+                while let Some(seen) = me.upgrade().map(|s| *s.pumps()) {
+                    let Ok(stats) = rx.recv_blocking() else {
+                        break;
+                    };
                     let Some(service) = me.upgrade() else {
                         break;
                     };
-                    service.ingest(generation, &stats);
+                    let pumps = service.pumps();
+                    if *pumps == seen {
+                        service.ingest(generation, &stats);
+                    }
+                    drop(pumps);
                 }
             });
         if let Err(e) = spawned {
             tracing::error!("cannot follow the download engine: {e}");
         }
+        stream
+    }
+
+    /// How many times [`DownloadService::pump_now`] ran, held while a
+    /// snapshot is applied.
+    fn pumps(&self) -> MutexGuard<'_, u64> {
+        self.pumped.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Takes one snapshot of the engine's numbers.
@@ -2450,16 +2493,24 @@ impl DownloadService {
     /// test need not wait for it.
     #[cfg(test)]
     pub(crate) fn pump_now(&self) {
+        // Ahead of the stats thread: what it holds or has waiting is
+        // older than this snapshot, and is dropped.
+        let mut pumps = self.pumps();
+        *pumps = pumps.wrapping_add(1);
         let running = {
             let inner = self.lock();
             inner
                 .engine
                 .as_ref()
-                .map(|r| (Arc::clone(&r.engine), r.generation))
+                .map(|r| (Arc::clone(&r.engine), r.generation, r.stats.clone()))
         };
-        if let Some((engine, generation)) = running {
+        if let Some((engine, generation, stream)) = running {
+            if let Some(stream) = stream {
+                while stream.try_recv().is_ok() {}
+            }
             self.ingest(generation, &engine.stats());
         }
+        drop(pumps);
     }
 }
 

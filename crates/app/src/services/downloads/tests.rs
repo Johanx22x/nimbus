@@ -2248,6 +2248,7 @@ fn the_engines_own_words_never_reach_the_user() {
         EngineError::MetadataTimeout,
         EngineError::Cancelled,
         EngineError::Mismatch("metainfo"),
+        EngineError::PrivateMismatch,
         EngineError::AlreadyAdded,
         EngineError::NotFound,
         EngineError::InvalidSelection,
@@ -2306,6 +2307,11 @@ fn the_engines_own_words_never_reach_the_user() {
     let timeout = DownloadError::Engine(EngineError::MetadataTimeout).message(&en);
     let no_peers = DownloadError::Engine(EngineError::NoPeerSource).message(&en);
     assert_ne!(timeout, no_peers);
+    // A private flag read wrongly is not a damaged torrent.
+    assert_ne!(
+        DownloadError::Engine(EngineError::PrivateMismatch).message(&en),
+        DownloadError::Engine(EngineError::Mismatch("file list")).message(&en)
+    );
     assert!(
         DownloadError::Engine(EngineError::NoSpace {
             needed: 2 << 30,

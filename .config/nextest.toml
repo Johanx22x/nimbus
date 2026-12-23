@@ -2,14 +2,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Tests named `slow_` (the torrent crate's local swarm) run in every run,
-# but each must finish within 30 s: past that it fails rather than hangs.
-# The rate-cap tests move a volume at 64 KiB/s on purpose, several
-# seconds before any load, so they get twice that. The first matching
-# override wins.
+# but each must finish within 60 s: past that it fails rather than hangs.
+# On an idle machine each takes under 10 s; the limit is a guard against
+# a hang, not a check of speed, and it leaves room for a machine under
+# load, where they were seen past 30 s. Each wait inside a test has its
+# own limit (20 s), so a stuck step still fails on its own. The rate-cap
+# tests move a volume at 64 KiB/s on purpose, several seconds before any
+# load, so they get twice that. The first matching override wins.
 [[profile.default.overrides]]
 filter = 'test(/^slow_.*_cap_/)'
-slow-timeout = { period = "60s", terminate-after = 1 }
+slow-timeout = { period = "60s", terminate-after = 2 }
 
 [[profile.default.overrides]]
 filter = 'test(/^slow_/)'
-slow-timeout = { period = "30s", terminate-after = 1 }
+slow-timeout = { period = "60s", terminate-after = 1 }

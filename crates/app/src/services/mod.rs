@@ -2056,6 +2056,89 @@ mod tests {
         assert_eq!(work.link_cover, read);
     }
 
+    /// A page's cover is kept only with the links of works of its own
+    /// kind: an anime entry sharing its number with the manga entry a
+    /// work is linked to is another entry, and its cover is not the
+    /// manga's.
+    #[gpui::test]
+    fn a_page_cover_never_goes_to_a_work_of_the_other_kind(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        fixtures::engine(&f, true).cycle(std::time::SystemTime::now());
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        cx.run_until_parked();
+        let host = tracker::fake::IMAGE_HOST;
+        let read = tracker::ImageUrl::parse(&format!("https://{host}/page/a10.jpg"), &[host]);
+        // "Lantern Atlas" is linked to the manga entry 10.
+        let anime = WorkKey {
+            kind: tracker::MediaKind::Anime,
+            id: tracker::RemoteId(10),
+        };
+        services.update(cx, |s, cx| s.note_cover(anime, read.clone(), cx));
+        cx.run_until_parked();
+        let tracker_key = services.read_with(cx, |s, _| s.tracker_key().cloned().unwrap());
+        assert_eq!(f.store.link_covers(&tracker_key).unwrap(), []);
+    }
+
+    /// The lists' cover of an entry wins over the one its page picks:
+    /// a visit does not write over it, so the next pass finds nothing to
+    /// change, and the kept cover does not go back and forth.
+    #[gpui::test]
+    fn a_page_cover_never_replaces_the_lists_cover(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        let host = tracker::fake::IMAGE_HOST;
+        let url = |path: &str| tracker::ImageUrl::parse(&format!("https://{host}/{path}"), &[host]);
+        let mut lantern = tracker::fake::entry(
+            tracker::MediaKind::Manga,
+            10,
+            "Lantern Atlas",
+            tracker::ListStatus::Current,
+            1,
+        );
+        lantern.cover = url("list/10.jpg");
+        f.fake.put_entry(lantern);
+        let mut engine = fixtures::engine(&f, true);
+        engine.cycle(std::time::SystemTime::now());
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        cx.run_until_parked();
+        let key = WorkKey {
+            kind: tracker::MediaKind::Manga,
+            id: tracker::RemoteId(10),
+        };
+        services.update(cx, |s, cx| s.note_cover(key, url("page/10.jpg"), cx));
+        cx.run_until_parked();
+        let tracker_key = services.read_with(cx, |s, _| s.tracker_key().cloned().unwrap());
+        let kept = || {
+            f.store
+                .link_covers(&tracker_key)
+                .unwrap()
+                .into_iter()
+                .map(|(_, u)| u)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(), [format!("https://{host}/list/10.jpg")]);
+        assert!(
+            !engine.cycle(std::time::SystemTime::now()).links_changed,
+            "nothing for the pass to write back"
+        );
+        assert_eq!(kept(), [format!("https://{host}/list/10.jpg")]);
+    }
+
     #[gpui::test]
     fn the_title_language_follows_the_session_not_the_list_read(cx: &mut TestAppContext) {
         use tracker::TitleLanguage::{Native, Romaji};
