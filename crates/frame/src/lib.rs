@@ -34,10 +34,16 @@
 //!   about the fds itself and the compositor's feedback, whether the
 //!   buffer is one the compositor can take without a protocol error. Its
 //!   output, [`ValidatedFrame`], cannot be built any other way, so the
-//!   importer cannot be handed an unchecked frame.
-//! - [`channel`] moves the bytes and fds. Truncated data or fds end the
-//!   session, every received fd is close-on-exec from the start, and
-//!   fds on a message that carries none are an error.
+//!   importer cannot be handed an unchecked frame. It also requires
+//!   the buffer to come from the compositor's main GPU, by its exporter.
+//! - [`session`] judges each frame against what came before: slots the
+//!   compositor holds, the size serial, the buffer pinned to each slot,
+//!   and a cap on how often the helper is refused.
+//! - [`channel`] moves the bytes and fds, and gathers the facts about
+//!   each fd. Teno's end never blocks: a helper that stops reading ends
+//!   the session. Truncated data or fds end it too, every received fd
+//!   is close-on-exec from the start, and a message must bring exactly
+//!   the fds it carries.
 //!
 //! What remains outside any client's control (a driver or compositor
 //! crash from a legal buffer, garbage pictures from a misdescribed but
@@ -45,19 +51,23 @@
 //!
 //! # No I/O in the core
 //!
-//! [`wire`] and [`validate`](mod@validate) are pure: they take bytes and facts and
-//! return values, so they are fuzzed and mutation-tested without a
-//! socket or a GPU. Only [`channel`] makes system calls, all through
-//! rustix's safe API.
+//! [`wire`], [`validate`](mod@validate) and [`session`] are pure: they
+//! take bytes, facts and the time, and return values, so they are
+//! fuzzed and mutation-tested without a socket or a GPU. Only
+//! [`channel`] makes system calls and reads `/proc` and `/sys`, all
+//! through rustix's safe API and `std`.
 
 #![forbid(unsafe_code)]
 
 pub mod channel;
+pub mod session;
 pub mod validate;
 pub mod wire;
 
+pub use session::{Session, SessionError};
 pub use validate::{
-    FdFacts, Feedback, ReceivedFd, Reject, Request, Tranche, ValidPlane, ValidatedFrame, validate,
+    FdFacts, Feedback, FileId, ReceivedFd, Reject, Request, Tranche, ValidPlane, ValidatedFrame,
+    validate,
 };
 pub use wire::{
     ErrorCode, FormatList, FormatPair, FrameReady, ParseError, Plane, Size, ToHelper, ToTeno,
