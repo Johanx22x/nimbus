@@ -472,7 +472,7 @@ impl<F> Machine<F> {
     }
 
     /// Kills the helper and stops showing its frames.
-    fn kill(&mut self) -> Vec<Action<F>> {
+    pub fn kill(&mut self) -> Vec<Action<F>> {
         self.stats.killed += 1;
         let mut actions = vec![Action::Kill];
         actions.extend(self.end());

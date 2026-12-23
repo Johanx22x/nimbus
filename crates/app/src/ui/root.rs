@@ -73,6 +73,8 @@ use crate::{
 
 /// The root view.
 pub struct AppRoot {
+    /// Where the video's hole is this frame, if it plays in the window.
+    video_hole: super::video_area::Hole,
     history: History,
     focus: FocusHandle,
     services: Entity<Services>,
@@ -881,6 +883,7 @@ impl AppRoot {
             activity,
             sidebar,
             now_playing,
+            video_hole: super::video_area::Hole::default(),
         };
         // Home starts hidden behind the first run.
         this.sync_screen(cx);
@@ -1805,7 +1808,7 @@ impl Render for AppRoot {
         // but dialogs and the palette.
         let sidebar = self.lay_out_column(window, cx);
         let reader = self.reading.update(cx, |r, cx| r.layer(sidebar, cx));
-        let screen = self.screen(cx);
+        let (screen, in_window) = self.screen_or_video(window, cx);
         let undo = self.undo_layer(&theme, cx);
         div()
             .id("root")
@@ -1838,6 +1841,10 @@ impl Render for AppRoot {
                 cx.listener(|this, _, _, cx| this.forward(cx)),
             )
             .map(|d| crate::ui::window_root(d, &theme))
+            .when(in_window, |d| {
+                d.bg(gpui::transparent_black())
+                    .child(self.background_around_video(&theme))
+            })
             .relative()
             .size_full()
             .flex()
@@ -1860,19 +1867,7 @@ impl Render for AppRoot {
             )
             .when_some(reader, |d, (_, reader)| d.child(reader))
             .when_some(self.dialog.clone(), |d, dialog| {
-                d.child(
-                    div()
-                        .id("dialog-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p(theme.layout.page_pad.0)
-                        .bg(theme.colors.backdrop)
-                        .occlude()
-                        .child(dialog),
-                )
+                d.child(Self::dialog_backdrop(dialog, &theme))
             })
             .map(|d| self.dialog_layers(d, &theme, cx))
             .when_some(self.palette.clone(), |d, palette| {
@@ -1883,6 +1878,78 @@ impl Render for AppRoot {
 }
 
 impl AppRoot {
+    /// The screen, or the video area while a file plays in the window,
+    /// and whether it is the video area. The window is transparent only
+    /// then.
+    fn screen_or_video(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, bool) {
+        let video = self.video(cx);
+        let in_window = video.is_some();
+        self.video_hole.clear();
+        window.set_background_appearance(if in_window {
+            gpui::WindowBackgroundAppearance::Transparent
+        } else {
+            gpui::WindowBackgroundAppearance::Opaque
+        });
+        let screen = match video {
+            Some(surface) => {
+                super::video_area::video_area(surface, self.video_hole.clone()).into_any_element()
+            }
+            None => self.screen(cx),
+        };
+        (screen, in_window)
+    }
+
+    /// A dialog over its backdrop.
+    fn dialog_backdrop(dialog: Entity<ListDialog>, theme: &Theme) -> impl IntoElement {
+        div()
+            .id("dialog-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(theme.layout.page_pad.0)
+            .bg(theme.colors.backdrop)
+            .occlude()
+            .child(dialog)
+    }
+
+    /// The root's background, around the video's hole and never under
+    /// it (ADR 0035): painted after the area has said where the hole is.
+    fn background_around_video(&self, theme: &Theme) -> impl IntoElement {
+        let hole = self.video_hole.clone();
+        let colour = theme.colors.background;
+        gpui::canvas(
+            |_, _, _| {},
+            move |bounds, (), window, _| {
+                super::video_area::paint_around(bounds, hole.get(), colour, window);
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    /// The subsurface the video area shows, while a file plays in the
+    /// window: a helper session is on and a file is loaded.
+    fn video(&self, cx: &App) -> Option<video::VideoSurface> {
+        let surface = cx
+            .try_global::<crate::in_window::InWindowGlobal>()?
+            .0
+            .as_ref()?
+            .surface
+            .clone();
+        let loaded = self
+            .services
+            .read(cx)
+            .now_playing()
+            .is_some_and(|n| n.snapshot.load.is_some());
+        (loaded && surface.live()).then_some(surface)
+    }
+
     /// The sidebar's width this frame; the content column beside it is
     /// what the Now playing bar is sized to.
     fn lay_out_column(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Pixels {

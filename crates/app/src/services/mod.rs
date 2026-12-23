@@ -204,6 +204,8 @@ pub struct PlayerSetup {
     /// Where video plays (`player.video`); `None` when the user has not
     /// chosen.
     pub video: Option<crate::settings::player::VideoPlace>,
+    /// What video in the window needs, when the main window has it.
+    pub in_window: Option<crate::in_window::InWindow>,
 }
 
 /// Whether episodes can be played.
@@ -2893,6 +2895,7 @@ mod playback_tests {
                 hwdec: true,
                 own_config: false,
                 video: None,
+                in_window: None,
             });
             assert!(matches!(s.player_state(), PlayerState::NotStarted));
             s.play_chapter(ChapterId::from_raw(1), "Example Anime - 1".into(), cx);

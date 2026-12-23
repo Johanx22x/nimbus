@@ -87,6 +87,7 @@ pub(crate) fn setup(hwdec: bool) -> PlayerSetup {
         hwdec,
         own_config: false,
         video: None,
+        in_window: None,
     }
 }
 

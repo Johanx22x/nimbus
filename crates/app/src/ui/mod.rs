@@ -44,6 +44,7 @@ pub mod text_area;
 #[cfg(test)]
 mod title_language_tests;
 pub mod tracked;
+pub mod video_area;
 pub mod work;
 pub mod work_details;
 pub mod work_header;

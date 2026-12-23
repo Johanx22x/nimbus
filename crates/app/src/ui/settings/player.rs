@@ -315,7 +315,11 @@ impl PlayerView {
             audio_add,
             keeps,
             volatile: None,
-            in_window_available: true,
+            // Known once the main window is open (`InWindowGlobal`);
+            // without the global, as in tests, it counts as available.
+            in_window_available: cx
+                .try_global::<crate::in_window::InWindowGlobal>()
+                .is_none_or(|g| g.0.is_some()),
         }
     }
 
@@ -328,7 +332,7 @@ impl PlayerView {
     /// Says whether the in-window player can play here.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "set once the in-window player is wired")
+        expect(dead_code, reason = "the window sets it at start; tests change it")
     )]
     pub(crate) fn set_in_window_available(&mut self, available: bool, cx: &mut Context<Self>) {
         if self.in_window_available != available {

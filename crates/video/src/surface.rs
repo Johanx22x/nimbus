@@ -317,6 +317,29 @@ impl VideoSurface {
         run(&mut ctl, actions);
     }
 
+    /// Whether a helper session is on: a sink is out and its helper has
+    /// not been killed.
+    #[must_use]
+    pub fn live(&self) -> bool {
+        self.inner.lock().machine.live()
+    }
+
+    /// Kills the current session's helper, as the watchdog does, and
+    /// stops showing its frames. Nothing without a live session.
+    pub fn kill_helper(&self) {
+        let mut ctl = self.inner.lock();
+        if ctl.kill.is_some() && ctl.machine.live() {
+            let actions = ctl.machine.kill();
+            run(&mut ctl, actions);
+        }
+    }
+
+    /// Whether `other` is a handle to the same subsurface.
+    #[must_use]
+    pub fn same(&self, other: &VideoSurface) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Whether a video frame is on the subsurface.
     #[must_use]
     pub fn showing(&self) -> bool {

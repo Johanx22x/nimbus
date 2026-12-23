@@ -56,6 +56,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unic-langid = "0.9"
 # Internationalised feed hosts to punycode; already in the tree through `sources`.
 url = "2.5.9"
+# The video in the window: the helper's frames on a subsurface (ADR 0035).
+video = { path = "../video" }
 zbus = "5.19"
 # Writes the CBZ that RAR, 7z and tar archives are repacked into (ADR 0028),
 # and the generated test CBZ; already in the tree through `reader`.

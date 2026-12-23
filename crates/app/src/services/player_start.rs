@@ -79,19 +79,40 @@ pub(crate) fn make_mpv(setup: &PlayerSetup) -> (Option<PathBuf>, Result<MadePlay
     let options = player::process::LaunchOptions::new(&setup.runtime_dir, &setup.screenshot_dir)
         .hardware_decoding(setup.hwdec)
         .own_config(setup.own_config);
-    match player::MpvPlayer::new(binary, options) {
+    let made: std::io::Result<Arc<dyn player::Player>> = match in_window(setup) {
+        Some(in_window) => in_window
+            .player(
+                &setup.runtime_dir,
+                setup.hwdec,
+                true,
+                Some((binary, options)),
+            )
+            .map(|p| Arc::new(p) as Arc<dyn player::Player>),
+        None => player::MpvPlayer::new(binary, options).map(|p| Arc::new(p) as _),
+    };
+    match made {
         Ok(player) => (
             candidate,
             Ok(MadePlayer {
                 version,
                 path,
-                player: Arc::new(player),
+                player,
             }),
         ),
         Err(e) => {
             tracing::error!("cannot start the player: {e}");
             (candidate, Err(PlayerState::Failed))
         }
+    }
+}
+
+/// What video in the window needs, when `setup` plays there: chosen,
+/// or not chosen and available.
+fn in_window(setup: &PlayerSetup) -> Option<&crate::in_window::InWindow> {
+    use crate::settings::player::VideoPlace;
+    match setup.video {
+        Some(VideoPlace::Separate) => None,
+        Some(VideoPlace::InWindow) | None => setup.in_window.as_ref(),
     }
 }
 
