@@ -159,11 +159,12 @@ pub struct RenderContext {
     rc: Ptr,
     ctx: Rc<ContextInner>,
     /// Dropped only after `rc` is freed (see Drop): the core must
-    /// outlive the render context, and the eventfd the callback writes to
-    /// must stay open while mpv can call it.
+    /// outlive the render context, the eventfd the callback writes to
+    /// must stay open while mpv can call it, and so must the render node
+    /// mpv's VA-API display uses.
     mpv: ManuallyDrop<Arc<Handle>>,
     signal: ManuallyDrop<UpdateSignal>,
-    _drm_fd: Option<OwnedFd>,
+    drm_fd: ManuallyDrop<Option<OwnedFd>>,
 }
 
 impl std::fmt::Debug for RenderContext {
@@ -237,7 +238,7 @@ impl RenderContext {
             ctx: Rc::clone(&context.inner),
             mpv: ManuallyDrop::new(Arc::clone(&mpv.handle)),
             signal: ManuallyDrop::new(signal),
-            _drm_fd: params.drm_render_fd,
+            drm_fd: ManuallyDrop::new(params.drm_render_fd),
         })
     }
 
@@ -343,9 +344,9 @@ impl RenderContext {
 impl Drop for RenderContext {
     fn drop(&mut self) {
         // mpv_render_context_free uses GL: make the context current. If
-        // that fails, the render context, the core and the eventfd are all
+        // that fails, the render context, the core and the fds are all
         // leaked: destroying the core under a live render context, or
-        // closing an fd mpv may still write to, would be worse.
+        // closing an fd mpv may still use, would be worse.
         if self.ctx.make_current().is_err() {
             return;
         }
@@ -355,6 +356,7 @@ impl Drop for RenderContext {
         // SAFETY: each is dropped once, here, and never used again.
         unsafe {
             ManuallyDrop::drop(&mut self.signal);
+            ManuallyDrop::drop(&mut self.drm_fd);
             ManuallyDrop::drop(&mut self.mpv);
         }
     }
