@@ -56,6 +56,7 @@ pub fn chapter(path: &str, number: Option<&str>, seed: &str) -> ScannedChapter {
             modified: at(1_000),
             hash: hash(seed),
         },
+        video: None,
     }
 }
 

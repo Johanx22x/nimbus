@@ -595,6 +595,7 @@ fn a_start_cut_short_before_the_engine_got_it_finishes() {
                 work: None,
                 work_title: None,
                 added_at: Timestamp::from_millis(1),
+                purpose: DownloadPurpose::Download,
             },
             files,
         )
@@ -1123,6 +1124,7 @@ fn conflicted(seed: u8) -> (Fixture, DownloadId, WorkId, TrackerKey) {
                             modified: Timestamp::from_millis(1),
                             hash: ContentHash::from_bytes([seed; 32]),
                         },
+                        video: None,
                     }],
                 }],
             },
@@ -1875,6 +1877,7 @@ fn a_start_cut_short_inside_the_engine_finishes() {
                 work: None,
                 work_title: None,
                 added_at: Timestamp::from_millis(1),
+                purpose: DownloadPurpose::Download,
             },
             new_files(&m, &[0]).unwrap(),
         )

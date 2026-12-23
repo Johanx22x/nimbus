@@ -25,8 +25,8 @@ use sources::{
 use tracker::secret::{StoreStatus, Unavailable};
 
 use super::{
-    Problem, delete_problem, edit_problem, feed_problem, kind_label, tag, template_problem,
-    test_problem,
+    Problem, delete_problem, edit_problem, feed_problem, kind_label, media_label, tag,
+    template_problem, test_problem,
 };
 use crate::{
     feeds::{
@@ -399,6 +399,27 @@ impl FeedEditor {
         self.kind = kind;
         self.check_url(cx);
         cx.notify();
+    }
+
+    /// Turns `media` on or off for the feed. The last one on stays on: a
+    /// feed is searched for something, and "Use in searches" is the
+    /// switch that turns it off.
+    pub fn toggle_media(&mut self, media: FeedMedia, cx: &mut Context<Self>) {
+        if let Some(at) = self.media.iter().position(|m| *m == media) {
+            if self.media.len() > 1 {
+                self.media.remove(at);
+            }
+        } else {
+            self.media.push(media);
+        }
+        self.error = None;
+        cx.notify();
+    }
+
+    /// What the feed is searched for.
+    #[must_use]
+    pub fn media(&self) -> &[FeedMedia] {
+        &self.media
     }
 
     /// Turns the feed on or off for searches.
@@ -882,6 +903,57 @@ impl FeedEditor {
         )
     }
 
+    /// The media chips: Manga and Anime, either or both.
+    fn media_block(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let chips = FeedMedia::ALL.iter().map(|&media| {
+            let on = self.media.contains(&media);
+            // The last chip on cannot be turned off.
+            let locked = on && self.media.len() == 1;
+            let me = cx.entity().downgrade();
+            let name = media.as_str();
+            let el = div()
+                .id(("feed-media", media as usize))
+                .debug_selector(move || format!("feed-media-{name}:{on}"))
+                .h(theme.layout.chip)
+                .px(theme.spacing.md)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(theme.spacing.sm)
+                .rounded(theme.radii.chip)
+                .border_1()
+                .border_color(c.border_strong)
+                .text_size(theme.text.caption)
+                .whitespace_nowrap()
+                .when(on, |d| d.bg(c.border_strong).text_color(c.text))
+                .when(!on, |d| d.text_color(c.text_sub))
+                .when(!locked, move |d| {
+                    d.cursor_pointer()
+                        .hover(move |s| s.bg(c.surface_raised))
+                        .on_click(move |_, _, cx| {
+                            let _ = me.update(cx, |this, cx| this.toggle_media(media, cx));
+                        })
+                })
+                .child(check_box(on, cx))
+                .child(cx.t(media_label(media)));
+            crate::ui::focusable(el, &theme).into_any_element()
+        });
+        field(
+            cx.t("feeds-media"),
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(theme.spacing.sm)
+                .children(chips),
+            None,
+            None,
+            "feed-media",
+            cx,
+        )
+    }
+
     fn categories_block(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         if self.kind != FeedKind::Torznab || (self.offered.is_empty() && self.categories.is_empty())
         {
@@ -1188,6 +1260,7 @@ impl FeedEditor {
                 cx,
             ))
             .child(self.url_block(cx))
+            .child(self.media_block(cx))
             .child(self.key_block(cx))
             .children(self.categories_block(cx))
             .child(switch_row(

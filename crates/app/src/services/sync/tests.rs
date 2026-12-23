@@ -63,6 +63,7 @@ fn chapter(work: &str, n: u32) -> ScannedChapter {
             modified: Timestamp::from_millis(1),
             hash: ContentHash::from_bytes(hash),
         },
+        video: None,
     }
 }
 

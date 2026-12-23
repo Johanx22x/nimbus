@@ -790,6 +790,7 @@ fn row(raw: i64, state: DownloadState) -> DownloadRow {
             seed_until: None,
             delete_library_copy: false,
             link_conflict: false,
+            purpose: domain::download::DownloadPurpose::Download,
         },
         live: None,
         held: None,

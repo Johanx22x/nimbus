@@ -94,8 +94,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use domain::download::{
-    Download, DownloadSource, DownloadState, DownloadTarget, FileStatus, InfoHash, NewDownload,
-    NewFile, VolumeRange,
+    Download, DownloadPurpose, DownloadSource, DownloadState, DownloadTarget, FileStatus, InfoHash,
+    NewDownload, NewFile, VolumeRange,
 };
 use domain::ids::{DownloadId, WorkId};
 use domain::library::{MediaKind, Number};
@@ -1324,12 +1324,19 @@ impl DownloadService {
         {
             return Err(DownloadError::Mismatch);
         }
-        let files = new_files(&metainfo, &selected)?;
+        let mut files = new_files(&metainfo, &selected)?;
+        let kind = work.map_or(MediaKind::Manga, |w| convert::to_local_kind(w.kind));
+        if kind != MediaKind::Manga {
+            // Volumes are a manga reading of a name (schema V9).
+            for file in &mut files {
+                file.volumes = None;
+            }
+        }
         let hash = metainfo.info_hashes.primary();
         let name = display_text(&metainfo.name, &hash.to_string());
         let new = NewDownload {
             info_hash: hash,
-            kind: work.map_or(MediaKind::Manga, |w| convert::to_local_kind(w.kind)),
+            kind,
             release_title: display_text(&release_title, &name),
             name,
             source: match &source {
@@ -1349,6 +1356,7 @@ impl DownloadService {
                 .map(|t| domain::text::single_line(&t))
                 .filter(|t| !domain::text::looks_blank(t)),
             added_at: self.clock.wall(),
+            purpose: DownloadPurpose::Download,
         };
         let mut after = After::default();
         let result = {
@@ -2591,6 +2599,7 @@ fn new_files(metainfo: &Metainfo, selected: &[usize]) -> Result<Vec<NewFile>, Do
                 size: f.length,
                 selected: chosen.get(f.index).copied().unwrap_or(false),
                 volumes: f.path.last().and_then(|name| volumes(name)),
+                anime: None,
             })
         })
         .collect()

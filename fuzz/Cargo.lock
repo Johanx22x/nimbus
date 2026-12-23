@@ -211,6 +211,7 @@ dependencies = [
  "url",
  "zbus 5.19.0",
  "zeroize",
+ "zip",
 ]
 
 [[package]]
@@ -2917,6 +2918,8 @@ checksum = "bc2d80da85f31c3fdc0366431f44cfd645a9da1e242ed1f4a61f213d9765660f"
 [[package]]
 name = "hayro-syntax"
 version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c55fe29b7de834c2dd0f248c06ac6f2d67e6943ddfecfc409bdba7d58fdc4f9e"
 dependencies = [
  "hayro-ccitt",
  "hayro-jbig2",
@@ -3962,6 +3965,8 @@ dependencies = [
 [[package]]
 name = "librqbit-tracker-comms"
 version = "9.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3753f7f7a0dd00cf9fb088d2ba203c7e4df93028f922b5da5ac42e14cdf9b2e7"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -5222,6 +5227,18 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "player"
+version = "0.0.0"
+dependencies = [
+ "async-channel",
+ "domain",
+ "getrandom 0.3.4",
+ "rustix",
+ "serde_json",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "png"
@@ -6883,6 +6900,7 @@ dependencies = [
  "gpui",
  "libfuzzer-sys",
  "parser",
+ "player",
  "reader",
  "serde_json",
  "sources",
@@ -7218,6 +7236,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "domain",
+ "getrandom 0.3.4",
  "icu_normalizer",
  "librqbit",
  "librqbit-tracker-comms",

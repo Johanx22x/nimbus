@@ -24,7 +24,7 @@ use sources::{Cancel, Query, SearchError, link::ReleaseLink, search::Release};
 use storage::Store;
 
 use super::{
-    FeedId,
+    FeedId, FeedMedia,
     service::{FeedsService, OpenError},
 };
 use crate::services::match_titles::MatchTitles;
@@ -153,11 +153,11 @@ pub struct Found {
 #[derive(Debug)]
 pub enum Update {
     /// The feeds being searched, those that could not be opened already
-    /// failed, and how many feeds the file has in all.
+    /// failed, and how many feeds of the file are searched for the media.
     Feeds {
-        /// The enabled feeds, in the file's order.
+        /// The enabled feeds of the media, in the file's order.
         rows: Vec<FeedRow>,
-        /// Every feed of the file, enabled or not.
+        /// The feeds of the file searched for the media, enabled or not.
         total: usize,
     },
     /// The feed at `index` of the rows answered.
@@ -169,14 +169,17 @@ pub enum Update {
     },
 }
 
-/// Searches every enabled feed of `service` for `query` and scores what
-/// comes back against `work`, telling `send` as it goes ([`Update`]).
+/// Searches every enabled feed of `service` searched for `media` (manga
+/// for "Find volumes", anime for "Find episodes") for `query` and scores
+/// what comes back against `work`, telling `send` as it goes
+/// ([`Update`]).
 /// Once `cancel` is set nothing more is sent, and the feeds still
 /// waiting for their turn stop waiting and send no request
 /// ([`sources::search_all_until`]); one already sent ends on its own.
 /// Blocks until every feed is done.
 pub fn run(
     service: &FeedsService,
+    media: FeedMedia,
     query: &str,
     work: &Work,
     cancel: &Cancel,
@@ -185,7 +188,7 @@ pub fn run(
     if cancel.is_cancelled() {
         return;
     }
-    let searchable = service.searchable();
+    let searchable = service.searchable(media);
     let rows: Vec<FeedRow> = searchable
         .feeds
         .iter()
@@ -297,9 +300,10 @@ impl Group {
 /// A search as it stands: the feeds and what they returned.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Results {
-    /// The enabled feeds; `None` until [`run`] listed them.
+    /// The enabled feeds of the media; `None` until [`run`] listed them.
     pub feeds: Option<Vec<FeedRow>>,
-    /// How many feeds the file has, enabled or not.
+    /// How many feeds of the file are searched for the media, enabled or
+    /// not: none means there is no feed to turn on, only one to add.
     pub total: usize,
     /// Every release returned, in the order they came.
     pub found: Vec<Found>,

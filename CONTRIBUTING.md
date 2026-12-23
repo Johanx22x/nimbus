@@ -82,6 +82,7 @@ outside the main workspace with its own lock file:
 |---|---|
 | `parser_name` | File and folder names (`parser`) |
 | `release_match` | A work's titles, library volumes and release names: parse, score, group, compare (`parser`) |
+| `anime_release` | Anime release names: parse, bounds, the input cap, the title's normal form (`parser`) |
 | `cbz` | A ZIP of images: open, page list, every page (`reader`) |
 | `epub` | An EPUB: package, spine, page markup, every page (`reader`) |
 | `pdf` | A PDF under small limits: the stream guard, parse, page tree, the first page taken out or rendered and decoded (`reader`) |
@@ -92,10 +93,13 @@ outside the main workspace with its own lock file:
 | `fetch_url` | Image URLs and redirects against the allowlist, the cache index |
 | `feed` | A torrent feed or capabilities document, under small limits (`sources`) |
 | `url_template` | A source's URL template and a query: validation, expansion (`sources`) |
+| `stream_request` | A stream server request head and its `Range` against a file length; route names (`torrent`) |
+| `mpv_ipc` | What mpv sends over JSON IPC: framing, replies to every property read, property changes, events (`player`) |
 | `metainfo` | A .torrent file or fetched metadata: the bencode pass, names, limits, the rebuilt torrent (`torrent`) |
 | `magnet` | A magnet link: parse, rebuild, parse again (`domain::magnet`) |
 | `engine_state` | A saved state file (format 1 or 2) against a saved .torrent, as the next start reads it (`torrent`) |
 | `placement_name` | A work title and a torrent's file name: the folder and file names placement makes (`app`) |
+| `container_sniff` | A video file's first bytes: the Matroska, WebM and MP4 magic check (`domain`) |
 
 They need [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and a
 nightly compiler. With only a stable one, `RUSTC_BOOTSTRAP=1` lets it take

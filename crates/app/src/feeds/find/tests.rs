@@ -56,16 +56,26 @@ impl Feeds {
         }
     }
 
-    /// Adds a feed named `name` at `url` (with a key when it takes one),
-    /// and returns its fake.
+    /// Adds a manga feed named `name` at `url` (with a key when it takes
+    /// one), and returns its fake.
     pub(crate) fn add(&self, name: &str, url: &str) -> (FeedId, Arc<FakeFeed>) {
+        self.add_for(name, url, &[FeedMedia::Manga])
+    }
+
+    /// Adds a feed searched for `media`, as [`Feeds::add`] does.
+    pub(crate) fn add_for(
+        &self,
+        name: &str,
+        url: &str,
+        media: &[FeedMedia],
+    ) -> (FeedId, Arc<FakeFeed>) {
         let draft = FeedDraft {
             name: name.into(),
             kind: FeedKind::Torznab,
             url: url.into(),
             categories: Vec::new(),
             enabled: true,
-            media: vec![FeedMedia::Manga],
+            media: media.to_vec(),
         };
         let edit = if url.contains("{apikey}") {
             KeyEdit::Set(key())
@@ -94,9 +104,16 @@ pub(crate) fn titles(main: &str) -> MatchTitles {
 fn search(feeds: &Feeds, query: &str) -> Results {
     let work = work(&titles("Example Manga"));
     let mut results = Results::default();
-    run(&feeds.service, query, &work, &Cancel::default(), |u| {
-        results.apply(u);
-    });
+    run(
+        &feeds.service,
+        FeedMedia::Manga,
+        query,
+        &work,
+        &Cancel::default(),
+        |u| {
+            results.apply(u);
+        },
+    );
     results
 }
 
@@ -202,6 +219,7 @@ fn a_cancelled_search_sends_nothing_more() {
     let mut updates = 0;
     run(
         &feeds.service,
+        FeedMedia::Manga,
         "Example Manga",
         &work(&titles("Example Manga")),
         &cancel,
@@ -227,6 +245,7 @@ fn a_cancelled_search_stops_waiting_for_its_feeds() {
     let mut updates = 0;
     run(
         &feeds.service,
+        FeedMedia::Manga,
         "Example Manga",
         &work(&titles("Example Manga")),
         &cancel,
@@ -293,6 +312,7 @@ fn a_search_stopped_while_a_feed_answers_reports_nothing_of_it() {
     let mut updates = Vec::new();
     run(
         &service,
+        FeedMedia::Manga,
         "Example Manga",
         &work(&titles("Example Manga")),
         &cancel,
@@ -321,6 +341,62 @@ fn with_no_feed_enabled_the_search_says_how_many_there_are() {
 }
 
 #[test]
+fn a_search_asks_only_the_feeds_of_its_media() {
+    let feeds = Feeds::new();
+    let (manga_id, manga) = feeds.add_for("Feed A", PLAIN, &[FeedMedia::Manga]);
+    let (anime_id, anime) = feeds.add_for("Feed B", PLAIN, &[FeedMedia::Anime]);
+    let (both_id, both) = feeds.add_for("Feed C", PLAIN, &[FeedMedia::Anime, FeedMedia::Manga]);
+    for fake in [&manga, &anime, &both] {
+        fake.put([release("x", "Example Manga v01", 3)]);
+    }
+
+    let results = search(&feeds, "Example Manga");
+    let rows: Vec<FeedId> = results.feeds.unwrap().into_iter().map(|r| r.id).collect();
+    assert_eq!(rows, [manga_id.clone(), both_id.clone()]);
+    assert_eq!(results.total, 2);
+    assert_eq!(
+        anime.queries().len(),
+        0,
+        "an anime feed is not asked for manga"
+    );
+    assert_eq!((manga.queries().len(), both.queries().len()), (1, 1));
+    assert!(results.found.iter().all(|f| f.feed != anime_id));
+
+    // The anime filter, for "Find episodes".
+    let mut results = Results::default();
+    run(
+        &feeds.service,
+        FeedMedia::Anime,
+        "Example Manga",
+        &work(&titles("Example Manga")),
+        &Cancel::default(),
+        |u| results.apply(u),
+    );
+    let rows: Vec<FeedId> = results.feeds.unwrap().into_iter().map(|r| r.id).collect();
+    assert_eq!(rows, [anime_id, both_id]);
+    assert_eq!(
+        manga.queries().len(),
+        1,
+        "a manga feed is not asked for anime"
+    );
+    assert_eq!(anime.queries().len(), 1);
+}
+
+#[test]
+fn with_no_feed_of_its_media_a_search_says_there_is_none_to_turn_on() {
+    let feeds = Feeds::new();
+    let (_, anime) = feeds.add_for("Feed B", PLAIN, &[FeedMedia::Anime]);
+    let results = search(&feeds, "Example Manga");
+    assert_eq!(results.feeds, Some(Vec::new()));
+    assert_eq!(
+        results.total, 0,
+        "an anime feed is not one to turn on for manga"
+    );
+    assert!(!results.running());
+    assert_eq!(anime.queries().len(), 0);
+}
+
+#[test]
 fn an_opener_that_panics_fails_its_feed_only() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("feeds.toml");
@@ -341,7 +417,7 @@ fn an_opener_that_panics_fails_its_feed_only() {
         media: vec![FeedMedia::Manga],
     };
     service.save(None, &draft, KeyEdit::Keep).unwrap();
-    let feeds = service.searchable().feeds;
+    let feeds = service.searchable(FeedMedia::Manga).feeds;
     assert!(matches!(
         feeds[0].opened,
         Err(OpenError::Search(SearchError::Failed))
@@ -528,6 +604,7 @@ pub(crate) fn add_work(store: &Store, folder: &std::path::Path, files: &[&str]) 
                     modified: Timestamp::from_millis(1),
                     hash: ContentHash::from_bytes(hash),
                 },
+                video: None,
             }
         })
         .collect();

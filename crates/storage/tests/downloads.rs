@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use common::{Fixture, at, chapter, library, work};
 use domain::download::{
-    DownloadSource, DownloadState, DownloadTarget, FileStatus, InfoHash, NewDownload, NewFile,
-    PlacedFile, Placement, VolumeRange,
+    DownloadPurpose, DownloadSource, DownloadState, DownloadTarget, FileStatus, InfoHash,
+    NewDownload, NewFile, PlacedFile, Placement, VolumeRange,
 };
 use domain::ids::{DownloadId, WorkId};
 use domain::library::{ContentHash, MediaKind, Number};
@@ -32,6 +32,7 @@ fn new(seed: u8, source: DownloadSource) -> NewDownload {
         work: None,
         work_title: Some("Example Series".into()),
         added_at: at(1_000),
+        purpose: DownloadPurpose::Download,
     }
 }
 
@@ -62,6 +63,7 @@ fn file(index: u32, path: &str, size: u64, selected: bool) -> NewFile {
         size,
         selected,
         volumes: Some(volume(index + 1)),
+        anime: None,
     }
 }
 
@@ -744,7 +746,11 @@ fn two_downloads_of_one_kind_never_claim_the_same_placed_file() {
     // Anime has its own folder, so the same relative path is another file.
     let mut anime = torrent(14);
     anime.kind = MediaKind::Anime;
-    let third = add(s, &anime, two_files());
+    let episodes = two_files()
+        .into_iter()
+        .map(|f| NewFile { volumes: None, ..f })
+        .collect();
+    let third = add(s, &anime, episodes);
     assert_eq!(s.download(third).unwrap().unwrap().kind, MediaKind::Anime);
     place(s, third, 0, path);
 

@@ -1,0 +1,540 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The mpv process: found, checked, started with a fixed command line
+//! and a cleared environment, driven over an inherited socket, and
+//! stopped.
+//!
+//! - **Binary** ([`MpvBinary`]): the configured path or one `PATH`
+//!   lookup, resolved to an absolute canonical path; refused when it or
+//!   its folder is writable by group or others or owned by anyone but
+//!   root or this user, when a folder above is owned by another user or
+//!   writable by others without the sticky bit, when it is set-user-ID
+//!   or set-group-ID, and when `mpv --version` is below
+//!   [`MIN_VERSION`].
+//! - **Command line**: an argument list, never a shell. The security
+//!   flags (`flags.rs`) come after any configuration file mpv reads, and
+//!   each one is read back with `get_property` before
+//!   [`MpvProcess::spawn`] returns; a flag that did not take refuses the
+//!   process.
+//! - **Environment**: cleared, then an allowlist (`env.rs`).
+//! - **IPC**: one end of a `socketpair` is mpv's standard input, and
+//!   mpv is told `--input-ipc-client=fd://0`. Standard input is the one
+//!   descriptor `std` hands a child without `unsafe` (it is `dup2`ed
+//!   into place in the child, which clears close-on-exec), so `player`
+//!   keeps `unsafe` forbidden and needs no fd-passing crate. Nothing is
+//!   on disk for another process to connect to, and mpv quits when the
+//!   socket closes, so a crashed Teno leaves no mpv behind.
+//! - **Run folder**: `$XDG_RUNTIME_DIR/<binary>/player/<random>/`,
+//!   0700, for the watch-later files and the optional log; removed when
+//!   the process is done.
+//! - **Shutdown**: `quit`, then 2 s, then SIGKILL, through the child
+//!   handle that still owns the PID (it is not reaped before), so no
+//!   other process can be hit. The end of the process, expected or not,
+//!   comes as [`Notice::Exited`].
+
+mod binary;
+mod env;
+mod flags;
+mod run_dir;
+
+#[cfg(test)]
+mod tests;
+
+use std::ffi::OsString;
+use std::io;
+use std::net::Shutdown;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as Process, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+pub use binary::{Checked, FindError, MIN_VERSION, MpvBinary, Version};
+
+use crate::ipc::{self, Client, Command, Event, Property, PropertyValue, connect};
+use run_dir::RunDir;
+
+/// How long mpv has to exit after `quit` or after the socket closes,
+/// before it is killed.
+pub const QUIT_GRACE: Duration = Duration::from_secs(2);
+
+/// How long a write to mpv's socket may block: a stalled mpv cannot
+/// hold a sender longer.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long mpv has to answer each read-back after start. The budget is
+/// 150 ms from spawn to the first answer; this only bounds a hang.
+const START_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The most notices waiting to be read. More are dropped and counted
+/// ([`MpvProcess::dropped_events`]): a flooding mpv cannot grow Teno's
+/// memory.
+pub const EVENT_QUEUE: usize = 1024;
+
+/// How often an exit is polled for while waiting.
+const POLL: Duration = Duration::from_millis(10);
+
+/// Where the picture and the sound go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Output {
+    /// mpv's own window and the default audio output.
+    #[default]
+    Window,
+    /// No window and no sound (`--vo=null --ao=null`), for tests.
+    Headless,
+}
+
+/// How mpv is started.
+#[derive(Clone)]
+pub struct LaunchOptions {
+    runtime_dir: PathBuf,
+    screenshot_dir: PathBuf,
+    own_config: bool,
+    output: Output,
+    log_file: bool,
+    environment: Vec<(OsString, OsString)>,
+}
+
+impl std::fmt::Debug for LaunchOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The environment may hold secrets of Teno's own: names only
+        // pass the allowlist, so neither is shown.
+        f.debug_struct("LaunchOptions")
+            .field("own_config", &self.own_config)
+            .field("output", &self.output)
+            .field("log_file", &self.log_file)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LaunchOptions {
+    /// mpv's run folder goes under `runtime_dir` (normally
+    /// `$XDG_RUNTIME_DIR`), and screenshots taken with its keys into
+    /// `screenshot_dir`. The environment is this process's, filtered
+    /// when mpv starts.
+    #[must_use]
+    pub fn new(runtime_dir: impl Into<PathBuf>, screenshot_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            runtime_dir: runtime_dir.into(),
+            screenshot_dir: screenshot_dir.into(),
+            own_config: false,
+            output: Output::Window,
+            log_file: false,
+            environment: std::env::vars_os().collect(),
+        }
+    }
+
+    /// Reads the user's own mpv configuration (`mpv.conf`,
+    /// `input.conf`). Off by default. Scripts stay off either way, and
+    /// every security flag is still applied after the file and read
+    /// back.
+    #[must_use]
+    pub fn own_config(mut self, on: bool) -> Self {
+        self.own_config = on;
+        self
+    }
+
+    /// Where the picture and the sound go.
+    #[must_use]
+    pub fn output(mut self, output: Output) -> Self {
+        self.output = output;
+        self
+    }
+
+    /// Keeps mpv's log in the run folder, which is removed with it. Off
+    /// by default: the run folder is in memory (`tmpfs`), and the log
+    /// names what plays.
+    #[must_use]
+    pub fn log_file(mut self, on: bool) -> Self {
+        self.log_file = on;
+        self
+    }
+
+    /// The environment to filter, in place of this process's.
+    #[must_use]
+    pub fn environment(mut self, vars: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        self.environment = vars.into_iter().collect();
+        self
+    }
+}
+
+/// Why mpv did not start.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SpawnError {
+    /// A folder is not absolute, not UTF-8, or holds a control
+    /// character.
+    #[error("the {0} folder is not an absolute UTF-8 path")]
+    BadFolder(&'static str),
+    /// The run folder could not be made, or the runtime folder failed
+    /// its checks.
+    #[error("the player's run folder could not be made")]
+    RunDir(#[source] io::Error),
+    /// The socket pair could not be made.
+    #[error("the player's socket could not be made")]
+    Socket(#[source] io::Error),
+    /// The process could not be started.
+    #[error("mpv could not be started")]
+    Spawn(#[source] io::Error),
+    /// The reading thread could not be started.
+    #[error("the player's reader could not be started")]
+    Thread(#[source] io::Error),
+    /// mpv did not answer, or went away, before it was ready.
+    #[error("mpv did not answer")]
+    NoAnswer(#[source] ipc::Error),
+    /// A security flag read back with another value: something (a
+    /// configuration file, an unknown mpv build) overrode it.
+    #[error("mpv did not apply {0}")]
+    FlagNotApplied(&'static str),
+}
+
+/// How the process ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Exit {
+    /// The status the process ended with.
+    pub status: ExitStatus,
+    /// It did not exit within [`QUIT_GRACE`] and was killed.
+    pub killed: bool,
+}
+
+impl Exit {
+    /// It exited by itself with code 0.
+    #[must_use]
+    pub fn clean(&self) -> bool {
+        !self.killed && self.status.success()
+    }
+
+    /// The signal that ended it, if one did.
+    #[must_use]
+    pub fn signal(&self) -> Option<i32> {
+        self.status.signal()
+    }
+}
+
+/// What the reading thread passes on.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Notice {
+    /// An event from mpv.
+    Event(Event),
+    /// The process is gone: the last notice. Also kept for
+    /// [`MpvProcess::exit`], in case the queue was full.
+    Exited(Exit),
+}
+
+/// The child, and how it ended once it has.
+struct Reaper {
+    child: Mutex<Child>,
+    exit: OnceLock<Exit>,
+    killed: AtomicBool,
+}
+
+impl Reaper {
+    fn try_exit(&self) -> Option<Exit> {
+        if let Some(exit) = self.exit.get() {
+            return Some(*exit);
+        }
+        let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        let status = child.try_wait().ok().flatten()?;
+        Some(*self.exit.get_or_init(|| Exit {
+            status,
+            killed: self.killed.load(Ordering::Relaxed),
+        }))
+    }
+
+    /// Waits up to `grace` for the process to exit, then kills it and
+    /// waits for that.
+    fn reap(&self, grace: Duration) -> Exit {
+        let deadline = Instant::now() + grace;
+        loop {
+            if let Some(exit) = self.try_exit() {
+                return exit;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(POLL);
+        }
+        let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(exit) = self.exit.get() {
+            return *exit;
+        }
+        // `Child` has not been reaped (no exit is recorded), so its PID
+        // is still ours and the signal reaches mpv and nothing else.
+        self.killed.store(true, Ordering::Relaxed);
+        let _ = child.kill();
+        let status = child.wait();
+        drop(child);
+        match status {
+            Ok(status) => *self.exit.get_or_init(|| Exit {
+                status,
+                killed: true,
+            }),
+            // Waiting failed: report a kill by SIGKILL.
+            Err(_) => *self.exit.get_or_init(|| Exit {
+                status: ExitStatus::from_raw(9),
+                killed: true,
+            }),
+        }
+    }
+}
+
+/// A running mpv. Dropping it shuts it down as [`MpvProcess::shutdown`]
+/// does.
+pub struct MpvProcess {
+    client: Client,
+    socket: UnixStream,
+    reaper: Arc<Reaper>,
+    reader: Option<JoinHandle<()>>,
+    dropped: Arc<AtomicU64>,
+    pid: u32,
+    // Removed after the process is gone (field order: last).
+    run_dir: Option<RunDir>,
+}
+
+impl std::fmt::Debug for MpvProcess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MpvProcess")
+            .field("pid", &self.pid)
+            .field("exit", &self.reaper.exit.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MpvProcess {
+    /// Starts `binary` idle, connects, and reads every security flag
+    /// back. The receiver gets mpv's events and, last,
+    /// [`Notice::Exited`].
+    ///
+    /// # Errors
+    ///
+    /// [`SpawnError`]; a process that started is stopped again first.
+    pub fn spawn(
+        binary: &MpvBinary,
+        options: &LaunchOptions,
+    ) -> Result<(Self, Receiver<Notice>), SpawnError> {
+        let (process, notices, checks) = Self::start(binary.path(), options)?;
+        verify(&process.client, &checks)?;
+        Ok((process, notices))
+    }
+
+    /// Starts the process and its reader, without the read-back.
+    fn start(
+        program: &Path,
+        options: &LaunchOptions,
+    ) -> Result<(Self, Receiver<Notice>, Vec<flags::Flag>), SpawnError> {
+        utf8_folder(&options.runtime_dir, "runtime")?;
+        let screenshot_dir = utf8_folder(&options.screenshot_dir, "screenshot")?;
+        let run_dir = RunDir::create(&options.runtime_dir).map_err(SpawnError::RunDir)?;
+        let plan = flags::Plan {
+            run_dir: &run_dir,
+            screenshot_dir,
+            own_config: options.own_config,
+            output: options.output,
+            log_file: options.log_file,
+        };
+        let args = flags::args(&plan);
+        let checks = flags::security_flags(&plan);
+
+        // Both ends are close-on-exec; mpv's end becomes its standard
+        // input, which `dup2` in the child makes inheritable. Nothing
+        // else Teno opens through `std` reaches mpv. A descriptor Teno
+        // itself was started with, or that a C library opened, without
+        // close-on-exec does: closing those in the child needs `unsafe`
+        // code (`pre_exec` with `close_range`), which `player` forbids.
+        let (ours, theirs) = UnixStream::pair().map_err(SpawnError::Socket)?;
+        ours.set_write_timeout(Some(WRITE_TIMEOUT))
+            .map_err(SpawnError::Socket)?;
+        let reader_half = ours.try_clone().map_err(SpawnError::Socket)?;
+        let writer_half = ours.try_clone().map_err(SpawnError::Socket)?;
+
+        let mut command = Process::new(program);
+        command
+            .args(&args)
+            .env_clear()
+            .envs(env::allowed(options.environment.iter().cloned()))
+            .current_dir(run_dir.path())
+            .stdin(Stdio::from(OwnedFd::from(theirs)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let spawned = command.spawn();
+        // Our copy of mpv's end must close, or mpv would never see the
+        // socket close when ours does.
+        drop(command);
+        let child = spawned.map_err(SpawnError::Spawn)?;
+        let pid = child.id();
+        // No core dump: one would keep what mpv held in memory (a stream
+        // URL with its token, what played) on disk. Set from outside
+        // right after the start, before the first file reaches mpv over
+        // the socket; the child handle still owns the PID, so the limit
+        // cannot land on another process. A failure is ignored: the
+        // dump stays as the system configures it.
+        let _ = no_core_dumps(pid);
+        let reaper = Arc::new(Reaper {
+            child: Mutex::new(child),
+            exit: OnceLock::new(),
+            killed: AtomicBool::new(false),
+        });
+
+        let (client, event_loop) = connect(reader_half, writer_half);
+        let (tx, notices) = sync_channel(EVENT_QUEUE);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let spawned_reader = {
+            let reaper = reaper.clone();
+            let lost = dropped.clone();
+            thread::Builder::new()
+                .name("mpv-ipc".into())
+                .spawn(move || read(event_loop, &tx, &reaper, &lost))
+        };
+        let mut process = Self {
+            client,
+            socket: ours,
+            reaper,
+            reader: None,
+            dropped,
+            pid,
+            run_dir: Some(run_dir),
+        };
+        match spawned_reader {
+            Ok(handle) => process.reader = Some(handle),
+            Err(e) => {
+                process.stop();
+                return Err(SpawnError::Thread(e));
+            }
+        }
+        Ok((process, notices, checks))
+    }
+
+    /// The connection to this mpv.
+    #[must_use]
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// The process id, for diagnostics only: signals go through
+    /// [`MpvProcess::shutdown`].
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// How the process ended, if it has.
+    #[must_use]
+    pub fn exit(&self) -> Option<Exit> {
+        self.reaper.try_exit()
+    }
+
+    /// Notices dropped because the queue was full.
+    #[must_use]
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// The run folder, while the process runs.
+    #[must_use]
+    pub fn run_dir(&self) -> Option<&Path> {
+        self.run_dir.as_ref().map(RunDir::path)
+    }
+
+    /// Sends `quit`, closes the socket, waits up to [`QUIT_GRACE`],
+    /// then kills the process; then removes the run folder.
+    #[must_use = "the exit says whether mpv had to be killed"]
+    pub fn shutdown(mut self) -> Exit {
+        self.stop()
+    }
+
+    fn stop(&mut self) -> Exit {
+        if self.reaper.try_exit().is_none() {
+            // Not waited for: mpv may quit before it answers.
+            let _ = self.client.send(&Command::Quit(None));
+        }
+        // mpv quits when the socket closes, even if `quit` was lost.
+        let _ = self.socket.shutdown(Shutdown::Write);
+        let exit = self.reaper.reap(QUIT_GRACE);
+        // The reader ends at the end of the stream; make sure it does
+        // even if something else still holds mpv's end.
+        let _ = self.socket.shutdown(Shutdown::Both);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        self.run_dir = None;
+        exit
+    }
+}
+
+impl Drop for MpvProcess {
+    fn drop(&mut self) {
+        if self.reader.is_some() || self.run_dir.is_some() {
+            self.stop();
+        }
+    }
+}
+
+/// Reads every security flag back. The caller stops the process on an
+/// error (dropping it does).
+fn verify(client: &Client, checks: &[flags::Flag]) -> Result<(), SpawnError> {
+    // Sent together, then waited for: one round trip's latency.
+    let tickets: Result<Vec<_>, _> = checks
+        .iter()
+        .map(|f| client.send(&Command::Get(Property::Option(f.name))))
+        .collect();
+    let tickets = tickets.map_err(SpawnError::NoAnswer)?;
+    for (flag, ticket) in checks.iter().zip(tickets) {
+        match ticket.wait(START_TIMEOUT) {
+            Ok(Some(PropertyValue::Scalar(value))) if value == flag.expect => {}
+            Ok(_) | Err(ipc::Error::Mpv(_) | ipc::Error::Rejected) => {
+                return Err(SpawnError::FlagNotApplied(flag.name.as_str()));
+            }
+            Err(e) => return Err(SpawnError::NoAnswer(e)),
+        }
+    }
+    Ok(())
+}
+
+/// The reading thread: events until the stream ends, then the exit.
+fn read(
+    event_loop: ipc::EventLoop<UnixStream>,
+    tx: &SyncSender<Notice>,
+    reaper: &Reaper,
+    dropped: &AtomicU64,
+) {
+    let _ended = event_loop.run(|event| match tx.try_send(Notice::Event(event)) {
+        Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+        Err(TrySendError::Full(_)) => {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    // The socket closed: mpv is quitting or gone. One that keeps
+    // running without its socket is killed.
+    let exit = reaper.reap(QUIT_GRACE);
+    if let Err(TrySendError::Full(_)) = tx.try_send(Notice::Exited(exit)) {
+        dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Sets `pid`'s core file limit to zero, soft and hard.
+fn no_core_dumps(pid: u32) -> Option<()> {
+    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).ok()?)?;
+    let zero = rustix::process::Rlimit {
+        current: Some(0),
+        maximum: Some(0),
+    };
+    rustix::process::prlimit(Some(pid), rustix::process::Resource::Core, zero).ok()?;
+    Some(())
+}
+
+/// `path` as an absolute UTF-8 string without control characters: mpv
+/// gets it on the command line and it is read back as text.
+fn utf8_folder<'a>(path: &'a Path, what: &'static str) -> Result<&'a str, SpawnError> {
+    let s = path.to_str().ok_or(SpawnError::BadFolder(what))?;
+    if !path.is_absolute() || s.chars().any(char::is_control) || s.len() > 1024 {
+        return Err(SpawnError::BadFolder(what));
+    }
+    Ok(s)
+}

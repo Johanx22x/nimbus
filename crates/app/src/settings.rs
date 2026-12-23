@@ -854,6 +854,15 @@ impl LibrarySettings {
         }
     }
 
+    /// The anime folder, `~/Anime` (ADR 0020), or `None` without a home
+    /// directory. It is scanned with the library folders whenever it is
+    /// there; its settings key and its engine root come with the anime
+    /// downloads (M3 plan, PR 10).
+    #[must_use]
+    pub fn anime_downloads_folder(&self) -> Option<PathBuf> {
+        directories::UserDirs::new().map(|dirs| dirs.home_dir().join("Anime"))
+    }
+
     /// The download engine's root inside the downloads folder (ADR 0020).
     #[must_use]
     pub fn engine_root(&self) -> Option<PathBuf> {

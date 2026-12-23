@@ -23,10 +23,11 @@ app = { path = "../crates/app" }
 domain = { path = "../crates/domain" }
 fetch = { path = "../crates/fetch" }
 parser = { path = "../crates/parser" }
+player = { path = "../crates/player" }
 reader = { path = "../crates/reader" }
 sources = { path = "../crates/sources" }
-tracker = { path = "../crates/tracker" }
 torrent = { path = "../crates/torrent" }
+tracker = { path = "../crates/tracker" }
 # Not used directly. The fuzz build turns debug assertions on for the
 # crates but not for proc macros, and GPUI's macros only define the
 # inspector macro its own code calls under debug assertions or this
@@ -38,12 +39,6 @@ ignored = ["gpui"]
 
 # Its own workspace, so it is not a member of the one above.
 [workspace]
-
-# The same patched tracker client (ADR 0029) and PDF parser (ADR 0027) as
-# the main workspace.
-[patch.crates-io]
-librqbit-tracker-comms = { path = "../vendor/librqbit-tracker-comms" }
-hayro-syntax = { path = "../vendor/hayro-syntax" }
 
 [profile.release]
 debug = 1
@@ -58,6 +53,13 @@ bench = false
 [[bin]]
 name = "release_match"
 path = "fuzz_targets/release_match.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "anime_release"
+path = "fuzz_targets/anime_release.rs"
 test = false
 doc = false
 bench = false
@@ -126,6 +128,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "stream_request"
+path = "fuzz_targets/stream_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mpv_ipc"
+path = "fuzz_targets/mpv_ipc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "metainfo"
 path = "fuzz_targets/metainfo.rs"
 test = false
@@ -149,6 +165,13 @@ bench = false
 [[bin]]
 name = "placement_name"
 path = "fuzz_targets/placement_name.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "container_sniff"
+path = "fuzz_targets/container_sniff.rs"
 test = false
 doc = false
 bench = false

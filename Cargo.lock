@@ -5510,6 +5510,16 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "player"
 version = "0.0.0"
+dependencies = [
+ "async-channel",
+ "domain",
+ "getrandom 0.3.4",
+ "proptest",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "plotters"
@@ -7087,6 +7097,7 @@ version = "0.0.0"
 dependencies = [
  "directories",
  "domain",
+ "proptest",
  "rusqlite",
  "rusqlite_migration",
  "tempfile",
@@ -7612,6 +7623,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "domain",
+ "getrandom 0.3.4",
  "icu_normalizer",
  "librqbit",
  "librqbit-tracker-comms",

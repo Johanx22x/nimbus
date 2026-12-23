@@ -21,7 +21,6 @@ spike has proposed a change that the maintainer has not decided yet.
 | GPUI Kit | Apache-2.0 | UI components | planned (S1); evaluated for the app shell and not adopted yet: its styled components would pre-empt the M1 design, and it brings its own i18n and many dependencies |
 | librqbit (and its own crates: librqbit-core, -dht, -bencode, -buffers, -clone-to-owned, -lsd, -peer-protocol, -sha1-wrapper, -tracker-comms and -upnp at 9.1.0; -utp and -dualstack-sockets at 0.7.0) | Apache-2.0 | BitTorrent engine (`torrent::Session`), version 9.1.0 pinned, with only the `rust-tls` feature: SHA-1 and HTTPS trackers on rustls and aws-lc-rs, no openssl. librqbit-tracker-comms is **vendored and patched** (see "Vendored and patched" below). Brings about 80 other crates into the lock file, among them reqwest (with hyper and tokio-socks), governor, dashmap, chrono, bitvec, network-interface and axum (through axum-extra), most MIT or MIT OR Apache-2.0. Others: matchit (MIT AND BSD-3-Clause, through axum); assert_cfg, const_panic and typewit (Zlib, through librqbit-sha1-wrapper); lru-slab (MIT OR Apache-2.0 OR Zlib); hyper-rustls (Apache-2.0 OR ISC OR MIT). The HTTP API is off | in use (`torrent`) |
 | tokio | MIT | The engine's own runtime, which librqbit needs (already in the tree through zbus) | in use (`torrent`) |
-| anitomy-ng | MPL-2.0 | Anime release-name parsing; manga release names use our own parser (`parser::release`, ADR 0021) | planned (M3) |
 | rusqlite, libsqlite3-sys (bundled SQLite) | MIT; SQLite is public domain | Storage (`storage` crate) | in use (M1) |
 | rusqlite_migration | Apache-2.0 | Schema migrations (`storage` crate) | in use (M1) |
 | image | MIT OR Apache-2.0 | Image decoding (JPEG, PNG, WebP, GIF) | in use (`reader`, app) |
@@ -32,7 +31,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | zip | MIT | CBZ and EPUB archives; writing the CBZ that RAR, 7z and tar archives are repacked into (ADR 0028); writing the generated test CBZ | in use (`reader`, app; `torrent` tests, and the `reader-view` example) |
 | rbook | Apache-2.0 | EPUB package parsing | in use (`reader`) |
 | quick-xml | MIT | Scanning EPUB page markup for images; reading RSS, Atom and Torznab feeds (ADR 0017) | in use (`reader`, `sources`) |
-| thiserror | MIT OR Apache-2.0 | Error types | in use (`reader`, `fetch`, `sources`) |
+| thiserror | MIT OR Apache-2.0 | Error types | in use (`reader`, `fetch`, `sources`, `player`) |
 | libc | MIT OR Apache-2.0 | Opening folder pages without following links or blocking | in use (`reader`) |
 | oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak), ADR 0006; feed API keys, ADR 0018, which the app keeps through `tracker::secret` | in use (`tracker`) |
 | futures-lite | Apache-2.0 OR MIT | Runs oo7's async calls to completion | in use (`tracker`) |
@@ -45,10 +44,10 @@ spike has proposed a change that the maintainer has not decided yet.
 | rustls-platform-verifier | MIT OR Apache-2.0 | Certificate checks against the system CA store | in use (`tracker`, `fetch`, `sources`) |
 | sha2 | MIT OR Apache-2.0 | Image cache file names and content checks (`fetch`); content hashes of scanned chapter files, so a moved file keeps its progress (app); v2 info hashes (`torrent`). Already in the tree through oo7 | in use (`fetch`, app, `torrent`) |
 | sha1 | MIT OR Apache-2.0 | v1 info hashes of .torrent files and fetched metadata. sha2's RustCrypto sibling, on the same `digest` crate, so it adds one package | in use (`torrent`) |
-| serde_json | MIT OR Apache-2.0 | GraphQL request and response bodies; the list-edit dry run shown before confirming | in use (`tracker`, app) |
+| serde_json | MIT OR Apache-2.0 | GraphQL request and response bodies; the list-edit dry run shown before confirming; mpv's JSON IPC lines | in use (`tracker`, app, `player`) |
 | form_urlencoded | MIT OR Apache-2.0 | Login redirect parsing, authorize URL | in use (`tracker`) |
 | base64 | MIT OR Apache-2.0 | Login state, token expiry (JWT payload) | in use (`tracker`) |
-| getrandom | MIT OR Apache-2.0 | Login state and feed ids from the OS random source | in use (`tracker`, app) |
+| getrandom | MIT OR Apache-2.0 | Login state, feed ids, stream route tokens and the player's run folder names from the OS random source | in use (`tracker`, `torrent`, app, `player`) |
 | zeroize | Apache-2.0 OR MIT | Wipes tokens, received login links and feed API keys from memory | in use (`tracker`, app, `sources`) |
 | directories | MIT OR Apache-2.0 | XDG paths: the database (`storage` crate) and app settings | in use (M1) |
 | toml | MIT OR Apache-2.0 | Config | in use (app settings) |
@@ -57,9 +56,15 @@ spike has proposed a change that the maintainer has not decided yet.
 | zbus | MIT | Single instance and link handoff over D-Bus (`org.freedesktop.Application`); reduce-motion preference from the Settings portal | in use (app) |
 | fluent-bundle, unic-langid | Apache-2.0 OR MIT | UI strings (Fluent) and language tags | in use (app) |
 | async-channel | Apache-2.0 OR MIT | Hands D-Bus, socket and worker events to the UI thread; the engine's stats stream | in use (app, `torrent`) |
-| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`); the engine root's owner check (`getuid`); placing and deleting library files without following links (`openat`, `renameat2`, `FICLONE`, `unlinkat`) and the free space (`statvfs`) | in use (app, `reader`, `torrent`) |
+| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`); the engine root's and the mpv binary's owner checks (`getuid`); placing and deleting library files without following links (`openat`, `renameat2`, `FICLONE`, `unlinkat`) and the free space (`statvfs`) | in use (app, `reader`, `torrent`, `player`) |
 | jiff | Unlicense OR MIT | Local days and times on Home: today, the seven days of "This week", airing times in the system time zone (already in the tree through GPUI); feed dates (RFC 2822, RFC 3339) | in use (app, `sources`) |
 | libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
+
+Considered and left out: anitomy-ng (MPL-2.0), an anime release-name
+parser, planned for M3 by ADR 0002 and ADR 0021. M3 uses its own parser
+(`parser::anime`, ADR 0023) instead: one normaliser and one boundary
+shared with the manga parser, fuzzed the same way, with no MPL notices
+to carry. Manga release names were already ours (`parser::release`).
 
 Considered and left out: AVIF page decoding. The image crate decodes
 AVIF only through libdav1d, a C library (BSD-2-Clause), and mp4parse
@@ -145,8 +150,8 @@ the About section's licence list leaves them out
 
 | Component | Licence | Use | Status |
 |---|---|---|---|
-| proptest | MIT OR Apache-2.0 | Property tests | in use (`domain`, `parser`, `reader`, `sources`, `torrent` tests) |
-| tempfile | MIT OR Apache-2.0 | Temporary folders and files | in use (app, `fetch`, `reader`, `storage`, `torrent` tests) |
+| proptest | MIT OR Apache-2.0 | Property tests | in use (`domain`, `parser`, `player`, `reader`, `sources`, `torrent` tests) |
+| tempfile | MIT OR Apache-2.0 | Temporary folders and files | in use (app, `fetch`, `player`, `reader`, `storage`, `torrent` tests) |
 | fluent-syntax | Apache-2.0 OR MIT | Reads the Fluent files, to check that every locale has the same message ids | in use (app tests) |
 | libfuzzer-sys | (MIT OR Apache-2.0) AND NCSA | Runs the fuzz targets; bundles LLVM's libFuzzer, which is NCSA | in use (`fuzz/`, its own workspace, never built into the app) |
 | arbitrary | MIT OR Apache-2.0 | Pulled in by libfuzzer-sys | in use (`fuzz/`) |
@@ -162,7 +167,7 @@ crate's two are checked by hand here.
 
 | Program | Licence | Use | Status |
 |---|---|---|---|
-| mpv | GPL-2.0-or-later | Video playback, started as a separate process over its JSON IPC socket | planned (M3) |
+| mpv | GPL-2.0-or-later | Video playback, started as a separate process (0.42.0 or later) and driven over JSON IPC on an inherited socket; a runtime dependency, not linked | in use (`player`) |
 | bsdtar (libarchive) | BSD-2-Clause (a few files under other permissive terms, as the distribution package lists: BSD-4-Clause-UC, Apache-2.0 OR CC0-1.0 OR OpenSSL) | Optional. Reads downloaded RAR (4 and 5), 7z and tar archives in a separate process and writes their entries as a tar stream, from which Teno writes a CBZ itself (ADR 0028). Found only in system folders, never bundled; without it those files stay unreadable. libarchive's RAR reader is its own code, not the official RAR decompressor, whose licence is not GPL-compatible | in use (app, placement) |
 | bubblewrap (`bwrap`) | LGPL-2.1-or-later | Optional. Runs `bsdtar` with no network, no home and only the archive visible, when it is installed and works (ADR 0028) | in use (app, placement) |
 | ffmpeg | LGPL-2.1-or-later or GPL, by build | Generates test media during tests only | planned (M3) |
