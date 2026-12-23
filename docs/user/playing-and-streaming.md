@@ -45,6 +45,20 @@ notice closes by itself once mpv is found.
 Teno starts mpv the first time you play something, and reuses the same
 window for the next episodes. Closing mpv's window stops playback.
 
+mpv runs in a sandbox: it can read the episode's folder, the system's
+files and your fonts, and reach the display, the sound server and Teno's
+stream, but not your other files, your accounts or other programs. An
+episode from another folder, or switching between a stream and a file
+on disk, opens a new mpv window for it. Teno makes the screenshot folder
+if it does not exist yet, because mpv cannot make it from inside the
+sandbox.
+
+The sandbox needs Linux 7.1 or newer, or bubblewrap (`bwrap`, already
+installed with GNOME and Flatpak). Without either, Teno does not start
+mpv: Settings → Player shows **No sandbox** with what is needed, and
+**Play** opens a notice that leads there. On Ubuntu 24.04, bubblewrap
+needs the AppArmor profile `bwrap-userns-restrict` enabled first.
+
 ## Settings → Player
 
 | Setting | Default | What it does |
