@@ -431,6 +431,12 @@ pub fn state_panel(
         })
 }
 
+/// `button` as a screen reader names it: a button called `label`, its
+/// visible words.
+fn named_button(button: Stateful<Div>, label: SharedString) -> Stateful<Div> {
+    button.role(gpui::Role::Button).aria_label(label)
+}
+
 /// The main action of a screen or dialog.
 pub fn primary_button(
     id: &'static str,
@@ -438,9 +444,12 @@ pub fn primary_button(
     cx: &App,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    action_button(id, label, ButtonKind::Primary, cx)
-        .debug_selector(|| id.to_owned())
-        .on_click(on_click)
+    named_button(
+        action_button(id, label.clone(), ButtonKind::Primary, cx),
+        label,
+    )
+    .debug_selector(|| id.to_owned())
+    .on_click(on_click)
 }
 
 /// A secondary action: the outlined button ([`ButtonKind::Secondary`]).
@@ -450,9 +459,12 @@ pub fn ghost_button(
     cx: &App,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    action_button(id, label, ButtonKind::Secondary, cx)
-        .debug_selector(|| id.to_owned())
-        .on_click(on_click)
+    named_button(
+        action_button(id, label.clone(), ButtonKind::Secondary, cx),
+        label,
+    )
+    .debug_selector(|| id.to_owned())
+    .on_click(on_click)
 }
 
 /// A filter chip: 34 px, radius 8, 13 px text.

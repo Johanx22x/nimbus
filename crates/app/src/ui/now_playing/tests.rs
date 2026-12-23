@@ -1272,3 +1272,226 @@ fn a_failure_fits_at_360(cx: &mut TestAppContext) {
 fn a_failure_fits_at_2560(cx: &mut TestAppContext) {
     a_failure_fits_at(2560.0, cx);
 }
+
+/// The element id of the control with keyboard focus, as the
+/// accessibility tree reports it: the control is named for a screen
+/// reader.
+fn focused(cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let json = cx.update(|window, _| window.debug_a11y_tree_json())?;
+    let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let key = tree["gpui_focus"].as_str()?;
+    let element = tree["nodes"][key]["element_id"].as_str()?;
+    Some(
+        element
+            .strip_prefix("Name(\"")
+            .and_then(|e| e.strip_suffix("\")"))
+            .unwrap_or(element)
+            .to_owned(),
+    )
+}
+
+/// The role and label of the control `id`, for a screen reader.
+fn named(cx: &mut VisualTestContext, id: &str) -> (String, Option<String>) {
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let json = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("a tree was built");
+    let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let element = format!("Name({id:?})");
+    let node = tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|n| n["element_id"].as_str() == Some(element.as_str()))
+        .unwrap_or_else(|| panic!("{id} has no node"));
+    (
+        node["aria"]["role"].as_str().unwrap_or_default().to_owned(),
+        node["aria"]["label"].as_str().map(str::to_owned),
+    )
+}
+
+/// Tab from the page until `id` has focus.
+fn tab_to(cx: &mut VisualTestContext, id: &str) {
+    for _ in 0..40 {
+        cx.simulate_keystrokes("tab");
+        if focused(cx).as_deref() == Some(id) {
+            return;
+        }
+    }
+    panic!("Tab never reached {id}");
+}
+
+/// The bar's controls, one Tab after another from Play on.
+fn tab_order(cx: &mut VisualTestContext, stops: usize) -> Vec<String> {
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    tab_to(cx, "now-playing-play");
+    let mut out = vec!["now-playing-play".to_owned()];
+    for _ in 1..stops {
+        cx.simulate_keystrokes("tab");
+        out.push(focused(cx).unwrap_or_default());
+    }
+    out
+}
+
+fn press_enter(cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+}
+
+/// Wide, Tab walks the bar's row left to right, then the seek bar.
+#[gpui::test]
+fn tab_walks_a_wide_bar_as_drawn(cx: &mut TestAppContext) {
+    let (services, _player, _dir, cx) = shell(1440.0, cx);
+    report(&services, with(|n| n.cached = true), cx);
+    assert_eq!(
+        tab_order(cx, 8),
+        [
+            "now-playing-play",
+            "now-playing-next",
+            "now-playing-keep",
+            "now-playing-audio",
+            "now-playing-subtitles",
+            "now-playing-small",
+            "now-playing-stop",
+            "now-playing-seek-thumb",
+        ]
+    );
+}
+
+/// Narrow, the tools sit under the seek bar, and Tab reaches them after
+/// it.
+#[gpui::test]
+fn tab_walks_a_narrow_bar_as_drawn(cx: &mut TestAppContext) {
+    let (services, _player, _dir, cx) = shell(880.0, cx);
+    report(&services, playing(true), cx);
+    assert_eq!(
+        tab_order(cx, 7),
+        [
+            "now-playing-play",
+            "now-playing-next",
+            "now-playing-seek-thumb",
+            "now-playing-audio",
+            "now-playing-subtitles",
+            "now-playing-small",
+            "now-playing-stop",
+        ]
+    );
+}
+
+/// The bar's controls are named for a screen reader by their words, or
+/// by what an icon stands for.
+#[gpui::test]
+fn the_bar_is_named_for_a_screen_reader(cx: &mut TestAppContext) {
+    use crate::i18n::Translate as _;
+    let (services, _player, _dir, cx) = shell(1440.0, cx);
+    report(&services, with(|n| n.cached = true), cx);
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    let t = |cx: &mut VisualTestContext, key: &str| Some(cx.update(|_, cx| cx.t(key).to_string()));
+    let pause = t(cx, "now-playing-pause");
+    assert_eq!(named(cx, "now-playing-play"), ("Button".into(), pause));
+    let keep = t(cx, "now-playing-keep");
+    assert_eq!(named(cx, "now-playing-keep"), ("Button".into(), keep));
+    let audio = t(cx, "now-playing-audio");
+    assert_eq!(named(cx, "now-playing-audio"), ("ComboBox".into(), audio));
+    let seek = t(cx, "now-playing-seek");
+    assert_eq!(named(cx, "now-playing-seek-thumb"), ("Slider".into(), seek));
+}
+
+/// Enter on a focused button presses it: Play pauses, Stop stops.
+#[gpui::test]
+fn enter_presses_the_bar_buttons(cx: &mut TestAppContext) {
+    let (services, player, _dir, cx) = shell(1440.0, cx);
+    report(&services, playing(true), cx);
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    tab_to(cx, "now-playing-play");
+    press_enter(cx);
+    assert!(
+        player
+            .calls()
+            .contains(&Call::Control(Control::TogglePause)),
+        "{:?}",
+        player.calls()
+    );
+    tab_to(cx, "now-playing-stop");
+    press_enter(cx);
+    assert!(player.calls().contains(&Call::Stop), "{:?}", player.calls());
+}
+
+/// The countdown's Cancel works from the keyboard too.
+#[gpui::test]
+fn enter_cancels_the_countdown(cx: &mut TestAppContext) {
+    let (services, player, dir, cx) = shell(1440.0, cx);
+    let first = load(&services, &player, &dir, cx);
+    report(
+        &services,
+        with(|n| {
+            n.snapshot.eof = true;
+            n.snapshot.load = Some(first);
+        }),
+        cx,
+    );
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    tab_to(cx, "now-playing-next-cancel");
+    press_enter(cx);
+    assert!(cx.debug_bounds("now-playing-next-left").is_none());
+    assert!(cx.debug_bounds("now-playing-play").is_some());
+}
+
+/// A track menu opens from the keyboard and Escape closes it, focus
+/// staying on it and nothing picked.
+#[gpui::test]
+fn escape_closes_a_track_menu(cx: &mut TestAppContext) {
+    let (services, player, _dir, cx) = shell(1440.0, cx);
+    report(&services, playing(true), cx);
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    tab_to(cx, "now-playing-audio");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("now-playing-audio-menu").is_some());
+    cx.simulate_keystrokes("down escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("now-playing-audio-menu").is_none());
+    assert_eq!(focused(cx).as_deref(), Some("now-playing-audio"));
+    assert!(
+        !player
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Control(Control::AudioTrack(_)))),
+        "{:?}",
+        player.calls()
+    );
+}
+
+/// The arrows on the focused seek bar seek, by a second.
+#[gpui::test]
+fn the_arrows_seek(cx: &mut TestAppContext) {
+    let (services, player, _dir, cx) = shell(1440.0, cx);
+    report(&services, playing(true), cx);
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    tab_to(cx, "now-playing-seek-thumb");
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    let to = MediaTime::from_secs(761.0).unwrap();
+    assert!(
+        player.calls().contains(&Call::Control(Control::Seek {
+            to: SeekTo::Absolute(to),
+            precision: SeekPrecision::Default,
+        })),
+        "{:?}",
+        player.calls()
+    );
+}

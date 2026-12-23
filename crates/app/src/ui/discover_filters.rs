@@ -1386,6 +1386,7 @@ impl DiscoverView {
             enabled: true,
             on,
             keyboard: true,
+            label: None,
             state,
             on_slide: Rc::new(move |k, at, phase, _, cx| {
                 let knob = if k == 0 { Knob::Lo } else { Knob::Hi };

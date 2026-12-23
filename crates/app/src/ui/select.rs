@@ -346,6 +346,11 @@ impl Render for Select {
                     .id(ElementId::Name(self.id.clone()))
                     .debug_selector(move || selector.clone())
                     .track_focus(&self.focus)
+                    // Named by its placeholder, which says what it picks.
+                    .role(gpui::Role::ComboBox)
+                    .aria_label(self.placeholder.clone())
+                    .aria_value(label.clone())
+                    .aria_expanded(open)
                     .key_context("Select")
                     .on_key_down(cx.listener(|this, e, _, cx| this.key_down(e, cx)))
                     .on_mouse_down(

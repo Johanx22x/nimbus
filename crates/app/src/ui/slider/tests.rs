@@ -37,6 +37,7 @@ impl Render for Host {
             enabled: true,
             on: true,
             keyboard: true,
+            label: None,
             state: self.state.clone(),
             on_slide: Rc::new(move |k, v, phase, _, cx| {
                 seen.borrow_mut().push((k, v, phase));

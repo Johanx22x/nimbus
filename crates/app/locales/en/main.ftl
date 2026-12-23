@@ -1355,6 +1355,7 @@ now-playing-pause = Pause
 now-playing-next = Next episode
 now-playing-stop = Stop
 now-playing-small-window = Small window
+now-playing-seek = Position
 now-playing-audio = Audio
 now-playing-subtitles = Subtitles
 now-playing-subtitles-off = Off
