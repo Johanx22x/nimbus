@@ -361,12 +361,13 @@ impl Item {
     }
 
     /// Whether the engine holds its files so that they can be streamed:
-    /// while it fetches, places or seeds them, and a cached one paused or
-    /// queued, which playing resumes.
+    /// while it fetches, places or seeds them; a cached one paused or
+    /// queued, which playing resumes; and a cached one done seeding,
+    /// which keeps its files to be played again.
     fn streams(&self) -> bool {
         match self.state {
             DownloadState::Downloading | DownloadState::Placing | DownloadState::Seeding => true,
-            DownloadState::Paused | DownloadState::Queued => self.cache,
+            DownloadState::Paused | DownloadState::Queued | DownloadState::Done => self.cache,
             _ => false,
         }
     }

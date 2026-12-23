@@ -456,3 +456,21 @@ fn the_done_filter_and_m2_segments_show_even_when_empty(cx: &mut TestAppContext)
     // Adding to the library with nothing held: nothing to retry.
     assert_eq!(s.item(id(3)).acts(), [Act::Remove]);
 }
+
+/// Done seeding, a cached episode keeps its files in the engine to be
+/// played again: Play streams it.
+#[gpui::test]
+fn a_cached_episode_done_seeding_still_plays(cx: &mut TestAppContext) {
+    let mut s = screen(
+        vec![anime(1, DownloadState::Done, true)],
+        vec![(1, vec![video(0, 7, Some(progress(true, 1_440_000)))])],
+        1280.0,
+        cx,
+    );
+    assert_eq!(s.item(id(1)).acts(), [Act::Play, Act::Keep, Act::Remove]);
+    s.click(sel("play", id(1)));
+    assert!(matches!(
+        played(&mut s),
+        Some(PlayRequest::Stream { file: 0, .. })
+    ));
+}
