@@ -67,7 +67,8 @@ These were set before the options were compared.
     does (`player`, `reader`, `torrent`). The helper's binary, the frame
     protocol and the sandbox are other crates.
 - **Lints.** `unsafe_code = "deny"`, not `forbid`, so that the modules
-  of `src/ffi/`, and only those, can say `#![allow(unsafe_code)]`.
+  of `src/ffi/`, and only those, can say `#![allow(unsafe_code)]`
+  (checked by `scripts/unsafe-policy.sh`).
   `clippy::undocumented_unsafe_blocks` is on, so every block carries a
   `SAFETY:` comment. Cargo cannot inherit the workspace lints and change
   one, so the crate repeats them.
@@ -93,8 +94,14 @@ These were set before the options were compared.
 - `docs/process.md` names `render` as the crate allowed to lift the
   unsafe-code rule.
 - One more package set in the CI test job.
-- libmpv on CI (0.37) is older than here (0.42). A declaration newer
-  than client API 2.2 fails CI's link, which is the warning we want.
+- libmpv on CI (0.37) is older than here (0.42). A call to an entry
+  point newer than client API 2.2 fails the link of CI's test job; a
+  declaration that nothing calls does not, so keeping the declarations to
+  2.2 is a review rule.
+- `scripts/unsafe-policy.sh`, run in CI's fmt job, fails on unsafe code
+  or `allow(unsafe_code)` anywhere under `crates/` but
+  `crates/render/src/ffi/`, and on a crate manifest other than render's
+  that touches the `unsafe_code` lint.
 - Nothing yet stops another crate from depending on `render`; review
   does. A CI check (`cargo tree -i render` lists only the helper) is
   cheap to add once the helper crate exists.

@@ -46,8 +46,8 @@ Issue → branch → pull request → CI → review → merge by the maintainer.
 - Content policy: no denylisted content in files or commit messages
 - `unsafe_code = "forbid"` in every crate. `render`, the player
   helper's FFI, lifts it to `deny` with the unsafe code only in its
-  `src/ffi/` (ADR 0033); any other crate needs an ADR, with every unsafe
-  block reviewed
+  `src/ffi/` (ADR 0033, checked by `scripts/unsafe-policy.sh`); any
+  other crate needs an ADR, with every unsafe block reviewed
 
 ### Review checklist
 
