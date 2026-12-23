@@ -155,8 +155,10 @@ fn serve(
     peak.fetch_max(now, Ordering::SeqCst);
     let reply = handler(&target);
     thread::sleep(reply.delay);
-    let _ = write_reply(stream, reply);
+    // Done before the reply goes out: once the client has it, it may
+    // send its next request, which must not find this one still counted.
     in_flight.fetch_sub(1, Ordering::SeqCst);
+    let _ = write_reply(stream, reply);
 }
 
 fn write_reply(mut stream: TcpStream, reply: Reply) -> std::io::Result<()> {
