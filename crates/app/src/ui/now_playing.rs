@@ -56,6 +56,10 @@ use crate::{
 
 /// The widest the bar gets: it never spans a wide window.
 pub const MAX_WIDTH: f32 = 1040.0;
+/// Least room the title keeps beside the tools, wide.
+const TITLE_MIN: f32 = 160.0;
+/// Widest a track menu gets in the bar.
+const TRACK_MAX: f32 = 220.0;
 /// Below this width the bar stacks its rows.
 pub const NARROW_BELOW: f32 = 700.0;
 /// The transport's icon buttons, a side.
@@ -638,7 +642,7 @@ impl NowPlayingBar {
         let pick = now.release.as_ref().and_then(|r| pick_line(r, cx));
         let info = div()
             .flex_1()
-            .min_w_0()
+            .min_w(px(TITLE_MIN))
             .flex()
             .flex_col()
             .child(
@@ -743,9 +747,9 @@ impl NowPlayingBar {
         });
         let tools = div()
             .flex()
-            .flex_none()
-            // Narrow, the tools wrap within the bar's width.
-            .when(narrow, Styled::w_full)
+            // The tools wrap within the room they have, narrow or wide,
+            // rather than spill over the title.
+            .w_full()
             .flex_wrap()
             .justify_end()
             .items_center()
@@ -753,9 +757,23 @@ impl NowPlayingBar {
             .children(start_over)
             .children(change)
             .children(keep)
-            .when(!self.audio_ids.is_empty(), |d| d.child(self.audio.clone()))
+            // A track menu takes at most TRACK_MAX and cuts its label:
+            // track titles can be long.
+            .when(!self.audio_ids.is_empty(), |d| {
+                d.child(
+                    div()
+                        .max_w(px(TRACK_MAX))
+                        .min_w_0()
+                        .child(self.audio.clone()),
+                )
+            })
             .when(self.subtitle_ids.len() > 1, |d| {
-                d.child(self.subtitles.clone())
+                d.child(
+                    div()
+                        .max_w(px(TRACK_MAX))
+                        .min_w_0()
+                        .child(self.subtitles.clone()),
+                )
             })
             .child(small_window)
             .child(stop);
@@ -780,7 +798,9 @@ impl NowPlayingBar {
                     .gap(theme.spacing.lg)
                     .child(info)
                     .child(transport)
-                    .child(div().flex_1().flex().justify_end().child(tools)),
+                    // As wide as the tools want, less when the title
+                    // needs its least: then they wrap.
+                    .child(div().min_w_0().flex().justify_end().child(tools)),
             )
             .child(seek)
         };
