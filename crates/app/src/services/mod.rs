@@ -191,6 +191,21 @@ fn ready_player(
     PlayerState::Ready { version, playback }
 }
 
+/// Whether a play that ended in `error` is reported as failed: a
+/// stream another play replaced is not, as that play reports its own.
+fn reported(error: &playback::PlaybackError) -> bool {
+    !matches!(error, playback::PlaybackError::Replaced)
+}
+
+/// An episode asked to play, as a failure to play it is shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayAsked {
+    /// What it was to be titled, when the one asking knew.
+    pub title: Option<String>,
+    /// The download, for a stream.
+    pub stream: Option<domain::ids::DownloadId>,
+}
+
 /// Where the download engine keeps its torrents
 /// ([`Services::start_downloads`]).
 #[derive(Debug, Clone)]
@@ -309,6 +324,13 @@ pub struct Services {
     saves_seen: u64,
     /// Why the last episode asked for could not be played.
     play_failed: Option<Arc<playback::PlaybackError>>,
+    /// The last episode asked for: the bar names it if it fails.
+    play_asked: Option<PlayAsked>,
+    /// How many plays were asked for: a play still on its way gives way
+    /// to a later one.
+    plays: u64,
+    /// Why the last Keep failed.
+    keep_failed: Option<Arc<downloads::DownloadError>>,
     /// What Settings → Player decides for playback, handed to it once it
     /// is ready.
     play_settings: playback::PlaySettings,
@@ -438,6 +460,9 @@ impl Services {
             progress_saves: Arc::default(),
             saves_seen: 0,
             play_failed: None,
+            play_asked: None,
+            plays: 0,
+            keep_failed: None,
             play_settings: playback::PlaySettings::default(),
             mpv_needed: 0,
             player_quit: None,
@@ -650,11 +675,15 @@ impl Services {
             }
             Event::NowPlaying(now) => {
                 self.count_report(&now);
-                self.now_playing = Some(now);
+                self.take_now_playing(now);
                 Changed::Status
             }
             Event::PlayFailed(error) => {
                 self.play_failed = Some(error);
+                Changed::Status
+            }
+            Event::KeepFailed(error) => {
+                self.keep_failed = Some(error);
                 Changed::Status
             }
             Event::AddRefused(refused) => {
@@ -1090,6 +1119,18 @@ impl Services {
         self.play_failed = Some(Arc::new(error));
     }
 
+    /// Streams and keeps through `service`, as if it had started.
+    #[cfg(test)]
+    pub(crate) fn set_download_service(&mut self, service: Arc<downloads::DownloadService>) {
+        self.download_service = Some(service);
+    }
+
+    /// `asked` was the last episode asked to play.
+    #[cfg(test)]
+    pub(crate) fn set_play_asked(&mut self, asked: PlayAsked) {
+        self.play_asked = Some(asked);
+    }
+
     /// What plays, as if the player said so.
     #[cfg(test)]
     pub(crate) fn set_now_playing(&mut self, now: Option<playback::NowPlaying>) {
@@ -1268,33 +1309,87 @@ impl Services {
         self.play_failed.as_deref()
     }
 
+    /// [`Services::play_failed`] as reported, with what was asked for:
+    /// each failure is its own `Arc`, so one dismissed can be told from
+    /// the next.
+    #[must_use]
+    pub fn play_failure(&self) -> Option<(&Arc<playback::PlaybackError>, Option<&PlayAsked>)> {
+        self.play_failed
+            .as_ref()
+            .map(|e| (e, self.play_asked.as_ref()))
+    }
+
+    /// What plays now, as the playback service reports it. A failed
+    /// Keep was of the episode before: it does not stand over another.
+    fn take_now_playing(&mut self, now: Arc<playback::NowPlaying>) {
+        let before = self.now_playing.as_ref().and_then(|n| n.episode);
+        if now.episode.is_some() && now.episode != before {
+            self.keep_failed = None;
+        }
+        self.now_playing = Some(now);
+    }
+
+    /// How many plays were asked for so far: one asked for since a
+    /// stream started replaces it, which fails unreported.
+    #[must_use]
+    pub fn plays(&self) -> u64 {
+        self.plays
+    }
+
+    /// Why the last Keep failed, if it did; each failure its own `Arc`.
+    #[must_use]
+    pub fn keep_failed(&self) -> Option<&Arc<downloads::DownloadError>> {
+        self.keep_failed.as_ref()
+    }
+
     /// Plays `chapter`, an episode of the library, shown as `title`, on a
     /// background thread. A failure arrives as [`Event::PlayFailed`].
     pub fn play_chapter(&mut self, chapter: ChapterId, title: String, cx: &App) {
+        self.play_asked = Some(PlayAsked {
+            title: Some(title.clone()),
+            stream: None,
+        });
         self.play(cx, move |p| p.play_chapter(chapter, &title).map(drop));
     }
 
     /// Streams video `file` of `download` with `companions`, shown as
     /// `title`, on a background thread: it may wait up to
-    /// [`playback::FIRST_BYTES_TIMEOUT`] for the first bytes. A failure
-    /// arrives as [`Event::PlayFailed`].
+    /// [`playback::FIRST_BYTES_TIMEOUT`] for the first bytes. `release`
+    /// is the release picked, for the bar's pick line. A failure arrives
+    /// as [`Event::PlayFailed`].
     pub fn play_stream(
         &mut self,
         download: domain::ids::DownloadId,
         file: usize,
         companions: Vec<playback::StreamedCompanion>,
         title: String,
+        release: Option<playback::Release>,
         cx: &App,
     ) {
+        self.play_asked = Some(PlayAsked {
+            title: Some(title.clone()),
+            stream: Some(download),
+        });
         self.play(cx, move |p| {
-            p.play_stream(download, file, &companions, &title, &torrent::Cancel::new())
-                .map(drop)
+            p.play_stream(
+                download,
+                file,
+                &companions,
+                &title,
+                release,
+                &torrent::Cancel::new(),
+            )
+            .map(drop)
         });
     }
 
     /// Plays the episode of the library after the one playing, on a
     /// background thread.
     pub fn play_next(&mut self, cx: &App) {
+        self.play_asked = Some(PlayAsked {
+            title: None,
+            stream: None,
+        });
         self.play(cx, |p| p.play_next().map(drop));
     }
 
@@ -1309,11 +1404,17 @@ impl Services {
         let Some(playback::Episode::Streamed { download, .. }) = playback.playing() else {
             return;
         };
+        let events = self.events.clone();
         cx.background_executor()
             .spawn(async move {
                 match downloads.promote(download) {
                     Ok(()) => playback.kept(download),
-                    Err(e) => tracing::warn!("cannot keep {download}: {e}"),
+                    Err(e) => {
+                        tracing::warn!("cannot keep {download}: {e}");
+                        if let Some(events) = events {
+                            let _ = events.send_blocking(Event::KeepFailed(Arc::new(e)));
+                        }
+                    }
                 }
             })
             .detach();
@@ -1346,6 +1447,7 @@ impl Services {
         f: impl FnOnce(&playback::Playback) -> Result<(), playback::PlaybackError> + Send + 'static,
     ) {
         self.play_failed = None;
+        self.plays += 1;
         let Some(playback) = self.playback.clone() else {
             self.play_failed = Some(Arc::new(playback::PlaybackError::Player));
             self.mpv_needed += 1;
@@ -1358,7 +1460,9 @@ impl Services {
         let events = self.events.clone();
         cx.background_executor()
             .spawn(async move {
-                if let Err(e) = f(&playback) {
+                if let Err(e) = f(&playback)
+                    && reported(&e)
+                {
                     tracing::warn!("cannot play the episode: {e}");
                     if let Some(events) = events {
                         let _ = events.send_blocking(Event::PlayFailed(Arc::new(e)));
@@ -2895,6 +2999,7 @@ mod playback_tests {
                     snapshot: player::Snapshot::default(),
                     loading: None,
                     stream: None,
+                    release: None,
                 })),
                 cx,
             );
@@ -2910,6 +3015,95 @@ mod playback_tests {
                 s.play_failed(),
                 Some(playback::PlaybackError::NotPlayable)
             ));
+            assert!(s.keep_failed().is_none());
+            s.apply(
+                Event::KeepFailed(Arc::new(downloads::DownloadError::NotFound)),
+                cx,
+            );
+            assert!(matches!(
+                s.keep_failed().map(|e| &**e),
+                Some(downloads::DownloadError::NotFound)
+            ));
+        });
+    }
+
+    /// A Keep that failed is about the episode it was for: once another
+    /// episode plays, it no longer shows over that one.
+    #[gpui::test]
+    fn a_keep_failure_goes_with_its_episode(cx: &mut TestAppContext) {
+        let playing = |chapter| {
+            Event::NowPlaying(Arc::new(playback::NowPlaying {
+                episode: Some(playback::Episode::Chapter(ChapterId::from_raw(chapter))),
+                ..playback::NowPlaying::default()
+            }))
+        };
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| {
+            s.apply(playing(3), cx);
+            s.apply(
+                Event::KeepFailed(Arc::new(downloads::DownloadError::NotFound)),
+                cx,
+            );
+            // More news of the same episode keeps it.
+            s.apply(playing(3), cx);
+            assert!(s.keep_failed().is_some(), "the same episode");
+            s.apply(playing(4), cx);
+            assert!(s.keep_failed().is_none(), "another episode plays");
+        });
+    }
+
+    /// A stream another play replaced is not reported as failed; every
+    /// other failure is, a cancel too (screens waiting on it stop).
+    #[test]
+    fn only_a_replaced_stream_goes_unreported() {
+        assert!(!reported(&playback::PlaybackError::Replaced));
+        assert!(reported(&playback::PlaybackError::NotPlayable));
+        assert!(reported(&playback::PlaybackError::Stream(
+            downloads::DownloadError::Engine(torrent::EngineError::Cancelled)
+        )));
+    }
+
+    /// A failure to play says what was asked for: the title, and the
+    /// download of a stream; the next play asks anew.
+    #[gpui::test]
+    fn a_failure_says_what_was_asked(cx: &mut TestAppContext) {
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| {
+            let download = domain::ids::DownloadId::from_raw(7);
+            s.play_stream(
+                download,
+                0,
+                Vec::new(),
+                "Example Anime – 4".into(),
+                None,
+                cx,
+            );
+            let (_, asked) = s.play_failure().expect("no player");
+            assert_eq!(
+                asked,
+                Some(&PlayAsked {
+                    title: Some("Example Anime – 4".into()),
+                    stream: Some(download),
+                })
+            );
+            let first = Arc::clone(s.play_failure().unwrap().0);
+            s.play_chapter(ChapterId::from_raw(1), "Example Anime – 1".into(), cx);
+            let (again, asked) = s.play_failure().unwrap();
+            assert!(!Arc::ptr_eq(&first, again), "a failure of its own");
+            assert_eq!(asked.and_then(|a| a.stream), None);
+            assert_eq!(
+                asked.and_then(|a| a.title.as_deref()),
+                Some("Example Anime – 1")
+            );
+            s.play_next(cx);
+            let (_, asked) = s.play_failure().unwrap();
+            assert_eq!(
+                asked,
+                Some(&PlayAsked {
+                    title: None,
+                    stream: None,
+                })
+            );
         });
     }
 

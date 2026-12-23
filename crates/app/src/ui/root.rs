@@ -114,6 +114,12 @@ pub struct AppRoot {
     /// The last episode started to play from "Find episodes", for the
     /// playback service to stream.
     play_started: Option<PlayStarted>,
+    /// The release list a release to play was picked from, until it
+    /// starts: "Find episodes" for that episode, asked for by hand.
+    picked_from: Option<OpenFindEpisodes>,
+    /// The download playing from "Find episodes", and the release list
+    /// Change opens again for it.
+    change: Option<(domain::ids::DownloadId, OpenFindEpisodes)>,
     /// The way back from the last removal, while it can be taken back.
     undo: Option<Entity<UndoBar>>,
     palette: Option<Entity<Palette>>,
@@ -343,6 +349,15 @@ impl AppRoot {
                 p.holdings().clone(),
             )
         };
+        if mode == Mode::Play {
+            // Change opens this list again, by hand, for the episode.
+            self.picked_from = Some(OpenFindEpisodes {
+                episode: pick.episode.or(request.episode),
+                unsure: false,
+                auto: None,
+                ..request.clone()
+            });
+        }
         let folder = match mode {
             Mode::Download => Prefs::settings(cx).library.anime_downloads_folder(),
             Mode::Play => crate::settings::stream_cache_root(),
@@ -379,13 +394,33 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         self.leave_find(false, window, cx);
+        self.change = self.picked_from.take().map(|open| (started.download, open));
         let (companions, title) = (started.companions(), started.title(cx));
         let (download, file) = (started.download, started.files.video);
+        let release = Some(started.release.clone());
         self.services.update(cx, |s, cx| {
-            s.play_stream(download, file, companions, title, cx);
+            s.play_stream(download, file, companions, title, release, cx);
         });
         self.play_started = Some(started);
         cx.notify();
+    }
+
+    /// Change in the Now playing bar: the release list the episode
+    /// playing was picked from opens again, by hand.
+    fn change_release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, open)) = &self.change {
+            self.open_find_episodes(open.clone(), window, cx);
+        }
+    }
+
+    /// Change opens `open` for `download`, as if it were played from it.
+    #[cfg(test)]
+    pub(crate) fn offer_change(
+        &mut self,
+        download: domain::ids::DownloadId,
+        open: OpenFindEpisodes,
+    ) {
+        self.change = Some((download, open));
     }
 
     /// The last episode started to play from "Find episodes".
@@ -487,6 +522,20 @@ impl AppRoot {
             panel.stop(cx);
             cx.notify();
         }
+    }
+
+    /// What one-click Play is picking, while it is: the bar says so.
+    fn finding(&self, cx: &App) -> Option<super::now_playing::Finding> {
+        let Some((Finder::Episodes(panel), _)) = &self.find else {
+            return None;
+        };
+        self.unattended(cx).then(|| {
+            let asked = panel.read(cx).request();
+            super::now_playing::Finding {
+                title: asked.title.clone(),
+                episode: asked.episode,
+            }
+        })
     }
 
     /// One-click Play is picking a release or reading its files on its
@@ -593,6 +642,29 @@ impl AppRoot {
         let sidebar = cx.new(|cx| Sidebar::new(activity.clone(), cx));
         Self::follow_navigation(&sidebar, cx);
         let now_playing = cx.new(|cx| super::now_playing::NowPlayingBar::new(services.clone(), cx));
+        cx.subscribe_in(
+            &now_playing,
+            window,
+            |this, _, event: &super::now_playing::NowPlayingEvent, window, cx| match event {
+                super::now_playing::NowPlayingEvent::Change => this.change_release(window, cx),
+                // The bar showed one-click Play picking: what it picks
+                // is given up, or its list shown, even if it has just
+                // ended.
+                super::now_playing::NowPlayingEvent::CancelFind => {
+                    if let Some((Finder::Episodes(_), _)) = &this.find {
+                        this.find_from = None;
+                        this.close_find(cx);
+                    }
+                }
+                super::now_playing::NowPlayingEvent::ChooseInstead => {
+                    if let Some((Finder::Episodes(panel), _)) = &this.find {
+                        this.files = None;
+                        panel.update(cx, FindEpisodes::choose_by_hand);
+                    }
+                }
+            },
+        )
+        .detach();
         // The mini reader sits beside the sidebar's edge, which moves
         // while the sidebar folds or opens.
         cx.observe(&sidebar, |this, _, cx| {
@@ -748,6 +820,8 @@ impl AppRoot {
             files: None,
             feed_service,
             play_started: None,
+            picked_from: None,
+            change: None,
             undo: None,
             palette: None,
             images,
@@ -1737,7 +1811,13 @@ impl AppRoot {
     fn lay_out_column(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Pixels {
         let sidebar = self.sidebar.read(cx).shown_width(window, cx);
         let column = window.viewport_size().width - sidebar;
-        self.now_playing.update(cx, |b, _| b.set_column(column));
+        let change = self.change.as_ref().map(|(download, _)| *download);
+        let finding = self.finding(cx);
+        self.now_playing.update(cx, |b, _| {
+            b.set_column(column);
+            b.set_change(change);
+            b.set_finding(finding);
+        });
         sidebar
     }
 }
@@ -2092,11 +2172,24 @@ mod tests {
         cx: &'a mut TestAppContext,
         asked: impl FnOnce(&mut OpenFindEpisodes),
     ) -> (Entity<AppRoot>, &'a mut gpui::VisualTestContext) {
+        root_with_find_episodes_at(feeds, None, cx, asked)
+    }
+
+    /// [`root_with_find_episodes_for`] in a window `width` wide.
+    fn root_with_find_episodes_at<'a>(
+        feeds: &crate::feeds::find::tests::Feeds,
+        width: Option<f32>,
+        cx: &'a mut TestAppContext,
+        asked: impl FnOnce(&mut OpenFindEpisodes),
+    ) -> (Entity<AppRoot>, &'a mut gpui::VisualTestContext) {
         init(cx);
         cx.update(|cx| cx.set_global(feeds.service.clone()));
         let images = cx.new(|_| ImageCache::new(1024 * 1024));
         let (root, cx) =
             cx.add_window_view(|window, cx| AppRoot::new(images, services(cx), window, cx));
+        if let Some(width) = width {
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(800.0)));
+        }
         cx.run_until_parked();
         let key = tracker::sync::WorkKey {
             kind: RKind::Anime,
@@ -2152,6 +2245,17 @@ mod tests {
         seeders: u8,
         cx: &'a mut TestAppContext,
     ) -> (Entity<AppRoot>, &'a mut gpui::VisualTestContext) {
+        one_click_at(release, seeders, None, cx)
+    }
+
+    /// [`one_click`] in a window `width` wide. It is picking until the
+    /// test lets the executor run.
+    fn one_click_at<'a>(
+        release: &str,
+        seeders: u8,
+        width: Option<f32>,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<AppRoot>, &'a mut gpui::VisualTestContext) {
         use crate::feeds::{
             FeedMedia,
             find::tests::{Feeds, PLAIN},
@@ -2159,7 +2263,7 @@ mod tests {
         let feeds = Feeds::new();
         let (_, a) = feeds.add_for("Anime Feed", PLAIN, &[FeedMedia::Anime]);
         a.put([sources::fake::release("x", release, seeders)]);
-        let (root, cx) = root_with_find_episodes_for(&feeds, cx, |open| {
+        let (root, cx) = root_with_find_episodes_at(&feeds, width, cx, |open| {
             open.episode = domain::episode::EpisodeNumber::whole(4);
             open.format = Some(tracker::MediaFormat::Tv);
             open.auto = Some(crate::feeds::find::anime::play::PlayPrefs::default());
@@ -2203,6 +2307,112 @@ mod tests {
         assert_eq!(auto, Some((true, domain::episode::EpisodeNumber::whole(4))));
         draw_until(&root, cx, |r, cx| !r.unattended(cx));
         assert!(cx.debug_bounds("find-backdrop").is_some());
+    }
+
+    /// One-click Play for episode 4, picking, in a window `width` wide.
+    fn one_click_picking(
+        width: f32,
+        cx: &mut TestAppContext,
+    ) -> (Entity<AppRoot>, &mut gpui::VisualTestContext) {
+        one_click_at(
+            "[Example Subs] Example Anime - 04 [1080p][Sub EN]",
+            30,
+            Some(width),
+            cx,
+        )
+    }
+
+    /// While one-click Play picks, the bar says what for, with a
+    /// spinner; its Cancel stops the pick. The bar's events go straight
+    /// to the root here: a click lets the executor run, and the search
+    /// would end first.
+    #[gpui::test]
+    fn the_bar_says_one_click_play_is_finding(cx: &mut TestAppContext) {
+        use super::super::now_playing::{Finding, NowPlayingEvent};
+        let (root, cx) = one_click_picking(1440.0, cx);
+        let finding = root.read_with(cx, AppRoot::finding);
+        assert_eq!(
+            finding,
+            Some(Finding {
+                title: "Example Anime".into(),
+                episode: domain::episode::EpisodeNumber::whole(4),
+            })
+        );
+        assert!(cx.debug_bounds("now-playing-phase").is_some());
+        assert!(cx.debug_bounds("now-playing-change").is_some());
+        assert!(cx.debug_bounds("now-playing-cancel").is_some());
+        let bar = root.read_with(cx, |r, _| r.now_playing().clone());
+        bar.update(cx, |_, cx| cx.emit(NowPlayingEvent::CancelFind));
+        assert!(root.read_with(cx, |r, _| r.find_episodes().is_none()));
+        cx.run_until_parked();
+        assert!(root.read_with(cx, |r, cx| r.finding(cx).is_none()));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("now-playing").is_none(), "nothing plays");
+    }
+
+    /// The bar that says one-click Play is finding fits its column at
+    /// `width`, centred and capped, with its buttons in it.
+    fn finding_fits_at(width: f32, cx: &mut TestAppContext) {
+        // Picking until the executor runs: the frame drawn shows it.
+        let (_root, cx) = one_click_picking(width, cx);
+        let bar = cx.debug_bounds("now-playing").expect("the bar");
+        let screen = cx.debug_bounds("screen").expect("the screen");
+        let inside = |b: gpui::Bounds<gpui::Pixels>, o: gpui::Bounds<gpui::Pixels>| {
+            let e = gpui::px(0.5);
+            b.left() >= o.left() - e
+                && b.right() <= o.right() + e
+                && b.top() >= o.top() - e
+                && b.bottom() <= o.bottom() + e
+        };
+        assert!(inside(bar, screen), "{width}: {bar:?} {screen:?}");
+        assert!(bar.size.width <= gpui::px(super::super::now_playing::MAX_WIDTH + 0.5));
+        let (left, right) = (bar.left() - screen.left(), screen.right() - bar.right());
+        assert!((left - right).abs() < gpui::px(2.0), "{left:?} {right:?}");
+        for id in [
+            "now-playing-title",
+            "now-playing-phase",
+            "now-playing-change",
+            "now-playing-cancel",
+        ] {
+            let b = cx.debug_bounds(id).expect(id);
+            assert!(inside(b, bar), "{width}: {id} {b:?} out of {bar:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn finding_fits_at_360(cx: &mut TestAppContext) {
+        finding_fits_at(360.0, cx);
+    }
+
+    #[gpui::test]
+    fn finding_fits_at_2560(cx: &mut TestAppContext) {
+        finding_fits_at(2560.0, cx);
+    }
+
+    /// Change while one-click Play picks shows its list instead: the
+    /// same search, and nothing picked on its own.
+    #[gpui::test]
+    fn change_while_finding_shows_the_list(cx: &mut TestAppContext) {
+        use super::super::now_playing::NowPlayingEvent;
+        let (root, cx) = one_click_picking(1440.0, cx);
+        let first = root.read_with(cx, |r, _| r.find_episodes().cloned().unwrap());
+        assert!(first.read_with(cx, |p, _| p.picking()));
+        let bar = root.read_with(cx, |r, _| r.now_playing().clone());
+        bar.update(cx, |_, cx| cx.emit(NowPlayingEvent::ChooseInstead));
+        assert!(!first.read_with(cx, |p, _| p.picking()), "by hand now");
+        assert!(!root.read_with(cx, AppRoot::unattended));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let now = root.read_with(cx, |r, _| r.find_episodes().cloned().unwrap());
+        assert_eq!(now.entity_id(), first.entity_id(), "the same search");
+        assert!(now.read_with(cx, |p, _| p.request().auto.is_none()));
+        assert!(cx.debug_bounds("find-backdrop").is_some());
+        assert!(cx.debug_bounds("find-ep-unsure").is_none(), "asked for");
+        assert!(cx.debug_bounds("now-playing").is_none());
     }
 
     #[gpui::test]
@@ -2286,7 +2496,10 @@ mod tests {
             "[Example Subs] Example Anime - 04 [1080p]",
             1,
         )]);
-        let (root, cx) = root_with_find_episodes(&feeds, cx);
+        // Opened as unsure, as a one-click with no sure pick does: Change
+        // later opens it as asked for.
+        let (root, cx) = root_with_find_episodes_for(&feeds, cx, |open| open.unsure = true);
+        cx.run_until_parked();
         let press = |selector: &'static str, cx: &mut gpui::VisualTestContext| {
             let at = cx.debug_bounds(selector).expect(selector);
             cx.simulate_click(at.center(), gpui::Modifiers::none());
@@ -2297,6 +2510,10 @@ mod tests {
         let files = press("find-ep-download-0", cx);
         let mode = files.read_with(cx, |f, _| f.anime_files().map(|a| a.mode));
         assert_eq!(mode, Some(Mode::Download));
+        assert!(
+            root.read_with(cx, |r, _| r.picked_from.is_none()),
+            "a download offers no Change"
+        );
         assert!(cx.debug_bounds("find-episodes").is_none(), "in its place");
         // This root has no library database: Back leads to the dialog.
         let back = cx.debug_bounds("files-back").expect("why it cannot go on");
@@ -2323,6 +2540,10 @@ mod tests {
             },
             work_title: Some("Example Anime".into()),
             release_title: "[Example Subs] Example Anime - 04 [1080p]".into(),
+            release: crate::services::playback::Release::from_name(
+                "[Example Subs] Example Anime - 04 [1080p]",
+                Some(12),
+            ),
         };
         let sent = started.clone();
         files.update(cx, |_, cx| cx.emit(FilesEvent::Play(Box::new(sent))));
@@ -2334,6 +2555,21 @@ mod tests {
         // It went to the player: this root has none, so it says so.
         let failed = root.read_with(cx, |r, cx| r.services.read(cx).play_failed().is_some());
         assert!(failed, "the stream was handed to the playback service");
+        // Change in the bar opens the list again, by hand, for episode 4.
+        let offered = root.read_with(cx, |r, _| r.change.as_ref().map(|(d, _)| *d));
+        assert_eq!(offered, Some(domain::ids::DownloadId::from_raw(1)));
+        let bar = root.read_with(cx, |r, _| r.now_playing().clone());
+        bar.update(cx, |_, cx| {
+            cx.emit(super::super::now_playing::NowPlayingEvent::Change);
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |r, cx| {
+            let panel = r.find_episodes().expect("the list opened again");
+            let asked = panel.read(cx).request();
+            assert!(asked.auto.is_none() && !asked.unsure, "by hand");
+            assert_eq!(asked.episode, domain::episode::EpisodeNumber::whole(4));
+            assert!(!r.unattended(cx));
+        });
     }
 
     #[gpui::test]

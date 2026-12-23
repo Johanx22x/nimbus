@@ -143,6 +143,8 @@ pub struct PlayStarted {
     pub work_title: Option<String>,
     /// The release's title, as its feed gave it.
     pub release_title: String,
+    /// What the Now playing bar's pick line says of the release.
+    pub release: crate::services::playback::Release,
 }
 
 impl PlayStarted {
@@ -733,6 +735,10 @@ impl FileSelection {
         };
         let work_title = self.open.title.clone();
         let release_title = request.release_title.clone();
+        let release = crate::services::playback::Release::from_name(
+            &release_title,
+            self.open.picked.release.item.seeders,
+        );
         self.starting = true;
         self.error = None;
         self.starts += 1;
@@ -750,6 +756,7 @@ impl FileSelection {
                                 files,
                                 work_title,
                                 release_title,
+                                release,
                             }))),
                             None => cx.emit(FilesEvent::Started(id)),
                         }

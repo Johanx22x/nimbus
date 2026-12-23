@@ -165,6 +165,7 @@ impl Streamed {
                 label: None,
             }],
             "Example Anime - 1",
+            None,
             &Cancel::new(),
         )
     }
@@ -269,7 +270,7 @@ fn playing_a_stream_needs_the_download_service() {
         Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
     );
     assert!(matches!(
-        bare.play_stream(s.id, 0, &[], "x", &Cancel::new()),
+        bare.play_stream(s.id, 0, &[], "x", None, &Cancel::new()),
         Err(PlaybackError::Stream(_))
     ));
     assert!(!s.playing());
@@ -323,7 +324,7 @@ fn another_download_lets_the_one_before_go() {
     s.engine().complete(hash).unwrap();
     s.player.script(FakeMedia::lasting(1440.0));
     s.playback
-        .play_stream(other, 0, &[], "Example Anime - 2", &Cancel::new())
+        .play_stream(other, 0, &[], "Example Anime - 2", None, &Cancel::new())
         .expect("plays");
     assert!(!s.playing());
     assert!(s.fx.service.lock().playing.contains(&other));
@@ -434,4 +435,407 @@ fn a_stream_is_kept_as_it_starts_when_the_library_keeps_it() {
         s.playback.current().keeps,
         crate::settings::PlayKeeps::Library
     );
+}
+
+/// Waits until a stream says it loads, at most 10 s.
+fn until_loading(s: &Streamed) {
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while s.playback.loading().is_none() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(s.playback.loading().is_some(), "it loads");
+}
+
+/// The release a stream was picked as goes with it, from its wait to
+/// its play.
+#[test]
+fn the_release_picked_goes_with_the_stream() {
+    let s = Streamed::new();
+    let release = crate::services::playback::Release::from_name(
+        "[Example Subs] Example Anime - 01 [1080p][Sub EN]",
+        Some(12),
+    );
+    std::thread::scope(|scope| {
+        let played = scope.spawn(|| {
+            s.player.script(FakeMedia::lasting(1440.0));
+            s.playback.play_stream(
+                s.id,
+                0,
+                &[],
+                "Example Anime - 1",
+                Some(release.clone()),
+                &Cancel::new(),
+            )
+        });
+        until_loading(&s);
+        assert_eq!(
+            s.playback.loading().unwrap().release.as_ref(),
+            Some(&release)
+        );
+        s.first_piece_in();
+        played.join().unwrap().expect("plays");
+    });
+    assert_eq!(s.playback.current().release, Some(release));
+}
+
+/// Another release chosen while a stream is on its way replaces it: the
+/// wait ends as replaced, the other plays, and the first lets its
+/// download go.
+#[test]
+fn another_stream_replaces_one_still_loading() {
+    let s = Streamed::new();
+    let (other, data) = start_cached(&s.fx, 7);
+    let hash = s.fx.hash(other);
+    s.engine().set_data(hash, data).unwrap();
+    s.engine().complete(hash).unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| s.play(0));
+        until_loading(&s);
+        s.player.script(FakeMedia::lasting(1440.0));
+        s.playback
+            .play_stream(other, 0, &[], "Example Anime - 2", None, &Cancel::new())
+            .expect("plays");
+        let err = first.join().unwrap().expect_err("replaced");
+        assert!(matches!(err, PlaybackError::Replaced), "{err}");
+        assert!(err.is_cancel());
+    });
+    assert!(s.playback.loading().is_none());
+    assert!(!s.playing(), "the first download goes");
+    assert!(s.fx.service.lock().playing.contains(&other));
+    assert_eq!(
+        s.playback.current().episode,
+        Some(Episode::Streamed {
+            download: other,
+            file: 0
+        })
+    );
+    let opened = s
+        .player
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, Call::Open { .. }))
+        .count();
+    assert_eq!(opened, 1, "only the second reached mpv");
+}
+
+/// An episode of the library asked for while a stream is on its way
+/// gives up that wait.
+#[test]
+fn a_library_episode_replaces_a_stream_still_loading() {
+    let s = Streamed::new();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| s.play(0));
+        until_loading(&s);
+        // No such episode: what matters is the wait it ends.
+        let asked = s
+            .playback
+            .play_chapter(domain::ids::ChapterId::from_raw(999), "Example Anime - 3");
+        assert!(matches!(asked, Err(PlaybackError::NotFound)));
+        let err = first.join().unwrap().expect_err("replaced");
+        assert!(matches!(err, PlaybackError::Replaced), "{err}");
+    });
+    assert!(s.playback.loading().is_none());
+    assert!(!s.playing());
+}
+
+/// The download service, with the opening of one download's streams
+/// held until the test lets it go.
+struct Gated {
+    inner: Arc<DownloadService>,
+    held: DownloadId,
+    gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl crate::services::playback::Streams for Gated {
+    fn start(&self, download: DownloadId) -> Result<(), DownloadError> {
+        self.inner.play_cached(download)
+    }
+
+    fn open(
+        &self,
+        download: DownloadId,
+        file: usize,
+    ) -> Result<torrent::StreamHandle, DownloadError> {
+        // Taken before the wait: a second opening is not held behind
+        // the lock.
+        let gate = (download == self.held)
+            .then(|| self.gate.lock().unwrap().take())
+            .flatten();
+        if let Some(gate) = gate {
+            let _ = gate.recv();
+        }
+        self.inner.stream(download, file)
+    }
+
+    fn stop(&self, download: DownloadId) {
+        let _ = self.inner.stop_playing(download);
+    }
+
+    fn keep(&self, download: DownloadId) -> Result<(), DownloadError> {
+        self.inner.promote(download)
+    }
+}
+
+/// Lets a held opening go when dropped, and gives up its wait.
+struct Unblock(std::sync::mpsc::Sender<()>, Cancel);
+
+impl Drop for Unblock {
+    fn drop(&mut self) {
+        self.1.cancel();
+        let _ = self.0.send(());
+    }
+}
+
+/// A stream replaced after its wait began plays nothing, even when its
+/// bytes are all in by the time it opens.
+#[test]
+fn a_replaced_stream_plays_nothing_once_open() {
+    let s = Streamed::new();
+    s.first_piece_in();
+    let (other, data) = start_cached(&s.fx, 7);
+    let hash = s.fx.hash(other);
+    s.engine().set_data(hash, data).unwrap();
+    s.engine().complete(hash).unwrap();
+    let (open, gate) = std::sync::mpsc::channel();
+    let playback = Playback::new(
+        s.player.clone(),
+        s.fx.store.clone(),
+        Arc::new(StoreSink(s.fx.store.clone())),
+        Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+    )
+    .with_streams(Arc::new(Gated {
+        inner: s.fx.service.clone(),
+        held: s.id,
+        gate: Mutex::new(Some(gate)),
+    }));
+    s.player.script(FakeMedia::lasting(1440.0));
+    s.player.script(FakeMedia::lasting(1440.0));
+    let cancel = Cancel::new();
+    std::thread::scope(|scope| {
+        // Let go as the test goes on, or as a failed assertion unwinds:
+        // the held opening ends, and its wait with it.
+        let open = Unblock(open, cancel.clone());
+        let first =
+            scope.spawn(|| playback.play_stream(s.id, 0, &[], "Example Anime - 1", None, &cancel));
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while playback.loading().is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        playback
+            .play_stream(other, 0, &[], "Example Anime - 2", None, &Cancel::new())
+            .expect("plays");
+        drop(open);
+        let err = first.join().unwrap().expect_err("replaced");
+        assert!(matches!(err, PlaybackError::Replaced), "{err}");
+    });
+    let opened = s
+        .player
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, Call::Open { .. }))
+        .count();
+    assert_eq!(opened, 1, "only the second reached mpv");
+    assert_eq!(
+        playback.current().episode,
+        Some(Episode::Streamed {
+            download: other,
+            file: 0
+        })
+    );
+    assert!(!s.playing(), "the first download goes");
+}
+
+/// A wait given up for another of the same download leaves that
+/// download playing: the later one, already playing, still needs it.
+#[test]
+fn a_replaced_wait_leaves_the_download_that_plays() {
+    let s = Streamed::new();
+    let (open, gate) = std::sync::mpsc::channel();
+    let playback = Playback::new(
+        s.player.clone(),
+        s.fx.store.clone(),
+        Arc::new(StoreSink(s.fx.store.clone())),
+        Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+    )
+    .with_streams(Arc::new(Gated {
+        inner: s.fx.service.clone(),
+        held: s.id,
+        gate: Mutex::new(Some(gate)),
+    }));
+    s.player.script(FakeMedia::lasting(1440.0));
+    let cancel = Cancel::new();
+    std::thread::scope(|scope| {
+        let open = Unblock(open, cancel.clone());
+        // Held in its opening; the same episode asked for again plays.
+        let first =
+            scope.spawn(|| playback.play_stream(s.id, 0, &[], "Example Anime - 1", None, &cancel));
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while playback.loading().is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.first_piece_in();
+        playback
+            .play_stream(s.id, 0, &[], "Example Anime - 1", None, &Cancel::new())
+            .expect("plays");
+        drop(open);
+        let err = first.join().unwrap().expect_err("replaced");
+        assert!(matches!(err, PlaybackError::Replaced), "{err}");
+    });
+    assert_eq!(
+        playback.current().episode,
+        Some(Episode::Streamed {
+            download: s.id,
+            file: 0
+        })
+    );
+    assert!(s.playing(), "the download playing is not let go");
+}
+
+/// The download service, with every opening refused as cancelled once
+/// `refuse` is set: a wait given up.
+struct Refusing {
+    inner: Arc<DownloadService>,
+    refuse: std::sync::atomic::AtomicBool,
+}
+
+impl crate::services::playback::Streams for Refusing {
+    fn start(&self, download: DownloadId) -> Result<(), DownloadError> {
+        self.inner.play_cached(download)
+    }
+
+    fn open(
+        &self,
+        download: DownloadId,
+        file: usize,
+    ) -> Result<torrent::StreamHandle, DownloadError> {
+        if self.refuse.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(DownloadError::Engine(torrent::EngineError::Cancelled));
+        }
+        self.inner.stream(download, file)
+    }
+
+    fn stop(&self, download: DownloadId) {
+        let _ = self.inner.stop_playing(download);
+    }
+
+    fn keep(&self, download: DownloadId) -> Result<(), DownloadError> {
+        self.inner.promote(download)
+    }
+}
+
+/// A wait for the download playing (Change to the same release, then
+/// Cancel) that ends without playing leaves that download playing.
+#[test]
+fn a_given_up_wait_leaves_the_download_that_plays() {
+    let s = Streamed::new();
+    s.first_piece_in();
+    let streams = Arc::new(Refusing {
+        inner: s.fx.service.clone(),
+        refuse: std::sync::atomic::AtomicBool::new(false),
+    });
+    let playback = Playback::new(
+        s.player.clone(),
+        s.fx.store.clone(),
+        Arc::new(StoreSink(s.fx.store.clone())),
+        Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+    )
+    .with_streams(streams.clone());
+    s.player.script(FakeMedia::lasting(1440.0));
+    playback
+        .play_stream(s.id, 0, &[], "Example Anime - 1", None, &Cancel::new())
+        .expect("plays");
+    streams
+        .refuse
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let err = playback
+        .play_stream(s.id, 0, &[], "Example Anime - 1", None, &Cancel::new())
+        .expect_err("given up");
+    assert!(err.is_cancel(), "{err}");
+    assert!(playback.current().episode.is_some(), "still plays");
+    assert!(s.playing(), "the download playing is not let go");
+}
+
+/// Keep in the bar moves the cached stream playing to the library.
+#[gpui::test]
+fn keep_moves_the_stream_playing_to_the_library(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext as _;
+    let s = Streamed::new();
+    s.first_piece_in();
+    let playback = Arc::new(
+        Playback::new(
+            s.player.clone(),
+            s.fx.store.clone(),
+            Arc::new(StoreSink(s.fx.store.clone())),
+            Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+        )
+        .with_streams(s.fx.service.clone()),
+    );
+    s.player.script(FakeMedia::lasting(1440.0));
+    playback
+        .play_stream(s.id, 0, &[], "Example Anime - 1", None, &Cancel::new())
+        .expect("plays");
+    assert!(playback.current().cached);
+    let services = cx.new(|_| crate::services::Services::detached());
+    services.update(cx, |sv, cx| {
+        sv.set_playback(Arc::clone(&playback));
+        sv.set_download_service(s.fx.service.clone());
+        sv.keep_playing(cx);
+    });
+    cx.run_until_parked();
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while playback.current().cached && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    assert!(!playback.current().cached, "kept");
+    assert_eq!(s.fx.stored(s.id).purpose, DownloadPurpose::Download);
+}
+
+/// What plays is told at once as a stream starts its wait, before its
+/// stream opens, and as a library episode gives that wait up.
+#[test]
+fn the_wait_is_told_as_it_starts_and_ends() {
+    let s = Streamed::new();
+    let (open, gate) = std::sync::mpsc::channel();
+    let playback = Playback::new(
+        s.player.clone(),
+        s.fx.store.clone(),
+        Arc::new(StoreSink(s.fx.store.clone())),
+        Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+    )
+    .with_streams(Arc::new(Gated {
+        inner: s.fx.service.clone(),
+        held: s.id,
+        gate: Mutex::new(Some(gate)),
+    }));
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let heard = Arc::clone(&reports);
+    playback.set_report(Arc::new(move |now| heard.lock().unwrap().push(now)));
+    let last = || {
+        reports
+            .lock()
+            .unwrap()
+            .last()
+            .map(|n: &crate::services::playback::NowPlaying| n.loading.is_some())
+    };
+    let cancel = Cancel::new();
+    std::thread::scope(|scope| {
+        // Let go as the test goes on, or as a failed assertion unwinds:
+        // the held opening ends, and its wait with it.
+        let open = Unblock(open, cancel.clone());
+        let first =
+            scope.spawn(|| playback.play_stream(s.id, 0, &[], "Example Anime - 1", None, &cancel));
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while playback.loading().is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Held in its opening: nothing but the start of the wait told.
+        assert_eq!(last(), Some(true), "told as it starts");
+        let asked = playback.play_chapter(domain::ids::ChapterId::from_raw(999), "x");
+        assert!(matches!(asked, Err(PlaybackError::NotFound)));
+        assert_eq!(last(), Some(false), "told as it is given up");
+        drop(open);
+        let err = first.join().unwrap().expect_err("replaced");
+        assert!(matches!(err, PlaybackError::Replaced), "{err}");
+    });
 }

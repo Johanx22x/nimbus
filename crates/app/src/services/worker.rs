@@ -128,6 +128,8 @@ pub enum Event {
     NowPlaying(Arc<super::playback::NowPlaying>),
     /// An episode could not be played.
     PlayFailed(Arc<super::playback::PlaybackError>),
+    /// Keep could not move the episode playing to the library.
+    KeepFailed(Arc<super::downloads::DownloadError>),
     /// Play found no mpv to start.
     MpvNeeded,
 }
