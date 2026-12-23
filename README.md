@@ -9,7 +9,8 @@ A native desktop app to watch anime and read manga from your own library,
 with BitTorrent support and progress synced to your tracker account.
 
 > **Status: pre-alpha.** Milestone M1 (manga from local files, and the
-> tracker) is built and in its phase audit. Anime is not there yet.
+> tracker) is built and in its phase audit; M2 (feeds and manga
+> downloads) and M3 (anime episodes in mpv) are being built.
 > Features land milestone by milestone; expect breaking changes.
 
 ## What works today (M1)
@@ -39,9 +40,18 @@ with BitTorrent support and progress synced to your tracker account.
 - **PDF volumes** in the library and the reader. See
   [docs/user/pdf-volumes.md](docs/user/pdf-volumes.md).
 
+## In progress (M3)
+
+- **Anime episodes** from your library folders, played in mpv in its
+  own window, with a Now playing bar, resume, next episode and watched
+  progress synced to your tracker. mpv is installed separately.
+- **Find episodes** and one-click **Play** from the feeds you add:
+  episodes stream into a cache you can keep, or download to `~/Anime`.
+  See [docs/user/playing-and-streaming.md](docs/user/playing-and-streaming.md).
+
 ## Planned
 
-- Anime streaming and the player, in later milestones (M3 and M4).
+- The player inside Teno's own window, in M4, if spike S2 passes.
 
 The full roadmap is in [docs/process.md](docs/process.md#roadmap).
 
