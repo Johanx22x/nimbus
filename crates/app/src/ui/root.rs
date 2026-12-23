@@ -649,11 +649,11 @@ impl AppRoot {
                 super::now_playing::NowPlayingEvent::Change => this.change_release(window, cx),
                 // The bar showed one-click Play picking: what it picks
                 // is given up, or its list shown, even if it has just
-                // ended.
+                // ended. Cancel goes with the bar's look: focus goes
+                // back as when the dialog closes.
                 super::now_playing::NowPlayingEvent::CancelFind => {
                     if let Some((Finder::Episodes(_), _)) = &this.find {
-                        this.find_from = None;
-                        this.close_find(cx);
+                        this.leave_find(false, window, cx);
                     }
                 }
                 super::now_playing::NowPlayingEvent::ChooseInstead => {
@@ -2350,6 +2350,37 @@ mod tests {
             let _ = window.draw(cx);
         });
         assert!(cx.debug_bounds("now-playing").is_none(), "nothing plays");
+    }
+
+    /// Cancel while one-click Play picks puts focus back as the dialog's
+    /// close does: on the control that started it, `from`, or on the
+    /// window when nothing did. Focus was elsewhere, as on the bar.
+    fn cancel_while_finding_focuses(started: bool, cx: &mut TestAppContext) {
+        use super::super::now_playing::NowPlayingEvent;
+        let (root, cx) = one_click_picking(1440.0, cx);
+        let bar = root.read_with(cx, |r, _| r.now_playing().clone());
+        let own = root.read_with(cx, |r, _| r.focus.clone());
+        let from = root.read_with(cx, |r, cx| r.activity().read(cx).focus_handle().clone());
+        let (before, after) = if started {
+            root.update(cx, |r, _| r.find_from = Some(from.clone()));
+            (own, from)
+        } else {
+            (from, own)
+        };
+        cx.update(|window, cx| window.focus(&before, cx));
+        bar.update(cx, |_, cx| cx.emit(NowPlayingEvent::CancelFind));
+        assert!(root.read_with(cx, |r, _| r.find_episodes().is_none()));
+        assert!(cx.update(|window, _| after.is_focused(window)));
+    }
+
+    #[gpui::test]
+    fn cancel_while_finding_goes_back_to_where_it_started(cx: &mut TestAppContext) {
+        cancel_while_finding_focuses(true, cx);
+    }
+
+    #[gpui::test]
+    fn cancel_while_finding_with_no_start_focuses_the_window(cx: &mut TestAppContext) {
+        cancel_while_finding_focuses(false, cx);
     }
 
     /// The bar that says one-click Play is finding fits its column at
