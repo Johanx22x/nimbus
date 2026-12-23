@@ -209,7 +209,7 @@ impl Fixture {
         Self::build(dir, store, library, None)
     }
 
-    fn build(
+    pub(crate) fn build(
         dir: tempfile::TempDir,
         store: Store,
         library: Arc<dyn LibraryCopy>,

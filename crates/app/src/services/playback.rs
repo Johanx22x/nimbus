@@ -485,7 +485,7 @@ impl std::fmt::Debug for Playback {
 }
 
 /// What plays, as the Now playing bar shows it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NowPlaying {
     /// The episode, while one plays.
     pub episode: Option<Episode>,

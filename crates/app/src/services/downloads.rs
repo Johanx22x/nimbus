@@ -118,11 +118,13 @@ use super::{activity, convert};
 use crate::i18n::I18n;
 
 mod cache;
+mod episodes;
 mod stream;
 #[cfg(test)]
 pub(crate) mod tests;
 
 pub use cache::{DEFAULT_CACHE_CAP, Evicted};
+pub use episodes::{EpisodeFile, Episodes, LibraryEpisode};
 
 /// The shortest time between two writes of one download's byte counts,
 /// and between two updates of the UI that are not a change of state (M2
@@ -302,6 +304,20 @@ pub trait DownloadControl: Send + Sync {
     ///
     /// As [`DownloadService::library_folder`].
     fn library_folder(&self, id: DownloadId) -> Result<Option<PathBuf>, DownloadError>;
+
+    /// As [`DownloadService::episodes`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::episodes`].
+    fn episodes(&self, id: DownloadId) -> Result<Episodes, DownloadError>;
+
+    /// As [`DownloadService::promote`]: Keep.
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::promote`].
+    fn promote(&self, id: DownloadId) -> Result<(), DownloadError>;
 }
 
 impl DownloadControl for DownloadService {
@@ -347,6 +363,14 @@ impl DownloadControl for DownloadService {
 
     fn library_folder(&self, id: DownloadId) -> Result<Option<PathBuf>, DownloadError> {
         Self::library_folder(self, id)
+    }
+
+    fn episodes(&self, id: DownloadId) -> Result<Episodes, DownloadError> {
+        Self::episodes(self, id)
+    }
+
+    fn promote(&self, id: DownloadId) -> Result<(), DownloadError> {
+        Self::promote(self, id)
     }
 }
 

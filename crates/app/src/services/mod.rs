@@ -1032,6 +1032,24 @@ impl Services {
         self.catalog = Some(catalog);
     }
 
+    /// Plays through `playback`, as if the player had started.
+    #[cfg(test)]
+    pub(crate) fn set_playback(&mut self, playback: Arc<playback::Playback>) {
+        self.playback = Some(playback);
+    }
+
+    /// Why the last episode did not play, as if the player said so.
+    #[cfg(test)]
+    pub(crate) fn set_play_failed(&mut self, error: playback::PlaybackError) {
+        self.play_failed = Some(Arc::new(error));
+    }
+
+    /// What plays, as if the player said so.
+    #[cfg(test)]
+    pub(crate) fn set_now_playing(&mut self, now: Option<playback::NowPlaying>) {
+        self.now_playing = now.map(Arc::new);
+    }
+
     /// The episodes of `scope` airing in `window`, earliest first.
     ///
     /// Answers at once from memory and never waits on the network, so a
