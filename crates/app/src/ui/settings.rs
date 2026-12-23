@@ -223,7 +223,6 @@ impl SettingsView {
                 div()
                     .debug_selector(|| "settings-pending".into())
                     .child(cx.t_args("settings-pending", &pending)),
-                Some(cx.t("settings-pending-hint")),
                 None,
                 cx,
             )
@@ -237,7 +236,6 @@ impl SettingsView {
                     div()
                         .debug_selector(|| "settings-refused".into())
                         .child(cx.t_args("settings-refused", &args)),
-                    Some(cx.t("settings-refused-hint")),
                     None,
                     cx,
                 )
@@ -257,7 +255,6 @@ impl SettingsView {
                         .text_color(c.error)
                         .child(icon(Icon::Alert, 16.0, c.error))
                         .child(cx.t_args("settings-last-error", &args)),
-                    None,
                     None,
                     cx,
                 )
@@ -305,7 +302,6 @@ impl SettingsView {
             div()
                 .debug_selector(|| "settings-cache-size".into())
                 .child(cx.t_args("settings-cache-size", &args)),
-            Some(cx.t("settings-cache-hint")),
             None,
             cx,
         )
@@ -370,18 +366,12 @@ impl SettingsView {
             .flex_col()
             .gap(theme.spacing.md)
             .child(Self::title(cx.t("settings-reader"), cx))
-            .child(hint(cx.t("reader-settings-note"), cx))
             .child(panel(
                 vec![
-                    row(div().child(cx.t("reader-mode")), None, Some(mode), cx).into_any_element(),
-                    row(
-                        div().child(cx.t("reader-direction")),
-                        None,
-                        Some(direction),
-                        cx,
-                    )
-                    .into_any_element(),
-                    row(div().child(cx.t("reader-fit")), None, Some(fit), cx).into_any_element(),
+                    row(div().child(cx.t("reader-mode")), Some(mode), cx).into_any_element(),
+                    row(div().child(cx.t("reader-direction")), Some(direction), cx)
+                        .into_any_element(),
+                    row(div().child(cx.t("reader-fit")), Some(fit), cx).into_any_element(),
                 ],
                 cx,
             ))
@@ -416,13 +406,8 @@ impl SettingsView {
             .child(Self::title(cx.t("settings-appearance"), cx))
             .child(panel(
                 vec![
-                    row(
-                        div().child(cx.t("settings-language")),
-                        Some(cx.t("settings-language-hint")),
-                        Some(control),
-                        cx,
-                    )
-                    .into_any_element(),
+                    row(div().child(cx.t("settings-language")), Some(control), cx)
+                        .into_any_element(),
                 ],
                 cx,
             ))
@@ -507,7 +492,6 @@ impl SettingsView {
                     .child(hint(no_sources, cx)),
             )
             .child(Self::subtitle(cx.t("about-third-party"), cx))
-            .child(hint(cx.t("about-third-party-note"), cx))
             .child(
                 div()
                     .debug_selector(|| "about-licences".into())
@@ -522,7 +506,7 @@ impl SettingsView {
 
     /// A section with nothing to set yet: the prototype's "arrives later"
     /// panel.
-    fn later(title: &str, note: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn later(title: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::get(cx).clone();
         div()
             .flex()
@@ -533,7 +517,7 @@ impl SettingsView {
                 "settings-later",
                 None,
                 cx.t("settings-later-title"),
-                Some(cx.t(note)),
+                None,
                 cx,
             ))
             .into_any_element()
@@ -556,7 +540,7 @@ impl SettingsView {
                 .child(self.folders.clone())
                 .into_any_element(),
             Section::Reader => Self::reader(cx),
-            Section::Player => Self::later("settings-player", "settings-player-note", cx),
+            Section::Player => Self::later("settings-player", cx),
             Section::Feeds => div()
                 .flex()
                 .flex_col()
@@ -671,15 +655,10 @@ fn panel(rows: Vec<gpui::AnyElement>, cx: &gpui::App) -> impl IntoElement {
         }))
 }
 
-/// One setting: its label (weight 550) and an optional hint on the left,
-/// its control on the right; the control goes under the label when the
-/// row is too narrow for both.
-fn row(
-    label: gpui::Div,
-    hint_text: Option<SharedString>,
-    control: Option<gpui::Div>,
-    cx: &gpui::App,
-) -> gpui::Div {
+/// One setting: its label (weight 550) on the left, its control on the
+/// right; the control goes under the label when the row is too narrow
+/// for both.
+fn row(label: gpui::Div, control: Option<gpui::Div>, cx: &gpui::App) -> gpui::Div {
     let theme = Theme::get(cx);
     div()
         .min_h(px(66.0))
@@ -692,19 +671,12 @@ fn row(
         .gap_x(theme.spacing.lg)
         .gap_y(theme.spacing.sm)
         .child(
-            div()
+            label
                 .flex_1()
                 .min_w(px(200.0))
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    label
-                        .text_size(theme.text.body)
-                        .font_weight(FontWeight(550.0))
-                        .text_color(theme.colors.text),
-                )
-                .when_some(hint_text, |d, h| d.child(hint(h, cx))),
+                .text_size(theme.text.body)
+                .font_weight(FontWeight(550.0))
+                .text_color(theme.colors.text),
         )
         .children(control)
 }
