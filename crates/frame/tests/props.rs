@@ -17,13 +17,13 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use frame::validate::{
-    AB24, AB30, DMA_BUF_MAGIC, I915_X_TILED, I915_Y_TILED, MAX_DIMENSION, MOD_INVALID, MOD_LINEAR,
-    XB24,
+    AB24, AB30, DMA_BUF_MAGIC, I915_X_TILED, I915_Y_TILED, MAX_DIMENSION, MAX_FRAME_DURATION,
+    MAX_LEAD_NS, MOD_INVALID, MOD_LINEAR, XB24,
 };
 use frame::wire::{MAX_FORMATS, MAX_MESSAGE_LEN, MAX_PLANES};
 use frame::{
-    ErrorCode, FdFacts, Feedback, FormatList, FormatPair, FrameReady, Plane, ReceivedFd, Request,
-    Size, ToHelper, ToTeno, Tranche, ValidatedFrame, validate,
+    ErrorCode, FdFacts, Feedback, FileId, FormatList, FormatPair, FrameReady, Plane, ReceivedFd,
+    Request, Size, ToHelper, ToTeno, Tranche, ValidatedFrame, validate,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
@@ -73,6 +73,9 @@ fn protocol_ok(v: &ValidatedFrame<FdFacts>, fb: &Feedback, req: &Request) -> Res
     if !advertised {
         return Err("pair not advertised (invalid_format since v4)".into());
     }
+    if v.serial() != req.serial {
+        return Err("not the request's generation".into());
+    }
     if v.slot() >= req.pool_slots.min(4) {
         return Err("slot outside the pool".into());
     }
@@ -80,10 +83,17 @@ fn protocol_ok(v: &ValidatedFrame<FdFacts>, fb: &Feedback, req: &Request) -> Res
     let w = u64::try_from(v.width()).map_err(|e| e.to_string())?;
     for p in v.planes() {
         let fd = p.fd();
-        if fd.fs_magic != DMA_BUF_MAGIC {
+        if fd.fs_magic() != DMA_BUF_MAGIC {
             return Err("not a dmabuf".into());
         }
-        let size = fd.size.ok_or("no size")?;
+        // The S5d incident: only the main device's own buffers.
+        if fd.exporter().is_none() || fd.exporter() != fb.main_exporter.as_deref() {
+            return Err("not exported by the main device's driver".into());
+        }
+        if fd.id() != Some(p.id()) {
+            return Err("not the identity of the fd checked".into());
+        }
+        let size = fd.size().ok_or("no size")?;
         let (off, stride) = (u64::from(p.offset()), u64::from(p.stride()));
         // smithay: offset + stride * height in u32.
         let end = off + stride * h;
@@ -108,6 +118,7 @@ fn real_feedback() -> Feedback {
     Feedback {
         interface_version: 5,
         main_device: MAIN,
+        main_exporter: Some("drm".to_owned()),
         tranches: vec![Tranche {
             target_device: MAIN,
             pairs: vec![
@@ -136,6 +147,11 @@ fn feedback() -> impl Strategy<Value = Feedback> {
     (
         prop_oneof![9 => 4u32..=6, 1 => 0u32..4],
         prop::bool::weighted(0.8),
+        prop_oneof![
+            8 => Just(Some("drm".to_owned())),
+            1 => Just(Some("i915".to_owned())),
+            1 => Just(None),
+        ],
         prop::collection::vec(
             (
                 prop::sample::select(vec![MAIN, 0xe281]),
@@ -144,7 +160,7 @@ fn feedback() -> impl Strategy<Value = Feedback> {
             0..3,
         ),
     )
-        .prop_map(|(interface_version, with_real, tranches)| {
+        .prop_map(|(interface_version, with_real, main_exporter, tranches)| {
             let mut tranches: Vec<Tranche> = tranches
                 .into_iter()
                 .map(|(target_device, pairs)| Tranche {
@@ -158,6 +174,7 @@ fn feedback() -> impl Strategy<Value = Feedback> {
             Feedback {
                 interface_version,
                 main_device: MAIN,
+                main_exporter,
                 tranches,
             }
         })
@@ -185,6 +202,20 @@ fn edge_u32() -> impl Strategy<Value = u32> {
     ]
 }
 
+fn exporter() -> impl Strategy<Value = Option<&'static str>> {
+    prop_oneof![
+        8 => Just(Some("drm")),
+        1 => prop::sample::select(vec![Some("i915"), Some("udmabuf"), None]),
+    ]
+}
+
+fn id() -> impl Strategy<Value = Option<FileId>> {
+    prop_oneof![
+        9 => (0u64..3).prop_map(|ino| Some(FileId { dev: 0xe, ino })),
+        1 => Just(None),
+    ]
+}
+
 fn fd_facts() -> impl Strategy<Value = FdFacts> {
     (
         prop_oneof![9 => Just(DMA_BUF_MAGIC), 1 => Just(0x0102_1994u64)],
@@ -197,8 +228,10 @@ fn fd_facts() -> impl Strategy<Value = FdFacts> {
             Just(Some(u64::MAX)),
             any::<u64>().prop_map(Some),
         ],
+        exporter(),
+        id(),
     )
-        .prop_map(|(fs_magic, size)| FdFacts { fs_magic, size })
+        .prop_map(|(fs_magic, size, exporter, id)| FdFacts::for_tests(fs_magic, size, exporter, id))
 }
 
 fn modifier() -> impl Strategy<Value = u64> {
@@ -224,10 +257,17 @@ fn frame_ready() -> impl Strategy<Value = FrameReady> {
         modifier(),
         prop_oneof![8 => Just(1u32), 2 => 1u32..=4],
         prop::array::uniform4((edge_u32(), edge_u32())),
-        (any::<u64>(), any::<u64>()),
+        (any::<u64>(), any::<u64>(), any::<u64>()),
     )
         .prop_map(
-            |((slot, width, height), fourcc, modifier, n_planes, pl, (pts_ns, duration_ns))| {
+            |(
+                (slot, width, height),
+                fourcc,
+                modifier,
+                n_planes,
+                pl,
+                (pts_ns, duration_ns, sequence),
+            )| {
                 let mut planes = [Plane::default(); MAX_PLANES];
                 for (i, (offset, stride)) in pl.into_iter().enumerate().take(n_planes as usize) {
                     planes[i] = Plane { offset, stride };
@@ -241,6 +281,7 @@ fn frame_ready() -> impl Strategy<Value = FrameReady> {
                     planes,
                     pts_ns,
                     duration_ns,
+                    sequence,
                 }
             },
         )
@@ -269,7 +310,8 @@ fn to_helper() -> impl Strategy<Value = ToHelper> {
             }
         }),
         list,
-        any::<u32>().prop_map(|slot| ToHelper::FrameReleased { slot }),
+        (any::<u32>(), any::<u64>())
+            .prop_map(|(slot, sequence)| ToHelper::FrameReleased { slot, sequence }),
         Just(ToHelper::Shutdown),
     ]
 }
@@ -369,6 +411,8 @@ enum Mutation {
     Size(Option<u64>),
     Grow(u32),
     Magic(u64),
+    Exporter(Option<&'static str>),
+    Id(Option<FileId>),
 }
 
 fn mutation() -> impl Strategy<Value = Mutation> {
@@ -383,6 +427,8 @@ fn mutation() -> impl Strategy<Value = Mutation> {
         prop::option::of(any::<u64>()).prop_map(Mutation::Size),
         (0u32..300_000).prop_map(Mutation::Grow),
         prop::sample::select(vec![0x0102_1994u64, 0, DMA_BUF_MAGIC + 1]).prop_map(Mutation::Magic),
+        exporter().prop_map(Mutation::Exporter),
+        id().prop_map(Mutation::Id),
     ]
 }
 
@@ -398,6 +444,7 @@ fn one_plane(width: u32, height: u32, modifier: u64, stride: u32) -> FrameReady 
         planes,
         pts_ns: 0,
         duration_ns: 0,
+        sequence: 0,
     }
 }
 
@@ -422,9 +469,12 @@ fn near_valid() -> impl Strategy<Value = Input> {
             let request = Request {
                 size: f.size,
                 pool_slots: 4,
+                serial: 3,
             };
             let mut sz = Some(size);
             let mut fs_magic = DMA_BUF_MAGIC;
+            let mut exporter = Some("drm");
+            let mut id = Some(FileId { dev: 0xe, ino: 1 });
             for mu in muts {
                 match mu {
                     Mutation::Width(v) => f.size.width = v,
@@ -440,6 +490,8 @@ fn near_valid() -> impl Strategy<Value = Input> {
                         sz = Some(size);
                     }
                     Mutation::Magic(v) => fs_magic = v,
+                    Mutation::Exporter(v) => exporter = v,
+                    Mutation::Id(v) => id = v,
                 }
             }
             // Sometimes the request follows the frame, so that frames
@@ -452,7 +504,7 @@ fn near_valid() -> impl Strategy<Value = Input> {
             } else {
                 request
             };
-            let fd = FdFacts { fs_magic, size: sz };
+            let fd = FdFacts::for_tests(fs_magic, sz, exporter, id);
             (f, vec![fd], false, real_feedback(), request)
         })
 }
@@ -473,6 +525,7 @@ fn random_input() -> impl Strategy<Value = Input> {
             let request = Request {
                 size: size.map_or(f.size, |(width, height)| Size { width, height }),
                 pool_slots,
+                serial: 3,
             };
             (Just(f), fds, Just(truncated), Just(fb), Just(request))
         })
@@ -491,7 +544,7 @@ fn run_oracle(strategy: impl Strategy<Value = Input>) -> BTreeMap<String, u64> {
         .run(&strategy, |(f, facts, truncated, fb, req)| {
             let fds: Vec<_> = facts
                 .iter()
-                .map(|&facts| ReceivedFd { fd: facts, facts })
+                .map(|facts| ReceivedFd::for_tests(facts.clone(), facts.clone()))
                 .collect();
             let r = validate(&f, fds, truncated, &fb, &req);
             let key = match &r {
@@ -508,7 +561,12 @@ fn run_oracle(strategy: impl Strategy<Value = Input>) -> BTreeMap<String, u64> {
                 prop_assert!(fb.interface_version >= 4);
                 prop_assert_eq!(facts.len(), v.planes().len());
                 prop_assert_eq!(v.slot(), f.slot);
-                prop_assert_eq!((v.pts_ns(), v.duration_ns()), (f.pts_ns, f.duration_ns));
+                prop_assert!(v.present_at(1_000) >= 1_000);
+                prop_assert!(v.present_at(1_000) <= 1_000 + MAX_LEAD_NS);
+                prop_assert!(
+                    v.duration()
+                        .is_none_or(|d| d <= MAX_FRAME_DURATION && !d.is_zero())
+                );
                 for (p, (w, fact)) in v.planes().iter().zip(f.planes.iter().zip(&facts)) {
                     prop_assert_eq!((p.offset(), p.stride()), (w.offset, w.stride));
                     prop_assert_eq!(p.fd(), fact);
@@ -584,7 +642,7 @@ fn every_listed_pair_is_accepted_with_a_fitting_buffer() {
             for p in list.pairs() {
                 prop_assert!(fb.supports(*p));
             }
-            if list.pairs().is_empty() || fb.interface_version < 4 {
+            if list.pairs().is_empty() || fb.interface_version < 4 || fb.main_exporter.is_none() {
                 return Ok(());
             }
             let p = *which.get(list.pairs());
@@ -594,15 +652,18 @@ fn every_listed_pair_is_accepted_with_a_fitting_buffer() {
             let rows = u64::from(height.div_ceil(256) * 256);
             let mut f = one_plane(width, height, p.modifier, stride);
             f.fourcc = p.fourcc;
-            let facts = FdFacts {
-                fs_magic: DMA_BUF_MAGIC,
-                size: Some(u64::from(stride) * rows),
-            };
+            let facts = FdFacts::for_tests(
+                DMA_BUF_MAGIC,
+                Some(u64::from(stride) * rows),
+                fb.main_exporter.as_deref(),
+                Some(FileId { dev: 0xe, ino: 1 }),
+            );
             let req = Request {
                 size: f.size,
                 pool_slots: 1,
+                serial: 1,
             };
-            let r = validate(&f, vec![ReceivedFd { fd: (), facts }], false, &fb, &req);
+            let r = validate(&f, vec![ReceivedFd::for_tests((), facts)], false, &fb, &req);
             // Only the u32 bound may refuse a listed pair.
             if stride.checked_mul(height).is_some() {
                 prop_assert!(r.is_ok(), "{:?} refused: {:?}", p, r);
@@ -612,4 +673,150 @@ fn every_listed_pair_is_accepted_with_a_fitting_buffer() {
         })
         .unwrap();
     assert!(accepted.into_inner() > 0, "no listed pair was ever tried");
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+    Frame { slot: u32, ino: u64, replay: bool },
+    Release { slot: u32, stale: bool },
+    SetSize,
+    PoolReset { right: bool },
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        6 => (0u32..5, 0u64..4, prop::bool::weighted(0.1))
+            .prop_map(|(slot, ino, replay)| Op::Frame { slot, ino, replay }),
+        3 => (0u32..5, prop::bool::weighted(0.2))
+            .prop_map(|(slot, stale)| Op::Release { slot, stale }),
+        1 => Just(Op::SetSize),
+        1 => prop::bool::weighted(0.9).prop_map(|right| Op::PoolReset { right }),
+    ]
+}
+
+/// Whatever the helper does, the session never holds more slots than
+/// the pool, never accepts a frame for a held slot or one whose
+/// sequence is not above the slot's last, frees a slot only for the
+/// frame it holds, and keeps each slot's buffer from one pool reset to
+/// the next. It counts what it
+/// accepted, so it cannot pass on a session that refuses everything.
+#[test]
+#[allow(clippy::too_many_lines)] // One model of the session, read best whole.
+fn the_session_keeps_its_invariants() {
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    use frame::{Session, SessionError};
+
+    let mut runner = TestRunner::new(Config {
+        cases: cases(),
+        failure_persistence: None,
+        ..Config::default()
+    });
+    let accepted = RefCell::new(0u64);
+    let strategy = (1u32..=4, prop::collection::vec(op(), 1..60));
+    runner
+        .run(&strategy, |(pool, ops)| {
+            let fb = real_feedback();
+            let size = Size {
+                width: 32,
+                height: 32,
+            };
+            let mut s = Session::new(pool).unwrap();
+            let mut pending = match s.set_size(size) {
+                Some(ToHelper::SetSize { serial, .. }) => Some(serial),
+                other => return Err(TestCaseError::fail(format!("{other:?}"))),
+            };
+            // Our own model: held slots and pins of the current pool.
+            // Slot -> sequence of the frame held; slot -> last accepted.
+            let mut held: HashMap<u32, u64> = HashMap::new();
+            let mut last: HashMap<u32, u64> = HashMap::new();
+            let mut pins: HashMap<u32, u64> = HashMap::new();
+            let mut sequence = 1u64;
+            let now = Instant::now();
+            for op in ops {
+                match op {
+                    Op::Frame { slot, ino, replay } => {
+                        let facts = FdFacts::for_tests(
+                            DMA_BUF_MAGIC,
+                            Some(4096),
+                            Some("drm"),
+                            Some(FileId { dev: 0xe, ino }),
+                        );
+                        let fds = vec![ReceivedFd::for_tests((), facts)];
+                        let mut f = one_plane(32, 32, MOD_LINEAR, 128);
+                        f.slot = slot;
+                        sequence += 1;
+                        f.sequence = if replay { 1 } else { sequence };
+                        match s.frame(&f, fds, false, &fb, now) {
+                            Err(SessionError::FrameBeforePoolReset) => {
+                                prop_assert!(s.request().is_none());
+                            }
+                            Err(SessionError::TooManyRejects) => return Ok(()),
+                            Err(e) => return Err(TestCaseError::fail(format!("{e:?}"))),
+                            Ok(Ok(v)) => {
+                                prop_assert!(slot < pool);
+                                prop_assert!(!held.contains_key(&slot));
+                                prop_assert!(last.get(&slot).is_none_or(|&l| f.sequence > l));
+                                prop_assert!(pins.get(&slot).is_none_or(|&p| p == ino));
+                                prop_assert!(s.is_current(&v));
+                                held.insert(slot, f.sequence);
+                                last.insert(slot, f.sequence);
+                                pins.insert(slot, ino);
+                                *accepted.borrow_mut() += 1;
+                            }
+                            Ok(Err(_)) => {}
+                        }
+                    }
+                    Op::Release { slot, stale } => {
+                        let Some(req) = s.request() else { continue };
+                        let Some(&h) = held.get(&slot) else {
+                            // Nothing held: a release frees nothing.
+                            let r = s.release(req.serial, slot, sequence + 1);
+                            prop_assert_eq!(r, Err(SessionError::NotHeld(slot)));
+                            continue;
+                        };
+                        if stale {
+                            // An older sequence, as a late duplicate.
+                            prop_assert_eq!(s.release(req.serial, slot, h - 1), Ok(None));
+                            continue;
+                        }
+                        let r = s.release(req.serial, slot, h);
+                        prop_assert_eq!(r, Ok(Some(ToHelper::FrameReleased { slot, sequence: h })));
+                        held.remove(&slot);
+                    }
+                    Op::SetSize => {
+                        if let Some(ToHelper::SetSize { serial, .. }) = s.set_size(size) {
+                            pending = Some(serial);
+                        }
+                    }
+                    Op::PoolReset { right } => {
+                        let Some(p) = pending else {
+                            prop_assert!(s.pool_reset(1).is_err());
+                            continue;
+                        };
+                        let serial = if right { p } else { p.wrapping_add(7) };
+                        let r = s.pool_reset(serial);
+                        prop_assert_eq!(r.is_ok(), right);
+                        if let Ok(next) = r {
+                            held.clear();
+                            last.clear();
+                            pins.clear();
+                            pending = match next {
+                                Some(ToHelper::SetSize { serial, .. }) => Some(serial),
+                                _ => None,
+                            };
+                        }
+                    }
+                }
+                prop_assert!(s.in_flight() <= pool as usize);
+                prop_assert_eq!(s.in_flight(), held.len());
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        accepted.into_inner() > 0,
+        "the session never accepted a frame"
+    );
 }

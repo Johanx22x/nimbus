@@ -25,27 +25,35 @@
 //!   [`ChannelError::UnexpectedFds`].
 //!
 //! Sends use `MSG_NOSIGNAL`: a helper that died is an error to handle,
-//! not a `SIGPIPE` for Teno.
+//! not a `SIGPIPE` for Teno. Teno's end is non-blocking: a receive with
+//! nothing waiting is `None`, and a send that would block means the
+//! helper stopped reading, which ends the session
+//! ([`ChannelError::PeerNotReading`]).
+//!
+//! The module also gathers the facts about each received fd
+//! ([`fd_facts`]) and the main device's exporter ([`main_exporter`]),
+//! from `/proc` and `/sys`.
 
-use std::io::{IoSlice, IoSliceMut};
+use std::fs::File;
+use std::io::{IoSlice, IoSliceMut, Read};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
-use rustix::fs::{SeekFrom, fstatfs, seek};
-use rustix::io::Errno;
+use rustix::fs::{SeekFrom, fstat, fstatfs, major, minor, seek};
+use rustix::io::{Errno, ioctl_fionbio};
 use rustix::net::{
     AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
     SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags, SocketType, recvmsg,
     sendmsg, socketpair,
 };
 
-use crate::validate::{FdFacts, ReceivedFd};
+use crate::validate::{FdFacts, FileId, ReceivedFd, exporter_for_driver};
 use crate::wire::{MAX_MESSAGE_LEN, MAX_PLANES, ParseError, ToHelper, ToTeno};
 
-/// Why a send or a receive failed. Every variant but [`Io`] with
-/// `EAGAIN` or `EINTR` means the session is over.
-///
-/// [`Io`]: ChannelError::Io
+/// Why a send or a receive failed. Every variant means the session is
+/// over.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ChannelError {
     /// The peer closed its end (or sent an empty message, which no
@@ -70,6 +78,8 @@ pub enum ChannelError {
     },
     /// The send went out short (never expected on `SOCK_SEQPACKET`).
     ShortSend(usize),
+    /// Teno's send would block: the helper is not reading.
+    PeerNotReading,
     /// A system call failed.
     Io(Errno),
 }
@@ -87,6 +97,7 @@ impl std::fmt::Display for ChannelError {
                 write!(f, "a message came with {got} fds instead of {expected}")
             }
             ChannelError::ShortSend(n) => write!(f, "only {n} bytes of a message went out"),
+            ChannelError::PeerNotReading => write!(f, "the helper stopped reading"),
             ChannelError::Io(e) => write!(f, "frame channel: {e}"),
         }
     }
@@ -237,53 +248,145 @@ impl AsFd for Channel {
     }
 }
 
-/// What Teno learns about a received fd, by itself: the filesystem magic
-/// from `fstatfs` and the size from `lseek(SEEK_END)`, which a dmabuf
-/// supports and which is fixed when it is exported. A failed call gives
-/// a fact the validator rejects (magic 0, size `None`).
+/// The start of a dmabuf's `/proc/self/fd` link: the kernel names a
+/// dmabuf `/dmabuf:<name>` (`dmabuffs_dname`).
+pub const DMABUF_LINK_PREFIX: &str = "/dmabuf:";
+
+/// What Teno learns about a received fd, by itself.
 ///
-/// The fd's file offset is put back to 0 afterwards; it is shared with
-/// the helper, which cannot rely on it anyway.
+/// First the fd's `/proc/self/fd` link: unless it names a dmabuf, nothing
+/// else is asked and the facts are empty (the validator refuses them).
+/// That keeps `fstatfs` and `lseek` off files on FUSE or a network file
+/// system, where a hostile server could make them block. Then:
+///
+/// - the filesystem magic from `fstatfs`;
+/// - the size from `lseek(SEEK_END)`, which a dmabuf supports and which
+///   is fixed when it is exported; the file offset is put back to 0
+///   afterwards (it is shared with the helper, which cannot rely on it
+///   anyway);
+/// - the identity from `fstat`;
+/// - the exporter (`exp_name`) from `/proc/self/fdinfo`.
+///
+/// A failed call leaves its fact empty. The fd is Teno's own, so what it
+/// refers to cannot change between the checks.
 #[must_use]
 pub fn fd_facts(fd: BorrowedFd<'_>) -> FdFacts {
+    let n = fd.as_raw_fd();
+    let is_dmabuf = std::fs::read_link(format!("/proc/self/fd/{n}")).is_ok_and(|l| {
+        l.as_os_str()
+            .as_bytes()
+            .starts_with(DMABUF_LINK_PREFIX.as_bytes())
+    });
+    if !is_dmabuf {
+        return FdFacts::not_dmabuf();
+    }
+    measure(fd)
+}
+
+/// The facts of an fd already known to be a dmabuf.
+fn measure(fd: BorrowedFd<'_>) -> FdFacts {
     let fs_magic = fstatfs(fd)
         .ok()
         .and_then(|s| u64::try_from(s.f_type).ok())
         .unwrap_or(0);
     let size = seek(fd, SeekFrom::End(0)).ok();
     let _ = seek(fd, SeekFrom::Start(0));
-    FdFacts { fs_magic, size }
+    let id = fstat(fd).ok().map(|st| FileId {
+        dev: st.st_dev,
+        ino: st.st_ino,
+    });
+    let exporter = read_fdinfo(fd.as_raw_fd())
+        .as_deref()
+        .and_then(exporter_from_fdinfo);
+    FdFacts::new(fs_magic, size, exporter, id)
 }
 
-/// Teno's end: sends [`ToHelper`], receives [`ToTeno`].
+/// `/proc/self/fdinfo/<n>`, at most 4 KiB of it.
+fn read_fdinfo(n: RawFd) -> Option<String> {
+    let mut text = String::new();
+    File::open(format!("/proc/self/fdinfo/{n}"))
+        .ok()?
+        .take(4096)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+/// The `exp_name:` line of a dmabuf's fdinfo.
+fn exporter_from_fdinfo(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("exp_name:"))
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// The exporter name of the buffers the compositor's main device exports,
+/// for [`Feedback::main_exporter`](crate::Feedback): the kernel driver
+/// bound to the device, from
+/// `/sys/dev/char/<major>:<minor>/device/driver`, mapped by
+/// [`exporter_for_driver`]. `None` if the driver is unknown or sysfs
+/// cannot say.
+#[must_use]
+pub fn main_exporter(main_device: u64) -> Option<String> {
+    // The logic is main_exporter_in's, tested on a fake sysfs; what the
+    // real one says depends on the machine's GPUs.
+    main_exporter_in(Path::new("/sys"), main_device)
+}
+
+fn main_exporter_in(sysfs: &Path, main_device: u64) -> Option<String> {
+    let link = sysfs.join(format!(
+        "dev/char/{}:{}/device/driver",
+        major(main_device),
+        minor(main_device)
+    ));
+    let driver = std::fs::read_link(link).ok()?;
+    exporter_for_driver(driver.file_name()?.to_str()?).map(str::to_owned)
+}
+
+/// A message from the helper and the fds that came with it.
+pub type Incoming = (ToTeno, Vec<ReceivedFd<OwnedFd>>);
+
+/// Teno's end: sends [`ToHelper`], receives [`ToTeno`]. Non-blocking, so
+/// that a helper that stops reading or writing can never stall Teno.
 #[derive(Debug)]
 pub struct TenoEnd(Channel);
 
 impl TenoEnd {
-    /// Teno's end of a [`pair`].
-    #[must_use]
-    pub fn new(channel: Channel) -> TenoEnd {
-        TenoEnd(channel)
+    /// Teno's end of a [`pair`], made non-blocking.
+    ///
+    /// # Errors
+    ///
+    /// The `ioctl(FIONBIO)` error.
+    pub fn new(channel: Channel) -> Result<TenoEnd, ChannelError> {
+        ioctl_fionbio(&channel.fd, true)?;
+        Ok(TenoEnd(channel))
     }
 
     /// Sends one message (none of them carries fds).
     ///
     /// # Errors
     ///
-    /// See [`Channel::send_raw`].
+    /// [`ChannelError::PeerNotReading`] when the socket's buffer is full,
+    /// else see [`Channel::send_raw`]. Both end the session.
     pub fn send(&self, msg: &ToHelper) -> Result<(), ChannelError> {
-        self.0.send_raw(&msg.encode(), &[])
+        match self.0.send_raw(&msg.encode(), &[]) {
+            Err(ChannelError::Io(Errno::AGAIN)) => Err(ChannelError::PeerNotReading),
+            other => other,
+        }
     }
 
-    /// Receives and parses one message. A frame comes with its fds and
-    /// the facts about them, ready for [`crate::validate::validate`];
-    /// anything else comes with none.
+    /// Receives and parses one message, or `None` when there is none
+    /// waiting. A frame comes with its fds and the facts about them,
+    /// ready for [`crate::Session::frame`]; anything else comes with none.
     ///
     /// # Errors
     ///
-    /// Any [`ChannelError`]; all but `EAGAIN` end the session.
-    pub fn recv(&self) -> Result<(ToTeno, Vec<ReceivedFd<OwnedFd>>), ChannelError> {
-        let Received { bytes, fds } = self.0.recv_raw()?;
+    /// Any [`ChannelError`]; all of them end the session.
+    pub fn recv(&self) -> Result<Option<Incoming>, ChannelError> {
+        let Received { bytes, fds } = match self.0.recv_raw() {
+            Err(ChannelError::Io(Errno::AGAIN)) => return Ok(None),
+            other => other?,
+        };
         let msg = ToTeno::parse(&bytes)?;
         let expected = msg.fd_count();
         if fds.len() != expected {
@@ -294,12 +397,12 @@ impl TenoEnd {
         }
         let fds = fds
             .into_iter()
-            .map(|fd| ReceivedFd {
-                facts: fd_facts(fd.as_fd()),
-                fd,
+            .map(|fd| {
+                let facts = fd_facts(fd.as_fd());
+                ReceivedFd::new(fd, facts)
             })
             .collect();
-        Ok((msg, fds))
+        Ok(Some((msg, fds)))
     }
 }
 
@@ -360,5 +463,89 @@ impl HelperEnd {
 impl AsFd for HelperEnd {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dmabuf_is_measured_and_rewound() {
+        // The measuring half of fd_facts, on a memfd: safe Rust cannot
+        // make a dmabuf (tests/live_dmabuf.py feeds real ones).
+        let fd = rustix::fs::memfd_create("frame-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        rustix::fs::ftruncate(&fd, 12345).unwrap();
+        seek(&fd, SeekFrom::Start(7)).unwrap();
+        let st = fstat(&fd).unwrap();
+        let facts = measure(fd.as_fd());
+        assert_eq!(facts.fs_magic(), 0x0102_1994);
+        assert_eq!(facts.size(), Some(12345));
+        assert_eq!(
+            facts.id(),
+            Some(FileId {
+                dev: st.st_dev,
+                ino: st.st_ino
+            })
+        );
+        // A memfd's fdinfo has no exporter.
+        assert_eq!(facts.exporter(), None);
+        assert_eq!(seek(&fd, SeekFrom::Current(0)).unwrap(), 0);
+        // A socket cannot seek.
+        let (a, _b) = pair().unwrap();
+        assert_eq!(measure(a.as_fd()).size(), None);
+    }
+
+    #[test]
+    fn fdinfo_is_read_for_the_fd_asked() {
+        let fd = rustix::fs::memfd_create("frame-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let ino = fstat(&fd).unwrap().st_ino;
+        let text = read_fdinfo(fd.as_raw_fd()).expect("fdinfo");
+        assert!(text.contains("pos:\t0\n"), "{text}");
+        assert!(text.contains(&format!("ino:\t{ino}\n")), "{text}");
+    }
+
+    #[test]
+    fn the_exporter_is_read_from_fdinfo() {
+        // As read from a GBM buffer on the NVIDIA render node, 2026-12-23.
+        let nvidia = "pos:\t0\nflags:\t02000002\nmnt_id:\t16\nino:\t42485\nsize:\t262144\ncount:\t3\nexp_name:\tdrm\n";
+        assert_eq!(exporter_from_fdinfo(nvidia).as_deref(), Some("drm"));
+        assert_eq!(
+            exporter_from_fdinfo("size:\t4096\nexp_name:\tudmabuf\n").as_deref(),
+            Some("udmabuf")
+        );
+        // A memfd's fdinfo has no exporter.
+        assert_eq!(exporter_from_fdinfo("pos:\t0\nflags:\t0100002\n"), None);
+        assert_eq!(exporter_from_fdinfo("exp_name:\t\n"), None);
+    }
+
+    #[test]
+    fn the_main_exporter_comes_from_the_driver_in_sysfs() {
+        let sysfs = tempfile::tempdir().unwrap();
+        let link = |dev: &str, driver: &str| {
+            let device = sysfs.path().join("dev/char").join(dev).join("device");
+            std::fs::create_dir_all(&device).unwrap();
+            std::os::unix::fs::symlink(
+                format!("../../../bus/pci/drivers/{driver}"),
+                device.join("driver"),
+            )
+            .unwrap();
+        };
+        // The NVIDIA and Intel render nodes of this machine: 226:128 and 226:129.
+        link("226:128", "nvidia");
+        link("226:129", "i915");
+        link("226:130", "amdgpu");
+        let root = sysfs.path();
+        assert_eq!(main_exporter_in(root, 0xe280).as_deref(), Some("drm"));
+        assert_eq!(main_exporter_in(root, 0xe281).as_deref(), Some("i915"));
+        // Not measured yet, and no device at all.
+        assert_eq!(main_exporter_in(root, 0xe282), None);
+        assert_eq!(main_exporter_in(root, 0xe283), None);
+        // A large minor, in the split dev_t encoding (minor 0x1_0080).
+        link("226:65664", "i915");
+        let dev = (226 << 8) | 0x80 | (0x100 << 20);
+        assert_eq!(main_exporter_in(root, dev).as_deref(), Some("i915"));
+        // 0:0 is no device in the real sysfs either.
+        assert_eq!(main_exporter(0), None);
     }
 }

@@ -2197,8 +2197,10 @@ dependencies = [
 name = "frame"
 version = "0.0.0"
 dependencies = [
+ "frame",
  "proptest",
  "rustix",
+ "tempfile",
 ]
 
 [[package]]

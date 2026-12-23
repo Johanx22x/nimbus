@@ -8,8 +8,9 @@
 //! own Wayland connection, where a bad parameter can be a fatal protocol
 //! error that ends the connection, and Teno with it. [`validate`] takes
 //! the parsed [`FrameReady`], facts Teno gathered about each fd itself
-//! ([`FdFacts`]: the filesystem magic and the size from
-//! `lseek(SEEK_END)`), the compositor's [`Feedback`] and the [`Request`]
+//! ([`FdFacts`]: the filesystem magic, the size from `lseek(SEEK_END)`,
+//! the exporter and the file's identity), the compositor's [`Feedback`]
+//! and the [`Request`]
 //! Teno made, and accepts only what every check in the protocol and in
 //! smithay (niri's implementation) lets through, more strictly where the
 //! two differ. The rules, in order, as S5d measured them
@@ -25,10 +26,18 @@
 //! 6. The pair is advertised in a tranche of the main device.
 //! 7. The size is 1..=[`MAX_DIMENSION`] each way and the one Teno asked
 //!    for.
-//! 8. For each plane: a dmabuf with a known size, the stride covers a
-//!    row and is aligned for the layout, the offset is allowed and
-//!    aligned, `offset + stride * height` fits a `u32` (smithay's
-//!    arithmetic), and `offset + stride * padded rows` fits the buffer.
+//! 8. For each plane: a dmabuf exported by the driver of the
+//!    compositor's main device ([`exporter_for_driver`]), with a known
+//!    size and identity; the stride covers a row and is aligned for the
+//!    layout, the offset is allowed and aligned, `offset + stride *
+//!    height` fits a `u32` (smithay's arithmetic), and `offset + stride *
+//!    padded rows` fits the buffer.
+//!
+//! The exporter rule is the second layer against the S5d incident, in
+//! which buffers from another GPU and udmabufs were followed by the
+//! compositor aborting in that GPU's driver. The first layer is the
+//! sandbox, which gives the helper only the main device's render node
+//! (ADR 0031, ADR 0032).
 //!
 //! What the validator cannot see can still make the import fail: the
 //! driver's own rules, a feedback that changed. So the importer must use
@@ -39,7 +48,11 @@
 //!
 //! No I/O: the caller gathers the facts ([`crate::channel::fd_facts`]).
 
-use crate::wire::{FormatList, FormatPair, FrameReady, MAX_FORMATS, MAX_PLANES, MAX_SLOTS, Size};
+use std::time::Duration;
+
+use crate::wire::{
+    FormatList, FormatPair, FrameReady, MAX_FORMATS, MAX_PLANES, MAX_SLOTS, Plane, Size,
+};
 
 /// fstatfs `f_type` of a dmabuf fd (`DMA_BUF_MAGIC`, linux/magic.h).
 pub const DMA_BUF_MAGIC: u64 = 0x444d_4142;
@@ -55,6 +68,32 @@ pub const I915_Y_TILED: u64 = 0x0100_0000_0000_0002;
 /// `I915_FORMAT_MOD_4_TILED`.
 pub const I915_4_TILED: u64 = 0x0100_0000_0000_0009;
 const VENDOR_NVIDIA: u64 = 0x03;
+
+/// The dmabuf exporter name (`exp_name` in `/proc/self/fdinfo`) of the
+/// buffers a GPU driver exports, from the name of the kernel driver
+/// bound to the device (`/sys/dev/char/<major>:<minor>/device/driver`).
+/// `None` for a driver not measured yet: frames are then refused, and
+/// Teno falls back to the separate-window player.
+///
+/// Measured on 2026-12-23, kernel 7.3.8:
+/// - `nvidia` (620.85.02): GBM buffers on its render node say `drm`, the
+///   name of the DRM core's generic PRIME export, which other drivers
+///   using it (nouveau, virtio-gpu, vgem…) share. So on an NVIDIA main
+///   device this rule only refuses buffers of drivers with their own
+///   exporter (i915, udmabuf); the sandbox's device rule does the rest.
+/// - `i915`: `i915` (S5d).
+///
+/// A udmabuf (`udmabuf`) is never the main device's export, so it is
+/// always refused: the helper renders on the GPU and has no use for
+/// one, and udmabufs were among the buffers of the S5d incident.
+#[must_use]
+pub fn exporter_for_driver(driver: &str) -> Option<&'static str> {
+    match driver {
+        "nvidia" => Some("drm"),
+        "i915" => Some("i915"),
+        _ => None,
+    }
+}
 
 /// The largest width or height accepted. Both then fit the protocol's
 /// `i32`, and `stride * height` stays far below `u64::MAX`.
@@ -138,8 +177,9 @@ fn nvidia_block_linear(m: u64) -> Option<Layout> {
     let bits_5_8 = (m >> 5) & 0xf;
     let bits_9_11 = (m >> 9) & 0x7;
     let g = (m >> 20) & 0x3;
-    let bits_28_55 = (m >> 28) & 0x0fff_ffff;
-    if bit4 != 1 || bits_5_8 != 0 || bits_9_11 != 0 || bits_28_55 != 0 {
+    // drm_fourcc.h: bits 55:26 are reserved and must be zero.
+    let bits_26_55 = (m >> 26) & 0x3fff_ffff;
+    if bit4 != 1 || bits_5_8 != 0 || bits_9_11 != 0 || bits_26_55 != 0 {
         return None;
     }
     if h > 5 || !(g == 0 || g == 2) {
@@ -152,26 +192,122 @@ fn nvidia_block_linear(m: u64) -> Option<Layout> {
     })
 }
 
+/// The identity of an open file: `st_dev` and `st_ino` from `fstat`.
+/// A dmabuf keeps its identity for its whole life, so a slot can be
+/// pinned to one buffer ([`crate::Session`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileId {
+    /// `st_dev`.
+    pub dev: u64,
+    /// `st_ino`.
+    pub ino: u64,
+}
+
 /// What Teno learned about one received fd, by itself
-/// ([`crate::channel::fd_facts`]): never what the helper claims.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// ([`crate::channel::fd_facts`]): never what the helper claims. Only
+/// the channel builds these (and tests, with the `testing` feature).
+///
+/// For an fd whose `/proc/self/fd` link does not name a dmabuf, nothing
+/// else is asked (an fd on FUSE or a network file system could block
+/// `fstatfs`), and every fact is empty: magic 0, no size, no exporter,
+/// no identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FdFacts {
-    /// `f_type` from `fstatfs`.
-    pub fs_magic: u64,
-    /// `lseek(fd, 0, SEEK_END)`, `None` if it failed.
-    pub size: Option<u64>,
+    fs_magic: u64,
+    size: Option<u64>,
+    exporter: Option<String>,
+    id: Option<FileId>,
+}
+
+impl FdFacts {
+    pub(crate) fn new(
+        fs_magic: u64,
+        size: Option<u64>,
+        exporter: Option<String>,
+        id: Option<FileId>,
+    ) -> FdFacts {
+        FdFacts {
+            fs_magic,
+            size,
+            exporter,
+            id,
+        }
+    }
+
+    /// The facts of an fd that is not a dmabuf.
+    pub(crate) fn not_dmabuf() -> FdFacts {
+        FdFacts::new(0, None, None, None)
+    }
+
+    /// Facts as a test wants them.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn for_tests(
+        fs_magic: u64,
+        size: Option<u64>,
+        exporter: Option<&str>,
+        id: Option<FileId>,
+    ) -> FdFacts {
+        FdFacts::new(fs_magic, size, exporter.map(str::to_owned), id)
+    }
+
+    /// `f_type` from `fstatfs`; 0 when not asked or it failed.
+    #[must_use]
+    pub fn fs_magic(&self) -> u64 {
+        self.fs_magic
+    }
+
+    /// `lseek(fd, 0, SEEK_END)`; `None` when not asked or it failed.
+    #[must_use]
+    pub fn size(&self) -> Option<u64> {
+        self.size
+    }
+
+    /// `exp_name` from `/proc/self/fdinfo`.
+    #[must_use]
+    pub fn exporter(&self) -> Option<&str> {
+        self.exporter.as_deref()
+    }
+
+    /// The file's identity, from `fstat`.
+    #[must_use]
+    pub fn id(&self) -> Option<FileId> {
+        self.id
+    }
 }
 
 /// One received fd and its facts. `F` is the fd itself (`OwnedFd` in
 /// Teno; anything in tests): the validator never looks at it, it only
 /// hands it on inside the [`ValidatedFrame`], so the fd imported is the
-/// fd checked.
+/// fd checked. Only the channel builds these (and tests, with the
+/// `testing` feature).
 #[derive(Debug, PartialEq, Eq)]
 pub struct ReceivedFd<F> {
+    fd: F,
+    facts: FdFacts,
+}
+
+impl<F> ReceivedFd<F> {
+    pub(crate) fn new(fd: F, facts: FdFacts) -> ReceivedFd<F> {
+        ReceivedFd { fd, facts }
+    }
+
+    /// An fd with the facts a test wants.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn for_tests(fd: F, facts: FdFacts) -> ReceivedFd<F> {
+        ReceivedFd::new(fd, facts)
+    }
+
     /// The fd.
-    pub fd: F,
+    pub fn fd(&self) -> &F {
+        &self.fd
+    }
+
     /// What Teno learned about it.
-    pub facts: FdFacts,
+    #[must_use]
+    pub fn facts(&self) -> &FdFacts {
+        &self.facts
+    }
 }
 
 /// One `zwp_linux_dmabuf_feedback_v1` tranche, its format table indices
@@ -194,6 +330,10 @@ pub struct Feedback {
     pub interface_version: u32,
     /// The compositor's main device (`dev_t`).
     pub main_device: u64,
+    /// The exporter name of the main device's buffers, from its driver
+    /// ([`crate::channel::main_exporter`]); `None` for a driver not
+    /// measured yet, and then no frame is accepted.
+    pub main_exporter: Option<String>,
     /// The tranches, in the compositor's order of preference.
     pub tranches: Vec<Tranche>,
 }
@@ -249,6 +389,9 @@ pub struct Request {
     pub size: Size,
     /// The pool size from the helper's hello, at most [`MAX_SLOTS`].
     pub pool_slots: u32,
+    /// The serial of that size request: the generation every frame
+    /// validated now belongs to ([`ValidatedFrame::serial`]).
+    pub serial: u32,
 }
 
 /// Why a frame was not accepted. The frame is dropped (its fds closed);
@@ -290,6 +433,26 @@ pub enum Reject {
         /// The plane.
         plane: usize,
     },
+    /// The main device's exporter is unknown ([`exporter_for_driver`]).
+    UnknownMainExporter,
+    /// The dmabuf was exported by another driver than the main device's.
+    ForeignExporter {
+        /// The plane.
+        plane: usize,
+    },
+    /// The fd's identity is unknown.
+    NoIdentity {
+        /// The plane.
+        plane: usize,
+    },
+    /// The compositor still holds this slot's buffer ([`crate::Session`]).
+    SlotHeld(u32),
+    /// The sequence is not above the slot's previous frame's in this
+    /// pool ([`crate::Session`]).
+    SequenceNotIncreasing(u32),
+    /// Not the buffer this slot was pinned to at its first frame since
+    /// the pool reset ([`crate::Session`]).
+    BufferChanged(u32),
     /// The fd's size is unknown.
     NoSize {
         /// The plane.
@@ -335,6 +498,7 @@ pub enum Reject {
 #[derive(Debug, PartialEq, Eq)]
 pub struct ValidPlane<F> {
     fd: F,
+    id: FileId,
     offset: u32,
     stride: u32,
 }
@@ -343,6 +507,12 @@ impl<F> ValidPlane<F> {
     /// The plane's fd.
     pub fn fd(&self) -> &F {
         &self.fd
+    }
+
+    /// The identity of the plane's dmabuf.
+    #[must_use]
+    pub fn id(&self) -> FileId {
+        self.id
     }
 
     /// The plane's byte offset.
@@ -368,6 +538,7 @@ impl<F> ValidPlane<F> {
 /// importer consumes it, so one frame makes one params object.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ValidatedFrame<F> {
+    serial: u32,
     slot: u32,
     width: i32,
     height: i32,
@@ -376,9 +547,25 @@ pub struct ValidatedFrame<F> {
     planes: Vec<ValidPlane<F>>,
     pts_ns: u64,
     duration_ns: u64,
+    sequence: u64,
 }
 
 impl<F> ValidatedFrame<F> {
+    /// The frame's sequence in its pool ([`FrameReady::sequence`]),
+    /// to echo in [`crate::ToHelper::FrameReleased`].
+    #[must_use]
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// The size serial the frame was validated under: a frame whose
+    /// serial is no longer the session's is stale and must be dropped
+    /// ([`crate::Session::is_current`]).
+    #[must_use]
+    pub fn serial(&self) -> u32 {
+        self.serial
+    }
+
     /// The pool slot.
     #[must_use]
     pub fn slot(&self) -> u32 {
@@ -425,16 +612,24 @@ impl<F> ValidatedFrame<F> {
         &self.planes
     }
 
-    /// The helper's presentation time hint (see [`FrameReady::pts_ns`]).
+    /// When to show the frame, in nanoseconds on `CLOCK_MONOTONIC`,
+    /// given the time now: the helper's hint ([`FrameReady::pts_ns`])
+    /// held to `now_ns..=now_ns + MAX_LEAD_NS`. "As soon as possible"
+    /// (0) and times in the past are `now_ns`; a hostile hint can delay
+    /// a frame by at most [`MAX_LEAD_NS`].
     #[must_use]
-    pub fn pts_ns(&self) -> u64 {
+    pub fn present_at(&self, now_ns: u64) -> u64 {
         self.pts_ns
+            .clamp(now_ns, now_ns.saturating_add(MAX_LEAD_NS))
     }
 
-    /// The helper's duration hint (see [`FrameReady::duration_ns`]).
+    /// How long the frame should stay on screen: the helper's hint
+    /// ([`FrameReady::duration_ns`]), or `None` when it is 0 (unknown) or
+    /// longer than [`MAX_FRAME_DURATION`].
     #[must_use]
-    pub fn duration_ns(&self) -> u64 {
-        self.duration_ns
+    pub fn duration(&self) -> Option<Duration> {
+        let d = Duration::from_nanos(self.duration_ns);
+        (!d.is_zero() && d <= MAX_FRAME_DURATION).then_some(d)
     }
 
     /// The planes, by value, for the importer.
@@ -443,6 +638,12 @@ impl<F> ValidatedFrame<F> {
         self.planes
     }
 }
+
+/// How far ahead of now a frame may ask to be shown: 1 s.
+pub const MAX_LEAD_NS: u64 = 1_000_000_000;
+
+/// The longest frame duration taken from the helper: 10 s.
+pub const MAX_FRAME_DURATION: Duration = Duration::from_secs(10);
 
 fn round_up(v: u64, align: u64) -> u64 {
     v.div_ceil(align) * align
@@ -506,50 +707,18 @@ pub fn validate<F>(
     if size != request.size {
         return Err(Reject::UnexpectedSize(size));
     }
-    let (w, h) = (u64::from(size.width), u64::from(size.height));
 
     let mut planes = Vec::with_capacity(n_usize);
+    let Some(main_exporter) = feedback.main_exporter.as_deref() else {
+        return Err(Reject::UnknownMainExporter);
+    };
     for (i, (p, fd)) in frame.planes.iter().zip(fds).enumerate() {
-        if fd.facts.fs_magic != DMA_BUF_MAGIC {
-            return Err(Reject::NotDmabuf { plane: i });
-        }
-        let Some(buffer_size) = fd.facts.size else {
-            return Err(Reject::NoSize { plane: i });
-        };
-        let (offset, stride) = (u64::from(p.offset), u64::from(p.stride));
-        // Only plane 0 exists for the accepted formats, so its width is
-        // the buffer's.
-        if stride < w * BYTES_PER_PIXEL {
-            return Err(Reject::StrideTooSmall { plane: i });
-        }
-        if p.stride % layout.stride_align != 0 {
-            return Err(Reject::StrideAlignment { plane: i });
-        }
-        if !layout.offset_allowed && p.offset != 0 {
-            return Err(Reject::OffsetNotAllowed { plane: i });
-        }
-        if p.offset % 4 != 0 {
-            return Err(Reject::OffsetAlignment { plane: i });
-        }
-        // No u64 overflow: both factors are below 2^32. (`>=` would
-        // mean the same: offset and stride are multiples of 4 here, so
-        // the sum is never the odd u32::MAX.)
-        if offset + stride * h > u64::from(u32::MAX) {
-            return Err(Reject::U32Overflow { plane: i });
-        }
-        let rows = round_up(h, u64::from(layout.row_align));
-        if offset + stride * rows > buffer_size {
-            return Err(Reject::OutOfBounds { plane: i });
-        }
-        planes.push(ValidPlane {
-            fd: fd.fd,
-            offset: p.offset,
-            stride: p.stride,
-        });
+        planes.push(check_plane(i, *p, fd, main_exporter, layout, size)?);
     }
     // Both are at most MAX_DIMENSION, checked above.
     let to_i32 = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
     Ok(ValidatedFrame {
+        serial: request.serial,
         slot: frame.slot,
         width: to_i32(size.width),
         height: to_i32(size.height),
@@ -558,13 +727,68 @@ pub fn validate<F>(
         planes,
         pts_ns: frame.pts_ns,
         duration_ns: frame.duration_ns,
+        sequence: frame.sequence,
+    })
+}
+
+/// Rule 8 for plane `i`.
+fn check_plane<F>(
+    i: usize,
+    p: Plane,
+    fd: ReceivedFd<F>,
+    main_exporter: &str,
+    layout: Layout,
+    size: Size,
+) -> Result<ValidPlane<F>, Reject> {
+    let (w, h) = (u64::from(size.width), u64::from(size.height));
+    if fd.facts.fs_magic != DMA_BUF_MAGIC {
+        return Err(Reject::NotDmabuf { plane: i });
+    }
+    if fd.facts.exporter() != Some(main_exporter) {
+        return Err(Reject::ForeignExporter { plane: i });
+    }
+    let Some(buffer_size) = fd.facts.size else {
+        return Err(Reject::NoSize { plane: i });
+    };
+    let Some(id) = fd.facts.id else {
+        return Err(Reject::NoIdentity { plane: i });
+    };
+    let (offset, stride) = (u64::from(p.offset), u64::from(p.stride));
+    // Only plane 0 exists for the accepted formats, so its width is
+    // the buffer's.
+    if stride < w * BYTES_PER_PIXEL {
+        return Err(Reject::StrideTooSmall { plane: i });
+    }
+    if !p.stride.is_multiple_of(layout.stride_align) {
+        return Err(Reject::StrideAlignment { plane: i });
+    }
+    if !layout.offset_allowed && p.offset != 0 {
+        return Err(Reject::OffsetNotAllowed { plane: i });
+    }
+    if !p.offset.is_multiple_of(4) {
+        return Err(Reject::OffsetAlignment { plane: i });
+    }
+    // No u64 overflow: both factors are below 2^32. (`>=` would
+    // mean the same: offset and stride are multiples of 4 here, so
+    // the sum is never the odd u32::MAX.)
+    if offset + stride * h > u64::from(u32::MAX) {
+        return Err(Reject::U32Overflow { plane: i });
+    }
+    let rows = round_up(h, u64::from(layout.row_align));
+    if offset + stride * rows > buffer_size {
+        return Err(Reject::OutOfBounds { plane: i });
+    }
+    Ok(ValidPlane {
+        fd: fd.fd,
+        id,
+        offset: p.offset,
+        stride: p.stride,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::Plane;
 
     /// NVIDIA block-linear, 16-GOB blocks (128 rows), as S5a's 4K
     /// buffers are allocated.
@@ -583,6 +807,7 @@ mod tests {
         Feedback {
             interface_version: 5,
             main_device: MAIN,
+            main_exporter: Some("drm".to_owned()),
             tranches: vec![Tranche {
                 target_device: MAIN,
                 pairs: pairs
@@ -597,7 +822,14 @@ mod tests {
         Request {
             size,
             pool_slots: 4,
+            serial: 9,
         }
+    }
+
+    const ID: FileId = FileId { dev: 0xe, ino: 42 };
+
+    fn facts(fs_magic: u64, size: Option<u64>, exporter: Option<&str>) -> FdFacts {
+        FdFacts::for_tests(fs_magic, size, exporter, Some(ID))
     }
 
     fn frame(size: Size, modifier: u64, offset: u32, stride: u32) -> FrameReady {
@@ -612,17 +844,15 @@ mod tests {
             planes,
             pts_ns: 7,
             duration_ns: 41_708_333,
+            sequence: 5,
         }
     }
 
     fn dmabuf(size: u64) -> Vec<ReceivedFd<()>> {
-        vec![ReceivedFd {
-            fd: (),
-            facts: FdFacts {
-                fs_magic: DMA_BUF_MAGIC,
-                size: Some(size),
-            },
-        }]
+        vec![ReceivedFd::new(
+            (),
+            facts(DMA_BUF_MAGIC, Some(size), Some("drm")),
+        )]
     }
 
     fn nv_4k() -> FrameReady {
@@ -642,8 +872,10 @@ mod tests {
         let v = check(&f, NV_4K_BYTES).expect("S5a's 4K buffer");
         assert_eq!((v.slot(), v.width(), v.height()), (3, 3840, 2160));
         assert_eq!((v.fourcc(), v.modifier()), (AB24, NV));
-        assert_eq!((v.pts_ns(), v.duration_ns()), (7, 41_708_333));
+        assert_eq!((v.serial(), v.sequence()), (9, 5));
+        assert_eq!(v.duration(), Some(Duration::from_nanos(41_708_333)));
         assert_eq!(v.planes().len(), 1);
+        assert_eq!(v.planes()[0].id(), ID);
         assert_eq!((v.planes()[0].offset(), v.planes()[0].stride()), (0, 15360));
         assert_eq!(v.modifier_hi_lo(), (0x0300_0000, 0x00e0_8014));
         let p = v.into_planes();
@@ -732,6 +964,7 @@ mod tests {
         let small = Request {
             size: SIZE_4K,
             pool_slots: 1,
+            serial: 9,
         };
         let r = validate(&f, dmabuf(NV_4K_BYTES), false, &feedback(), &small);
         assert_eq!(r, Err(Reject::SlotOutOfRange(1)));
@@ -739,6 +972,7 @@ mod tests {
         let big = Request {
             size: SIZE_4K,
             pool_slots: 9,
+            serial: 9,
         };
         let r = validate(&f, dmabuf(NV_4K_BYTES), false, &feedback(), &big);
         assert_eq!(r, Err(Reject::SlotOutOfRange(4)));
@@ -803,6 +1037,9 @@ mod tests {
             0x0300_0000_00e0_8214,
             0x0300_0000_10e0_8014,
             0x0380_0000_00e0_8014,
+            // Bits 26 and 27, reserved like the rest of 26..=55.
+            0x0300_0000_04e0_8014,
+            0x0300_0000_08e0_8014,
             // NVIDIA's low bits under another vendor, or none.
             0x0200_0000_00e0_8014,
             0x0000_0000_00e0_8014,
@@ -884,28 +1121,95 @@ mod tests {
 
     #[test]
     fn not_dmabuf() {
-        let tmpfs = vec![ReceivedFd {
-            fd: (),
-            facts: FdFacts {
-                fs_magic: 0x0102_1994,
-                size: Some(NV_4K_BYTES),
-            },
-        }];
+        let tmpfs = vec![ReceivedFd::new(
+            (),
+            facts(0x0102_1994, Some(NV_4K_BYTES), Some("drm")),
+        )];
         let r = validate(&nv_4k(), tmpfs, false, &feedback(), &request(SIZE_4K));
         assert_eq!(r, Err(Reject::NotDmabuf { plane: 0 }));
     }
 
     #[test]
     fn no_size() {
-        let unknown = vec![ReceivedFd {
-            fd: (),
-            facts: FdFacts {
-                fs_magic: DMA_BUF_MAGIC,
-                size: None,
-            },
-        }];
+        let unknown = vec![ReceivedFd::new((), facts(DMA_BUF_MAGIC, None, Some("drm")))];
         let r = validate(&nv_4k(), unknown, false, &feedback(), &request(SIZE_4K));
         assert_eq!(r, Err(Reject::NoSize { plane: 0 }));
+    }
+
+    #[test]
+    fn unknown_main_exporter() {
+        let mut fb = feedback();
+        fb.main_exporter = None;
+        let r = validate(&nv_4k(), dmabuf(NV_4K_BYTES), false, &fb, &request(SIZE_4K));
+        assert_eq!(r, Err(Reject::UnknownMainExporter));
+    }
+
+    #[test]
+    fn foreign_exporter() {
+        // An Intel buffer, a udmabuf (the S5d incident's buffers), and a
+        // dmabuf whose exporter could not be read.
+        for exporter in [Some("i915"), Some("udmabuf"), None] {
+            let fds = vec![ReceivedFd::new(
+                (),
+                facts(DMA_BUF_MAGIC, Some(NV_4K_BYTES), exporter),
+            )];
+            let r = validate(&nv_4k(), fds, false, &feedback(), &request(SIZE_4K));
+            assert_eq!(r, Err(Reject::ForeignExporter { plane: 0 }), "{exporter:?}");
+        }
+        // On an Intel main device, Intel's buffers are the right ones.
+        let mut fb = feedback();
+        fb.main_exporter = Some("i915".to_owned());
+        let fds = vec![ReceivedFd::new(
+            (),
+            facts(DMA_BUF_MAGIC, Some(NV_4K_BYTES), Some("i915")),
+        )];
+        assert!(validate(&nv_4k(), fds, false, &fb, &request(SIZE_4K)).is_ok());
+    }
+
+    #[test]
+    fn exporters_by_driver() {
+        assert_eq!(exporter_for_driver("nvidia"), Some("drm"));
+        assert_eq!(exporter_for_driver("i915"), Some("i915"));
+        for unmeasured in ["amdgpu", "xe", "nouveau", "udmabuf", ""] {
+            assert_eq!(exporter_for_driver(unmeasured), None, "{unmeasured}");
+        }
+    }
+
+    #[test]
+    fn no_identity() {
+        let fds = vec![ReceivedFd::new(
+            (),
+            FdFacts::for_tests(DMA_BUF_MAGIC, Some(NV_4K_BYTES), Some("drm"), None),
+        )];
+        let r = validate(&nv_4k(), fds, false, &feedback(), &request(SIZE_4K));
+        assert_eq!(r, Err(Reject::NoIdentity { plane: 0 }));
+    }
+
+    #[test]
+    fn hints_are_held_to_sane_values() {
+        let now = 5_000_000_000u64;
+        let at = |pts_ns| {
+            let mut f = nv_4k();
+            f.pts_ns = pts_ns;
+            check(&f, NV_4K_BYTES).unwrap().present_at(now)
+        };
+        assert_eq!(at(0), now);
+        assert_eq!(at(now - 1), now);
+        assert_eq!(at(now + 7), now + 7);
+        assert_eq!(at(now + MAX_LEAD_NS), now + MAX_LEAD_NS);
+        assert_eq!(at(u64::MAX), now + MAX_LEAD_NS);
+        let late = check(&nv_4k(), NV_4K_BYTES).unwrap().present_at(u64::MAX);
+        assert_eq!(late, u64::MAX);
+        let duration = |duration_ns| {
+            let mut f = nv_4k();
+            f.duration_ns = duration_ns;
+            check(&f, NV_4K_BYTES).unwrap().duration()
+        };
+        assert_eq!(duration(0), None);
+        assert_eq!(duration(1), Some(Duration::from_nanos(1)));
+        assert_eq!(duration(10_000_000_000), Some(MAX_FRAME_DURATION));
+        assert_eq!(duration(10_000_000_001), None);
+        assert_eq!(duration(u64::MAX), None);
     }
 
     #[test]
@@ -1063,6 +1367,7 @@ mod tests {
         let fb = Feedback {
             interface_version: 5,
             main_device: MAIN,
+            main_exporter: Some("drm".to_owned()),
             tranches: vec![Tranche {
                 target_device: MAIN,
                 pairs: pairs.clone(),

@@ -106,7 +106,11 @@ and only one module makes system calls:
   documented in the module.
 - **`validate`**: S5d's rules behind one function. It returns a
   `ValidatedFrame` or a `Reject`.
-- **`channel`**: the socketpair and fd passing.
+- **`session`**: the state of one helper session that a single frame
+  cannot show: slots, serials, pinned buffers, a reject cap.
+- **`channel`**: the socketpair and fd passing, and the facts Teno
+  gathers about each fd from `/proc` and the main device's driver
+  from `/sys`.
 
 ### The messages
 
@@ -120,13 +124,14 @@ for each kind.
   - the format and modifier pairs to allocate in, with the main
     device: the feedback's main-device tranches intersected with the
     allow-list, so exactly what the validator accepts;
-  - frame released;
+  - frame released, echoing the frame's sequence;
   - shutdown.
 - **The helper to Teno**:
   - hello, with the version picked and the pool size (1 to 4);
   - frame ready, with one fd per plane: slot, size, fourcc, one
-    modifier, up to four planes as {offset, stride}, and the
-    presentation time and duration S5e will need;
+    modifier, up to four planes as {offset, stride}, the presentation
+    time and duration S5e will need, and a sequence (u64, increasing
+    from frame to frame within a pool);
   - pool reset, acknowledging a size serial;
   - errors, with a code from a closed list.
 
@@ -163,7 +168,8 @@ The rules are S5d's, in that order:
 - the size is 1 to 8192 each way, and the one Teno asked for (the
   viewport depends on it);
 - for each plane:
-  - a dmabuf by filesystem magic, with a size from `lseek`;
+  - a dmabuf by filesystem magic, exported by the main device's driver
+    (below), with a size from `lseek` and an identity from `fstat`;
   - the stride covers a row and is aligned to the tile width;
   - the offset is allowed and aligned;
   - `offset + stride * height` fits a `u32`;
@@ -173,14 +179,82 @@ The rules are S5d's, in that order:
 constructor. It owns the fds it checked. So the importer, which takes
 a `ValidatedFrame` by value, can neither be handed an unchecked frame
 nor import an fd other than the one checked, and one frame makes one
-params object.
+params object. The fd facts (`FdFacts`, `ReceivedFd`) have private
+fields too: only the channel builds them, and tests through the
+crate's `testing` feature. A `ValidatedFrame` also carries the size
+serial it was validated under, so a frame of an earlier pool is
+recognised as stale and dropped. The pacing hints come out clamped:
+a presentation time at most 1 s ahead, a duration of at most 10 s.
+
+### Only the main GPU's buffers (the S5d incident)
+
+In S5d the compositor aborted inside the Intel driver after the probe
+had handed it buffers from the Intel GPU and udmabufs. Each was a
+legal request; the crash is outside what validation can prevent. So
+Teno narrows what it forwards to what the helper legitimately makes:
+buffers of the compositor's main device. Two layers:
+
+1. **The sandbox** (ADR 0031, the helper's profile, being built
+   separately): the helper gets the main device's render node and no
+   other, so it cannot allocate on another GPU at all. The profile
+   must not give it `/dev/udmabuf` either.
+2. **The exporter check** here: each dmabuf's `exp_name` from
+   `/proc/self/fdinfo` must be the one the main device's driver
+   exports. The driver is read from `/sys/dev/char/<maj>:<min>/device/
+   driver` and mapped by `validate::exporter_for_driver`.
+
+Measured on 2026-12-23 (kernel 7.3.8, NVIDIA 620.85.02;
+`crates/frame/tests/live_dmabuf.py` with the ignored `live_dmabuf`
+test, GBM on renderD128 only):
+
+- a GBM buffer on the NVIDIA render node: `exp_name` `drm`, link
+  `/dmabuf:`, filesystem magic `DMA_BUF_MAGIC`;
+- a udmabuf: `exp_name` `udmabuf`, the same link and magic;
+- S5d: Intel GBM buffers say `i915`.
+
+`drm` is the DRM core's generic PRIME export, which other drivers
+share (nouveau, virtio-gpu, vgem). On an NVIDIA main device the check
+therefore refuses Intel buffers and udmabufs, but not a buffer of
+another generic-export driver; that one is left to layer 1. Drivers
+not measured yet (amdgpu, xe, nouveau) fail closed: no frame is
+accepted, and Teno falls back to M3's window. Each needs a
+measurement before it is added.
+
+**udmabufs are refused**, always. A udmabuf is never the main
+device's export, the helper renders on the GPU and has no use for
+one, and udmabufs were among the buffers of the incident. Allowing
+them would also let the helper hand the compositor CPU memory it can
+keep writing to.
+
+### The session
+
+`Session` judges each frame against what came before:
+
+- a slot is free or held; a frame for a held slot is rejected, so at
+  most `pool_slots` imports are in flight;
+- Teno sends one size request at a time and keeps only the latest
+  size wanted until the answer; a pool reset is accepted only with
+  the serial of the last request sent, and frees and unpins every
+  slot;
+- the first frame of a slot after a reset pins the slot to its
+  dmabuf's identity (`st_dev`, `st_ino`); another buffer is rejected
+  until the next reset;
+- a frame's sequence must be above the slot's last accepted one in the
+  pool, and a release frees the slot only when its sequence is that of
+  the frame the slot holds: a late duplicate release is stale and
+  frees nothing (agreed with the render crate's review, PR #62);
+- more than 8 rejects within a second end the session.
 
 ### The importer's rules (for the code that uses this crate)
 
 - **`create`, never `create_immed`**. A `failed` event drops the slot
   and tells the helper. After a few failures, fall back to M3's
   window.
-- Geometry comes from the validated size, never from the helper.
+- Geometry comes from the validated size, never from the helper. Set
+  only the viewport's **destination**, never a source rectangle: a
+  source outside the buffer is the fatal `wp_viewport.out_of_buffer`,
+  and with no source the buffer's own size is used, whatever it is.
+- Drop frames that are no longer current (`Session::is_current`).
 - A `Reject` drops the frame and frees the slot. Repeated rejects end
   the session.
 
@@ -194,6 +268,15 @@ params object.
   and each becomes an `OwnedFd` before anything else is checked.
 - A message must bring exactly the fds it carries.
 - Sends use `MSG_NOSIGNAL`.
+- Teno's end is non-blocking. A send that would block means the helper
+  stopped reading, and ends the session; Teno never waits on it.
+- An fd is measured (`fstatfs`, `lseek`, `fstat`, `fdinfo`) only if its
+  `/proc/self/fd` link starts with `/dmabuf:`. An fd on FUSE or a
+  network file system could make `fstatfs` block for as long as its
+  server likes. The link check is the code's defence; the sandbox's is
+  that the helper has **no FUSE device, no user namespaces** (with
+  which it could mount its own FUSE file system) **and no network file
+  systems**. The helper profile of ADR 0031 must keep all three out.
 - Everything goes through rustix 1's safe API, the version already in
   the tree.
 
@@ -213,7 +296,13 @@ params object.
   imports without advertising it is still rejected, because another
   compositor may follow the spec and kill the connection.
 - Every frame carries its fds again. Importing each pool buffer once
-  and recognising it later is the importer's concern (S5b).
+  and recognising it later is the importer's concern (S5b); the
+  session's pinned identity is what lets it do so safely.
+- **A fence that never signals** is not handled here. When S5b adds an
+  acquire fence per frame, a helper could send one that never signals
+  and leave the compositor, or Teno if it waits, holding the frame. S5b
+  measures what niri does with one; Teno must never wait on a fence
+  without a deadline.
 
 ## What would reopen it
 
@@ -221,8 +310,10 @@ params object.
   message version, or a new kind.
 - A compositor whose fatal errors the validator does not cover. Only
   niri has been measured.
-- Restricting buffers to the main device's exporter (s5d.md,
-  "Incident"), if that turns out to be needed.
+- A main device whose driver has not been measured: add its exporter
+  name after measuring it.
+- A way to tell the main GPU's own generic `drm` exports from another
+  generic-export driver's, if layer 1 turns out not to be enough.
 - A target GPU whose buffers use a modifier off the allow-list.
 
 ## Implementation notes
@@ -237,6 +328,13 @@ params object.
     nothing;
   - socketpair tests with memfds standing in for dmabufs;
   - `cargo mutants` on the crate.
+- 2026-12-23, after the security review (PR #63): the exporter check,
+  the `/dmabuf:` link check, the non-blocking end, `Session`, the
+  serial in `ValidatedFrame`, private fd facts, clamped hints, bits
+  26 and 27 of NVIDIA modifiers. Each has a test that fails without
+  it; a test counts `/proc/self/fd` to show that every error path
+  closes the fds it received. The live test checked real dmabufs'
+  facts as measured above.
 - Not checked yet: the crate against a real compositor. Teno has no
   importer yet (S5b), and live import tests run only in a nested,
   throwaway compositor, never on the owner's session.

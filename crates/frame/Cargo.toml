@@ -17,8 +17,17 @@ publish.workspace = true
 # reader, torrent).
 rustix = { version = "1", default-features = false, features = ["fs", "net", "std"] }
 
+[features]
+# Public constructors for the fd facts, for this crate's own integration
+# tests: anything else gets them only from the channel.
+testing = []
+
 [dev-dependencies]
+# Itself with `testing`, so that the integration tests can build facts.
+frame = { path = ".", features = ["testing"] }
 proptest = "1.12.0"
+# A fake sysfs for the main device's driver. Already in the tree.
+tempfile = "3.27"
 
 [lints]
 workspace = true
