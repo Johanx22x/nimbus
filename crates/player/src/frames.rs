@@ -11,7 +11,7 @@
 //! [`ValidatedFrame`]s only: nothing the helper says reaches it unchecked
 //! (ADR 0032).
 //!
-//! [`Driver`] is the protocol with no I/O, around the frame crate's
+//! `Driver` is the protocol with no I/O, around the frame crate's
 //! [`frame::Session`], which holds what the checks need across frames
 //! (held slots, pinned buffers, serials, the reject cap): hello, then
 //! the formats and the size, then frames. Releases go through it too, so

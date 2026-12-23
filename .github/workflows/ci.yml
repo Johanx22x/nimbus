@@ -24,9 +24,10 @@ env:
   GPUI_APT_PACKAGES: >-
     pkg-config libfontconfig-dev libfreetype-dev libxcb1-dev
     libxkbcommon-dev libxkbcommon-x11-dev dbus
-  # Linked by the player helper's render crate (crates/render, ADR 0033).
-  # Only the test job links; clippy and doc only check. The GPU tests stay
-  # ignored (no GPU on the runner); the libmpv tests run.
+  # Linked by the player helper (crates/helper, ADR 0034) through its
+  # render crate (crates/render, ADR 0033). Only the test job links;
+  # clippy and doc only check. The GPU tests stay ignored (no GPU on the
+  # runner); the libmpv tests run.
   RENDER_APT_PACKAGES: libmpv-dev libegl-dev libgbm-dev
 
 jobs:
@@ -39,6 +40,8 @@ jobs:
       - run: cargo fmt --all --check
       - name: Unsafe code only in the render crate's FFI modules (ADR 0033)
         run: scripts/unsafe-policy.sh
+      - name: The app never links the render crate (ADR 0034)
+        run: scripts/link-policy.sh
 
   clippy:
     runs-on: ubuntu-24.04
