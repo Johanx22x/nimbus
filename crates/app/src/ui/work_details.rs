@@ -1885,15 +1885,6 @@ fn trailer<V: TrackedHost>(
                         .child(icon(Icon::Play, 20.0, c.text)),
                 ),
         )
-        .child(
-            div()
-                .absolute()
-                .left(px(12.0))
-                .bottom(px(10.0))
-                .text_size(theme.text.small)
-                .text_color(c.text_sub)
-                .child(cx.t("remote-work-opens-browser")),
-        )
         .render()
         .size_full();
     let url = t.url.clone();
