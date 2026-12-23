@@ -98,6 +98,7 @@ outside the main workspace with its own lock file:
 | `metainfo` | A .torrent file or fetched metadata: the bencode pass, names, limits, the rebuilt torrent (`torrent`) |
 | `magnet` | A magnet link: parse, rebuild, parse again (`domain::magnet`) |
 | `engine_state` | A saved state file (format 1 or 2) against a saved .torrent, as the next start reads it (`torrent`) |
+| `engine_verified` | A verified-pieces record, its digest made right as a forger would, against a fictional torrent's files on disk: what a start would hand librqbit (`torrent`) |
 | `placement_name` | A work title, a torrent's file name, a companion's suffix and episode numbers: the folder and file names placement makes, books, episodes, companions and fonts (`app`) |
 | `container_sniff` | A video file's first bytes: the Matroska, WebM and MP4 magic check (`domain`) |
 
@@ -119,8 +120,8 @@ A crash that is a bug is fixed with a regression test in its crate, with
 the minimised input written out as bytes in the test. `cargo fuzz` builds
 with `--cfg fuzzing`, which turns on a few hooks: the tracker client
 answering a canned body instead of the network, and entry points into
-the fetch and thumbnail parsers, the engine's state reader and
-placement's names. Nothing else sees them. The last runs
+the fetch and thumbnail parsers, the engine's state and
+verified-pieces record readers and placement's names. Nothing else sees them. The last runs
 and what they found are in `docs/audit/`.
 
 ## Reporting security issues

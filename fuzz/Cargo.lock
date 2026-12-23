@@ -6898,6 +6898,7 @@ dependencies = [
  "player",
  "reader",
  "serde_json",
+ "sha2",
  "sources",
  "torrent",
  "tracker",
