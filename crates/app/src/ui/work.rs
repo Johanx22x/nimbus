@@ -1462,16 +1462,32 @@ impl WorkView {
     /// Play, from a row or the header: the file on disk or the cached
     /// stream plays; an episode not on disk gets a release picked and
     /// streamed (one-click Play), or the release list when "Always let me
-    /// choose" is on. With no mpv, it says so.
+    /// choose" is on. With no mpv ready, mpv is looked for again and the
+    /// play goes ahead once it is found; when it is not, it says so.
     pub fn play(&mut self, play: Play, cx: &mut Context<Self>) {
         let ready = matches!(
             self.services.read(cx).player_state(),
             PlayerState::Ready { .. }
         );
         if !ready {
-            self.asked = Asked::NoMpv;
-            cx.emit(MpvNeeded);
-            cx.notify();
+            let page = cx.weak_entity();
+            let waits = self.services.update(cx, |s, cx| {
+                s.check_player_for_play(
+                    move |found, cx| {
+                        let _ = page.update(cx, |this, cx| {
+                            if found {
+                                this.play(play, cx);
+                            } else {
+                                this.no_mpv(cx);
+                            }
+                        });
+                    },
+                    cx,
+                )
+            });
+            if !waits {
+                self.no_mpv(cx);
+            }
             return;
         }
         self.asked = Asked::Played;
@@ -1497,6 +1513,13 @@ impl WorkView {
             }
             Play::Episode(n) => self.find_episode(n, true, cx),
         }
+        cx.notify();
+    }
+
+    /// Play found no mpv to start: the dialog says what to do.
+    fn no_mpv(&mut self, cx: &mut Context<Self>) {
+        self.asked = Asked::NoMpv;
+        cx.emit(MpvNeeded);
         cx.notify();
     }
 

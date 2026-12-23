@@ -1400,6 +1400,7 @@ now-playing-keep-failed = The episode could not be kept
 
 player-mpv = mpv
 player-mpv-checking = Checking…
+player-mpv-check-again = Check again
 player-mpv-not-found = Not found
 player-mpv-too-old = { $version } · too old
 player-mpv-refused = Can't be used

@@ -843,6 +843,14 @@ impl Playback {
         }
     }
 
+    /// Lets go of the player, for one made from other settings: the
+    /// thread of [`Playback::follow`] ends, and with the last handle the
+    /// player goes, quitting mpv if it runs. Only while nothing plays,
+    /// since nothing more is saved.
+    pub fn let_go(&self) {
+        self.player.events().close();
+    }
+
     /// Sends `control` to the player: pause, seek, a track, the small
     /// window.
     pub fn send(&self, control: Control) {
