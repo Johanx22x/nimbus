@@ -837,7 +837,7 @@ impl NetworkView {
         let control = self.number(which, unit, cx);
         let error = self.error(which).map(|id| cx.t(id));
         with_line(
-            row(div().child(cx.t(label)), None, Some(control), cx),
+            row(div().child(cx.t(label)), Some(control), cx),
             error.map(|e| (which.error_selector(), e, true)),
             cx,
         )
@@ -933,7 +933,7 @@ impl NetworkView {
                 )
         });
         let folder_row = with_line(
-            row(div().child(cx.t("network-folder")), None, Some(change), cx),
+            row(div().child(cx.t("network-folder")), Some(change), cx),
             self.folder_error
                 .map(|e| ("network-folder-error", cx.t(e.id()), true)),
             cx,
@@ -1013,7 +1013,7 @@ impl NetworkView {
                 .into_iter()
                 .find_map(|w| self.error(w).map(|id| (w.error_selector(), cx.t(id), true)));
             listening.push(with_line(
-                row(div().child(cx.t("network-ports")), None, Some(ports), cx),
+                row(div().child(cx.t("network-ports")), Some(ports), cx),
                 error,
                 cx,
             ));
