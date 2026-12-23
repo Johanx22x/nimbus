@@ -156,6 +156,11 @@ pub fn for_tests() -> Sandbox {
 /// Starts `true` in bubblewrap as mpv would be: the same namespaces,
 /// under the same network rules.
 fn probe(bwrap: &Path) -> Result<(), SandboxError> {
+    probe_within(bwrap, PROBE_TIMEOUT)
+}
+
+/// [`probe`], given `timeout`.
+fn probe_within(bwrap: &Path, timeout: Duration) -> Result<(), SandboxError> {
     let program = ["/usr/bin/true", "/bin/true"]
         .into_iter()
         .map(Path::new)
@@ -181,7 +186,7 @@ fn probe(bwrap: &Path) -> Result<(), SandboxError> {
         .stderr(Stdio::null());
     let (mut child, holder) =
         spawn(command, rules, Domain::NetworkOnly).map_err(|_| SandboxError::Bubblewrap)?;
-    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),

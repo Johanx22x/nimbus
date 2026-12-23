@@ -7,10 +7,15 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::time::{Duration, Instant};
+
 use super::bwrap;
 use super::rules::{Grant, Launch, Rule, Rules, Session, rules};
-use super::{Access, Granted};
+use super::{Access, Granted, SandboxError, gpu_devices, prlimit, probe_within};
 use crate::ipc::Target;
+use crate::process::binary::check_binary;
 
 fn env(vars: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
     vars.iter()
@@ -125,6 +130,20 @@ fn only_folders_of_their_own_are_granted_whole() {
     ] {
         assert!(!s.folder_is_safe(Path::new(refused)), "{refused}");
     }
+    // Each session folder on its own, outside the home folder and /run.
+    let apart = Session::from_env(&env(&[
+        ("HOME", "/home/someone"),
+        ("XDG_RUNTIME_DIR", "/srv/runtime"),
+        ("XDG_CONFIG_HOME", "/srv/config"),
+        ("XDG_DATA_HOME", "/srv/data"),
+        ("XDG_CACHE_HOME", "/srv/cache"),
+    ]));
+    for dir in ["/srv/runtime", "/srv/config", "/srv/data", "/srv/cache"] {
+        assert!(!apart.folder_is_safe(Path::new(dir)), "{dir}");
+        let inside = format!("{dir}/teno");
+        assert!(!apart.folder_is_safe(Path::new(&inside)), "{inside}");
+    }
+    assert!(apart.folder_is_safe(Path::new("/srv/library")));
     // The default XDG folders are hidden ones in the home folder.
     let defaults = session();
     assert!(!defaults.folder_is_safe(Path::new("/home/someone/.local/share/teno")));
@@ -503,5 +522,112 @@ fn bubblewrap_is_looked_for_at_fixed_paths_only() {
     if let Some(found) = bwrap::find() {
         assert!(found.is_absolute());
         assert!(found.ends_with("bwrap"));
+    }
+}
+
+#[test]
+fn links_inside_the_view_are_bound_and_top_level_links_stay_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    symlink(&real, &link).unwrap();
+    let link_str = link.to_str().unwrap();
+    for grant in [Grant::Exec, Grant::Read] {
+        let args = bwrap::args(
+            &Rules {
+                paths: vec![Rule {
+                    path: link.clone(),
+                    grant,
+                }],
+                ports: BTreeSet::new(),
+            },
+            Path::new("/"),
+        );
+        let joined = args
+            .iter()
+            .map(|a| a.to_str().unwrap())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            joined.contains(&format!("--ro-bind-try {link_str} {link_str}")),
+            "{grant:?}: {joined}"
+        );
+        assert!(!joined.contains("--symlink"), "{grant:?}: {joined}");
+    }
+    // A top-level link that is only read is bound, not recreated.
+    if fs::read_link("/bin").is_ok() {
+        let args = bwrap::args(
+            &Rules {
+                paths: vec![Rule {
+                    path: PathBuf::from("/bin"),
+                    grant: Grant::Read,
+                }],
+                ports: BTreeSet::new(),
+            },
+            Path::new("/"),
+        );
+        assert!(!args.iter().any(|a| a == "--symlink"), "{args:?}");
+    }
+}
+
+#[test]
+fn bubblewrap_is_found_where_it_passes_the_checks() {
+    let expected = bwrap::CANDIDATES.iter().find_map(|c| {
+        let path = fs::canonicalize(c).ok()?;
+        check_binary(&path).ok()?;
+        Some(path)
+    });
+    assert_eq!(bwrap::find(), expected);
+}
+
+#[test]
+fn prlimit_and_the_gpu_devices_are_what_this_machine_has() {
+    let installed = ["/usr/bin/prlimit", "/bin/prlimit"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file());
+    assert_eq!(prlimit(), installed);
+    let mut nvidia: Vec<PathBuf> = fs::read_dir("/dev")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("nvidia"))
+        .map(|e| e.path())
+        .collect();
+    nvidia.sort();
+    assert_eq!(gpu_devices(), nvidia);
+}
+
+/// A program in bubblewrap's place: the check refuses one that fails
+/// and one that never ends, within the time given.
+#[test]
+fn the_bubblewrap_check_refuses_what_does_not_run_true() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = |name: &str, body: &str| {
+        let path = dir.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let fails = script("fails", "exit 1");
+    let hangs = script("hangs", "exec sleep 30");
+    let runs = script("runs", "exit 0");
+    assert_eq!(
+        probe_within(&fails, Duration::from_secs(5)),
+        Err(SandboxError::Bubblewrap)
+    );
+    let started = Instant::now();
+    assert_eq!(
+        probe_within(&hangs, Duration::from_millis(300)),
+        Err(SandboxError::Bubblewrap)
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // One that exits 0 passes, given time; not with none.
+    if super::landlock::supported(super::Domain::NetworkOnly) {
+        assert_eq!(probe_within(&runs, Duration::from_secs(5)), Ok(()));
+        assert_eq!(
+            probe_within(&hangs, Duration::ZERO),
+            Err(SandboxError::Bubblewrap)
+        );
     }
 }

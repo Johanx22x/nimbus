@@ -38,6 +38,33 @@ const PYTHON: &str = "/usr/bin/python3";
 static NEXT: AtomicU32 = AtomicU32::new(0);
 const WAIT: Duration = Duration::from_secs(10);
 
+/// Whether this machine can give `sandbox`, asked without the module:
+/// Landlock in the kernel's security modules, the kernel's release, and
+/// bubblewrap making its namespaces.
+fn this_machine_has(sandbox: Sandbox) -> bool {
+    let landlock = fs::read_to_string("/sys/kernel/security/lsm")
+        .is_ok_and(|lsm| lsm.trim().split(',').any(|m| m == "landlock"));
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let mut numbers = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|n| n.parse::<u32>().unwrap_or(0));
+    let version = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
+    let bwrap = || {
+        std::process::Command::new("/usr/bin/bwrap")
+            .args(["--unshare-user", "--ro-bind", "/", "/", "/usr/bin/true"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    match sandbox {
+        // ABI 9 came with Linux 7.1; ABI 4 (TCP) with 6.7.
+        Sandbox::Landlock => landlock && version >= (7, 1),
+        Sandbox::Bubblewrap => landlock && version >= (6, 7) && bwrap(),
+        _ => false,
+    }
+}
+
 /// What the stub does: each probe is a name, a kind and its arguments.
 /// It writes `{name: "ok" | "denied <errno>"}` to `probes.json` in its
 /// working folder (the run folder), then waits for its socket to close.
@@ -315,6 +342,12 @@ impl World {
 /// Runs the stub in `sandbox`; `None` when the machine cannot.
 fn run(world: &World, sandbox: Sandbox) -> Option<BTreeMap<String, String>> {
     if let Err(e) = mechanism(sandbox) {
+        // Skipped only where the machine, asked on its own, agrees: a
+        // broken check must not pass as a machine without the sandbox.
+        assert!(
+            !this_machine_has(sandbox),
+            "this machine has {sandbox:?}, but it was refused: {e}"
+        );
         eprintln!("no {sandbox:?} sandbox here ({e}); skipped");
         return None;
     }
