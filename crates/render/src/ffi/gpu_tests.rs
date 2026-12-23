@@ -427,12 +427,11 @@ fn play_and_read_back(strategy: fn(&BufferLayout) -> Option<Strategy>) {
         Some("nvdec"),
         "zero-copy NVDEC (S5a finding 1)"
     );
-    // Almost every fence was still pending right after the flush: real
-    // GPU fences, not signalled stubs.
-    assert!(
-        pending_at_dup * 2 > frames,
-        "{pending_at_dup} of {frames} pending"
-    );
+    // Some fences were still pending right after the flush: real GPU
+    // fences, not signalled stubs. How many depends on the GPU's clocks
+    // and load (5 to 15 of 30 in one hour on the same machine), so one is
+    // the bar: a stub fence is never pending.
+    assert!(pending_at_dup > 0, "{pending_at_dup} of {frames} pending");
     // Teardown order is the types' job: render context, then the core.
     drop(rc);
     drop(mpv);
