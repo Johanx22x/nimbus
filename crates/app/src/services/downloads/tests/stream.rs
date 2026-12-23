@@ -408,3 +408,29 @@ fn a_cached_stream_says_so_until_kept() {
     s.playback.kept(s.id);
     assert!(!s.playback.current().cached);
 }
+
+/// With "Save it to the library", a cached episode is kept as it starts
+/// playing; with the default it stays in the cache.
+#[test]
+fn a_stream_is_kept_as_it_starts_when_the_library_keeps_it() {
+    let s = Streamed::new();
+    s.first_piece_in();
+    s.play(0).expect("plays");
+    assert!(s.playback.current().cached, "the default keeps the cache");
+    assert_eq!(s.fx.stored(s.id).purpose, DownloadPurpose::Cache);
+
+    let s = Streamed::new();
+    s.playback
+        .set_settings(crate::services::playback::PlaySettings {
+            keeps: crate::settings::PlayKeeps::Library,
+            ..crate::services::playback::PlaySettings::default()
+        });
+    s.first_piece_in();
+    s.play(0).expect("plays");
+    assert_eq!(s.fx.stored(s.id).purpose, DownloadPurpose::Download);
+    assert!(!s.playback.current().cached);
+    assert_eq!(
+        s.playback.current().keeps,
+        crate::settings::PlayKeeps::Library
+    );
+}

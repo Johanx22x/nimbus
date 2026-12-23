@@ -1351,3 +1351,5 @@ mpv-needed-found = Found { $version }
 mpv-needed-needs = Needs { $version }
 mpv-needed-close = Close
 mpv-needed-settings = Open player settings
+now-playing-keep-ask = Keep this episode in your library?
+now-playing-keep-no = No

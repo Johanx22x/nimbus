@@ -53,7 +53,11 @@ impl Prefs {
     #[must_use]
     pub fn play_settings(cx: &App) -> crate::services::playback::PlaySettings {
         let language = cx.try_global::<I18n>().map_or("en", I18n::language);
-        Self::settings(cx).player.play_settings(language)
+        let settings = Self::settings(cx);
+        crate::services::playback::PlaySettings {
+            keeps: settings.stream_cache.play,
+            ..settings.player.play_settings(language)
+        }
     }
 
     /// The system's reduce-motion preference, as last read.
