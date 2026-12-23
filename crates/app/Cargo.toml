@@ -37,6 +37,9 @@ getrandom = "0.3"
 # Pinned exactly: GPUI upgrades are deliberate (ADR 0002). Features as in spike S1.
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+# NFC for the names placement gives library files (ADR 0020); already in
+# the tree through url's IDNA support.
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 # Local days and times for the airing schedule; already in the tree through GPUI.
 jiff = "0.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }

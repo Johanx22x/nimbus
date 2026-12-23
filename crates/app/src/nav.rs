@@ -43,6 +43,8 @@ pub enum Route {
     Discover,
     /// The airing schedule: a week or a month of episodes.
     Schedule,
+    /// The downloads: progress, seeding and what is done.
+    Downloads,
     /// One work's detail page.
     Work(WorkKey),
     /// The manga reader, open on a work.

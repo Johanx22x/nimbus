@@ -151,7 +151,7 @@ pub enum TestError {
 }
 
 /// A feed opened for searching, or why it could not be.
-pub type Opened = Result<Arc<dyn sources::Feed>, SearchError>;
+pub type Opened = Result<Arc<dyn sources::Feed>, OpenError>;
 
 /// The handle: clones share the same feeds.
 #[derive(Clone)]
@@ -427,7 +427,7 @@ impl FeedsService {
             }
         };
         let config = feed_config(&feed, key).map_err(TestError::Search)?;
-        let opened = self.0.opener.open(config).map_err(TestError::Search)?;
+        let opened = self.open_feed(config).map_err(TestError::Search)?;
         let query = Query::text(query.trim());
         // A feed's code failing unexpectedly fails this test only.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| opened.test(&query)))
@@ -435,27 +435,118 @@ impl FeedsService {
             .map_err(TestError::Search)
     }
 
-    /// The enabled feeds, opened for searching, with their keys; a feed
-    /// that cannot be opened comes with its error.
+    /// The enabled feeds, opened for searching, with their keys, in the
+    /// file's order; a feed that cannot be opened comes with its error.
+    /// A key is read with [`FeedKeys::lookup`], so a keyring that does
+    /// not answer is said as such, not as a missing key. With the feeds,
+    /// how many the file has in all, enabled or not.
     #[must_use]
-    pub fn searchable(&self) -> Vec<(FeedId, Opened)> {
-        let feeds: Vec<Feed> =
-            self.with_store(|s| s.feeds().iter().filter(|f| f.enabled()).cloned().collect());
-        feeds
+    pub fn searchable(&self) -> Searchable {
+        let (feeds, total): (Vec<Feed>, usize) = self.with_store(|s| {
+            (
+                s.feeds().iter().filter(|f| f.enabled()).cloned().collect(),
+                s.feeds().len(),
+            )
+        });
+        let feeds = feeds
             .into_iter()
             .map(|feed| {
                 let key = if feed.needs_key() {
-                    self.with_keys(|k| k.get(feed.id(), feed.name()))
-                        .ok()
-                        .flatten()
+                    self.with_keys(|k| k.lookup(feed.id(), feed.name()))
+                        .map_err(OpenError::Key)
                 } else {
-                    None
+                    Ok(None)
                 };
-                let opened = feed_config(&feed, key).and_then(|config| self.0.opener.open(config));
-                (feed.id().clone(), opened)
+                let opened = key.and_then(|key| {
+                    let config = feed_config(&feed, key).map_err(OpenError::Search)?;
+                    self.open_feed(config).map_err(OpenError::Search)
+                });
+                SearchFeed {
+                    id: feed.id().clone(),
+                    name: feed.name().to_owned(),
+                    opened,
+                }
             })
-            .collect()
+            .collect();
+        Searchable { feeds, total }
     }
+
+    /// The enabled feed `id`, opened as [`FeedsService::searchable`] opens
+    /// each: to fetch a picked release's .torrent through the feed that
+    /// returned it, and no other. `None` when the file no longer has it
+    /// enabled. Blocks on the keyring.
+    #[must_use]
+    pub fn open_one(&self, id: &FeedId) -> Option<Opened> {
+        let feed = self.with_store(|s| {
+            s.feeds()
+                .iter()
+                .find(|f| f.id() == id && f.enabled())
+                .cloned()
+        })?;
+        let key = if feed.needs_key() {
+            self.with_keys(|k| k.lookup(feed.id(), feed.name()))
+                .map_err(OpenError::Key)
+        } else {
+            Ok(None)
+        };
+        Some(key.and_then(|key| {
+            let config = feed_config(&feed, key).map_err(OpenError::Search)?;
+            self.open_feed(config).map_err(OpenError::Search)
+        }))
+    }
+
+    /// Opens a feed through the opener; an opener that panics fails this
+    /// feed only.
+    fn open_feed(&self, config: FeedConfig) -> Result<Arc<dyn sources::Feed>, SearchError> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.0.opener.open(config)))
+            .unwrap_or(Err(SearchError::Failed))
+    }
+
+    /// Where keys go right now, if the keyring was opened already: never
+    /// opens it, so a screen can ask without a prompt or a D-Bus call.
+    #[must_use]
+    pub fn key_status_if_open(&self) -> Option<StoreStatus> {
+        lock(&self.0.keys).as_ref().map(|k| k.status().clone())
+    }
+}
+
+/// Why an enabled feed could not be opened for a search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenError {
+    /// Its key could not be read: the keyring is locked or failed, or
+    /// the stored item is not a key.
+    Key(KeyError),
+    /// The fetcher refused it, or the opener failed.
+    Search(SearchError),
+}
+
+/// One enabled feed, opened for a search or not.
+pub struct SearchFeed {
+    /// Its id.
+    pub id: FeedId,
+    /// The user's name for it.
+    pub name: String,
+    /// The feed, or why it could not be opened.
+    pub opened: Opened,
+}
+
+impl std::fmt::Debug for SearchFeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchFeed")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("opened", &self.opened.as_ref().map(|_| ()))
+            .finish()
+    }
+}
+
+/// What [`FeedsService::searchable`] gives.
+#[derive(Debug, Default)]
+pub struct Searchable {
+    /// The enabled feeds, in the file's order.
+    pub feeds: Vec<SearchFeed>,
+    /// How many feeds the file has, enabled or not.
+    pub total: usize,
 }
 
 /// Runs `edit` on `store` and saves it; on any failure `store` is put
@@ -838,12 +929,9 @@ pub(crate) mod tests {
             .save(None, &draft(plain), KeyEdit::Keep)
             .unwrap();
         rig.service.set_enabled(&off.id, false).unwrap();
-        let ids: Vec<FeedId> = rig
-            .service
-            .searchable()
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
+        let searchable = rig.service.searchable();
+        let ids: Vec<FeedId> = searchable.feeds.into_iter().map(|f| f.id).collect();
         assert_eq!(ids, [on.id]);
+        assert_eq!(searchable.total, 2);
     }
 }

@@ -122,3 +122,17 @@ ADR 0017; this ADR is about what a feed is.
 
 - A widely used standard search format other than these.
 - ADR 0004 being reopened.
+
+## Implementation notes
+
+- 2026-12-21: plain HTTP is accepted for `localhost`, single-label
+  names (`nas`) and names under the local zones listed above, as
+  `domain::net::is_local_host` decides. The consequence "a local indexer
+  reached by a LAN host name must be written by its address" applies
+  only to names outside those zones, such as one under the user's own
+  domain. Over HTTPS any public name works, and the fetcher still checks
+  every address it resolves to.
+- 2026-12-21: the feed editor (Settings → Feeds) checks a template as
+  it is typed (`crates/app/src/feeds/template.rs`), and "Test" runs one
+  query, typed by the user, through the same fetcher a search uses; a
+  Torznab feed's test also reads `t=caps` for its categories.

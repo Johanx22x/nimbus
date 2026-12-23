@@ -464,6 +464,10 @@ pub struct NewDownload {
     pub target: Option<DownloadTarget>,
     /// The local work it was picked for, if there is one already.
     pub work: Option<WorkId>,
+    /// The title of the work it was picked for, in the user's title
+    /// language when it was started: placement names the work's folder
+    /// after it (ADR 0020). Sanitised as `name`.
+    pub work_title: Option<String>,
     /// When the user started it.
     pub added_at: Timestamp,
 }
@@ -510,6 +514,13 @@ pub struct Download {
     pub target: Option<DownloadTarget>,
     /// The local work its files went to, or were picked for.
     pub work: Option<WorkId>,
+    /// The title of the work it was picked for, as started
+    /// ([`NewDownload::work_title`]).
+    pub work_title: Option<String>,
+    /// The managed folder its files were first placed into, absolute;
+    /// `None` until placement starts. Placed paths are relative to it,
+    /// whatever the setting says later.
+    pub library_root: Option<PathBuf>,
     /// Where it is in its life.
     pub state: DownloadState,
     /// Why it failed; only in [`DownloadState::Failed`].
@@ -529,6 +540,10 @@ pub struct Download {
     /// Whether removing it also deletes its files from the library
     /// folder; only ever set on a removed download.
     pub delete_library_copy: bool,
+    /// Whether placement found its work linked to another entry of the
+    /// tracker it was picked for and left the link as it was; cleared
+    /// once the user keeps the link.
+    pub link_conflict: bool,
 }
 
 impl fmt::Debug for Download {
@@ -547,6 +562,8 @@ impl fmt::Debug for Download {
             .field("release_title", &self.release_title)
             .field("target", &self.target)
             .field("work", &self.work)
+            .field("work_title", &self.work_title)
+            .field("library_root", &self.library_root)
             .field("state", &self.state)
             .field("error", &self.error)
             .field("selected_bytes", &self.selected_bytes)
@@ -556,6 +573,7 @@ impl fmt::Debug for Download {
             .field("completed_at", &self.completed_at)
             .field("seed_until", &self.seed_until)
             .field("delete_library_copy", &self.delete_library_copy)
+            .field("link_conflict", &self.link_conflict)
             .finish()
     }
 }
@@ -757,6 +775,8 @@ mod tests {
             release_title: "Example Series v01".into(),
             target: None,
             work: None,
+            work_title: None,
+            library_root: None,
             state: DownloadState::Metadata,
             error: None,
             selected_bytes: 0,
@@ -766,6 +786,7 @@ mod tests {
             completed_at: None,
             seed_until: None,
             delete_library_copy: false,
+            link_conflict: false,
         };
         let shown = format!("{download:?}");
         assert!(!shown.contains("passkey"), "{shown}");

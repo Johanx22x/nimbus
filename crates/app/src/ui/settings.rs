@@ -7,9 +7,9 @@
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
-    relative,
+    AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder as _, px, relative,
 };
 
 use super::{
@@ -46,6 +46,9 @@ pub enum Section {
     Player,
     /// Feeds, from M2.
     Feeds,
+    /// Where downloads go and how the download engine reaches the
+    /// network.
+    Network,
     /// Language.
     Appearance,
     /// Version and licences.
@@ -54,12 +57,13 @@ pub enum Section {
 
 impl Section {
     /// Every section, in display order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Tracker,
         Self::Library,
         Self::Reader,
         Self::Player,
         Self::Feeds,
+        Self::Network,
         Self::Appearance,
         Self::About,
     ];
@@ -71,6 +75,7 @@ impl Section {
             Self::Reader => "settings-reader",
             Self::Player => "settings-player",
             Self::Feeds => "settings-feeds",
+            Self::Network => "settings-network",
             Self::Appearance => "settings-appearance",
             Self::About => "settings-about",
         }
@@ -84,6 +89,7 @@ pub struct SettingsView {
     login: Entity<LoginView>,
     folders: Entity<FoldersView>,
     feeds: Entity<FeedsView>,
+    network: Entity<NetworkView>,
     scroll: SmoothScrollHandle,
 }
 
@@ -100,12 +106,14 @@ impl SettingsView {
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
         // The feed editor opens over the whole screen.
         cx.observe(&feeds, |_, _, cx| cx.notify()).detach();
+        let network = cx.new(|cx| NetworkView::new(services.clone(), cx));
         Self {
             section: Section::default(),
             services,
             login,
             folders,
             feeds,
+            network,
             scroll: SmoothScrollHandle::new(),
         }
     }
@@ -114,6 +122,12 @@ impl SettingsView {
     #[must_use]
     pub fn feeds(&self) -> &Entity<FeedsView> {
         &self.feeds
+    }
+
+    /// Settings → Network and downloads.
+    #[must_use]
+    pub fn network(&self) -> &Entity<NetworkView> {
+        &self.network
     }
 
     /// The section on screen.
@@ -534,6 +548,13 @@ impl SettingsView {
                 .child(Self::title(cx.t("settings-feeds"), cx))
                 .child(self.feeds.clone())
                 .into_any_element(),
+            Section::Network => div()
+                .flex()
+                .flex_col()
+                .gap(theme.spacing.md)
+                .child(Self::title(cx.t("settings-network"), cx))
+                .child(self.network.clone())
+                .into_any_element(),
             Section::Appearance => Self::appearance(cx),
             Section::About => Self::about(cx),
         };
@@ -693,5 +714,8 @@ impl Render for SettingsView {
     }
 }
 
+pub mod network;
 #[cfg(test)]
 mod tests;
+
+use network::NetworkView;

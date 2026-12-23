@@ -17,6 +17,7 @@ use super::{
     button,
     conflicts::{ConflictDialog, ConflictEvent},
     discover::{DiscoverView, OpenDiscover},
+    downloads::DownloadsView,
     entry::{
         dialog::{EditRequest, EntryDialog, EntryDialogEvent},
         header as entry_header,
@@ -25,6 +26,8 @@ use super::{
         undo::{UndoBar, UndoEvent},
     },
     feeds::FeedsView,
+    file_selection::{Backend, FileSelection, FilesEvent, OpenFiles},
+    find_volumes::{FindEvent, FindVolumes, OpenFindVolumes},
     first_run::{Finished, FirstRunView},
     folders::FoldersView,
     home::{HomeView, OpenTrending},
@@ -45,7 +48,7 @@ use crate::{
         instance::InstanceEvent,
         uri::{AppUri, UriError, UriTarget},
     },
-    feeds::FeedsService,
+    feeds::{FeedsService, find::Picked},
     i18n::Translate,
     images::ImageCache,
     links::{LinkEvent, LinkInbox},
@@ -72,6 +75,7 @@ pub struct AppRoot {
     schedule: Entity<ScheduleView>,
     library: Entity<LibraryView>,
     discover: Entity<DiscoverView>,
+    downloads: Entity<DownloadsView>,
     work: Entity<WorkView>,
     /// The page of a work outside the user's lists.
     remote_work: Entity<RemoteWorkView>,
@@ -86,6 +90,16 @@ pub struct AppRoot {
     conflicts: Option<Entity<ConflictDialog>>,
     /// The "Edit entry" dialog, when open, and the work it edits.
     entry_dialog: Option<(Entity<EntryDialog>, tracker::sync::WorkKey)>,
+    /// "Find volumes", when open, and the screen it was opened on.
+    find: Option<(Entity<FindVolumes>, Route)>,
+    /// The control that opened "Find volumes", to take focus back.
+    find_from: Option<FocusHandle>,
+    /// The files of the release picked in "Find volumes", chosen in its
+    /// place, when open, and the control that picked it, to take focus
+    /// back.
+    files: Option<(Entity<FileSelection>, Option<FocusHandle>)>,
+    /// The user's feeds, which "Find volumes" searches.
+    feed_service: FeedsService,
     /// The way back from the last removal, while it can be taken back.
     undo: Option<Entity<UndoBar>>,
     palette: Option<Entity<Palette>>,
@@ -129,6 +143,141 @@ impl AppRoot {
         .detach();
     }
 
+    /// Opens "Find volumes" when a work page asks.
+    fn follow_find<V: gpui::EventEmitter<OpenFindVolumes>>(
+        screen: &Entity<V>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(
+            screen,
+            window,
+            |this, _, open: &OpenFindVolumes, window, cx| {
+                this.open_find(open.clone(), window, cx);
+            },
+        )
+        .detach();
+    }
+
+    /// Opens "Find volumes" over the work page, searching at once.
+    pub fn open_find(
+        &mut self,
+        open: OpenFindVolumes,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.find.is_some() {
+            return;
+        }
+        let service = self.feed_service.clone();
+        let s = self.services.read(cx);
+        let (store, tracker) = (s.store().cloned(), s.tracker_key().cloned());
+        self.find_from.clone_from(&open.from);
+        let panel = cx.new(|cx| FindVolumes::new(open, service, store, tracker, window, cx));
+        cx.subscribe_in(
+            &panel,
+            window,
+            move |this, _, event: &FindEvent, window, cx| match event {
+                FindEvent::Pick(picked) => this.open_files((**picked).clone(), window, cx),
+                FindEvent::AddFeed => {
+                    this.settings
+                        .update(cx, |s, cx| s.show(super::settings::Section::Feeds, cx));
+                    this.navigate(Route::Settings, cx);
+                    this.leave_find(true, window, cx);
+                }
+                FindEvent::Close => this.leave_find(false, window, cx),
+            },
+        )
+        .detach();
+        self.find = Some((panel, self.history.current()));
+        cx.notify();
+    }
+
+    /// Ends "Find volumes": focus goes back on the button that opened it
+    /// while its page is shown, or to the root when the user `left` it.
+    fn leave_find(&mut self, left: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let from = self.find_from.take();
+        self.close_find(cx);
+        match from.filter(|_| !left) {
+            Some(button) => window.focus(&button, cx),
+            None => window.focus(&self.focus, cx),
+        }
+    }
+
+    /// Opens the file selection of `picked` in place of "Find volumes",
+    /// which comes back when it closes.
+    fn open_files(&mut self, picked: Picked, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((panel, _)) = &self.find else {
+            return;
+        };
+        let (have, request) = {
+            let p = panel.read(cx);
+            (p.holdings().clone(), p.request().clone())
+        };
+        let backend = Backend::new(
+            self.feed_service.clone(),
+            self.services.read(cx).download_service().cloned(),
+            Prefs::settings(cx).library.downloads_folder(),
+        );
+        let open = OpenFiles {
+            picked,
+            have,
+            work: request.remote,
+            local: request.local,
+            title: Some(request.title.clone()).filter(|t| !t.trim().is_empty()),
+        };
+        // The Download pressed in "Find volumes", before the dialog takes
+        // focus.
+        let pressed = window.focused(cx);
+        let view = cx.new(|cx| FileSelection::new(open, backend, window, cx));
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &FilesEvent, window, cx| match event {
+                FilesEvent::Close => {
+                    let pressed = this.files.take().and_then(|(_, pressed)| pressed);
+                    if let Some((panel, _)) = &this.find {
+                        let focus = pressed.unwrap_or_else(|| panel.read(cx).query_focus(cx));
+                        window.focus(&focus, cx);
+                    }
+                    cx.notify();
+                }
+                FilesEvent::Started(_) => this.leave_find(false, window, cx),
+                FilesEvent::NetworkSettings => {
+                    this.settings
+                        .update(cx, |s, cx| s.show(super::settings::Section::Network, cx));
+                    this.navigate(Route::Settings, cx);
+                    this.leave_find(true, window, cx);
+                }
+            },
+        )
+        .detach();
+        self.files = Some((view, pressed));
+        cx.notify();
+    }
+
+    /// Closes "Find volumes", stopping its search, and the file selection
+    /// over it.
+    fn close_find(&mut self, cx: &mut Context<Self>) {
+        self.files = None;
+        if let Some((panel, _)) = self.find.take() {
+            panel.update(cx, |p, _| p.stop());
+            cx.notify();
+        }
+    }
+
+    /// The open file selection, for tests.
+    #[must_use]
+    pub fn file_selection(&self) -> Option<&Entity<FileSelection>> {
+        self.files.as_ref().map(|(view, _)| view)
+    }
+
+    /// The open "Find volumes", for tests.
+    #[must_use]
+    pub fn find_volumes(&self) -> Option<&Entity<FindVolumes>> {
+        self.find.as_ref().map(|(p, _)| p)
+    }
+
     /// Builds the screens and focuses the root, so shortcuts work at once.
     #[allow(clippy::too_many_lines)] // One screen after another, then the wiring.
     pub fn new(
@@ -156,6 +305,8 @@ impl AppRoot {
             d.share_trending(trending.clone(), cx);
             d
         });
+        let downloads = cx.new(|cx| DownloadsView::new(services.clone(), cx));
+        Self::follow_navigation(&downloads, cx);
         let remote_work = cx.new(|cx| RemoteWorkView::new(services.clone(), images.clone(), cx));
         cx.subscribe(&remote_work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
@@ -169,6 +320,7 @@ impl AppRoot {
         .detach();
         Self::follow_navigation(&remote_work, cx);
         Self::follow_discover_links(&remote_work, cx);
+        Self::follow_find(&remote_work, window, cx);
         let work = cx.new(|cx| WorkView::new(services.clone(), images.clone(), cx));
         let activity = cx.new(|cx| ActivityIndicator::new(services.clone(), images.clone(), cx));
         Self::follow_navigation(&activity, cx);
@@ -178,6 +330,9 @@ impl AppRoot {
             |this, _, event: &ActivityEvent, window, cx| {
                 if *event == ActivityEvent::ReviewConflicts {
                     this.open_conflicts(window, cx);
+                }
+                if let ActivityEvent::ToggleDownload(id) = *event {
+                    this.toggle_download(id, cx);
                 }
                 if *event == ActivityEvent::SeeChanges {
                     // Waiting and refused changes are listed with the sync.
@@ -212,7 +367,7 @@ impl AppRoot {
             .try_global::<FeedsService>()
             .cloned()
             .unwrap_or_else(FeedsService::detached);
-        let feeds = cx.new(|cx| FeedsView::new(feed_service, cx));
+        let feeds = cx.new(|cx| FeedsView::new(feed_service.clone(), cx));
         let settings = cx.new(|cx| {
             SettingsView::new(services.clone(), login.clone(), folders.clone(), feeds, cx)
         });
@@ -254,6 +409,7 @@ impl AppRoot {
         .detach();
         Self::follow_navigation(&work, cx);
         Self::follow_discover_links(&work, cx);
+        Self::follow_find(&work, window, cx);
         cx.subscribe(&work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
         cx.subscribe_in(
@@ -298,6 +454,7 @@ impl AppRoot {
             schedule,
             library,
             discover,
+            downloads,
             work,
             remote_work,
             reading,
@@ -310,6 +467,10 @@ impl AppRoot {
             dialog: None,
             conflicts: None,
             entry_dialog: None,
+            find: None,
+            find_from: None,
+            files: None,
+            feed_service,
             undo: None,
             palette: None,
             images,
@@ -718,6 +879,7 @@ impl AppRoot {
             Some(Route::Home) => cx.t("nav-home"),
             Some(Route::Discover) => cx.t("nav-discover"),
             Some(Route::Schedule) => cx.t("nav-schedule"),
+            Some(Route::Downloads) => cx.t("nav-downloads"),
             Some(Route::Settings) => cx.t("nav-settings"),
             Some(Route::Login) => cx.t("nav-account"),
             Some(Route::Work(_) | Route::Reader(_)) => cx.t("nav-back"),
@@ -737,6 +899,9 @@ impl AppRoot {
         let discover = self.history.current() == Route::Discover && uncovered;
         self.discover
             .update(cx, |d, cx| d.set_visible(discover, cx));
+        let downloads = self.history.current() == Route::Downloads && uncovered;
+        self.downloads
+            .update(cx, |d, cx| d.set_visible(downloads, cx));
         let (remote, work) = match self.history.current() {
             Route::Work(key) => {
                 let remote = self.remote_only(key, cx).is_some();
@@ -754,6 +919,15 @@ impl AppRoot {
         // The library's covers are loaded ahead only while it is shown.
         if self.history.current() != Route::Library {
             self.images.update(cx, |images, _| images.cancel_prefetch());
+        }
+        // "Find volumes" belongs to the page it was opened on: leaving it
+        // stops the search.
+        if self
+            .find
+            .as_ref()
+            .is_some_and(|(_, on)| *on != self.history.current())
+        {
+            self.close_find(cx);
         }
         // The feed editor is a modal of the settings screen: left open on
         // another screen, it would hold Tab where nothing is drawn.
@@ -931,7 +1105,26 @@ impl AppRoot {
         d: gpui::Stateful<gpui::Div>,
         theme: &Theme,
     ) -> gpui::Stateful<gpui::Div> {
-        d.when_some(self.entry_dialog.clone(), |d, (dialog, _)| {
+        let files = self.files.as_ref().map(|(view, _)| view.clone());
+        d.when_some(self.find.clone(), |d, (panel, _)| {
+            let backdrop = div()
+                .id("find-backdrop")
+                .debug_selector(|| "find-backdrop".into())
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(theme.layout.page_pad.0)
+                .bg(theme.colors.backdrop)
+                .occlude();
+            // The file selection takes the panel's place.
+            d.child(match files {
+                Some(files) => backdrop.child(files),
+                None => backdrop.child(panel),
+            })
+        })
+        .when_some(self.entry_dialog.clone(), |d, (dialog, _)| {
             d.child(
                 div()
                     .id("entry-dialog-backdrop")
@@ -1033,6 +1226,39 @@ impl AppRoot {
 }
 
 impl AppRoot {
+    /// Pauses or resumes the download the activity popover's button is
+    /// on, off the UI thread.
+    fn toggle_download(&mut self, id: u64, cx: &mut Context<Self>) {
+        let s = self.services.read(cx);
+        let (Some(service), Some(download)) = (
+            s.download_service().cloned(),
+            s.downloads().iter().find(|d| d.id == id).cloned(),
+        ) else {
+            return;
+        };
+        let Ok(raw) = i64::try_from(id) else {
+            return;
+        };
+        let id = domain::ids::DownloadId::from_raw(raw);
+        cx.background_spawn(async move {
+            let result = if download.paused {
+                service.resume(id)
+            } else {
+                service.pause(id)
+            };
+            if let Err(e) = result {
+                tracing::info!("cannot pause or resume {id}: {e}");
+            }
+        })
+        .detach();
+    }
+
+    /// The downloads screen, for tests.
+    #[cfg(test)]
+    pub(crate) fn downloads_view(&self) -> &Entity<DownloadsView> {
+        &self.downloads
+    }
+
     /// The screen on top, cached so that the sidebar's hover does not
     /// draw it again.
     fn screen(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1041,6 +1267,7 @@ impl AppRoot {
             Route::Schedule => cached(&self.schedule),
             Route::Library => cached(&self.library),
             Route::Discover => cached(&self.discover),
+            Route::Downloads => cached(&self.downloads),
             Route::Work(key) if self.remote_only(key, cx).is_some() => cached(&self.remote_work),
             Route::Work(_) => cached(&self.work),
             // Never in the history: the reader opens over the screen.
@@ -1078,7 +1305,17 @@ impl Render for AppRoot {
                 .into_any_element();
         }
         let route = self.history.current();
-        self.sidebar.update(cx, |s, _| s.set_route(route));
+        let active = self
+            .services
+            .read(cx)
+            .downloads()
+            .iter()
+            .filter(|d| !d.paused)
+            .count();
+        self.sidebar.update(cx, |s, _| {
+            s.set_route(route);
+            s.set_active_downloads(active);
+        });
         let reading_notice = self.reading.update(cx, |r, cx| r.notice(cx));
         // Docked, a column after the screen; full or mini, over everything
         // but dialogs and the palette.
@@ -1287,6 +1524,211 @@ mod tests {
             before,
             "no trap is left on a screen not drawn"
         );
+    }
+
+    /// "Find volumes" open on a work page of a root over `feeds`.
+    fn root_with_find<'a>(
+        feeds: &crate::feeds::find::tests::Feeds,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<AppRoot>, &'a mut gpui::VisualTestContext) {
+        init(cx);
+        cx.update(|cx| cx.set_global(feeds.service.clone()));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services(cx), window, cx));
+        cx.run_until_parked();
+        let page = Route::Work(WorkKey::Remote(tracker::sync::WorkKey {
+            kind: RKind::Manga,
+            id: tracker::RemoteId(2),
+        }));
+        root.update(cx, |r, cx| r.navigate(page, cx));
+        cx.run_until_parked();
+        let open = OpenFindVolumes {
+            title: "Example Manga".into(),
+            titles: crate::feeds::find::tests::titles("Example Manga"),
+            local: None,
+            remote: None,
+            from: None,
+        };
+        cx.update(|window, cx| root.update(cx, |r, cx| r.open_find(open, window, cx)));
+        (root, cx)
+    }
+
+    #[gpui::test]
+    fn leaving_the_page_stops_find_volumes(cx: &mut TestAppContext) {
+        use crate::feeds::find::tests::{Feeds, PLAIN};
+        let feeds = Feeds::new();
+        let (_, a) = feeds.add("Feed A", PLAIN);
+        a.put([sources::fake::release("x", "Example Manga v01", 1)]);
+        let (root, cx) = root_with_find(&feeds, cx);
+        assert!(root.read_with(cx, |r, _| r.find_volumes().is_some()));
+        // Left before the search ran: it never reaches the feeds.
+        root.update(cx, |r, cx| r.navigate(Route::Library, cx));
+        cx.run_until_parked();
+        assert!(root.read_with(cx, |r, _| r.find_volumes().is_none()));
+        assert_eq!(a.queries().len(), 0);
+        assert!(cx.debug_bounds("find-backdrop").is_none());
+    }
+
+    #[gpui::test]
+    fn closing_find_volumes_gives_focus_back_to_its_button(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+
+        use tracker::{ListStatus, fake};
+
+        use crate::services::{model::RemoteSnapshot, worker::Event};
+        init(cx);
+        let feeds = crate::feeds::find::tests::Feeds::new();
+        cx.update(|cx| cx.set_global(feeds.service.clone()));
+        let services = cx.new(|_| Services::detached());
+        let remote = RemoteSnapshot {
+            entries: vec![fake::entry(
+                RKind::Manga,
+                6,
+                "Example Manga",
+                ListStatus::Current,
+                1,
+            )],
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
+        cx.simulate_resize(gpui::size(px(1280.0), px(900.0)));
+        let page = Route::Work(WorkKey::Remote(tracker::sync::WorkKey {
+            kind: RKind::Manga,
+            id: tracker::RemoteId(6),
+        }));
+        root.update(cx, |r, cx| r.navigate(page, cx));
+        cx.run_until_parked();
+        let at = cx.debug_bounds("work-find-volumes").expect("the button");
+        cx.simulate_click(at.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(root.read_with(cx, |r, _| r.find_volumes().is_some()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(root.read_with(cx, |r, _| r.find_volumes().is_none()));
+        let button = root.read_with(cx, |r, cx| r.work_view().read(cx).find_focus().clone());
+        cx.update(|window, _| assert!(button.is_focused(window), "focus is back on the button"));
+    }
+
+    #[gpui::test]
+    fn a_pick_opens_its_files_in_place_of_find_volumes(cx: &mut TestAppContext) {
+        use crate::{
+            feeds::find::tests::{Feeds, PLAIN},
+            ui::file_selection::FilesEvent,
+        };
+        let feeds = Feeds::new();
+        let (_, a) = feeds.add("Feed A", PLAIN);
+        a.put([sources::fake::release("x", "Example Manga v01", 1)]);
+        let (root, cx) = root_with_find(&feeds, cx);
+        cx.run_until_parked();
+        let pick = |cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds("find-pick-0").expect("a release to pick");
+            cx.simulate_click(at.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            root.read_with(cx, |r, _| r.file_selection().cloned())
+                .expect("the file selection opened")
+        };
+        pick(cx);
+        assert!(cx.debug_bounds("file-selection").is_some());
+        assert!(cx.debug_bounds("find-volumes").is_none(), "in its place");
+        // This root has no library database: the dialog says so, and
+        // Back leads to "Find volumes" again, its results kept.
+        let back = cx.debug_bounds("files-back").expect("why it cannot go on");
+        cx.simulate_click(back.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert!(r.file_selection().is_none());
+            assert!(r.find_volumes().is_some());
+        });
+        assert!(cx.debug_bounds("find-volumes").is_some());
+
+        // A download that started closes both.
+        let files = pick(cx);
+        files.update(cx, |_, cx| {
+            cx.emit(FilesEvent::Started(domain::ids::DownloadId::from_raw(1)));
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert!(r.file_selection().is_none() && r.find_volumes().is_none());
+        });
+
+        // The first download's notice leads to Settings.
+        cx.update(|window, cx| {
+            let open = OpenFindVolumes {
+                title: "Example Manga".into(),
+                titles: crate::feeds::find::tests::titles("Example Manga"),
+                local: None,
+                remote: None,
+                from: None,
+            };
+            root.update(cx, |r, cx| r.open_find(open, window, cx));
+        });
+        cx.run_until_parked();
+        let files = pick(cx);
+        files.update(cx, |_, cx| cx.emit(FilesEvent::NetworkSettings));
+        cx.run_until_parked();
+        root.read_with(cx, |r, cx| {
+            assert!(r.file_selection().is_none() && r.find_volumes().is_none());
+            assert_eq!(r.history().current(), Route::Settings);
+            assert_eq!(
+                r.settings_view().read(cx).section(),
+                super::super::settings::Section::Network
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn leaving_the_files_gives_focus_back_to_the_pressed_download(cx: &mut TestAppContext) {
+        use crate::feeds::find::tests::{Feeds, PLAIN};
+        let feeds = Feeds::new();
+        let (_, a) = feeds.add("Feed A", PLAIN);
+        a.put([
+            sources::fake::release("x", "Example Manga v01", 1),
+            sources::fake::release("y", "Example Manga v02", 1),
+        ]);
+        let (root, cx) = root_with_find(&feeds, cx);
+        cx.run_until_parked();
+        let at = cx.debug_bounds("find-pick-1").expect("a second release");
+        cx.simulate_click(at.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(root.read_with(cx, |r, _| r.file_selection().is_some()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert!(r.file_selection().is_none() && r.find_volumes().is_some());
+        });
+        // Focus is on the button that was pressed: Enter presses it again.
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        cx.run_until_parked();
+        assert!(
+            root.read_with(cx, |r, _| r.file_selection().is_some()),
+            "focus went back to the pressed Download"
+        );
+    }
+
+    #[gpui::test]
+    fn find_volumes_with_no_feed_leads_to_settings_feeds(cx: &mut TestAppContext) {
+        let feeds = crate::feeds::find::tests::Feeds::new();
+        let (root, cx) = root_with_find(&feeds, cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("find-backdrop").is_some());
+        let at = cx.debug_bounds("find-add-feed").unwrap();
+        cx.simulate_click(at.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        root.read_with(cx, |r, cx| {
+            assert!(r.find_volumes().is_none());
+            assert_eq!(r.history().current(), Route::Settings);
+            assert_eq!(
+                r.settings_view().read(cx).section(),
+                super::super::settings::Section::Feeds
+            );
+        });
     }
 
     #[gpui::test]

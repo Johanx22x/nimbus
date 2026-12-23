@@ -316,6 +316,12 @@ CREATE TABLE entry_conflicts (
 ///   download was added by one. `feed_id` names an entry of the feeds
 ///   file and may outlive it. `tracker` and `remote_id` are the entry it
 ///   was picked for; `work_id` the local work its files went to.
+///   `work_title` is that work's title in the user's title language when
+///   the download was started, which names its work folder on any later
+///   start. `library_root` is the managed folder its files were first
+///   placed into, absolute, set once before the first file and never
+///   changed: the setting may move later (only with every download
+///   done), and a placed path is always read against this root.
 /// - `downloaded` and `uploaded` are bytes over the download's whole life
 ///   and never go down (see download.rs).
 /// - `error` is set exactly when the state is `failed`.
@@ -342,10 +348,17 @@ CREATE TABLE entry_conflicts (
 ///   case-sensitive. On a case-insensitive file system two records could
 ///   name one file; the size, time and hash check before deleting is
 ///   then what keeps the other file.
+/// - `link_conflict` is set when placement found the download's work
+///   linked to another entry of the tracker it was picked for and left
+///   the link as it was, and cleared once the user keeps the link: the
+///   Downloads screen shows it across restarts, since placement does not
+///   run again for a placed download.
 /// - `download_folders` lists the work folders Teno created itself in a
-///   managed folder (recorded right after creating one, never for one
-///   that was already there), so removal may delete a work folder only
-///   if it is listed and empty.
+///   managed folder (`root`, absolute; recorded right after creating one,
+///   never for one that was already there), so removal may delete a work
+///   folder only if it is listed and empty. Paths are unique per kind
+///   across roots in `download_files`, which at worst gives a file in a
+///   new root a ` (2)` it did not need.
 const V8: &str = r"
 CREATE TABLE downloads (
     id                  INTEGER PRIMARY KEY,
@@ -370,6 +383,9 @@ CREATE TABLE downloads (
     completed_at        INTEGER,
     seed_until          INTEGER,
     delete_library_copy INTEGER NOT NULL DEFAULT 0 CHECK (delete_library_copy IN (0, 1)),
+    work_title          TEXT CHECK (length(work_title) BETWEEN 1 AND 512),
+    library_root        BLOB CHECK (length(library_root) >= 1),
+    link_conflict       INTEGER NOT NULL DEFAULT 0 CHECK (link_conflict IN (0, 1)),
     UNIQUE (id, kind),
     CHECK (torrent IS NOT NULL OR magnet IS NOT NULL),
     CHECK ((tracker IS NULL) = (remote_id IS NULL)),
@@ -440,9 +456,10 @@ END;
 
 CREATE TABLE download_folders (
     kind       TEXT NOT NULL CHECK (kind IN ('manga', 'anime')),
+    root       BLOB NOT NULL CHECK (length(root) >= 1),
     path       BLOB NOT NULL CHECK (length(path) >= 1),
     created_at INTEGER NOT NULL,
-    PRIMARY KEY (kind, path)
+    PRIMARY KEY (kind, root, path)
 ) STRICT, WITHOUT ROWID;
 ";
 
@@ -929,15 +946,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(files, 0);
-        // Work folders are recorded once per kind and path.
+        // Work folders are recorded once per kind, root and path.
         conn.execute_batch(
-            "INSERT INTO download_folders VALUES ('manga', x'45', 1), ('anime', x'45', 1);",
+            "INSERT INTO download_folders VALUES ('manga', x'2f', x'45', 1),
+                                                 ('anime', x'2f', x'45', 1),
+                                                 ('manga', x'2f6d', x'45', 1);",
         )
         .unwrap();
         for sql in [
-            "INSERT INTO download_folders VALUES ('manga', x'45', 2)",
-            "INSERT INTO download_folders VALUES ('book', x'46', 2)",
-            "INSERT INTO download_folders VALUES ('manga', x'', 2)",
+            "INSERT INTO download_folders VALUES ('manga', x'2f', x'45', 2)",
+            "INSERT INTO download_folders VALUES ('book', x'2f', x'46', 2)",
+            "INSERT INTO download_folders VALUES ('manga', x'2f', x'', 2)",
+            "INSERT INTO download_folders VALUES ('manga', x'', x'47', 2)",
         ] {
             assert!(conn.execute(sql, []).is_err(), "refused: {sql}");
         }

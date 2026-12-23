@@ -23,9 +23,11 @@ pub mod last_lists;
 pub mod library;
 pub mod match_titles;
 pub mod model;
+pub mod placement;
 pub mod scan;
 pub mod schedule;
 pub mod search;
+pub mod selection;
 pub mod session;
 pub mod sync;
 pub mod tracker_search;
@@ -161,6 +163,12 @@ pub struct Services {
     downloads: Vec<Download>,
     /// The download service, once [`Services::start_downloads`] ran.
     download_service: Option<Arc<downloads::DownloadService>>,
+    /// Placement into the managed downloads folder, which is scanned
+    /// with the library folders once [`Services::start_downloads`] ran
+    /// (ADR 0020). It follows the folder when it moves.
+    placement: Option<Arc<placement::Placement>>,
+    /// The library folders of the last scan asked for.
+    scan_folders: std::cell::RefCell<Vec<PathBuf>>,
     /// Shuts the download engine down when the app quits.
     download_quit: Option<gpui::Subscription>,
     /// Set while a connection check runs, so only one runs at a time.
@@ -270,6 +278,8 @@ impl Services {
             connectivity: Arc::default(),
             downloads: Vec::new(),
             download_service: None,
+            placement: None,
+            scan_folders: std::cell::RefCell::default(),
             download_quit: None,
             probing: Arc::default(),
             revalidating: Arc::default(),
@@ -700,6 +710,15 @@ impl Services {
         &self.downloads
     }
 
+    /// The managed downloads folder as it is now: the one new downloads
+    /// are placed into, which moves with
+    /// [`downloads::DownloadService::set_engine_root`]. `None` before
+    /// [`Services::start_downloads`].
+    #[must_use]
+    pub fn downloads_folder(&self) -> Option<PathBuf> {
+        self.placement.as_ref().map(|p| p.downloads_folder())
+    }
+
     /// The download service, for the screens' actions, which run off
     /// the UI thread. `None` without a library database.
     #[must_use]
@@ -707,13 +726,16 @@ impl Services {
         self.download_service.as_ref()
     }
 
-    /// Starts the download service on the engine root `engine_root`, and
-    /// reconciles the stored downloads with the engine off the UI thread.
-    /// The engine itself starts only if a download needs it. Its reports
-    /// arrive as [`Event::Downloads`]. Does nothing without a library
-    /// database, or when it already ran.
+    /// Starts the download service on the engine root `engine_root`
+    /// inside the downloads folder `downloads_folder`, with placement
+    /// into that folder, and reconciles the stored downloads with the
+    /// engine off the UI thread. The engine itself starts only if a
+    /// download needs it. Its reports arrive as [`Event::Downloads`]. From
+    /// now on the downloads folder is scanned with the library folders.
+    /// Does nothing without a library database, or when it already ran.
     pub fn start_downloads(
         &mut self,
+        downloads_folder: PathBuf,
         engine_root: PathBuf,
         network: torrent::NetworkSettings,
         cx: &mut Context<Self>,
@@ -725,14 +747,42 @@ impl Services {
             return;
         };
         let events = events.clone();
-        let notify: downloads::Notify = Arc::new(move |list| {
-            let _ = events.send_blocking(Event::Downloads(list));
+        let notify: downloads::Notify = {
+            let events = events.clone();
+            Arc::new(move |list| {
+                let _ = events.send_blocking(Event::Downloads(list));
+            })
+        };
+        let scanned: placement::Scanned = {
+            let (store, tracker) = (store.clone(), self.tracker_key.clone());
+            let (events, sync) = (events.clone(), self.sync.clone());
+            Arc::new(move || {
+                if let Ok(local) = model::load_local(&store, tracker.as_ref()) {
+                    let _ = events.send_blocking(Event::Local(Arc::new(local)));
+                }
+                if let Some(sync) = &sync {
+                    let _ = sync.send(Command::ScanFinished);
+                }
+            })
+        };
+        let placement = placement::Placement::new(placement::PlacementSetup {
+            store: store.clone(),
+            downloads_folder,
+            engine_root: engine_root.clone(),
+            disk: Arc::new(placement::SystemDisk),
+            scanned,
         });
         let mut setup = downloads::Setup::new(store.clone(), engine_root, notify);
         setup.network = network;
         setup.tracker.clone_from(&self.tracker_key);
+        setup.hooks = Arc::clone(&placement) as Arc<dyn downloads::Hooks>;
+        setup.library = Arc::clone(&placement) as Arc<dyn downloads::LibraryCopy>;
         let service = downloads::DownloadService::new(setup);
+        placement.attach(&service);
         self.download_service = Some(Arc::clone(&service));
+        self.placement = Some(placement);
+        let folders = self.scan_folders.borrow().clone();
+        self.rescan(folders);
         // Stopping the engine can take seconds, and a quit handler runs
         // on the UI thread, which GPUI lets wait only briefly: the stop
         // runs on a thread of its own, and the quit waits for it no longer
@@ -843,6 +893,13 @@ impl Services {
     #[must_use]
     pub fn store(&self) -> Option<&Store> {
         self.store.as_ref()
+    }
+
+    /// The key the tracker's links are stored under, when there is a
+    /// tracker.
+    #[must_use]
+    pub fn tracker_key(&self) -> Option<&TrackerKey> {
+        self.tracker_key.as_ref()
     }
 
     fn send(&self, command: Command) -> bool {
@@ -977,10 +1034,20 @@ impl Services {
         });
     }
 
-    fn scan(&self, scan: worker::Scan) {
+    fn scan(&self, mut scan: worker::Scan) {
         let (Some(store), Some(events)) = (&self.store, &self.events) else {
             return;
         };
+        self.scan_folders.borrow_mut().clone_from(&scan.folders);
+        // The downloads folder is a library folder of its own (ADR 0020),
+        // whether or not the user listed it; until its first download it
+        // may not be there.
+        if let Some(folder) = self.downloads_folder()
+            && folder.is_dir()
+            && !scan.folders.contains(&folder)
+        {
+            scan.folders.push(folder);
+        }
         if !self.threaded {
             worker::run_scan(
                 store,

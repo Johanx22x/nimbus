@@ -6,6 +6,7 @@
 //! content; nothing touches the network.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -24,14 +25,16 @@ fn bencode_str(out: &mut Vec<u8>, s: &[u8]) {
     out.extend(s);
 }
 
-/// A fictional multi-file .torrent: `files` as (name, size), pieces of
-/// 16 KiB with made-up hashes.
-fn torrent_bytes(name: &str, files: &[(&str, usize)], seed: u8) -> Vec<u8> {
+/// A fictional multi-file .torrent: `files` as (path, size), a `/` between
+/// folders, pieces of 16 KiB with made-up hashes.
+pub(crate) fn torrent_bytes(name: &str, files: &[(&str, usize)], seed: u8) -> Vec<u8> {
     let total: usize = files.iter().map(|(_, n)| n).sum();
     let mut info = b"d5:filesl".to_vec();
     for (path, size) in files {
         info.extend(format!("d6:lengthi{size}e4:pathl").bytes());
-        bencode_str(&mut info, path.as_bytes());
+        for part in path.split('/') {
+            bencode_str(&mut info, part.as_bytes());
+        }
         info.extend(b"ee");
     }
     info.push(b'e');
@@ -65,7 +68,7 @@ fn metainfo(seed: u8) -> Metainfo {
 }
 
 /// A clock that moves only when told.
-struct ManualClock {
+pub(crate) struct ManualClock {
     start: Instant,
     offset: Mutex<Duration>,
 }
@@ -78,7 +81,7 @@ impl ManualClock {
         })
     }
 
-    fn advance(&self, by: Duration) {
+    pub(crate) fn advance(&self, by: Duration) {
         *self.offset.lock().unwrap() += by;
     }
 }
@@ -96,29 +99,37 @@ impl Clock for ManualClock {
 
 /// Starts fake engines on one root, as the real one restarts on its
 /// saved state.
-struct FakeLauncher {
-    root: PathBuf,
+pub(crate) struct FakeLauncher {
     launches: AtomicUsize,
     current: Mutex<Option<Arc<FakeEngine>>>,
     /// The next launch fails with this; then the scripted engine call.
     fail_launch: Mutex<Option<EngineError>>,
     fail_next_call: Mutex<Option<EngineError>>,
+    /// Metadata each engine can fetch by magnet link.
+    swarm: Mutex<Vec<Metainfo>>,
 }
 
 impl FakeLauncher {
-    fn engine(&self) -> Arc<FakeEngine> {
+    pub(crate) fn engine(&self) -> Arc<FakeEngine> {
         self.current.lock().unwrap().clone().expect("an engine ran")
     }
 }
 
 impl Launch for FakeLauncher {
-    fn launch(&self, network: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
+    fn launch(
+        &self,
+        root: &Path,
+        network: &NetworkSettings,
+    ) -> Result<Arc<dyn Engine>, EngineError> {
         if let Some(e) = self.fail_launch.lock().unwrap().take() {
             return Err(e);
         }
         self.launches.fetch_add(1, Ordering::SeqCst);
-        let engine = Arc::new(FakeEngine::with_root(&self.root)?);
+        let engine = Arc::new(FakeEngine::with_root(root)?);
         engine.set_network(network.clone())?;
+        for m in self.swarm.lock().unwrap().iter() {
+            engine.publish(m.clone());
+        }
         if let Some(e) = self.fail_next_call.lock().unwrap().take() {
             engine.fail_next(e);
         }
@@ -131,38 +142,48 @@ impl Launch for FakeLauncher {
 struct Recorder {
     complete: Mutex<Vec<DownloadId>>,
     lists: Mutex<Vec<Vec<activity::Download>>>,
+    moved: Mutex<Vec<PathBuf>>,
 }
 
 impl Hooks for Recorder {
     fn files_complete(&self, download: DownloadId) {
         self.complete.lock().unwrap().push(download);
     }
+
+    fn root_moved(&self, engine_root: &Path) {
+        self.moved.lock().unwrap().push(engine_root.to_path_buf());
+    }
 }
 
-struct Fixture {
-    dir: tempfile::TempDir,
-    store: Store,
-    launcher: Arc<FakeLauncher>,
-    clock: Arc<ManualClock>,
+pub(crate) struct Fixture {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) store: Store,
+    pub(crate) launcher: Arc<FakeLauncher>,
+    pub(crate) clock: Arc<ManualClock>,
     recorder: Arc<Recorder>,
-    service: Arc<DownloadService>,
+    pub(crate) service: Arc<DownloadService>,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
         Self::on(dir, store)
     }
 
     fn on(dir: tempfile::TempDir, store: Store) -> Self {
+        Self::on_with(dir, store, Arc::new(NoLibrary))
+    }
+
+    /// With `library` deleting library copies.
+    fn on_with(dir: tempfile::TempDir, store: Store, library: Arc<dyn LibraryCopy>) -> Self {
         let root = dir.path().join("Manga").join(".engine");
         let launcher = Arc::new(FakeLauncher {
-            root: root.clone(),
             launches: AtomicUsize::new(0),
             current: Mutex::new(None),
             fail_launch: Mutex::new(None),
             fail_next_call: Mutex::new(None),
+            swarm: Mutex::new(Vec::new()),
         });
         let clock = ManualClock::new();
         let recorder = Arc::new(Recorder::default());
@@ -171,6 +192,7 @@ impl Fixture {
         let mut setup = Setup::new(store.clone(), root, notify);
         setup.launcher = Arc::clone(&launcher) as Arc<dyn Launch>;
         setup.hooks = Arc::clone(&recorder) as Arc<dyn Hooks>;
+        setup.library = library;
         setup.clock = Arc::clone(&clock) as Arc<dyn Clock>;
         setup.tracker = Some(TrackerKey::new("example-tracker").unwrap());
         let service = DownloadService::new(setup);
@@ -186,7 +208,7 @@ impl Fixture {
 
     /// The service as a new app start finds it: the old one shut down,
     /// a new one on the same database and engine root.
-    fn restart(self) -> Self {
+    pub(crate) fn restart(self) -> Self {
         self.service.shutdown();
         let Self { dir, store, .. } = self;
         let next = Self::on(dir, store);
@@ -194,7 +216,7 @@ impl Fixture {
         next
     }
 
-    fn root(&self) -> PathBuf {
+    pub(crate) fn root(&self) -> PathBuf {
         self.dir.path().join("Manga").join(".engine")
     }
 
@@ -210,7 +232,7 @@ impl Fixture {
 
     /// Writes the selected files of `id` in its engine folder, at their
     /// sizes, as the engine leaves a complete download.
-    fn write_files(&self, id: DownloadId) {
+    pub(crate) fn write_files(&self, id: DownloadId) {
         let folder = self.root().join(self.hash(id).to_string());
         for file in self.store.download_files(id).unwrap() {
             if file.selected {
@@ -229,7 +251,7 @@ impl Fixture {
             .join(file.rel_path)
     }
 
-    fn manga(&self) -> PathBuf {
+    pub(crate) fn manga(&self) -> PathBuf {
         self.dir.path().join("Manga")
     }
 
@@ -237,7 +259,7 @@ impl Fixture {
         self.launcher.launches.load(Ordering::SeqCst)
     }
 
-    fn start(&self, seed: u8) -> DownloadId {
+    pub(crate) fn start(&self, seed: u8) -> DownloadId {
         let m = metainfo(seed);
         self.service
             .start(StartRequest {
@@ -249,17 +271,18 @@ impl Fixture {
                     id: RemoteId(4242),
                 }),
                 local_work: None,
+                work_title: Some("Example Manga".into()),
                 feed: Some("feed-example".into()),
                 release_title: "Example Manga v01-02".into(),
             })
             .unwrap()
     }
 
-    fn stored(&self, id: DownloadId) -> Download {
+    pub(crate) fn stored(&self, id: DownloadId) -> Download {
         self.store.download(id).unwrap().unwrap()
     }
 
-    fn hash(&self, id: DownloadId) -> InfoHash {
+    pub(crate) fn hash(&self, id: DownloadId) -> InfoHash {
         self.stored(id).info_hash
     }
 }
@@ -564,6 +587,7 @@ fn a_start_cut_short_before_the_engine_got_it_finishes() {
                 release_title: "Example Manga v01".into(),
                 target: None,
                 work: None,
+                work_title: None,
                 added_at: Timestamp::from_millis(1),
             },
             files,
@@ -645,7 +669,7 @@ fn bytes_sent_add_up_across_runs() {
 }
 
 #[test]
-fn an_engine_failure_is_kept_in_its_own_words_and_stops_the_engine() {
+fn an_engine_failure_is_kept_but_shown_in_our_words_and_stops_the_engine() {
     let fx = Fixture::new();
     let id = fx.start(18);
     let engine = fx.launcher.engine();
@@ -660,8 +684,9 @@ fn an_engine_failure_is_kept_in_its_own_words_and_stops_the_engine() {
         Some(FailureReason::Engine("write failed".into()))
     );
     assert!(!fx.service.engine_running());
+    // The engine's words stay in the database, never on screen.
     let message = reason(&d).unwrap().message(&english());
-    assert!(message.contains("write failed"), "{message}");
+    assert_eq!(message, "The download engine stopped it.");
 }
 
 #[test]
@@ -680,6 +705,7 @@ fn no_space_refuses_the_start_in_our_own_words_and_keeps_nothing() {
             selected: vec![0],
             work: None,
             local_work: None,
+            work_title: None,
             feed: None,
             release_title: "Example Manga v01".into(),
         })
@@ -716,6 +742,7 @@ fn a_source_and_metadata_that_disagree_are_refused() {
             selected: vec![0],
             work: None,
             local_work: None,
+            work_title: None,
             feed: None,
             release_title: "Example Manga".into(),
         })
@@ -731,6 +758,7 @@ fn a_source_and_metadata_that_disagree_are_refused() {
                 selected,
                 work: None,
                 local_work: None,
+                work_title: None,
                 feed: None,
                 release_title: "Example Manga".into(),
             })
@@ -753,6 +781,7 @@ fn the_same_torrent_twice_is_one_download() {
             selected: vec![0],
             work: None,
             local_work: None,
+            work_title: None,
             feed: None,
             release_title: "Example Manga".into(),
         })
@@ -833,6 +862,7 @@ fn a_magnet_download_keeps_its_link_and_its_metadata() {
             selected: vec![1],
             work: None,
             local_work: None,
+            work_title: None,
             feed: Some("feed-example".into()),
             release_title: "Example Manga v02".into(),
         })
@@ -959,9 +989,10 @@ fn an_engine_done_seeding_maps_by_how_far_the_download_got() {
 
 /// Moves a complete download to `seeding` behind the service's back, as
 /// placement (PR 12) will, and starts the app again.
-fn seeding_download(fx: Fixture, seed: u8) -> (Fixture, DownloadId) {
+pub(crate) fn seeding_download(fx: Fixture, seed: u8) -> (Fixture, DownloadId) {
     let id = complete_download(&fx, seed);
     fx.service.shutdown();
+    fx.store.download_set_library_root(id, &fx.manga()).unwrap();
     fx.store
         .download_set_state(id, DownloadState::Seeding, None, Timestamp::from_millis(2))
         .unwrap();
@@ -983,6 +1014,185 @@ fn a_download_done_seeding_is_done_and_leaves_the_engine() {
         "engine copy gone"
     );
     assert!(!fx.service.engine_running(), "nothing left to do");
+}
+
+#[test]
+fn stopping_seeding_makes_it_done_at_once_and_drops_the_engine_copy() {
+    let (fx, id) = seeding_download(Fixture::new(), 75);
+    let hash = fx.hash(id);
+    fx.service.stop_seeding(id).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Done);
+    let row = fx.service.rows().remove(0);
+    assert_eq!(row.download.state, DownloadState::Done);
+    assert_eq!(row.live, None, "no engine numbers on a done download");
+    assert!(
+        !fx.root().join(hash.to_string()).exists(),
+        "engine copy gone"
+    );
+    assert!(!fx.service.engine_running(), "nothing left to do");
+    assert!(
+        matches!(fx.service.stop_seeding(id), Err(DownloadError::NotPausable)),
+        "only a seeding download"
+    );
+}
+
+#[test]
+fn a_link_conflict_shows_until_the_user_keeps_the_link() {
+    let (fx, id) = seeding_download(Fixture::new(), 76);
+    assert!(!fx.service.rows()[0].download.link_conflict);
+    let lists = fx.recorder.lists.lock().unwrap().len();
+    fx.service.note_conflict(id);
+    assert!(fx.service.rows()[0].download.link_conflict);
+    assert!(
+        fx.recorder.lists.lock().unwrap().len() > lists,
+        "the screens hear of it"
+    );
+    fx.service.keep_link(id).unwrap();
+    assert!(!fx.service.rows()[0].download.link_conflict);
+    assert!(matches!(
+        fx.service.keep_link(DownloadId::from_raw(9999)),
+        Err(DownloadError::NotFound)
+    ));
+}
+
+/// Placement does not run again for a placed download, so the conflict
+/// it found is kept with the download, and so is the user's answer.
+#[test]
+fn a_link_conflict_is_still_shown_after_a_restart_until_kept() {
+    let (fx, id) = seeding_download(Fixture::new(), 77);
+    fx.service.note_conflict(id);
+    assert!(fx.stored(id).link_conflict, "stored");
+    let fx = fx.restart();
+    assert!(fx.service.rows()[0].download.link_conflict, "shown again");
+    fx.service.keep_link(id).unwrap();
+    assert!(!fx.stored(id).link_conflict);
+    let fx = fx.restart();
+    assert!(
+        !fx.service.rows()[0].download.link_conflict,
+        "kept for good"
+    );
+}
+
+#[test]
+fn a_moved_engine_root_is_told_to_the_hooks() {
+    let fx = Fixture::new();
+    let other = fx.dir.path().join("Other").join(".engine");
+    assert!(fx.service.set_engine_root(other.clone()).is_err());
+    assert!(
+        fx.recorder.moved.lock().unwrap().is_empty(),
+        "a refused move tells nothing"
+    );
+    fx.service.reconcile().unwrap();
+    fx.service.set_engine_root(other.clone()).unwrap();
+    assert_eq!(*fx.recorder.moved.lock().unwrap(), [other]);
+}
+
+/// A new downloads folder takes the downloads started after it, and only
+/// once nothing lives in the old engine root (ADR 0020).
+#[test]
+fn the_engine_root_moves_only_while_nothing_uses_it() {
+    let fx = Fixture::new();
+    let other = fx.dir.path().join("Other").join(".engine");
+    assert!(
+        matches!(
+            fx.service.set_engine_root(other.clone()),
+            Err(DownloadError::RootInUse)
+        ),
+        "not before the downloads are loaded"
+    );
+    fx.service.reconcile().unwrap();
+    let (fx, id) = seeding_download(fx, 73);
+    assert!(matches!(
+        fx.service.set_engine_root(other.clone()),
+        Err(DownloadError::RootInUse)
+    ));
+    assert_eq!(fx.service.engine_root(), fx.root(), "unchanged");
+    let hash = fx.hash(id);
+    fx.launcher.engine().stop_seeding(hash).unwrap();
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).state, DownloadState::Done);
+    fx.service.set_engine_root(other.clone()).unwrap();
+    assert_eq!(fx.service.engine_root(), other);
+
+    let next = fx.start(74);
+    assert!(
+        other.join(fx.hash(next).to_string()).is_dir(),
+        "the new download is in the new root"
+    );
+    assert!(
+        matches!(
+            fx.service.set_engine_root(fx.root()),
+            Err(DownloadError::RootInUse)
+        ),
+        "and holds it there"
+    );
+}
+
+/// The caps the service reports are the ones the engine applies, raised
+/// to the smallest that works, whether or not the engine runs.
+#[test]
+fn the_service_reports_raised_caps() {
+    let fx = Fixture::new();
+    fx.service.reconcile().unwrap();
+    let low = NetworkSettings {
+        rate_limits: torrent::RateLimits::from_bytes_per_second(1024, 0),
+        ..NetworkSettings::default()
+    };
+    fx.service.set_network(low.clone()).unwrap();
+    let raised = torrent::RateLimits::from_bytes_per_second(torrent::MIN_RATE_LIMIT, 0);
+    assert_eq!(fx.service.network().rate_limits, raised, "stopped");
+    let (fx, _) = seeding_download(fx, 75);
+    fx.service.set_network(low).unwrap();
+    assert!(fx.service.engine_running());
+    assert_eq!(fx.service.network().rate_limits, raised, "running");
+    assert_eq!(fx.launcher.engine().network().rate_limits, raised);
+}
+
+/// A paused or failed download keeps its files in the engine root, with
+/// the engine stopped: the root stays where it is.
+#[test]
+fn a_paused_or_failed_download_holds_the_engine_root() {
+    let fx = Fixture::new();
+    fx.service.reconcile().unwrap();
+    let other = fx.dir.path().join("Other").join(".engine");
+    let id = fx.start(77);
+    fx.service.pause(id).unwrap();
+    assert!(!fx.service.engine_running(), "nothing needs it");
+    assert!(matches!(
+        fx.service.set_engine_root(other.clone()),
+        Err(DownloadError::RootInUse)
+    ));
+    fs::remove_dir_all(fx.root().join(fx.hash(id).to_string())).unwrap();
+    let fx = fx.restart();
+    assert_eq!(fx.stored(id).state, DownloadState::Failed);
+    assert!(!fx.service.engine_running());
+    assert!(matches!(
+        fx.service.set_engine_root(other),
+        Err(DownloadError::RootInUse)
+    ));
+    assert_eq!(fx.service.engine_root(), fx.root(), "unchanged");
+}
+
+/// Settings the running engine refused are not the ones the next engine
+/// starts with: that one would fail to start the same way.
+#[test]
+fn network_settings_the_engine_refuses_are_not_kept() {
+    let (fx, id) = seeding_download(Fixture::new(), 76);
+    let refused = NetworkSettings {
+        dht: true,
+        ..NetworkSettings::default()
+    };
+    fx.launcher.engine().fail_next(EngineError::Cancelled);
+    assert!(fx.service.set_network(refused).is_err());
+    assert!(!fx.service.network().dht, "the running engine's");
+    let hash = fx.hash(id);
+    fx.launcher.engine().stop_seeding(hash).unwrap();
+    fx.service.pump_now();
+    assert!(!fx.service.engine_running());
+    assert!(
+        !fx.service.network().dht,
+        "the next engine starts with the settings that worked"
+    );
 }
 
 #[test]
@@ -1124,6 +1334,7 @@ fn request(seed: u8) -> StartRequest {
         selected: vec![0],
         work: None,
         local_work: None,
+        work_title: None,
         feed: None,
         release_title: "Example Manga".into(),
     }
@@ -1228,7 +1439,7 @@ fn a_download_removed_while_the_folder_is_missing_is_cleaned_up_later() {
 }
 
 /// A complete download, as the engine leaves it on disk, and placing.
-fn complete_download(fx: &Fixture, seed: u8) -> DownloadId {
+pub(crate) fn complete_download(fx: &Fixture, seed: u8) -> DownloadId {
     let id = fx.start(seed);
     fx.write_files(id);
     fx.launcher.engine().complete(fx.hash(id)).unwrap();
@@ -1422,7 +1633,7 @@ struct SlowLauncher {
 }
 
 impl Launch for SlowLauncher {
-    fn launch(&self, _: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
+    fn launch(&self, _: &Path, _: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
         let mut last = self.last_stopped.lock().unwrap();
         let before = last.as_ref().is_none_or(|s| s.load(Ordering::SeqCst));
         self.before.lock().unwrap().push(before);
@@ -1509,6 +1720,7 @@ fn a_start_cut_short_inside_the_engine_finishes() {
                 release_title: "Example Manga v01".into(),
                 target: None,
                 work: None,
+                work_title: None,
                 added_at: Timestamp::from_millis(1),
             },
             new_files(&m, &[0]).unwrap(),
@@ -1518,4 +1730,488 @@ fn a_start_cut_short_inside_the_engine_finishes() {
     let d = fx.stored(added.id);
     assert_eq!(d.state, DownloadState::Downloading, "{:?}", d.error);
     assert_eq!(fx.launcher.engine().stats().len(), 1);
+}
+
+#[test]
+fn a_placed_download_seeds() {
+    let fx = Fixture::new();
+    fx.service.reconcile().unwrap();
+    let id = complete_download(&fx, 80);
+    fx.service.hold(id, FailureReason::NoSpaceToPlace);
+    assert_eq!(
+        fx.service.rows()[0].held,
+        Some(FailureReason::NoSpaceToPlace)
+    );
+    fx.service.placed(id).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Seeding);
+    assert_eq!(fx.service.rows()[0].held, None, "no longer held");
+    assert!(fx.service.engine_running(), "it seeds");
+    // Placed again, as a late second run would: nothing changes.
+    fx.service.placed(id).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Seeding);
+}
+
+#[test]
+fn a_download_the_engine_finished_while_placing_is_done_once_placed() {
+    let fx = Fixture::new();
+    fx.service.reconcile().unwrap();
+    let id = complete_download(&fx, 81);
+    let hash = fx.hash(id);
+    fx.launcher.engine().stop_seeding(hash).unwrap();
+    fx.service.pump_now();
+    assert_eq!(
+        fx.stored(id).state,
+        DownloadState::Placing,
+        "placement not over"
+    );
+    fx.service.placed(id).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Done);
+    assert!(
+        !fx.root().join(hash.to_string()).exists(),
+        "engine copy gone"
+    );
+    assert!(!fx.service.engine_running(), "nothing left to do");
+}
+
+#[test]
+fn a_held_placement_runs_again_on_a_retry() {
+    let fx = Fixture::new();
+    fx.service.reconcile().unwrap();
+    let id = complete_download(&fx, 82);
+    fx.service.hold(id, FailureReason::NotPlaced);
+    fx.service.retry_placement(id).unwrap();
+    assert_eq!(fx.service.rows()[0].held, None);
+    assert_eq!(*fx.recorder.complete.lock().unwrap(), vec![id, id]);
+    fx.service.placed(id).unwrap();
+    assert!(matches!(
+        fx.service.retry_placement(id),
+        Err(DownloadError::NotResumable)
+    ));
+}
+
+#[test]
+fn held_reasons_are_never_stored_but_are_worded() {
+    let i18n = english();
+    for reason in [FailureReason::NoSpaceToPlace, FailureReason::NotPlaced] {
+        assert_eq!(FailureReason::from_stored(&reason.to_stored()), reason);
+        let text = reason.message(&i18n);
+        assert!(
+            !text.is_empty() && !text.contains("download-held"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_done_downloads_engine_copy_is_removed_again_on_a_timer() {
+    let fx = Fixture::new();
+    fx.service.reconcile().unwrap();
+    let id = complete_download(&fx, 83);
+    // Something else keeps the engine running.
+    let _other = fx.start(84);
+    let hash = fx.hash(id);
+    let engine = fx.launcher.engine();
+    engine.stop_seeding(hash).unwrap();
+    fx.service.pump_now();
+    engine.fail_next(EngineError::Io(
+        "delete the download's folder",
+        io::ErrorKind::Other,
+    ));
+    fx.service.placed(id).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Done);
+    let folder = fx.root().join(hash.to_string());
+    assert!(folder.exists(), "the removal failed");
+    fx.service.pump_now();
+    assert!(folder.exists(), "not before the interval");
+    fx.clock.advance(REMOVAL_RETRY);
+    fx.service.pump_now();
+    assert!(!folder.exists(), "tried again while the engine runs");
+    fx.clock.advance(REMOVAL_RETRY);
+    fx.service.pump_now();
+    assert!(fx.service.engine_running());
+}
+
+/// A disk with room to spare.
+struct Roomy;
+
+impl crate::services::placement::Disk for Roomy {
+    fn free_bytes(&self, _: &Path) -> io::Result<u64> {
+        Ok(u64::MAX / 2)
+    }
+}
+
+#[test]
+fn a_download_goes_from_the_engine_into_the_library_and_out_again() {
+    use crate::services::placement::{Link, Placement, PlacementSetup};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
+    let placement = Placement::new(PlacementSetup {
+        store: store.clone(),
+        downloads_folder: dir.path().join("Manga"),
+        engine_root: dir.path().join("Manga/.engine"),
+        disk: Arc::new(Roomy),
+        scanned: Arc::new(|| {}),
+    });
+    let fx = Fixture::on_with(dir, store, Arc::clone(&placement) as Arc<dyn LibraryCopy>);
+    placement.attach(&fx.service);
+    fx.service.reconcile().unwrap();
+    let scratch = fx.dir.path().join("book.cbz");
+    crate::cbz::write_cbz(&scratch, 2, 20, 30, None);
+    let book = fs::read(&scratch).unwrap();
+    let m = Metainfo::from_torrent(&torrent_bytes(
+        "Example Manga",
+        &[("Example Manga v01.cbz", book.len()), ("readme.txt", 10)],
+        85,
+    ))
+    .unwrap();
+    let id = fx
+        .service
+        .start(StartRequest {
+            source: Source::Torrent(m.clone()),
+            metainfo: m,
+            selected: vec![0, 1],
+            work: Some(WorkKey {
+                kind: RemoteKind::Manga,
+                id: RemoteId(4242),
+            }),
+            local_work: None,
+            work_title: Some("Example Manga".into()),
+            feed: None,
+            release_title: "Example Manga v01".into(),
+        })
+        .unwrap();
+    let folder = fx.root().join(fx.hash(id).to_string());
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("Example Manga v01.cbz"), &book).unwrap();
+    fs::write(folder.join("readme.txt"), b"0123456789").unwrap();
+    fx.launcher.engine().complete(fx.hash(id)).unwrap();
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).state, DownloadState::Placing);
+
+    // What the hook's thread runs, here on the test's own.
+    let placed = placement.place(id).unwrap();
+    assert_eq!(placed.link, Link::Linked);
+    placement.run(id);
+    let d = fx.stored(id);
+    assert_eq!(d.state, DownloadState::Seeding);
+    assert_eq!(d.work, placed.work);
+    let library = fx.manga().join("Example Manga/Example Manga v01.cbz");
+    assert_eq!(fs::read(&library).unwrap(), book);
+    let link = fx
+        .store
+        .link(
+            placed.work.unwrap(),
+            &TrackerKey::new("example-tracker").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(link.remote_id.as_str(), "4242");
+
+    fx.service.remove(id, true).unwrap();
+    assert!(!library.exists(), "the library copy went");
+    assert!(
+        !fx.manga().join("Example Manga").exists(),
+        "and the folder Teno made"
+    );
+    assert!(!folder.exists(), "and the engine copy");
+    assert!(fx.store.download(id).unwrap().is_none(), "purged");
+}
+
+/// A magnet link for `m`, naming no tracker.
+fn magnet_of(m: &Metainfo) -> domain::magnet::Magnet {
+    domain::magnet::Magnet::parse(&format!("magnet:?xt=urn:btih:{}", m.info_hashes.primary()))
+        .unwrap()
+}
+
+#[test]
+fn a_torrent_file_is_inspected_without_the_engine() {
+    let fx = Fixture::new();
+    let m = metainfo(30);
+    let read = fx
+        .service
+        .inspect(Source::Torrent(m.clone()), &Cancel::new())
+        .unwrap();
+    assert_eq!(read, m);
+    assert_eq!(fx.launches(), 0, "no engine for a file already read");
+    assert!(!fx.root().exists(), "nothing created");
+}
+
+#[test]
+fn a_magnet_link_runs_the_engine_only_while_its_metadata_is_awaited() {
+    let fx = Fixture::new();
+    let m = metainfo(31);
+    fx.launcher.swarm.lock().unwrap().push(m.clone());
+    fx.service
+        .set_network(NetworkSettings {
+            dht: true,
+            ..NetworkSettings::default()
+        })
+        .unwrap();
+    let read = fx
+        .service
+        .inspect(Source::Magnet(magnet_of(&m)), &Cancel::new())
+        .unwrap();
+    assert_eq!(read.info_hashes, m.info_hashes);
+    assert_eq!(read.files, m.files);
+    assert_eq!(fx.launches(), 1);
+    assert!(
+        !fx.service.engine_running(),
+        "stopped once nothing needs it"
+    );
+    assert!(fx.root().is_dir(), "the first download's folders are made");
+
+    // The metadata starts the download as read.
+    let id = fx
+        .service
+        .start(StartRequest {
+            source: Source::Magnet(magnet_of(&m)),
+            metainfo: read,
+            selected: vec![1],
+            work: None,
+            local_work: None,
+            work_title: None,
+            feed: None,
+            release_title: "Example Manga v02".into(),
+        })
+        .unwrap();
+    let files = fx.store.download_files(id).unwrap();
+    assert_eq!(
+        files.iter().map(|f| f.selected).collect::<Vec<_>>(),
+        [false, true, false]
+    );
+}
+
+#[test]
+fn a_metadata_wait_ends_when_cancelled_and_without_a_way_to_peers() {
+    let fx = Fixture::new();
+    let m = metainfo(32);
+    // No tracker, no DHT: nowhere to ask.
+    let err = fx
+        .service
+        .inspect(Source::Magnet(magnet_of(&m)), &Cancel::new())
+        .unwrap_err();
+    assert!(
+        matches!(err, DownloadError::Engine(EngineError::NoPeerSource)),
+        "{err:?}"
+    );
+    assert!(err.message(&english()).contains("DHT"));
+    assert!(!fx.service.engine_running());
+
+    fx.service
+        .set_network(NetworkSettings {
+            dht: true,
+            ..NetworkSettings::default()
+        })
+        .unwrap();
+    let cancel = Cancel::new();
+    let service = Arc::clone(&fx.service);
+    let (waiting, stop) = (cancel.clone(), cancel.clone());
+    let wait = std::thread::spawn(move || service.inspect(Source::Magnet(magnet_of(&m)), &waiting));
+    // The engine runs for the wait, and is not stopped under it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fx.service.engine_running() {
+        assert!(Instant::now() < deadline, "the engine never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    stop.cancel();
+    let err = wait.join().unwrap().unwrap_err();
+    assert!(
+        matches!(err, DownloadError::Engine(EngineError::Cancelled)),
+        "{err:?}"
+    );
+    assert!(!fx.service.engine_running(), "stopped after the wait");
+}
+
+#[test]
+fn the_engine_runs_until_the_last_metadata_wait_ends() {
+    let fx = Fixture::new();
+    fx.service
+        .set_network(NetworkSettings {
+            dht: true,
+            ..NetworkSettings::default()
+        })
+        .unwrap();
+    // Never published: each wait lasts until it is cancelled.
+    let wait = |m: Metainfo| {
+        let cancel = Cancel::new();
+        let (service, waiting) = (Arc::clone(&fx.service), cancel.clone());
+        let thread =
+            std::thread::spawn(move || service.inspect(Source::Magnet(magnet_of(&m)), &waiting));
+        (cancel, thread)
+    };
+    let (stop_a, wait_a) = wait(metainfo(34));
+    let (stop_b, wait_b) = wait(metainfo(35));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fx.service.lock().inspecting < 2 {
+        assert!(Instant::now() < deadline, "the waits never began");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Any other action stops an idle engine: not one a wait needs.
+    let missing = DownloadId::from_raw(999);
+    assert!(fx.service.pause(missing).is_err());
+    assert!(fx.service.engine_running(), "kept for the waits");
+    stop_a.cancel();
+    assert!(matches!(
+        wait_a.join().unwrap(),
+        Err(DownloadError::Engine(EngineError::Cancelled))
+    ));
+    assert!(fx.service.engine_running(), "kept for the other wait");
+    assert!(fx.service.pause(missing).is_err());
+    assert!(fx.service.engine_running());
+    stop_b.cancel();
+    assert!(wait_b.join().unwrap().is_err());
+    assert!(!fx.service.engine_running(), "stopped after the last one");
+    assert_eq!(fx.launches(), 1, "one engine for both");
+}
+
+#[test]
+fn a_v2_only_torrent_is_refused_before_the_file_list() {
+    let fx = Fixture::new();
+    let mut m = metainfo(33);
+    // Only a v1 hash makes it one the engine can download.
+    m.info_hashes = domain::download::InfoHashes::from_v2([7; 32]);
+    let err = fx
+        .service
+        .inspect(Source::Torrent(m), &Cancel::new())
+        .unwrap_err();
+    assert!(
+        matches!(err, DownloadError::Engine(EngineError::Unsupported(_))),
+        "{err:?}"
+    );
+    assert_eq!(fx.launches(), 0);
+}
+
+#[test]
+fn the_engines_own_words_never_reach_the_user() {
+    let words = "secret-file v01.cbz at tracker.example.test";
+    let engine_errors = [
+        EngineError::Metainfo(torrent::metainfo::MetainfoError::TooLarge),
+        EngineError::Unsupported("v2-only torrents"),
+        EngineError::NoPeerSource,
+        EngineError::MetadataTimeout,
+        EngineError::Cancelled,
+        EngineError::Mismatch("metainfo"),
+        EngineError::AlreadyAdded,
+        EngineError::NotFound,
+        EngineError::InvalidSelection,
+        EngineError::FolderExists,
+        EngineError::Finished,
+        EngineError::NotComplete,
+        EngineError::NoSpace {
+            needed: 2 << 30,
+            available: 1 << 30,
+        },
+        EngineError::UnsafeRoot("not ours"),
+        EngineError::Io("write the state", std::io::ErrorKind::PermissionDenied),
+        EngineError::Settings("listen ports"),
+        EngineError::Engine(words.into()),
+        EngineError::Panicked,
+        EngineError::Stopped,
+    ];
+    for lang in ["en", "es"] {
+        let i18n = I18n::new(lang);
+        let mut errors: Vec<DownloadError> = engine_errors
+            .iter()
+            .cloned()
+            .map(DownloadError::Engine)
+            .collect();
+        errors.extend([
+            DownloadError::RootInUse,
+            DownloadError::Mismatch,
+            DownloadError::InvalidSelection,
+            DownloadError::Feed(SearchError::Status(500)),
+            DownloadError::Store(storage::Error::NotFound {
+                what: "work",
+                id: 1,
+            }),
+        ]);
+        for e in &errors {
+            let text = e.message(&i18n);
+            assert!(
+                !text.starts_with("download-"),
+                "{lang}: {e:?} has no message"
+            );
+            assert!(!text.contains("secret"), "{lang}: {text}");
+            assert!(!text.contains('{'), "{lang}: {text}");
+            if !matches!(e, DownloadError::Engine(EngineError::Engine(_))) {
+                assert!(!text.contains(&e.to_string()), "{lang}: {text}");
+            }
+        }
+        let failed = FailureReason::Engine(words.into()).message(&i18n);
+        assert!(
+            !failed.contains("secret") && !failed.contains('{'),
+            "{lang}: {failed}"
+        );
+        assert!(!failed.starts_with("download-"), "{lang}: {failed}");
+    }
+    // Each error says its own thing.
+    let en = english();
+    let timeout = DownloadError::Engine(EngineError::MetadataTimeout).message(&en);
+    let no_peers = DownloadError::Engine(EngineError::NoPeerSource).message(&en);
+    assert_ne!(timeout, no_peers);
+    assert!(
+        DownloadError::Engine(EngineError::NoSpace {
+            needed: 2 << 30,
+            available: 1 << 30,
+        })
+        .message(&en)
+        .contains("2.0 GiB")
+    );
+}
+
+/// A complete download with its first file recorded as placed in
+/// `<root>/<folder>/v01.cbz`, as placement leaves it.
+fn placed_in(fx: &Fixture, seed: u8, root: &Path, folder: &str) -> DownloadId {
+    let id = complete_download(fx, seed);
+    fx.store.download_set_library_root(id, root).unwrap();
+    let path = Path::new(folder).join("v01.cbz");
+    fx.store.download_intend_placement(id, 0, &path).unwrap();
+    fx.store
+        .download_mark_file(
+            id,
+            0,
+            domain::download::Placement::Placed(domain::download::PlacedFile {
+                path,
+                modified: domain::time::Timestamp::from_millis(1),
+                hash: domain::library::ContentHash::from_bytes([7; 32]),
+            }),
+        )
+        .unwrap();
+    id
+}
+
+/// Open folder opens a folder of ours: under the recorded library root,
+/// as the disk has it now, never where a link put in its place points.
+#[test]
+fn the_library_folder_stays_inside_the_recorded_root() {
+    let fx = Fixture::new();
+    let manga = fx.manga();
+    let id = placed_in(&fx, 80, &manga, "Example Manga");
+    assert_eq!(fx.service.library_folder(id).unwrap(), None, "not made yet");
+    fs::create_dir_all(manga.join("Example Manga")).unwrap();
+    let real = fs::canonicalize(manga.join("Example Manga")).unwrap();
+    assert_eq!(fx.service.library_folder(id).unwrap(), Some(real));
+
+    // The work folder replaced by a link to somewhere else.
+    let outside = fx.dir.path().join("Elsewhere");
+    fs::create_dir_all(&outside).unwrap();
+    fs::remove_dir(manga.join("Example Manga")).unwrap();
+    std::os::unix::fs::symlink(&outside, manga.join("Example Manga")).unwrap();
+    assert_eq!(
+        fx.service.library_folder(id).unwrap(),
+        None,
+        "a link out of the root is refused"
+    );
+
+    // A root that is itself a link, as a library on another disk, is
+    // read where it really is.
+    let disk = fx.dir.path().join("Disk");
+    fs::create_dir_all(disk.join("Example Other")).unwrap();
+    let linked = fx.dir.path().join("Linked");
+    std::os::unix::fs::symlink(&disk, &linked).unwrap();
+    let other = placed_in(&fx, 81, &linked, "Example Other");
+    assert_eq!(
+        fx.service.library_folder(other).unwrap(),
+        Some(fs::canonicalize(disk.join("Example Other")).unwrap())
+    );
 }

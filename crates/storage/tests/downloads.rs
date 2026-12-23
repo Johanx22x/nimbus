@@ -30,6 +30,7 @@ fn new(seed: u8, source: DownloadSource) -> NewDownload {
             remote_id: RemoteId::new("101").unwrap(),
         }),
         work: None,
+        work_title: Some("Example Series".into()),
         added_at: at(1_000),
     }
 }
@@ -106,6 +107,7 @@ fn a_torrent_is_queued_with_its_files_and_selected_bytes() {
     assert_eq!((d.downloaded, d.uploaded), (0, 0));
     assert_eq!(d.info_hash, InfoHash::V1([1; 20]));
     assert_eq!(d.target.unwrap().remote_id.as_str(), "101");
+    assert_eq!(d.work_title.as_deref(), Some("Example Series"));
     assert_eq!(
         fx.store.download_torrent(id).unwrap().unwrap(),
         b"d4:infod4:name1:aee"
@@ -190,6 +192,12 @@ fn bad_input_is_refused_before_it_is_stored() {
     cases.push((d, Vec::new()));
     let mut d = torrent(4);
     d.release_title = "Example\u{feff} Series".into();
+    cases.push((d, Vec::new()));
+    let mut d = torrent(4);
+    d.work_title = Some("Example\u{202e} Series".into());
+    cases.push((d, Vec::new()));
+    let mut d = torrent(4);
+    d.work_title = Some(String::new());
     cases.push((d, Vec::new()));
     let mut d = torrent(4);
     d.feed = Some("f".repeat(65));
@@ -463,10 +471,12 @@ fn long_titles_are_cut_on_a_character_boundary() {
     // Two bytes a character, so a cut by bytes would split one.
     d.release_title = "é".repeat(600);
     d.name = "名".repeat(513);
+    d.work_title = Some("題".repeat(700));
     let id = add(&fx.store, &d, Vec::new());
     let stored = fx.store.download(id).unwrap().unwrap();
     assert_eq!(stored.release_title, "é".repeat(512));
     assert_eq!(stored.name, "名".repeat(512));
+    assert_eq!(stored.work_title, Some("題".repeat(512)));
 }
 
 #[test]
@@ -518,45 +528,103 @@ fn a_removed_download_can_be_added_again_before_it_is_purged() {
 fn the_folders_teno_created_are_recorded() {
     let fx = Fixture::new();
     let s = &fx.store;
+    let root = Path::new("/srv/Manga");
+    let other = Path::new("/srv/Other");
     assert_eq!(
-        s.download_folders_created(MediaKind::Manga).unwrap(),
+        s.download_folders_created(MediaKind::Manga, root).unwrap(),
         Vec::<PathBuf>::new()
     );
-    s.download_folder_created(MediaKind::Manga, Path::new("Example Series"), at(1))
+    s.download_folder_created(MediaKind::Manga, root, Path::new("Example Series"), at(1))
         .unwrap();
-    s.download_folder_created(MediaKind::Manga, Path::new("./Example Series"), at(2))
+    s.download_folder_created(MediaKind::Manga, root, Path::new("./Example Series"), at(2))
         .unwrap();
-    s.download_folder_created(MediaKind::Manga, Path::new("Another Example"), at(3))
+    s.download_folder_created(MediaKind::Manga, root, Path::new("Another Example"), at(3))
         .unwrap();
     assert_eq!(
-        s.download_folders_created(MediaKind::Manga).unwrap(),
+        s.download_folders_created(MediaKind::Manga, root).unwrap(),
         [
             PathBuf::from("Another Example"),
             PathBuf::from("Example Series")
         ]
     );
     assert_eq!(
-        s.download_folders_created(MediaKind::Anime).unwrap(),
+        s.download_folders_created(MediaKind::Anime, root).unwrap(),
         Vec::<PathBuf>::new()
     );
     for bad in ["../outside", "/abs", ""] {
         assert!(matches!(
-            s.download_folder_created(MediaKind::Manga, Path::new(bad), at(4)),
+            s.download_folder_created(MediaKind::Manga, root, Path::new(bad), at(4)),
             Err(Error::Invalid(_))
         ));
     }
     assert!(
-        s.download_folder_forget(MediaKind::Manga, Path::new("Example Series"))
+        s.download_folder_forget(MediaKind::Manga, root, Path::new("Example Series"))
             .unwrap()
     );
     assert!(
-        !s.download_folder_forget(MediaKind::Manga, Path::new("Example Series"))
+        !s.download_folder_forget(MediaKind::Manga, root, Path::new("Example Series"))
             .unwrap()
     );
     assert_eq!(
-        s.download_folders_created(MediaKind::Manga).unwrap(),
+        s.download_folders_created(MediaKind::Manga, root).unwrap(),
         [PathBuf::from("Another Example")]
     );
+    // Each root keeps its own.
+    assert_eq!(
+        s.download_folders_created(MediaKind::Manga, other).unwrap(),
+        Vec::<PathBuf>::new()
+    );
+    assert!(
+        !s.download_folder_forget(MediaKind::Manga, other, Path::new("Another Example"))
+            .unwrap()
+    );
+    assert!(matches!(
+        s.download_folder_created(
+            MediaKind::Manga,
+            Path::new("relative"),
+            Path::new("x"),
+            at(5)
+        ),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn the_library_root_is_set_once() {
+    let fx = Fixture::new();
+    let id = add(&fx.store, &torrent(40), two_files());
+    assert_eq!(fx.store.download(id).unwrap().unwrap().library_root, None);
+    let first = fx
+        .store
+        .download_set_library_root(id, Path::new("/srv/Manga/"))
+        .unwrap();
+    assert_eq!(first, Path::new("/srv/Manga"));
+    // A later setting never moves what was placed.
+    let again = fx
+        .store
+        .download_set_library_root(id, Path::new("/srv/Other"))
+        .unwrap();
+    assert_eq!(again, Path::new("/srv/Manga"));
+    assert_eq!(
+        fx.store
+            .download(id)
+            .unwrap()
+            .unwrap()
+            .library_root
+            .as_deref(),
+        Some(Path::new("/srv/Manga"))
+    );
+    assert!(matches!(
+        fx.store
+            .download_set_library_root(id, Path::new("relative")),
+        Err(Error::Invalid(_))
+    ));
+    fx.store.download_remove(id, true).unwrap();
+    assert!(matches!(
+        fx.store
+            .download_set_library_root(id, Path::new("/srv/Manga")),
+        Err(Error::Invalid(_))
+    ));
 }
 
 #[test]
@@ -688,4 +756,26 @@ fn two_downloads_of_one_kind_never_claim_the_same_placed_file() {
     s.download_remove(first, false).unwrap();
     s.download_purge(first).unwrap();
     place(s, second, 0, path);
+}
+
+#[test]
+fn a_link_conflict_is_kept_until_cleared() {
+    let fx = Fixture::new();
+    let id = add(&fx.store, &torrent(41), two_files());
+    let stored = |fx: &Fixture| fx.store.download(id).unwrap().unwrap().link_conflict;
+    assert!(!stored(&fx), "none at first");
+    fx.store.download_set_link_conflict(id, true).unwrap();
+    assert!(stored(&fx));
+    fx.store.download_set_link_conflict(id, false).unwrap();
+    assert!(!stored(&fx));
+    fx.store.download_remove(id, false).unwrap();
+    assert!(matches!(
+        fx.store.download_set_link_conflict(id, true),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        fx.store
+            .download_set_link_conflict(DownloadId::from_raw(99), true),
+        Err(Error::NotFound { .. })
+    ));
 }

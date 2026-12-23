@@ -318,9 +318,9 @@ fn every_entry_is_a_tab_stop_and_opens_with_the_keyboard(cx: &mut TestAppContext
         let activity = root.read_with(cx, |r, _| r.activity().clone());
         let chip = activity.read_with(cx, |a, _| a.focus_handle().clone());
         let focused = |cx: &mut VisualTestContext| cx.update(|window, cx| window.focused(cx));
-        // The toggle, Search, five entries, then the activity mark.
+        // The toggle, Search, six entries, then the activity mark.
         let mut seen = Vec::new();
-        for _ in 0..7 {
+        for _ in 0..8 {
             cx.simulate_keystrokes("tab");
             let id = focused(cx).expect("something has focus");
             assert!(!seen.contains(&id), "{collapsed}: a new stop each time");
@@ -330,10 +330,10 @@ fn every_entry_is_a_tab_stop_and_opens_with_the_keyboard(cx: &mut TestAppContext
         cx.simulate_keystrokes("tab");
         assert!(
             cx.update(|window, _| chip.is_focused(window)),
-            "{collapsed}: the eighth stop is the activity"
+            "{collapsed}: the ninth stop is the activity"
         );
         // Back to Library (toggle, Search, Home, Library) and Enter.
-        cx.simulate_keystrokes("shift-tab shift-tab shift-tab shift-tab");
+        cx.simulate_keystrokes("shift-tab shift-tab shift-tab shift-tab shift-tab");
         press_enter(cx);
         assert_eq!(
             root.read_with(cx, |r, _| r.history().current()),
@@ -446,4 +446,57 @@ fn folding_redraws_what_changed(cx: &mut TestAppContext) {
     assert!(after.0 > hovered.0, "the sidebar drew the rail");
     assert!(after.1 > hovered.1, "the screen drew its wider room");
     assert!(bounds(cx, "list-current").left() < before_left);
+}
+
+#[gpui::test]
+fn downloads_has_an_entry_with_a_badge_for_those_on_their_way(cx: &mut TestAppContext) {
+    use crate::services::{activity::Download, worker::Event};
+    init(cx);
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    let services = cx.new(|_| Services::detached());
+    let given = services.clone();
+    let (root, cx) = cx.add_window_view(|window, cx| AppRoot::new(images, given, window, cx));
+    cx.simulate_resize(size(px(1280.0), px(800.0)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("nav-downloads").is_some(), "always there");
+    assert!(cx.debug_bounds("nav-downloads-badge").is_none());
+    let download = |id: u64, paused: bool| Download {
+        id,
+        name: format!("Example Manga v0{id}"),
+        progress: 0.5,
+        rate: 1_000_000,
+        peers: 4,
+        paused,
+        eta: None,
+    };
+    let list = vec![download(1, false), download(2, false), download(3, true)];
+    services.update(cx, |s, cx| s.apply(Event::Downloads(list), cx));
+    cx.run_until_parked();
+    let sidebar = root.read_with(cx, |r, _| r.sidebar().clone());
+    assert_eq!(
+        sidebar.read_with(cx, |s, _| s.active_downloads()),
+        2,
+        "paused ones are not counted"
+    );
+    let badge = bounds(cx, "nav-downloads-badge");
+    assert!(bounds(cx, "nav-downloads").contains(&badge.center()));
+    click(cx, "nav-downloads");
+    assert_eq!(
+        root.read_with(cx, |r, _| r.history().current()),
+        Route::Downloads
+    );
+    assert!(
+        cx.debug_bounds("downloads").is_some(),
+        "the screen is drawn"
+    );
+    let view = root.read_with(cx, |r, _| r.downloads_view().clone());
+    assert!(
+        view.read_with(cx, |v, _| v.items().is_empty()),
+        "no download service, no rows"
+    );
+    assert!(cx.debug_bounds("downloads-empty").is_some());
+    // Folded, the rail keeps the entry and drops the count.
+    cx.simulate_keystrokes("ctrl-b");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("nav-downloads-badge").is_none());
 }

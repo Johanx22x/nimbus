@@ -48,24 +48,37 @@
 //!   the same rate, and at once on a change of state.
 //! - **Completion is a hook**: when every selected file is received and
 //!   checked, the download moves to `placing` and
-//!   [`Hooks::files_complete`] runs (placement into the library is the
-//!   next step of the plan, PR 12). It runs again on each start for a
+//!   [`Hooks::files_complete`] runs: placement into the library
+//!   (`super::placement`). It runs again on each start for a
 //!   download still in `placing`, so placement must pick up where it
 //!   left off. The engine may finish seeding meanwhile
 //!   ([`TorrentState::Finished`]); the download then stays in `placing`,
-//!   and placement, once over, moves it to `done` and removes the
-//!   engine's copy rather than to `seeding`.
+//!   and placement, once over ([`DownloadService::placed`]), moves it to
+//!   `done` and removes the engine's copy rather than to `seeding`.
+//!   Placement that cannot finish now, as for want of space, leaves it in
+//!   `placing` with the reason shown ([`DownloadService::hold`]) until
+//!   the next start or [`DownloadService::retry_placement`].
 //! - **Seeding ends in the engine** (ADR 0019): a seeding download the
 //!   engine reports finished moves to `done`, and its torrent is removed
 //!   from the engine with the engine's copy of the files (ADR 0020); a
-//!   removal cut short is done again on the next start.
+//!   removal that fails is tried again every [`REMOVAL_RETRY`] while the
+//!   engine runs, and on the next start.
 //! - **Bytes sent are the engine's count**: it keeps one total per
 //!   torrent over every run, so the service writes it as it is.
 //! - **Removal** deletes the engine's folder always (ADR 0020), and the
-//!   library copy only when the user asks, which is placement's job: a
-//!   removed download whose library copy must go stays in the database
-//!   until that is done. A crash halfway through finishes the same way on
+//!   library copy only when the user asks, which is placement's job
+//!   ([`LibraryCopy`]), done before the engine's copy goes: a removed
+//!   download whose library copy must go stays in the database until
+//!   that is done. A crash halfway through finishes the same way on
 //!   the next start.
+//!
+//! - **A new downloads folder takes new downloads only**
+//!   ([`DownloadService::set_engine_root`]): the engine root moves only
+//!   while the engine is stopped and every download is done, so no
+//!   download is ever looked for in a folder it was not started in.
+//!   Placement moves with it ([`Hooks::root_moved`]): new downloads are
+//!   placed in the new folder, and placed ones stay read against the
+//!   folder they were placed into.
 //!
 //! Every method blocks on the database or the engine: call them off the
 //! UI thread. The engine's numbers arrive on a thread of the service's
@@ -74,7 +87,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use domain::download::{
@@ -92,8 +105,8 @@ use sources::search::{Release, SearchError, TorrentFile};
 use storage::Store;
 use torrent::metainfo::Metainfo;
 use torrent::{
-    AddRequest, Engine, EngineError, FREE_SPACE_MARGIN, Failure, NetworkSettings, RemoveData,
-    Session, SessionConfig, Source, Stats, TorrentState,
+    AddRequest, Cancel, Engine, EngineError, FREE_SPACE_MARGIN, Failure, InspectOptions,
+    NetworkSettings, RemoveData, SeedLimits, Session, SessionConfig, Source, Stats, TorrentState,
 };
 use tracker::sync::WorkKey;
 
@@ -101,7 +114,7 @@ use super::{activity, convert};
 use crate::i18n::I18n;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The shortest time between two writes of one download's byte counts,
 /// and between two updates of the UI that are not a change of state (M2
@@ -111,32 +124,175 @@ pub const WRITE_INTERVAL: Duration = Duration::from_secs(1);
 /// Starts an engine. The real one is [`SessionLauncher`]; tests give an
 /// in-memory one.
 pub trait Launch: Send + Sync {
-    /// Starts an engine with `network`, resuming what it saved.
+    /// Starts an engine on the engine root `root` with `network`,
+    /// resuming what it saved there.
     ///
     /// # Errors
     ///
     /// What starting the engine failed with.
-    fn launch(&self, network: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError>;
+    fn launch(
+        &self,
+        root: &Path,
+        network: &NetworkSettings,
+    ) -> Result<Arc<dyn Engine>, EngineError>;
 }
 
-/// Starts librqbit ([`Session`]) on an engine root.
-pub struct SessionLauncher {
-    root: PathBuf,
-}
+/// Starts librqbit ([`Session`]).
+pub struct SessionLauncher;
 
-impl SessionLauncher {
-    /// A launcher for the engine root `root`.
-    #[must_use]
-    pub fn new(root: PathBuf) -> Self {
-        Self { root }
+impl Launch for SessionLauncher {
+    fn launch(
+        &self,
+        root: &Path,
+        network: &NetworkSettings,
+    ) -> Result<Arc<dyn Engine>, EngineError> {
+        let mut config = SessionConfig::new(root.to_owned());
+        config.network = network.clone();
+        Ok(Arc::new(Session::start(config)?))
     }
 }
 
-impl Launch for SessionLauncher {
-    fn launch(&self, network: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
-        let mut config = SessionConfig::new(self.root.clone());
-        config.network = network.clone();
-        Ok(Arc::new(Session::start(config)?))
+/// What Settings → Network and downloads changes in the download
+/// engine (M2 plan, PR 17). [`DownloadService`] is the real one; the
+/// settings screen's tests give one on the in-memory engine. Every
+/// method may block: call them off the UI thread.
+pub trait NetworkControl: Send + Sync {
+    /// The network settings in force, rate caps as raised.
+    fn network(&self) -> NetworkSettings;
+
+    /// Applies new network settings.
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::set_network`].
+    fn set_network(&self, settings: NetworkSettings) -> Result<(), DownloadError>;
+
+    /// The engine root in use.
+    fn engine_root(&self) -> PathBuf;
+
+    /// Moves the engine root for the downloads started from now on.
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::set_engine_root`].
+    fn set_engine_root(&self, root: PathBuf) -> Result<(), DownloadError>;
+}
+
+impl NetworkControl for DownloadService {
+    fn network(&self) -> NetworkSettings {
+        Self::network(self)
+    }
+
+    fn set_network(&self, settings: NetworkSettings) -> Result<(), DownloadError> {
+        Self::set_network(self, settings)
+    }
+
+    fn engine_root(&self) -> PathBuf {
+        Self::engine_root(self)
+    }
+
+    fn set_engine_root(&self, root: PathBuf) -> Result<(), DownloadError> {
+        Self::set_engine_root(self, root)
+    }
+}
+
+/// What the Downloads screen reads and asks of the downloads (flow F4).
+/// [`DownloadService`] is the real one; the screen's tests wrap it to
+/// count calls, or give rows of their own. Every method may block: call
+/// them off the UI thread.
+pub trait DownloadControl: Send + Sync {
+    /// As [`DownloadService::rows`].
+    fn rows(&self) -> Vec<DownloadRow>;
+
+    /// As [`DownloadService::engine_error`]: whether the engine last
+    /// failed to start.
+    fn engine_failed(&self) -> bool;
+
+    /// As [`DownloadService::pause`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::pause`].
+    fn pause(&self, id: DownloadId) -> Result<(), DownloadError>;
+
+    /// As [`DownloadService::resume`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::resume`].
+    fn resume(&self, id: DownloadId) -> Result<(), DownloadError>;
+
+    /// As [`DownloadService::stop_seeding`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::stop_seeding`].
+    fn stop_seeding(&self, id: DownloadId) -> Result<(), DownloadError>;
+
+    /// As [`DownloadService::retry_placement`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::retry_placement`].
+    fn retry_placement(&self, id: DownloadId) -> Result<(), DownloadError>;
+
+    /// As [`DownloadService::remove`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::remove`].
+    fn remove(&self, id: DownloadId, delete_library_copy: bool) -> Result<(), DownloadError>;
+
+    /// As [`DownloadService::keep_link`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::keep_link`].
+    fn keep_link(&self, id: DownloadId) -> Result<(), DownloadError>;
+
+    /// As [`DownloadService::library_folder`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::library_folder`].
+    fn library_folder(&self, id: DownloadId) -> Result<Option<PathBuf>, DownloadError>;
+}
+
+impl DownloadControl for DownloadService {
+    fn rows(&self) -> Vec<DownloadRow> {
+        Self::rows(self)
+    }
+
+    fn engine_failed(&self) -> bool {
+        self.engine_error().is_some()
+    }
+
+    fn pause(&self, id: DownloadId) -> Result<(), DownloadError> {
+        Self::pause(self, id)
+    }
+
+    fn resume(&self, id: DownloadId) -> Result<(), DownloadError> {
+        Self::resume(self, id)
+    }
+
+    fn stop_seeding(&self, id: DownloadId) -> Result<(), DownloadError> {
+        Self::stop_seeding(self, id)
+    }
+
+    fn retry_placement(&self, id: DownloadId) -> Result<(), DownloadError> {
+        Self::retry_placement(self, id)
+    }
+
+    fn remove(&self, id: DownloadId, delete_library_copy: bool) -> Result<(), DownloadError> {
+        Self::remove(self, id, delete_library_copy)
+    }
+
+    fn keep_link(&self, id: DownloadId) -> Result<(), DownloadError> {
+        Self::keep_link(self, id)
+    }
+
+    fn library_folder(&self, id: DownloadId) -> Result<Option<PathBuf>, DownloadError> {
+        Self::library_folder(self, id)
     }
 }
 
@@ -148,14 +304,44 @@ pub trait Hooks: Send + Sync {
     /// completion and once per start while it stays there; it must
     /// return quickly and do its work elsewhere.
     fn files_complete(&self, download: DownloadId);
+
+    /// The engine root moved to `engine_root`
+    /// ([`DownloadService::set_engine_root`]), so the downloads folder
+    /// is now the one it sits in (ADR 0020: `<downloads>/.engine`).
+    /// Called with the service's lock held, before any download can start
+    /// in the new root; it must return quickly.
+    fn root_moved(&self, _engine_root: &Path) {}
 }
 
-/// Hooks that do nothing, until placement exists.
+/// Hooks that do nothing, as when there is no placement.
 pub struct NoHooks;
 
 impl Hooks for NoHooks {
     fn files_complete(&self, _: DownloadId) {}
 }
+
+/// Deletes what placement put in the library, for a removed download
+/// whose user asked for its files to go too (`super::placement`).
+pub trait LibraryCopy: Send + Sync {
+    /// Deletes the library copy of the removed `download`, only what is
+    /// still as it was placed. Returns whether nothing is left to do, so
+    /// its records can go; otherwise it is tried again on the next start.
+    /// Called with the service's lock held.
+    fn delete(&self, download: &Download) -> bool;
+}
+
+/// No library copy can be deleted: a download with one keeps its records.
+pub struct NoLibrary;
+
+impl LibraryCopy for NoLibrary {
+    fn delete(&self, _: &Download) -> bool {
+        false
+    }
+}
+
+/// How often a done download's engine copy that could not be removed is
+/// tried again while the engine runs (and on every start).
+pub const REMOVAL_RETRY: Duration = Duration::from_secs(30);
 
 /// The clock the service measures write intervals with.
 pub trait Clock: Send + Sync {
@@ -198,6 +384,8 @@ pub struct Setup {
     pub notify: Notify,
     /// What runs when a download reaches a step.
     pub hooks: Arc<dyn Hooks>,
+    /// Deletes library copies on removal.
+    pub library: Arc<dyn LibraryCopy>,
     /// The clock.
     pub clock: Arc<dyn Clock>,
     /// See [`WRITE_INTERVAL`].
@@ -211,12 +399,13 @@ impl Setup {
     pub fn new(store: Store, engine_root: PathBuf, notify: Notify) -> Self {
         Self {
             store,
-            launcher: Arc::new(SessionLauncher::new(engine_root.clone())),
+            launcher: Arc::new(SessionLauncher),
             engine_root,
             network: NetworkSettings::default(),
             tracker: None,
             notify,
             hooks: Arc::new(NoHooks),
+            library: Arc::new(NoLibrary),
             clock: Arc::new(SystemClock),
             write_interval: WRITE_INTERVAL,
         }
@@ -239,6 +428,10 @@ pub struct StartRequest {
     pub work: Option<WorkKey>,
     /// The local work it is for, if there is one already.
     pub local_work: Option<WorkId>,
+    /// The tracker work's title in the user's title language
+    /// ([`super::Services::work_title`]): placement names the work's
+    /// folder after it (ADR 0020).
+    pub work_title: Option<String>,
     /// The id of the feed whose item this was, kept with the download
     /// ([`Pick::feed`]).
     pub feed: Option<String>,
@@ -316,6 +509,14 @@ pub enum FailureReason {
     /// downloads that wait ([`DownloadRow::held`]), never stored; they go
     /// on once the folder is back.
     FolderUnavailable,
+    /// Not a failure: complete, but the disk has no room to place its
+    /// files in the library. Shown on the download that waits, never
+    /// stored; placement runs again on the next start or a retry.
+    NoSpaceToPlace,
+    /// Not a failure: complete, but its files could not be placed in the
+    /// library yet (the log says why). Shown, never stored; placement
+    /// runs again on the next start or a retry.
+    NotPlaced,
     /// The engine stopped it, in its own words (one line, cleaned; they
     /// may quote a file name, so they are for the UI only).
     Engine(String),
@@ -349,6 +550,8 @@ impl FailureReason {
             Self::Lost => Some("lost"),
             Self::NoSpace => Some("no-space"),
             Self::FolderUnavailable => Some("folder-unavailable"),
+            Self::NoSpaceToPlace => Some("no-space-to-place"),
+            Self::NotPlaced => Some("not-placed"),
             Self::Engine(_) => None,
         }
     }
@@ -373,6 +576,8 @@ impl FailureReason {
             Self::Lost,
             Self::NoSpace,
             Self::FolderUnavailable,
+            Self::NoSpaceToPlace,
+            Self::NotPlaced,
         ];
         stored
             .strip_prefix(REASON_PREFIX)
@@ -380,7 +585,10 @@ impl FailureReason {
             .unwrap_or_else(|| Self::Engine(stored.to_owned()))
     }
 
-    /// The reason in the user's language.
+    /// The reason in the user's language: our own words only. The
+    /// engine's words of [`FailureReason::Engine`] are kept with the
+    /// download but never shown, since they are not ours to translate
+    /// and may quote a file name.
     #[must_use]
     pub fn message(&self, i18n: &I18n) -> String {
         match self {
@@ -390,11 +598,13 @@ impl FailureReason {
             Self::Lost => i18n.message("download-failed-lost", None),
             Self::NoSpace => i18n.message("download-failed-no-space", None),
             Self::FolderUnavailable => i18n.message("download-held-folder-unavailable", None),
-            Self::Engine(text) => {
+            Self::NoSpaceToPlace => {
                 let mut args = FluentArgs::new();
-                args.set("reason", text.clone());
-                i18n.message("download-failed-engine", Some(&args))
+                args.set("margin", size_text(FREE_SPACE_MARGIN));
+                i18n.message("download-held-no-space", Some(&args))
             }
+            Self::NotPlaced => i18n.message("download-held-not-placed", None),
+            Self::Engine(_) => i18n.message("download-failed-engine", None),
         }
     }
 }
@@ -428,6 +638,9 @@ pub enum DownloadError {
     /// mounted: the engine is not started, so that it does not create a
     /// new, empty folder in its place.
     FolderUnavailable,
+    /// The engine root cannot move: downloads still use it
+    /// ([`DownloadService::set_engine_root`]).
+    RootInUse,
     /// The feed could not fetch the torrent.
     Feed(SearchError),
     /// The engine refused or failed.
@@ -451,6 +664,7 @@ impl fmt::Display for DownloadError {
             Self::NotResumable => f.write_str("the download cannot be resumed now"),
             Self::FeedGone => f.write_str("the feed is gone or turned off"),
             Self::FolderUnavailable => f.write_str("the downloads folder is not there"),
+            Self::RootInUse => f.write_str("downloads still use the downloads folder"),
             Self::Feed(e) => e.fmt(f),
             Self::Engine(e) => e.fmt(f),
             Self::Store(e) => e.fmt(f),
@@ -482,33 +696,71 @@ impl From<EngineError> for DownloadError {
 }
 
 impl DownloadError {
-    /// The error in the user's language.
+    /// The error in the user's language, in our own words only: the
+    /// engine's, the feed's and the database's own text never reaches the
+    /// user (it is not ours to translate, and the engine's may quote a
+    /// file name or a tracker's address).
     #[must_use]
     pub fn message(&self, i18n: &I18n) -> String {
         let mut args = FluentArgs::new();
+        let mut no_space = |needed: u64, available: u64| {
+            args.set("needed", size_text(needed));
+            args.set("available", size_text(available));
+            args.set("margin", size_text(FREE_SPACE_MARGIN));
+            "download-error-no-space"
+        };
         let id = match self {
-            Self::NoSpace { needed, available } => {
-                args.set("needed", size_text(*needed));
-                args.set("available", size_text(*available));
-                args.set("margin", size_text(FREE_SPACE_MARGIN));
-                "download-error-no-space"
+            Self::NoSpace { needed, available }
+            | Self::Engine(EngineError::NoSpace { needed, available }) => {
+                no_space(*needed, *available)
             }
             Self::AlreadyAdded(_) => "download-error-already-added",
             Self::NotFound => "download-error-not-found",
             Self::FeedGone => "download-error-feed-gone",
             Self::FolderUnavailable => "download-error-folder-unavailable",
+            Self::RootInUse => "download-error-root-in-use",
             Self::NotPausable | Self::NotResumable => "download-error-not-now",
-            Self::Mismatch
-            | Self::InvalidSelection
-            | Self::Feed(_)
-            | Self::Engine(_)
-            | Self::Store(_) => {
-                args.set("reason", self.to_string());
-                "download-error-other"
-            }
+            Self::Mismatch => "download-error-bad-torrent",
+            Self::InvalidSelection => "download-error-invalid-selection",
+            Self::Feed(_) => "download-error-feed",
+            Self::Store(_) => "download-error-store",
+            Self::Engine(e) => engine_message_id(e),
         };
         i18n.message(id, Some(&args))
     }
+}
+
+/// The message id of an engine error, in our own words.
+fn engine_message_id(e: &EngineError) -> &'static str {
+    match e {
+        EngineError::Metainfo(_) | EngineError::Mismatch(_) => "download-error-bad-torrent",
+        EngineError::Unsupported(_) => "download-error-unsupported",
+        EngineError::NoPeerSource => "download-error-no-peers",
+        EngineError::MetadataTimeout => "download-error-metadata-timeout",
+        EngineError::Cancelled => "download-error-cancelled",
+        EngineError::AlreadyAdded => "download-error-already-added",
+        EngineError::NotFound => "download-error-not-found",
+        EngineError::InvalidSelection => "download-error-invalid-selection",
+        EngineError::NoSpace { .. } => "download-error-no-space",
+        EngineError::FolderExists | EngineError::UnsafeRoot(_) | EngineError::Io(..) => {
+            "download-error-folder"
+        }
+        EngineError::Finished | EngineError::NotComplete => "download-error-not-now",
+        EngineError::Settings(_) => "download-error-settings",
+        EngineError::Engine(_) | EngineError::Panicked | EngineError::Stopped => {
+            "download-error-engine"
+        }
+    }
+}
+
+/// Bytes free for us on the disk of `folder`, or of its nearest folder
+/// that exists, as before the first download, which creates it. `None`
+/// when none can be read. Blocks on the file system.
+#[must_use]
+pub fn free_space(folder: &Path) -> Option<u64> {
+    let there = folder.ancestors().find(|p| p.is_dir())?;
+    let stat = rustix::fs::statvfs(there).ok()?;
+    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
 /// A size for people: binary units, one decimal from KiB up.
@@ -541,6 +793,10 @@ pub struct Live {
     pub peers: u32,
     /// Of those, peers that have everything.
     pub seeders: u32,
+    /// How long it has seeded, over every run (ADR 0019).
+    pub seeding_time: Duration,
+    /// The seeding limits it follows.
+    pub seed_limits: SeedLimits,
 }
 
 impl From<&Stats> for Live {
@@ -551,6 +807,8 @@ impl From<&Stats> for Live {
             upload_rate: s.upload_rate,
             peers: s.peers,
             seeders: s.seeders,
+            seeding_time: s.seeding_time,
+            seed_limits: s.seed_limits,
         }
     }
 }
@@ -661,13 +919,29 @@ pub fn next_state(
 
 /// Removes a done download's torrent from the engine, with the engine's
 /// copy of its files: the library holds the placed ones (ADR 0020,
-/// "Engine cleanup"). A failure is retried on the next start.
-fn remove_engine_copy(engine: &dyn Engine, id: DownloadId, hash: InfoHash) {
-    if let Err(e) = engine.remove(hash, RemoveData::Delete) {
-        tracing::warn!(
-            "cannot remove the done {id} from the engine: {}",
-            engine_log(&e)
-        );
+/// "Engine cleanup"). A failure is retried every [`REMOVAL_RETRY`] while
+/// the engine runs, and on the next start.
+/// `root.join(relative)` resolved on the disk, if it is a folder and,
+/// with every link followed, still inside `root` as resolved; `None`
+/// otherwise. `root` may itself be a link, as a library on another disk.
+fn folder_inside(root: &Path, relative: &Path) -> Option<PathBuf> {
+    let root = std::fs::canonicalize(root).ok()?;
+    let folder = std::fs::canonicalize(root.join(relative)).ok()?;
+    (folder.starts_with(&root) && folder.is_dir()).then_some(folder)
+}
+
+fn remove_engine_copy(inner: &mut Inner, engine: &dyn Engine, id: DownloadId, hash: InfoHash) {
+    match engine.remove(hash, RemoveData::Delete) {
+        Ok(()) | Err(EngineError::NotFound) => {
+            inner.removals.remove(&hash);
+        }
+        Err(e) => {
+            tracing::warn!(
+                "cannot remove the done {id} from the engine: {}",
+                engine_log(&e)
+            );
+            inner.removals.insert(hash, id);
+        }
     }
 }
 
@@ -732,8 +1006,15 @@ struct Inner {
     /// lest two engines share the root.
     stopping: Option<std::thread::JoinHandle<()>>,
     last_notify: Option<Instant>,
+    /// Done downloads whose engine copy could not be removed yet.
+    removals: BTreeMap<InfoHash, DownloadId>,
+    /// When those were last tried.
+    last_removal: Option<Instant>,
     /// Database writes of byte counts, for the coalescing tests.
     transfer_writes: u64,
+    /// Metadata waits under way ([`DownloadService::inspect`]): the
+    /// engine is not stopped while one runs.
+    inspecting: usize,
 }
 
 impl Inner {
@@ -771,11 +1052,14 @@ struct After {
 /// The download service. Share it behind an [`Arc`].
 pub struct DownloadService {
     store: Store,
-    engine_root: PathBuf,
+    /// Changed only by [`DownloadService::set_engine_root`], under the
+    /// lock of `inner`, while nothing uses it.
+    engine_root: RwLock<PathBuf>,
     launcher: Arc<dyn Launch>,
     tracker: Option<TrackerKey>,
     notify: Notify,
     hooks: Arc<dyn Hooks>,
+    library: Arc<dyn LibraryCopy>,
     clock: Arc<dyn Clock>,
     interval: Duration,
     inner: Mutex<Inner>,
@@ -791,15 +1075,19 @@ impl DownloadService {
     pub fn new(setup: Setup) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             store: setup.store,
-            engine_root: setup.engine_root,
+            engine_root: RwLock::new(setup.engine_root),
             launcher: setup.launcher,
             tracker: setup.tracker,
             notify: setup.notify,
             hooks: setup.hooks,
+            library: setup.library,
             clock: setup.clock,
             interval: setup.write_interval,
             inner: Mutex::new(Inner {
-                network: setup.network,
+                network: NetworkSettings {
+                    rate_limits: setup.network.rate_limits.raised(),
+                    ..setup.network
+                },
                 ..Inner::default()
             }),
             pumped: Mutex::new(0),
@@ -839,7 +1127,7 @@ impl DownloadService {
                     }
                 };
             // Without its root, a removal needs no engine (clean_up).
-            if engine || !self.engine_root.is_dir() {
+            if engine || !self.engine_root().is_dir() {
                 for download in &removed {
                     if let Err(e) = self.clean_up(&mut inner, &mut after, download) {
                         tracing::warn!("cannot finish removing {}: {}", download.id, log_text(&e));
@@ -893,14 +1181,14 @@ impl DownloadService {
     /// root itself is (a missing root is more likely an unmounted disk
     /// than downloads deleted by hand, and the engine decides on resume).
     fn check_paused_folders(&self, inner: &mut Inner) {
-        if !self.engine_root.is_dir() {
+        if !self.engine_root().is_dir() {
             return;
         }
         let missing: Vec<DownloadId> = inner
             .rows
             .iter()
             .filter(|(_, t)| t.state() == DownloadState::Paused)
-            .filter(|(_, t)| !self.engine_root.join(t.hash().to_string()).is_dir())
+            .filter(|(_, t)| !self.engine_root().join(t.hash().to_string()).is_dir())
             .map(|(id, _)| *id)
             .collect();
         for id in missing {
@@ -915,7 +1203,7 @@ impl DownloadService {
     /// is the engine's to report ([`FailureReason::FolderMissing`]); a
     /// missing root, a disk that is away.
     fn check_complete_files(&self, inner: &mut Inner) {
-        if !self.engine_root.is_dir() {
+        if !self.engine_root().is_dir() {
             return;
         }
         let complete: Vec<(DownloadId, InfoHash)> = inner
@@ -925,7 +1213,7 @@ impl DownloadService {
             .map(|(id, t)| (*id, t.hash()))
             .collect();
         for (id, hash) in complete {
-            let folder = self.engine_root.join(hash.to_string());
+            let folder = self.engine_root().join(hash.to_string());
             if !folder.is_dir() {
                 continue;
             }
@@ -961,6 +1249,7 @@ impl DownloadService {
             selected,
             work,
             local_work,
+            work_title,
             feed,
             release_title,
         } = request;
@@ -993,6 +1282,9 @@ impl DownloadService {
                 _ => None,
             },
             work: local_work,
+            work_title: work_title
+                .map(|t| domain::text::single_line(&t))
+                .filter(|t| !domain::text::looks_blank(t)),
             added_at: self.clock.wall(),
         };
         let mut after = After::default();
@@ -1023,17 +1315,7 @@ impl DownloadService {
             return Err(DownloadError::AlreadyAdded(id));
         }
         let stored = self.store.downloads()?;
-        // The engine root, and the downloads folder, are created for the
-        // first download only, before it is recorded, so that a crash
-        // after leaves them there: with any other download recorded, a
-        // missing root means a disk that is not there.
-        if !self.engine_root.is_dir() {
-            if stored.iter().all(|d| d.state == DownloadState::Done) {
-                self.create_engine_root()?;
-            } else {
-                return Err(inner.unavailable());
-            }
-        }
+        self.ready_root(inner, &stored)?;
         // A removed download of the same torrent shares its engine
         // folder: its removal finishes first (ADR 0020).
         let pending: Vec<Download> = stored
@@ -1084,6 +1366,77 @@ impl DownloadService {
             inner.rows.insert(id, Tracked::new(download));
         }
         Ok(id)
+    }
+
+    /// The engine root, created for the first download only, before it
+    /// is recorded, so that a crash after leaves it there: with any other
+    /// download recorded, a missing root means a disk that is not there.
+    fn ready_root(&self, inner: &mut Inner, stored: &[Download]) -> Result<(), DownloadError> {
+        if !self.engine_root().is_dir() {
+            if stored.iter().all(|d| d.state == DownloadState::Done) {
+                self.create_engine_root()?;
+            } else {
+                return Err(inner.unavailable());
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the metadata of a torrent the user picked, for the file
+    /// selection (flow F3), without adding it. A .torrent file was
+    /// validated when it was read ([`fetch_source`]) and needs no
+    /// engine. A magnet link's metadata comes from peers: the engine is
+    /// started for it, as for a first download (the engine root is
+    /// created then if no download is recorded), kept running for as
+    /// long as the wait takes, and stopped after when nothing else needs
+    /// it. The wait ends at [`torrent::engine::METADATA_TIMEOUT`], or at
+    /// once when `cancel` is raised.
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::Engine`] with [`EngineError::Unsupported`] for a
+    /// torrent the engine cannot download, [`EngineError::Cancelled`],
+    /// [`EngineError::MetadataTimeout`], [`EngineError::NoPeerSource`] or
+    /// the metadata refused; [`DownloadError::FolderUnavailable`]; what
+    /// the database failed with.
+    pub fn inspect(&self, source: Source, cancel: &Cancel) -> Result<Metainfo, DownloadError> {
+        let magnet = match source {
+            Source::Torrent(metainfo) => {
+                if metainfo.info_hashes.v1().is_none() {
+                    return Err(DownloadError::Engine(EngineError::Unsupported(
+                        "v2-only torrents",
+                    )));
+                }
+                return Ok(metainfo);
+            }
+            Source::Magnet(magnet) => magnet,
+        };
+        let mut after = After::default();
+        let engine = {
+            let mut inner = self.lock();
+            let engine = self.ensure_loaded(&mut inner).and_then(|()| {
+                let stored = self.store.downloads()?;
+                self.ready_root(&mut inner, &stored)?;
+                self.ensure_engine(&mut inner, &mut after)
+            });
+            if engine.is_ok() {
+                inner.inspecting += 1;
+            }
+            engine
+        };
+        self.run(after);
+        let engine = engine?;
+        let options = InspectOptions {
+            cancel: cancel.clone(),
+            ..InspectOptions::default()
+        };
+        let result = engine.inspect(Source::Magnet(magnet), &options);
+        {
+            let mut inner = self.lock();
+            inner.inspecting = inner.inspecting.saturating_sub(1);
+            self.stop_if_idle(&mut inner);
+        }
+        Ok(result?)
     }
 
     /// Pauses a download that is not complete yet. Stopping a complete
@@ -1151,10 +1504,73 @@ impl DownloadService {
         })
     }
 
+    /// Stops a seeding download's seeding now (ADR 0019: the user may
+    /// stop it at any time): it is done, and the engine's copy goes, as
+    /// when its limits are reached. Its library copy stays.
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::NotFound`], [`DownloadError::NotPausable`] when it
+    /// is not seeding, [`DownloadError::FolderUnavailable`], or what the
+    /// engine or the database failed with.
+    pub fn stop_seeding(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.act(|this, inner, after| {
+            let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
+            if tracked.state() != DownloadState::Seeding {
+                return Err(DownloadError::NotPausable);
+            }
+            let hash = tracked.hash();
+            let engine = this.ensure_engine(inner, after)?;
+            match engine.stop_seeding(hash) {
+                Ok(()) => {}
+                Err(EngineError::NotFound) => {
+                    this.fail(inner, id, &FailureReason::Lost);
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            }
+            this.set_state(inner, id, DownloadState::Done, None)?;
+            if let Some(tracked) = inner.rows.get_mut(&id) {
+                tracked.row.live = None;
+            }
+            remove_engine_copy(inner, engine.as_ref(), id, hash);
+            Ok(())
+        })
+    }
+
+    /// Placement left the work of `id` linked to another tracker entry
+    /// ([`Download::link_conflict`]): stored, since placement does not
+    /// run again for a placed download.
+    pub fn note_conflict(&self, id: DownloadId) {
+        if let Err(e) = self.set_link_conflict(id, true) {
+            tracing::warn!("cannot record the link conflict of {id}: {e}");
+        }
+    }
+
+    /// The user keeps the work's link as it is: the conflict of `id` is
+    /// no longer shown, after a restart included.
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::NotFound`], or the database failing.
+    pub fn keep_link(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.set_link_conflict(id, false)
+    }
+
+    fn set_link_conflict(&self, id: DownloadId, conflict: bool) -> Result<(), DownloadError> {
+        self.act(|this, inner, _| {
+            let tracked = inner.rows.get_mut(&id).ok_or(DownloadError::NotFound)?;
+            this.store.download_set_link_conflict(id, conflict)?;
+            tracked.row.download.link_conflict = conflict;
+            Ok(())
+        })
+    }
+
     /// Removes a download: recorded as removed, its engine folder
-    /// deleted, and its row dropped, unless `delete_library_copy` asks
-    /// for files placement put in the library to go too, which placement
-    /// does (PR 12). Confirming with the user is the UI's.
+    /// deleted, and its row dropped. With `delete_library_copy`, the
+    /// files placement put in the library go too, as far as they are
+    /// still as placed ([`LibraryCopy`]). Confirming with the user is the
+    /// UI's.
     ///
     /// # Errors
     ///
@@ -1201,25 +1617,54 @@ impl DownloadService {
         // Without the engine root there is no engine copy here to delete:
         // on a disk that is away, it is deleted as a stray once the disk
         // is back ([`DownloadService::align`]).
-        if self.engine_root.is_dir() {
+        // The library copy first: a file with only its intent recorded is
+        // told from the user's by the engine's copy.
+        let library_left = download.delete_library_copy
+            && self
+                .store
+                .download_files(download.id)?
+                .iter()
+                .any(|f| f.status == FileStatus::Placed || f.intent.is_some())
+            && !self.library.delete(download);
+        if self.engine_root().is_dir() {
             let engine = self.ensure_engine(inner, after)?;
             match engine.remove(download.info_hash, RemoveData::Delete) {
                 Ok(()) | Err(EngineError::NotFound) => {}
                 Err(e) => return Err(e.into()),
             }
         }
-        if download.delete_library_copy {
-            let placed = self
-                .store
-                .download_files(download.id)?
-                .iter()
-                .any(|f| f.status == FileStatus::Placed || f.intent.is_some());
-            if placed {
-                return Ok(());
-            }
+        if library_left {
+            return Ok(());
         }
         self.store.download_purge(download.id)?;
         Ok(())
+    }
+
+    /// The library folder of `id`'s work: the folder its first placed
+    /// file is in, under the managed folder it was placed into; `None`
+    /// while nothing is placed, or when that folder is gone. Built from
+    /// our own records, never from the torrent's names (ADR 0020), and
+    /// resolved on the disk as it is now: a folder that a link took
+    /// outside the managed folder is refused, so the system's file
+    /// manager is never sent anywhere else.
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::NotFound`], or the database failing.
+    pub fn library_folder(&self, id: DownloadId) -> Result<Option<PathBuf>, DownloadError> {
+        let download = self.store.download(id)?.ok_or(DownloadError::NotFound)?;
+        let Some(root) = download.library_root else {
+            return Ok(None);
+        };
+        let folder = self
+            .store
+            .download_files(id)?
+            .into_iter()
+            .filter(|f| f.status == FileStatus::Placed)
+            .find_map(|f| f.placed)
+            .and_then(|p| p.path.parent().map(Path::to_path_buf))
+            .and_then(|parent| folder_inside(&root, &parent));
+        Ok(folder)
     }
 
     /// The downloads, removed ones left out, oldest first.
@@ -1256,21 +1701,33 @@ impl DownloadService {
     /// # Errors
     ///
     /// [`EngineError::Settings`], or what restarting the engine failed
-    /// with.
+    /// with; the settings before stay in force.
     pub fn set_network(&self, settings: NetworkSettings) -> Result<(), DownloadError> {
         settings.check()?;
+        let settings = NetworkSettings {
+            rate_limits: settings.rate_limits.raised(),
+            ..settings
+        };
         let mut inner = self.lock();
-        inner.network = settings.clone();
+        // Kept only once the running engine took them: the engine went
+        // back to the settings that worked, and the next one starts with
+        // those too.
         if let Some(engine) = inner.engine() {
-            engine.set_network(settings)?;
+            engine.set_network(settings.clone())?;
         }
+        inner.network = settings;
         Ok(())
     }
 
-    /// The network settings the engine starts with.
+    /// The network settings in force: the running engine's, else those
+    /// it starts with; rate caps raised as the engine raises them
+    /// ([`torrent::RateLimits::raised`]).
     #[must_use]
     pub fn network(&self) -> NetworkSettings {
-        self.lock().network.clone()
+        let inner = self.lock();
+        inner
+            .engine()
+            .map_or_else(|| inner.network.clone(), |engine| engine.network())
     }
 
     /// Writes what is not written yet and stops the engine, as when the
@@ -1306,7 +1763,7 @@ impl DownloadService {
         // The engine creates a missing root, and the folders above it,
         // which on an unmounted disk would be a new, empty folder where
         // the disk should be, and every download lost.
-        if !self.engine_root.is_dir() {
+        if !self.engine_root().is_dir() {
             return Err(inner.unavailable());
         }
         if let Some(stopping) = inner.stopping.take()
@@ -1314,7 +1771,7 @@ impl DownloadService {
         {
             tracing::warn!("the download engine failed while stopping");
         }
-        let engine = match self.launcher.launch(&inner.network) {
+        let engine = match self.launcher.launch(&self.engine_root(), &inner.network) {
             Ok(engine) => engine,
             Err(e) => {
                 inner.engine_error = Some(e.clone());
@@ -1361,7 +1818,7 @@ impl DownloadService {
                 Some(s) if state == DownloadState::Done => {
                     // Its removal from the engine was cut short: it is
                     // done, and the engine's copy only waits to go.
-                    remove_engine_copy(engine, id, s.info_hash);
+                    remove_engine_copy(inner, engine, id, s.info_hash);
                 }
                 Some(s) => {
                     let engine_runs = !matches!(
@@ -1507,6 +1964,7 @@ impl DownloadService {
                 }
             }
             let now = self.clock.now();
+            Self::retry_removals(&mut inner, engine.as_ref(), now);
             let due = inner
                 .last_notify
                 .is_none_or(|t| now.duration_since(t) >= self.interval);
@@ -1558,7 +2016,7 @@ impl DownloadService {
             }
             match next {
                 DownloadState::Placing => after.complete.push(id),
-                DownloadState::Done => remove_engine_copy(engine, id, s.info_hash),
+                DownloadState::Done => remove_engine_copy(inner, engine, id, s.info_hash),
                 _ => {}
             }
             return true;
@@ -1571,6 +2029,103 @@ impl DownloadService {
             self.write_transfer(inner, id, now);
         }
         false
+    }
+
+    /// Tries again to remove the engine copies of done downloads that
+    /// could not be removed, at most once per [`REMOVAL_RETRY`].
+    fn retry_removals(inner: &mut Inner, engine: &dyn Engine, now: Instant) {
+        if inner.removals.is_empty() {
+            inner.last_removal = None;
+            return;
+        }
+        match inner.last_removal {
+            None => {
+                inner.last_removal = Some(now);
+                return;
+            }
+            Some(last) if now.duration_since(last) < REMOVAL_RETRY => return,
+            Some(_) => {}
+        }
+        inner.last_removal = Some(now);
+        let waiting: Vec<(InfoHash, DownloadId)> =
+            inner.removals.iter().map(|(h, id)| (*h, *id)).collect();
+        for (hash, id) in waiting {
+            // Only while it is still a done download.
+            if inner.rows.get(&id).map(Tracked::state) == Some(DownloadState::Done) {
+                remove_engine_copy(inner, engine, id, hash);
+            } else {
+                inner.removals.remove(&hash);
+            }
+        }
+    }
+
+    /// Placement put every readable file of `id` in the library: it
+    /// seeds, or, when the engine finished seeding it meanwhile, it is
+    /// done and the engine's copy goes (ADR 0019, ADR 0020). A download
+    /// no longer placing is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// The database failing.
+    pub fn placed(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.act(|this, inner, _| {
+            let Some(tracked) = inner.rows.get(&id) else {
+                return Ok(());
+            };
+            if tracked.state() != DownloadState::Placing {
+                return Ok(());
+            }
+            let hash = tracked.hash();
+            let engine = inner.engine();
+            let finished = engine.as_ref().is_some_and(|e| {
+                e.stats()
+                    .iter()
+                    .any(|s| s.info_hash == hash && matches!(s.state, TorrentState::Finished(_)))
+            });
+            if let Some(tracked) = inner.rows.get_mut(&id) {
+                tracked.row.held = None;
+            }
+            match engine {
+                Some(engine) if finished => {
+                    this.set_state(inner, id, DownloadState::Done, None)?;
+                    remove_engine_copy(inner, engine.as_ref(), id, hash);
+                }
+                // Without the engine, its next start sees the finish.
+                _ => this.set_state(inner, id, DownloadState::Seeding, None)?,
+            }
+            Ok(())
+        })
+    }
+
+    /// Placement of `id` could not finish now, for `reason`: it stays
+    /// placing, and the row says why ([`DownloadRow::held`]).
+    pub fn hold(&self, id: DownloadId, reason: FailureReason) {
+        let _ = self.act(|_, inner, _| {
+            if let Some(tracked) = inner.rows.get_mut(&id)
+                && tracked.state() == DownloadState::Placing
+            {
+                tracked.row.held = Some(reason);
+            }
+            Ok(())
+        });
+    }
+
+    /// Runs placement of `id` again, as when the user freed some space.
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::NotFound`], or [`DownloadError::NotResumable`]
+    /// when it is not placing.
+    pub fn retry_placement(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.act(|_, inner, after| {
+            let tracked = inner.rows.get_mut(&id).ok_or(DownloadError::NotFound)?;
+            if tracked.state() != DownloadState::Placing {
+                return Err(DownloadError::NotResumable);
+            }
+            tracked.row.held = None;
+            after.complete.push(id);
+            Ok(())
+        })
     }
 
     fn write_transfer(&self, inner: &mut Inner, id: DownloadId, now: Instant) {
@@ -1624,7 +2179,10 @@ impl DownloadService {
 
     /// Stops the engine when no download needs it.
     fn stop_if_idle(&self, inner: &mut Inner) {
-        if inner.engine.is_some() && !inner.rows.values().any(|t| needs_engine(t.state())) {
+        if inner.engine.is_some()
+            && inner.inspecting == 0
+            && !inner.rows.values().any(|t| needs_engine(t.state()))
+        {
             self.stop(inner);
         }
     }
@@ -1704,13 +2262,54 @@ impl DownloadService {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
                 Err(_) => Err(DownloadError::FolderUnavailable),
             };
-        if let Some(folder) = self.engine_root.parent()
+        let root = self.engine_root();
+        if let Some(folder) = root.parent()
             && !folder.as_os_str().is_empty()
             && !folder.is_dir()
         {
             create(folder, 0o755)?;
         }
-        create(&self.engine_root, 0o700)
+        create(&root, 0o700)
+    }
+
+    /// The engine root in use.
+    #[must_use]
+    pub fn engine_root(&self) -> PathBuf {
+        self.engine_root
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Moves the engine root to `root`, for the downloads started from
+    /// now on, when the downloads folder changes (ADR 0020: a change
+    /// moves nothing by itself). Only while nothing lives in the old
+    /// root: the engine stopped, the downloads loaded, and each of them
+    /// done, so its engine copy is gone and its files are in the library
+    /// where they were placed.
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::RootInUse`] otherwise; nothing changes.
+    pub fn set_engine_root(&self, root: PathBuf) -> Result<(), DownloadError> {
+        let mut inner = self.lock();
+        let in_use = !inner.loaded
+            || inner.engine.is_some()
+            || inner
+                .rows
+                .values()
+                .any(|t| t.state() != DownloadState::Done);
+        if in_use {
+            return Err(DownloadError::RootInUse);
+        }
+        self.hooks.root_moved(&root);
+        *self
+            .engine_root
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = root;
+        inner.folder_unavailable = false;
+        inner.engine_error = None;
+        Ok(())
     }
 
     /// Runs the hooks and tells the UI, with the lock let go.
@@ -1732,7 +2331,7 @@ impl DownloadService {
     /// Takes the engine's numbers now, as the stats thread does, so a
     /// test need not wait for it.
     #[cfg(test)]
-    fn pump_now(&self) {
+    pub(crate) fn pump_now(&self) {
         // Ahead of the stats thread: what it holds or has waiting is
         // older than this snapshot, and is dropped.
         let mut pumps = self.pumps();
@@ -1821,6 +2420,12 @@ fn new_files(metainfo: &Metainfo, selected: &[usize]) -> Result<Vec<NewFile>, Do
     {
         return Err(DownloadError::InvalidSelection);
     }
+    // One pass over the selection, not one per file: a torrent may hold
+    // thousands of files.
+    let mut chosen = vec![false; metainfo.files.len()];
+    for &i in selected {
+        chosen[i] = true;
+    }
     metainfo
         .files
         .iter()
@@ -1831,7 +2436,7 @@ fn new_files(metainfo: &Metainfo, selected: &[usize]) -> Result<Vec<NewFile>, Do
                 index,
                 rel_path: f.path.iter().collect(),
                 size: f.length,
-                selected: selected.contains(&f.index),
+                selected: chosen.get(f.index).copied().unwrap_or(false),
                 volumes: f.path.last().and_then(|name| volumes(name)),
             })
         })

@@ -11,9 +11,12 @@ pub mod conflicts;
 pub mod cover;
 pub mod cover_row;
 pub mod discover;
+pub mod downloads;
 pub mod entry;
 pub mod episode_list;
 pub mod feeds;
+pub mod file_selection;
+pub mod find_volumes;
 pub mod first_run;
 pub mod folders;
 pub mod home;
@@ -292,7 +295,7 @@ pub fn button(
     selected: bool,
     cx: &App,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> Stateful<Div> {
     let theme = Theme::get(cx);
     let c = theme.colors;
     let el = div()

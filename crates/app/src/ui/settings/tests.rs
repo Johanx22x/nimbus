@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use gpui::{AppContext as _, Modifiers, TestAppContext, VisualTestContext};
+use gpui::{Modifiers, TestAppContext, VisualTestContext};
 
 use super::*;
 use crate::{

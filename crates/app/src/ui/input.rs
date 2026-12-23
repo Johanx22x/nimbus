@@ -149,6 +149,13 @@ impl TextField {
         self.last_bounds
     }
 
+    /// Whether the last frame drew the field focused (its accent
+    /// border), for tests.
+    #[cfg(test)]
+    pub(crate) fn drawn_focused(&self) -> Option<bool> {
+        self.drawn_focused
+    }
+
     /// Whether it draws no box of its own, for tests.
     #[cfg(test)]
     pub(crate) fn is_bare(&self) -> bool {

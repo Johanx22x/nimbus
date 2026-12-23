@@ -1010,13 +1010,188 @@ download-failed-folder-missing = Its folder was deleted, so it was not downloade
 download-failed-bad-state = What was saved about it could not be read back. Remove it, and add it again to start over.
 download-failed-lost = The download engine no longer had it, so it was not downloaded again. Remove it, or add it again to start over.
 download-failed-no-space = There was not enough free space on the disk.
-download-failed-engine = The download engine stopped it: { $reason }
+download-failed-engine = The download engine stopped it.
 download-error-no-space = Not enough free space: it needs { $needed } and { $available } is free, and { $margin } must stay free.
 download-error-already-added = This torrent is already in your downloads.
 download-error-not-found = That download is gone.
 download-error-feed-gone = The feed this came from was deleted or turned off, so the torrent cannot be fetched.
 download-error-not-now = That cannot be done with the download as it is now.
-download-error-other = The download could not go ahead: { $reason }
+download-error-bad-torrent = The torrent is damaged, or not the one that was asked for.
+download-error-invalid-selection = Choose at least one file to download.
+download-error-feed = The feed could not give the torrent file.
+download-error-store = The library database could not save the download.
+download-error-unsupported = This kind of torrent cannot be downloaded.
+download-error-no-peers = There is no one to ask for this torrent: it names no tracker, and finding peers without one (DHT) is off.
+download-error-metadata-timeout = The torrent's details did not arrive within a minute. Try again later.
+download-error-cancelled = Cancelled.
+download-error-folder = The downloads folder could not be used.
+download-error-settings = The network settings are not valid.
+download-error-engine = The download engine failed. Try again.
 download-held-folder-unavailable = The downloads folder is not there, as when its disk is not connected. It goes on once the folder is back.
+download-held-no-space = There is not enough free space to add its files to the library: { $margin } must stay free. Free some space; it tries again on the next start, or when you retry.
+download-held-not-placed = Its files could not be added to the library yet. It tries again on the next start, or when you retry.
 download-error-folder-unavailable = The downloads folder is not there, as when its disk is not connected. Connect it and try again.
 download-failed-files-missing = Some of its files were deleted or changed, so it was not downloaded again. Remove it, or add it again to start over.
+
+## Find volumes (flow F3)
+
+work-find-volumes = Find volumes
+find-title = Find volumes
+find-close = Close
+find-query-placeholder = Search text
+find-titles = Titles
+find-search = Search
+find-searching = Searching…
+find-feed-found = { $count ->
+    [one] 1 item
+   *[other] { $count } items
+}
+find-key-locked = The keyring is locked, so this feed's key could not be read.
+find-show-weak = { $count ->
+    [one] Show 1 weak match
+   *[other] Show { $count } weak matches
+}
+find-releases = { $count ->
+    [one] 1 release
+   *[other] { $count } releases
+}
+find-pick = Download
+find-kind-extra = Extras
+find-kind-special = Special
+find-no-feeds = No feeds yet
+find-feeds-off = Every feed is turned off
+find-open-feeds = Open feeds
+find-nothing = No matching releases
+find-volume = Volume { $number }
+find-volumes = Volumes { $from }–{ $to }
+find-chapter = Chapter { $number }
+find-chapters = Chapters { $from }–{ $to }
+find-no-number = No volume or chapter
+find-new = New
+find-partly-new = { $owned } of { $total } on disk
+find-owned = On disk
+
+download-error-root-in-use = Downloads still use the current folder. Finish or remove them first.
+
+## Settings → Network and downloads
+
+settings-network = Network and downloads
+network-tab-general = General
+network-tab-connection = Connection
+network-no-limit = No limit
+network-where = Where files go
+network-folder = Downloads folder
+network-folder-change = Change…
+network-folder-use = Use
+network-folder-picker-accept = Choose
+network-folder-error-engine = That folder is inside the download engine's own folder.
+network-folder-error-system = That is a system folder. Choose a folder of your own.
+network-folder-error-in-use = Downloads still use the current folder. Finish or remove them first.
+network-folder-error-failed = The folder could not be changed.
+network-seeding = Seeding
+network-ratio = Stop at a ratio of
+network-hours = Or after
+network-unit-hours = hours
+network-speed = Speed
+network-download = Download limit
+network-upload = Upload limit
+network-unit-rate = KiB/s
+network-connections = Connections
+network-listen = Accept incoming connections
+network-ports = Ports
+network-upnp = Ask the router to open the port (UPnP)
+network-peers = Finding peers
+network-dht = Find peers without a tracker (DHT)
+network-trackers = Ask trackers for peers
+network-lan = Allow peers on the local network
+network-lan-warning = Devices on your local network can connect to { -app-name }.
+network-error-whole = Enter a whole number.
+network-error-rate-high = That is more than the highest limit.
+network-error-ratio = Enter a number such as 1 or 1.5.
+network-error-ratio-high = The ratio can be at most 100.
+network-error-hours-high = At most 8760 hours, one year.
+network-error-port = Enter a port from 1024 to 65535.
+network-error-port-order = The last port must not be below the first.
+network-error-apply = The download engine did not take the new settings.
+
+## Downloads screen
+
+nav-downloads = Downloads
+downloads-title = Downloads
+downloads-empty = No downloads
+downloads-filter-all = All { $count }
+downloads-filter-active = Active { $count }
+downloads-filter-seeding = Seeding { $count }
+downloads-filter-done = Done { $count }
+downloads-filter-attention = Needs attention { $count }
+downloads-state-metadata = Fetching metadata
+downloads-state-queued = Queued
+downloads-state-downloading = Downloading
+downloads-state-verifying = Checking
+downloads-state-placing = Adding to library
+downloads-state-seeding = Seeding
+downloads-state-done = Done
+downloads-state-paused = Paused
+downloads-state-failed = Failed
+downloads-state-removed = Removed
+downloads-percent = { $percent }%
+downloads-of = { $have } of { $total }
+downloads-down = ↓ { $rate }
+downloads-up = ↑ { $rate }
+downloads-peers = { $count ->
+    [one] 1 peer
+   *[other] { $count } peers
+}
+downloads-eta-minutes = { $minutes } min left
+downloads-eta-hours = { $hours } h left
+downloads-ratio = Ratio { $ratio }
+downloads-ratio-limit = Ratio { $ratio } of { $limit }
+downloads-seeding-time = { $hours } h seeded
+downloads-seeding-time-limit = { $hours } h of { $limit } h
+downloads-conflict = Its work is linked to another tracker entry, and the link was left as it is.
+downloads-pause = Pause
+downloads-resume = Resume
+downloads-stop-seeding = Stop seeding
+downloads-retry = Retry
+downloads-open-folder = Open folder
+downloads-open-work = Open work
+downloads-keep-link = Keep current link
+downloads-remove = Remove
+downloads-remove-title = Remove this download?
+downloads-remove-library = Also delete the library copy
+downloads-remove-facts = What it downloaded so far is deleted.
+downloads-remove-facts-keep = The download engine's copy is deleted; the files in the library stay.
+downloads-remove-facts-delete = The download engine's copy and the files it added to the library are deleted, except files changed since.
+downloads-remove-facts-done-keep = The files in the library stay.
+downloads-remove-facts-done-delete = The files it added to the library are deleted, except files changed since.
+downloads-cancel = Cancel
+downloads-remove-confirm = Remove
+downloads-engine-failed = The download engine did not start, so downloads are not moving.
+
+## Choosing a torrent's files (flow F3) and the first download (flow F5)
+
+files-title = Choose files
+files-close = Close
+files-reading = Reading the torrent…
+files-cancel = Cancel
+files-back = Back
+files-all = Select all
+files-none = Select none
+files-not-readable = Not readable
+files-selected = { $count ->
+    [one] 1 file, { $size }
+   *[other] { $count } files, { $size }
+}
+files-free = { $size } free
+files-download = Download
+files-unavailable = Downloads need the library database, which could not be opened.
+notice-download-title = Before your first download
+notice-download-ip = The peers and trackers of every torrent can see your IP address. { -app-name } does not hide it.
+notice-download-seed-both = Each download is shared until a ratio of { $ratio } or { $hours } hours, whichever comes first.
+notice-download-seed-ratio = Each download is shared until a ratio of { $ratio }.
+notice-download-seed-time = Each download is shared for { $hours } hours.
+notice-download-seed-unlimited = Each download is shared until you stop it.
+notice-download-seed-none = Downloads are not shared once they are complete.
+notice-download-folder = Files go to { $folder }.
+notice-download-network = Network settings
+notice-download-continue = Continue

@@ -118,6 +118,8 @@ pub struct RemoteWorkView {
     add_as: Entity<Select>,
     /// The entry's controls: status, progress, score, favourite, edit.
     entry_header: Entity<EntryHeader>,
+    /// "Find volumes", which takes focus back when its panel closes.
+    find_focus: gpui::FocusHandle,
 }
 
 /// The statuses the menu beside "Add to Planning" offers, in its order.
@@ -141,6 +143,7 @@ impl EventEmitter<Back> for RemoteWorkView {}
 impl EventEmitter<Navigate> for RemoteWorkView {}
 impl EventEmitter<super::discover::OpenDiscover> for RemoteWorkView {}
 impl EventEmitter<OpenEntryDialog> for RemoteWorkView {}
+impl EventEmitter<super::find_volumes::OpenFindVolumes> for RemoteWorkView {}
 
 impl TrackedHost for RemoteWorkView {
     fn tracked(&mut self) -> &mut Tracked {
@@ -218,6 +221,7 @@ impl RemoteWorkView {
             services,
             add_as,
             entry_header,
+            find_focus: cx.focus_handle().tab_stop(true),
         }
     }
 
@@ -537,6 +541,7 @@ impl RemoteWorkView {
             .collect::<Vec<_>>()
             .join(" · ");
         let listed = lists.entry.is_some();
+        let shown_title = title.clone();
         let mut controls = Some(lists.controls);
         let status = if listed {
             div()
@@ -599,6 +604,31 @@ impl RemoteWorkView {
             )
             .when_some(lists.note, ParentElement::child)
             .when_some(lists.refusal, ParentElement::child)
+            .when(d.card.media.kind == RemoteKind::Manga, |el| {
+                let open = super::find_volumes::OpenFindVolumes {
+                    title: shown_title,
+                    titles: crate::services::match_titles::MatchTitles::of(&d.card.media),
+                    local: None,
+                    remote: Some(RemoteKey {
+                        kind: d.card.media.kind,
+                        id: d.card.media.id,
+                    }),
+                    from: Some(lists.find_focus.clone()),
+                };
+                el.child(
+                    div().flex().child(
+                        action_button(
+                            "remote-work-find",
+                            cx.t("work-find-volumes"),
+                            ButtonKind::Secondary,
+                            cx,
+                        )
+                        .debug_selector(|| "work-find-volumes".into())
+                        .track_focus(&lists.find_focus)
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(open.clone()))),
+                    ),
+                )
+            })
             .children(synopsis)
             .into_any_element()
     }
@@ -785,6 +815,7 @@ impl RemoteWorkView {
             entry,
             controls: self.entry_header.clone().into_any_element(),
             refusal: entry_host::refusal_line(&self.services, key, cx),
+            find_focus: self.find_focus.clone(),
         };
         let info = Self::info(d, title, language, header, synopsis, lists, cx);
         let t = &self.tracked;
@@ -878,6 +909,8 @@ struct Lists {
     controls: AnyElement,
     /// Why the last edit did not stay.
     refusal: Option<AnyElement>,
+    /// What "Find volumes" tracks, to take focus back.
+    find_focus: gpui::FocusHandle,
 }
 
 /// What the header shows: the banner's art, the cover and the details.
