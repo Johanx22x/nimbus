@@ -504,3 +504,16 @@ fn a_release_naming_no_language_counts_as_english_subtitles() {
         );
     }
 }
+
+#[test]
+fn an_extra_read_as_episodes_is_not_regular() {
+    // Whatever the reading, a name that says it is an extra never plays
+    // on its own on a series page.
+    let wish = prefs(&[EN]);
+    let mut r = results(SEASON_1, &[("[A] Example Anime - 03 [1080p][Sub EN]", 50)]);
+    r.found[0].name.kind = Kind::Special;
+    assert_eq!(
+        pick_for_play(&r, &on(SEASON_1), ep(3), &wish, None),
+        PlayChoice::NeedsChoice(NeedsChoice::NotRegular)
+    );
+}

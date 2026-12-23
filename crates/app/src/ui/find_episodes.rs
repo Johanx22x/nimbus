@@ -27,28 +27,6 @@
 //! Every feed call and every read runs off the UI thread; closing the
 //! dialog stops the search, as in "Find volumes".
 
-/// The message key, and the badge's test selector, for why one-click
-/// Play opened the list; none for "Always let me choose", which asked
-/// for it.
-fn why_key(why: NeedsChoice) -> Option<&'static str> {
-    Some(match why {
-        NeedsChoice::AlwaysChoose => return None,
-        NeedsChoice::NoRelease => "find-ep-why-no-release",
-        NeedsChoice::WeakTitle => "find-ep-why-weak-title",
-        NeedsChoice::NotExact => "find-ep-why-not-exact",
-        NeedsChoice::NotRegular => "find-ep-why-not-regular",
-        NeedsChoice::NotPlayable => "find-ep-why-not-playable",
-        NeedsChoice::FewSeeders => "find-ep-why-few-seeders",
-        NeedsChoice::NoLanguage => "find-ep-why-no-language",
-    })
-}
-
-/// The badge's words for why one-click Play opened the list, if any.
-#[must_use]
-pub fn why_text(why: NeedsChoice, cx: &App) -> Option<SharedString> {
-    why_key(why).map(|key| cx.t(key))
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -1661,4 +1639,26 @@ impl Render for FindEpisodes {
             )
             .when(count > 0, |d| d.child(body))
     }
+}
+
+/// The message key, and the badge's test selector, for why one-click
+/// Play opened the list; none for "Always let me choose", which asked
+/// for it.
+fn why_key(why: NeedsChoice) -> Option<&'static str> {
+    Some(match why {
+        NeedsChoice::AlwaysChoose => return None,
+        NeedsChoice::NoRelease => "find-ep-why-no-release",
+        NeedsChoice::WeakTitle => "find-ep-why-weak-title",
+        NeedsChoice::NotExact => "find-ep-why-not-exact",
+        NeedsChoice::NotRegular => "find-ep-why-not-regular",
+        NeedsChoice::NotPlayable => "find-ep-why-not-playable",
+        NeedsChoice::FewSeeders => "find-ep-why-few-seeders",
+        NeedsChoice::NoLanguage => "find-ep-why-no-language",
+    })
+}
+
+/// The badge's words for why one-click Play opened the list, if any.
+#[must_use]
+pub fn why_text(why: NeedsChoice, cx: &App) -> Option<SharedString> {
+    why_key(why).map(|key| cx.t(key))
 }
