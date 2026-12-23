@@ -879,7 +879,13 @@ impl WorkView {
             .iter()
             .map(|r| {
                 let played = self.playback.get(&r.chapter.id);
-                let number = r.chapter.number.map(domain::library::Number::floor);
+                // A whole episode only: 5.5, a recap, is not episode 5,
+                // and gets a row of its own.
+                let number = r
+                    .chapter
+                    .number
+                    .map(domain::library::Number::floor)
+                    .filter(|&n| domain::library::Number::whole(n) == r.chapter.number);
                 OnDisk {
                     chapter: r.chapter.id,
                     number,

@@ -41,21 +41,30 @@ impl Disk {
     /// Scans the library again with the anime `title` holding episodes
     /// `numbers`; returns the work's id.
     fn place_anime(&self, title: &str, numbers: &[u32]) -> WorkId {
+        let numbers: Vec<_> = numbers
+            .iter()
+            .map(|&n| domain::library::Number::whole(n).unwrap())
+            .collect();
+        self.place_anime_numbered(title, &numbers)
+    }
+
+    /// [`Disk::place_anime`] with numbers that may not be whole.
+    fn place_anime_numbered(&self, title: &str, numbers: &[domain::library::Number]) -> WorkId {
         use domain::library::{
-            ChapterFile, ContentHash, MediaKind as Kind, Number, ScannedChapter, ScannedLibrary,
+            ChapterFile, ContentHash, MediaKind as Kind, ScannedChapter, ScannedLibrary,
             ScannedVideo, ScannedWork,
         };
         let chapters = numbers
             .iter()
             .map(|&n| {
                 let mut hash = [0u8; 32];
-                hash[0] = u8::try_from(n).unwrap();
+                hash[..4].copy_from_slice(&n.thousandths().to_le_bytes());
                 ScannedChapter {
                     volume: None,
-                    number: Number::whole(n),
+                    number: Some(n),
                     title: None,
                     file: ChapterFile {
-                        path: std::path::PathBuf::from(format!("{title}/Episode {n:02}.mkv")),
+                        path: std::path::PathBuf::from(format!("{title}/Episode {n}.mkv")),
                         size: 10,
                         modified: Timestamp::from_millis(1),
                         hash: ContentHash::from_bytes(hash),
@@ -613,4 +622,48 @@ fn a_file_of_no_length_yet_has_no_position() {
     };
     assert_eq!(live_of(Some(&now), &[]).unwrap().at, None);
     assert_eq!(live_of(None, &[]), None);
+}
+
+#[gpui::test]
+fn an_episode_numbered_a_half_has_a_row_of_its_own(cx: &mut TestAppContext) {
+    use domain::library::Number;
+    let disk = Disk::new();
+    let fake = fixtures::fake();
+    // Episode 4 and a recap numbered 5.5; episode 5 is not on disk.
+    let work = disk.place_anime_numbered(
+        "Kite Season",
+        &[Number::whole(4).unwrap(), Number::from_thousandths(5_500)],
+    );
+    disk.link(work, 1);
+    let recap = disk
+        .store
+        .chapters(work)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.number == Some(Number::from_thousandths(5_500)))
+        .unwrap()
+        .id;
+    let mut rig = rig_on_disk_at(
+        cx,
+        &fake,
+        &disk,
+        kite_watched_two(),
+        WorkKey::Local(work),
+        (1600.0, 900.0),
+    );
+    assert_eq!(
+        rig.row(5).watch.play,
+        Some(Play::Episode(5)),
+        "episode 5 is not the recap"
+    );
+    let rows = rig.items();
+    let half: Vec<_> = rows
+        .iter()
+        .filter_map(|i| i.row())
+        .filter(|r| r.chapter == Some(recap))
+        .collect();
+    assert_eq!(half.len(), 1);
+    assert_eq!(half[0].shown, "5.5");
+    assert_eq!(half[0].number, None, "no whole episode to find or name");
+    assert_eq!(half[0].watch.play, Some(Play::Chapter(recap)));
 }
