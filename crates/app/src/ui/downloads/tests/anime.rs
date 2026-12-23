@@ -455,6 +455,12 @@ fn the_done_filter_and_m2_segments_show_even_when_empty(cx: &mut TestAppContext)
     );
     // Adding to the library with nothing held: nothing to retry.
     assert_eq!(s.item(id(3)).acts(), [Act::Remove]);
+    // Its last row goes: the Done segment stays, and stays picked.
+    *s.control.rows.lock().unwrap() = vec![row(2, DownloadState::Paused)];
+    s.changed();
+    assert!(s.drawn("downloads-filter-done").is_some());
+    assert_eq!(s.view.read_with(s.cx, |v, _| v.filter), Filter::Done);
+    assert!(s.view.read_with(s.cx, |v, _| v.shown().is_empty()));
 }
 
 /// Done seeding, a cached episode keeps its files in the engine to be
@@ -497,10 +503,21 @@ fn a_second_play_while_the_first_starts_does_nothing(cx: &mut TestAppContext) {
     s.services
         .update(s.cx, |services, _| services.set_playback(playback));
     let take = |s: &mut Screen<'_>| s.view.update(s.cx, |v, _| v.played.take());
+    let now = |episode| NowPlaying {
+        episode,
+        snapshot: Snapshot::default(),
+    };
     s.click(sel("play", id(1)));
     assert!(take(&mut s).is_some());
     s.click(sel("play", id(1)));
     assert_eq!(take(&mut s), None, "still starting");
+    // What played before is still reported meanwhile: it is starting.
+    s.services.update(s.cx, |services, _| {
+        services.set_now_playing(Some(now(Some(Episode::Chapter(ChapterId::from_raw(9))))));
+    });
+    s.changed();
+    s.click(sel("play", id(1)));
+    assert_eq!(take(&mut s), None, "still starting after other news");
     // It failed: Play works again.
     s.services.update(s.cx, |services, _| {
         services.set_play_failed(crate::services::playback::PlaybackError::NotPlayable);
@@ -509,10 +526,6 @@ fn a_second_play_while_the_first_starts_does_nothing(cx: &mut TestAppContext) {
     s.click(sel("play", id(1)));
     assert!(take(&mut s).is_some());
     // It plays, then stops: Play works again.
-    let now = |episode| NowPlaying {
-        episode,
-        snapshot: Snapshot::default(),
-    };
     s.services.update(s.cx, |services, _| {
         services.set_now_playing(Some(now(Some(Episode::Streamed {
             download: id(1),
