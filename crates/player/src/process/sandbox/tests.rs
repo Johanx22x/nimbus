@@ -1090,3 +1090,34 @@ fn the_helper_rules_keep_mount_order() {
         }
     }
 }
+
+#[test]
+fn a_socket_grant_that_names_a_folder_is_left_out() {
+    let dir = tempfile::Builder::new()
+        .prefix("teno-socket-")
+        .tempdir()
+        .unwrap();
+    let socket = dir.path().join("pipewire-0");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let rule = |path: &Path, grant| Rule {
+        path: path.to_path_buf(),
+        grant,
+    };
+    assert!(rule(&socket, Grant::Socket).applies());
+    assert!(!rule(dir.path(), Grant::Socket).applies());
+    assert!(!rule(&file, Grant::Socket).applies());
+    assert!(!rule(&dir.path().join("missing"), Grant::Socket).applies());
+    // Other grants are not checked here.
+    assert!(rule(dir.path(), Grant::Read).applies());
+    let rules = Rules {
+        paths: vec![rule(dir.path(), Grant::Socket)],
+        ..Rules::default()
+    };
+    let args = super::bwrap_args(&rules, Path::new("/"));
+    assert!(
+        !args.iter().any(|a| a.as_os_str() == dir.path().as_os_str()),
+        "{args:?}"
+    );
+}

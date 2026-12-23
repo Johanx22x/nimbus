@@ -47,6 +47,19 @@ pub(crate) struct Rule {
     pub(crate) grant: Grant,
 }
 
+impl Rule {
+    /// Whether the rule is applied when mpv or the helper starts. A
+    /// socket grant names a socket: if the environment points it at a
+    /// folder (`PIPEWIRE_REMOTE=$XDG_RUNTIME_DIR`, say), granting it
+    /// would reach every socket beneath it, the session bus included,
+    /// so it is left out.
+    pub(crate) fn applies(&self) -> bool {
+        use std::os::unix::fs::FileTypeExt;
+        self.grant != Grant::Socket
+            || std::fs::metadata(&self.path).is_ok_and(|m| m.file_type().is_socket())
+    }
+}
+
 /// Everything mpv may reach.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Rules {
