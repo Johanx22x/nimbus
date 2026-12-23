@@ -39,6 +39,7 @@ use super::{
     library::LibraryView,
     lists::{DialogEvent, ListDialog, OpenListDialog},
     login::LoginView,
+    now_playing::change::Target as ChangeTarget,
     palette::{Palette, PaletteEvent, TogglePalette},
     reading::{CloseReading, Reading, ReadingEvent},
     remote_work::RemoteWorkView,
@@ -119,7 +120,10 @@ pub struct AppRoot {
     picked_from: Option<OpenFindEpisodes>,
     /// The download playing from "Find episodes", and the release list
     /// Change opens again for it.
-    change: Option<(domain::ids::DownloadId, OpenFindEpisodes)>,
+    picked: Option<(domain::ids::DownloadId, OpenFindEpisodes)>,
+    /// What the bar may show Change for, each with the release list its
+    /// records give, if any: worked out once for each.
+    changes: Vec<(ChangeTarget, Option<OpenFindEpisodes>)>,
     /// The way back from the last removal, while it can be taken back.
     undo: Option<Entity<UndoBar>>,
     palette: Option<Entity<Palette>>,
@@ -394,7 +398,7 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         self.leave_find(false, window, cx);
-        self.change = self.picked_from.take().map(|open| (started.download, open));
+        self.picked = self.picked_from.take().map(|open| (started.download, open));
         let (companions, title) = (started.companions(), started.title(cx));
         let (download, file) = (started.download, started.files.video);
         let release = Some(started.release.clone());
@@ -405,12 +409,53 @@ impl AppRoot {
         cx.notify();
     }
 
-    /// Change in the Now playing bar: the release list the episode
-    /// playing was picked from opens again, by hand.
-    fn change_release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((_, open)) = &self.change {
-            self.open_find_episodes(open.clone(), window, cx);
+    /// Change in the Now playing bar for `target`: the release list it
+    /// was picked from opens again, else the one its records give; by
+    /// hand.
+    fn change_release(
+        &mut self,
+        target: ChangeTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(open) = self.change_list(target).cloned() {
+            self.open_find_episodes(open, window, cx);
         }
+    }
+
+    /// The release list Change opens for `target`, if any.
+    fn change_list(&self, target: ChangeTarget) -> Option<&OpenFindEpisodes> {
+        let picked = self
+            .picked
+            .as_ref()
+            .filter(|(d, _)| target.download() == Some(*d))
+            .map(|(_, open)| open);
+        picked.or_else(|| {
+            self.changes
+                .iter()
+                .find(|(t, _)| *t == target)
+                .and_then(|(_, open)| open.as_ref())
+        })
+    }
+
+    /// Works out what the bar may show Change for now: what was worked
+    /// out before is kept, the rest read once.
+    fn follow_changes(&mut self, cx: &App) -> Vec<ChangeTarget> {
+        let s = self.services.read(cx);
+        let shown = super::now_playing::change::shown(s);
+        let mut before = std::mem::take(&mut self.changes);
+        self.changes = shown
+            .into_iter()
+            .map(|t| match before.iter().position(|(b, _)| *b == t) {
+                Some(i) => before.swap_remove(i),
+                None => (t, super::now_playing::change::release_list(t, s)),
+            })
+            .collect();
+        self.changes
+            .iter()
+            .map(|(t, _)| *t)
+            .filter(|t| self.change_list(*t).is_some())
+            .collect()
     }
 
     /// Change opens `open` for `download`, as if it were played from it.
@@ -420,7 +465,7 @@ impl AppRoot {
         download: domain::ids::DownloadId,
         open: OpenFindEpisodes,
     ) {
-        self.change = Some((download, open));
+        self.picked = Some((download, open));
     }
 
     /// The last episode started to play from "Find episodes".
@@ -646,7 +691,9 @@ impl AppRoot {
             &now_playing,
             window,
             |this, _, event: &super::now_playing::NowPlayingEvent, window, cx| match event {
-                super::now_playing::NowPlayingEvent::Change => this.change_release(window, cx),
+                super::now_playing::NowPlayingEvent::Change(target) => {
+                    this.change_release(*target, window, cx);
+                }
                 // The bar showed one-click Play picking: what it picks
                 // is given up, or its list shown, even if it has just
                 // ended. Cancel goes with the bar's look: focus goes
@@ -821,7 +868,8 @@ impl AppRoot {
             feed_service,
             play_started: None,
             picked_from: None,
-            change: None,
+            picked: None,
+            changes: Vec::new(),
             undo: None,
             palette: None,
             images,
@@ -1808,10 +1856,10 @@ impl Render for AppRoot {
 impl AppRoot {
     /// The sidebar's width this frame; the content column beside it is
     /// what the Now playing bar is sized to.
-    fn lay_out_column(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Pixels {
+    fn lay_out_column(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Pixels {
         let sidebar = self.sidebar.read(cx).shown_width(window, cx);
         let column = window.viewport_size().width - sidebar;
-        let change = self.change.as_ref().map(|(download, _)| *download);
+        let change = self.follow_changes(cx);
         let finding = self.finding(cx);
         self.now_playing.update(cx, |b, _| {
             b.set_column(column);
@@ -2587,11 +2635,13 @@ mod tests {
         let failed = root.read_with(cx, |r, cx| r.services.read(cx).play_failed().is_some());
         assert!(failed, "the stream was handed to the playback service");
         // Change in the bar opens the list again, by hand, for episode 4.
-        let offered = root.read_with(cx, |r, _| r.change.as_ref().map(|(d, _)| *d));
+        let offered = root.read_with(cx, |r, _| r.picked.as_ref().map(|(d, _)| *d));
         assert_eq!(offered, Some(domain::ids::DownloadId::from_raw(1)));
         let bar = root.read_with(cx, |r, _| r.now_playing().clone());
         bar.update(cx, |_, cx| {
-            cx.emit(super::super::now_playing::NowPlayingEvent::Change);
+            cx.emit(super::super::now_playing::NowPlayingEvent::Change(
+                ChangeTarget::stream(domain::ids::DownloadId::from_raw(1)),
+            ));
         });
         cx.run_until_parked();
         root.read_with(cx, |r, cx| {
