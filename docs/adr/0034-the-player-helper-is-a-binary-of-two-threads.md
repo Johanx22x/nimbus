@@ -137,7 +137,10 @@ first, with `Window`.
   this is `Output(VideoOutput::Window)`.
 - `PlayerEvent::Decoder { load, hwdec }` with `hwdec-current`, read over
   the IPC after each load's first playback restart. mpv's "no" becomes
-  `None`, so a silent software fallback shows.
+  `None`, so a silent software fallback shows. A helper that does not
+  answer holds the player's worker up to the 5 s reply timeout once per
+  load. That is off the UI thread and the same wait as M3's commands,
+  so it is accepted.
 
 Rejected: a new frame-protocol message. It would only be the helper's
 word for something Teno can read or check itself, and it would grow

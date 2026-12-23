@@ -496,7 +496,9 @@ impl Worker {
     }
 
     /// After the first playback start of a load in the helper, which
-    /// decoder it uses.
+    /// decoder it uses. A helper that does not answer holds the worker
+    /// up to [`REPLY`] once per load: off the UI thread, the same wait
+    /// as any command (accepted, ADR 0034).
     fn report_decoder(&mut self) {
         let helper = self
             .mpv
