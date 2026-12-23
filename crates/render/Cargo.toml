@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "render"
+description = "The player helper's render core: libmpv rendering headless into exported dmabufs (ADR 0033)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Links libmpv, libEGL and libgbm, as spike S5a did. Only the player
+# helper may depend on this crate: Teno's own process must never link
+# libmpv (ADR 0033).
+
+[dependencies]
+# Safe system calls: the render node, the eventfd the update callback
+# writes to, poll on fences, lseek on dmabufs. Already in the tree.
+rustix = { version = "1", default-features = false, features = ["event", "fs", "std"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+proptest = "1.12.0"
+tempfile = "3.27"
+
+# The workspace forbids unsafe code. This crate is the exception ADR 0033
+# allows: `deny` instead of `forbid`, so that the FFI modules under
+# src/ffi/ (and only those) can allow it. The rest repeats the workspace
+# lints, since Cargo cannot inherit them and change one.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Every unsafe block says why it is sound.
+undocumented_unsafe_blocks = "warn"
