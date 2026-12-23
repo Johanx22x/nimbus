@@ -280,6 +280,66 @@ of these that works:
 - **TCP**: `connect` only to the ports of the loopback URLs it is to
   play. No `bind`.
 
+### Helper profile
+
+The M4 helper (a program of Teno's that runs libmpv headless and hands
+frames to Teno as dmabufs) never talks to the compositor, so it gets a
+narrower profile of the same sandbox: same mechanisms, same
+`Landlock`/`bubblewrap` code, other grants (`rules::Profile::Helper`,
+`HelperGrants`, `process::HelperProcess`). Measured in spike S5c
+(`docs/spikes/s5c.md`) with the S5a helper, zero-copy NVDEC under both
+mechanisms.
+
+- **What every profile has**: the system's folders, the binary,
+  `/proc`, the plain devices, the media (file by file, as for mpv),
+  fonts folders of the media, the run folder, the stream's ports.
+- **The helper's own**: one GPU (`Gpu::for_render_node`): its render
+  node and its driver's devices; `/dev/dri` to list, not open; of
+  `/sys`, `/sys/class/drm`, the GPU's PCI folder and its driver's
+  modules; and, with `Sound::PipeWire`, the session's `PipeWire` socket.
+- **Not granted**, where mpv in a window has them: the Wayland, X11 and
+  `PulseAudio` sockets and cookies, the user's fonts and fontconfig
+  folders, the mpv configuration, the screenshot folder, the rest of
+  `/dev/dri` and `/sys`, every other `/dev/nvidia*` node.
+- **Environment**: locale and GPU driver selection only; never a
+  `DBUS_` or `WAYLAND_` variable. `HOME` is the run folder,
+  `XDG_RUNTIME_DIR` a folder of its own inside it (not the session's:
+  in S5c libpipewire hung on an unanswered bus found there), caches in
+  another, `PIPEWIRE_REMOTE` the granted socket.
+
+**The GPU lookup** reads `/sys/class/drm/<node>/device` (canonical, a
+PCI address under `/sys/devices`), the `driver` link there, and for
+NVIDIA `/proc/driver/nvidia/gpus/<pci>/information` ("Device Minor")
+for `/dev/nvidia<N>`. Only a `renderD<N>` in `/dev/dri` that is not a
+link is looked up. NVIDIA gets `nvidiactl`, `nvidia<N>`, `nvidia-uvm`
+(CUDA, for NVDEC) and the `nvidia` and `nvidia_uvm` modules: each of
+those was taken away in S5c and EGL, or NVDEC, failed without it; the
+KMS node, `nvidia-modeset`, `nvidia-uvm-tools` and the caps nodes were
+never needed.
+
+**Mesa drivers are refused** (`GpuError::Unsupported`), not given a
+guessed list. Alternatives:
+
+- *A best guess* (the render node, the PCI folder, `/sys/dev/char`):
+  never run, because this machine's Intel GPU has no VA-API driver and
+  its render node is not used for GPU work here, and there is no AMD
+  GPU. A wrong guess fails as a helper that does not start or decodes
+  in software, which the refusal also gives, but without a reason.
+- *The window profile's grants for those drivers*: would give the
+  helper all of `/sys` and `/dev/dri`, losing the point of the profile.
+- *Refusing* (chosen): explicit, and Teno has the mpv window to fall
+  back on. A driver is added once a run like S5c's measures it.
+
+**Sound**: the session's `PipeWire` socket (owner's decision,
+2026-12-23), as mpv has it. A restricted socket from `PipeWire`'s
+security context was measured in S5c and narrows little on this
+machine (the client still sees the microphone and camera nodes).
+
+**Still to do in the helper itself**: a missing grant shows up as a
+silent fall back to software decoding (S5c finding 5), so the helper
+reports `hwdec-current` at start-up and Teno shows the fall back
+(`process/helper.rs` says where).
+
 ### mpv is restarted when the media needs more
 
 The rules are fixed when mpv starts. Before each load, the worker checks
@@ -353,7 +413,9 @@ added if a hole appears.
   profile enabled by default.
 - A driver that needs a path outside the rules: seen as software
   decoding or no picture, never as a leak.
-- The M4 helper's own needs (no Wayland socket; dmabuf export).
+- A Mesa driver measured for the helper profile; a driver update
+  that needs a path outside the helper's grants (seen as a helper that
+  cannot start or decodes in software).
 - A Landlock release that can restrict `stat` or `/proc` per process.
 
 ## Implementation notes
@@ -386,3 +448,13 @@ added if a hole appears.
     the X11 cookie.
 - Not checked by hand yet: real sound through PipeWire and PulseAudio,
   the Wayland window, X11, and VA-API on the Intel GPU.
+- 2026-12-23, helper profile: the stub in the helper's place, on a fake
+  NVIDIA GPU in the test's folder, proves each denial (the display,
+  `PulseAudio` and `PipeWire` manager sockets, the session bus, the
+  user's fonts and cookies, the other GPU's node and sysfs folder,
+  `nvidia-modeset`, the machine's real render nodes, UDP, Teno's
+  threads) and each grant under both mechanisms, the same probes all
+  succeed without a sandbox, and the environment it sees is checked
+  (`sandbox/helper_live_tests.rs`). The GPU lookup is tested on a fake
+  `/dev`, `/sys` and `/proc` (`sandbox/gpu_tests.rs`), and against this
+  machine's own nodes where it has them.

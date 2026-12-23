@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
+use super::{HelperGrants, Sound};
+
 /// What may be done at one path, and beneath it if it is a folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Grant {
@@ -297,7 +299,7 @@ impl Session {
     /// The `PipeWire` socket: `PIPEWIRE_REMOTE` (a name, or a path) in
     /// `PIPEWIRE_RUNTIME_DIR` or the runtime folder; `pipewire-0` by
     /// default.
-    fn pipewire_socket(&self) -> Option<PathBuf> {
+    pub(crate) fn pipewire_socket(&self) -> Option<PathBuf> {
         let remote = Path::new(
             self.var("PIPEWIRE_REMOTE")
                 .unwrap_or(OsStr::new("pipewire-0")),
@@ -417,40 +419,92 @@ fn single_name(path: &Path) -> bool {
 pub(crate) struct Launch<'a> {
     pub(crate) program: &'a Path,
     pub(crate) run_dir: &'a Path,
-    /// Only when [`Session::folder_is_safe`] holds for it.
-    pub(crate) screenshot_dir: Option<&'a Path>,
-    pub(crate) own_config: bool,
     pub(crate) session: &'a Session,
     /// The media's files, read only, and folders to list.
     pub(crate) reads: &'a Reads,
     pub(crate) ports: &'a BTreeSet<u16>,
-    /// The `/dev/nvidia*` devices and the like found on this machine.
-    pub(crate) gpu_devices: &'a [PathBuf],
+    pub(crate) profile: Profile<'a>,
 }
 
-/// The rules for `launch`.
+/// What the sandboxed process is, and what that adds to the rules
+/// every profile has.
+pub(crate) enum Profile<'a> {
+    /// mpv in its own window (ADR 0031).
+    Window {
+        /// Only when [`Session::folder_is_safe`] holds for it.
+        screenshot_dir: Option<&'a Path>,
+        own_config: bool,
+        /// The `/dev/nvidia*` devices and the like found on this
+        /// machine.
+        gpu_devices: &'a [PathBuf],
+    },
+    /// The M4 helper, which renders headless and never talks to the
+    /// compositor (ADR 0031, "Helper profile").
+    Helper(&'a HelperGrants),
+}
+
+/// The rules for `launch`: what every profile has, then the
+/// profile's own.
 pub(crate) fn rules(launch: &Launch<'_>) -> Rules {
     let mut paths: Vec<Rule> = Vec::new();
     let mut add = |path: PathBuf, grant| paths.push(Rule { path, grant });
     for dir in SYSTEM {
         add(PathBuf::from(dir), Grant::Exec);
     }
-    // A binary outside them (an mpv the user built).
+    // A binary outside them (an mpv the user built, the helper).
     add(launch.program.to_path_buf(), Grant::Exec);
     for path in SYSTEM_READ {
         add(PathBuf::from(path), Grant::Read);
     }
     add(PathBuf::from("/proc"), Grant::Kernel);
-    add(PathBuf::from("/sys"), Grant::Kernel);
     for dev in DEVICES {
         add(PathBuf::from(dev), Grant::Device);
     }
+    for path in &launch.reads.files {
+        add(path.clone(), Grant::Read);
+    }
+    for path in &launch.reads.lists {
+        add(path.clone(), Grant::List);
+    }
+    add(launch.run_dir.to_path_buf(), Grant::Private);
+    paths.extend(match &launch.profile {
+        Profile::Window {
+            screenshot_dir,
+            own_config,
+            gpu_devices,
+        } => window_rules(launch.session, *screenshot_dir, *own_config, gpu_devices),
+        Profile::Helper(grants) => helper_rules(launch.session, grants),
+    });
+    // Mount order: fewer parts first, so a folder is in place before
+    // anything bound inside it.
+    paths.sort_by(|a, b| {
+        let depth = |r: &Rule| r.path.components().count();
+        depth(a).cmp(&depth(b)).then_with(|| a.cmp(b))
+    });
+    paths.dedup();
+    Rules {
+        paths,
+        ports: launch.ports.clone(),
+    }
+}
+
+/// mpv in a window: all of `/sys` and `/dev/dri`, the GPU drivers'
+/// devices, the user's fonts and sound cookie (and mpv's configuration
+/// when asked), the display and sound sockets, the screenshot folder.
+fn window_rules(
+    session: &Session,
+    screenshot_dir: Option<&Path>,
+    own_config: bool,
+    gpu_devices: &[PathBuf],
+) -> Vec<Rule> {
+    let mut paths: Vec<Rule> = Vec::new();
+    let mut add = |path: PathBuf, grant| paths.push(Rule { path, grant });
+    add(PathBuf::from("/sys"), Grant::Kernel);
     add(PathBuf::from("/dev/dri"), Grant::Device);
-    for dev in launch.gpu_devices {
+    for dev in gpu_devices {
         add(dev.clone(), Grant::Device);
     }
-    let session = launch.session;
-    for path in session.user_reads(launch.own_config) {
+    for path in session.user_reads(own_config) {
         add(path, Grant::Read);
     }
     for socket in [
@@ -464,27 +518,44 @@ pub(crate) fn rules(launch: &Launch<'_>) -> Rules {
     {
         add(socket, Grant::Socket);
     }
-    for path in &launch.reads.files {
-        add(path.clone(), Grant::Read);
-    }
-    for path in &launch.reads.lists {
-        add(path.clone(), Grant::List);
-    }
-    add(launch.run_dir.to_path_buf(), Grant::Private);
-    if let Some(dir) = launch.screenshot_dir {
+    if let Some(dir) = screenshot_dir {
         add(dir.to_path_buf(), Grant::Shots);
     }
-    // Mount order: fewer parts first, so a folder is in place before
-    // anything bound inside it.
-    paths.sort_by(|a, b| {
-        let depth = |r: &Rule| r.path.components().count();
-        depth(a).cmp(&depth(b)).then_with(|| a.cmp(b))
-    });
-    paths.dedup();
-    Rules {
-        paths,
-        ports: launch.ports.clone(),
+    paths
+}
+
+/// The helper (S5c): one GPU, and at most the sound server's socket.
+///
+/// - `/dev/dri` may be listed, not opened: NVIDIA's EGL cannot name
+///   its device's node without the list under Landlock. Bubblewrap
+///   makes it an empty folder with the GPU's node bound in.
+/// - Of `/sys`, only `/sys/class/drm`, the GPU's PCI device and its
+///   driver's modules: under bubblewrap they must exist, under Landlock
+///   (which does not restrict `stat` or `readlink`) they are read.
+/// - No display socket of any kind, no `PulseAudio`, nothing of the
+///   user's own folders, no screenshot folder.
+fn helper_rules(session: &Session, grants: &HelperGrants) -> Vec<Rule> {
+    let mut paths: Vec<Rule> = Vec::new();
+    let mut add = |path: &Path, grant| {
+        paths.push(Rule {
+            path: path.to_path_buf(),
+            grant,
+        });
+    };
+    add(Path::new("/sys/class/drm"), Grant::Kernel);
+    for path in grants.gpu().sys_paths() {
+        add(path, Grant::Kernel);
     }
+    add(Path::new("/dev/dri"), Grant::List);
+    for dev in grants.gpu().devices() {
+        add(dev, Grant::Device);
+    }
+    if grants.sound_server() == Sound::PipeWire
+        && let Some(socket) = session.pipewire_socket()
+    {
+        add(&socket, Grant::Socket);
+    }
+    paths
 }
 
 /// The `/dev` entries a GPU driver opens besides `/dev/dri`: NVIDIA's

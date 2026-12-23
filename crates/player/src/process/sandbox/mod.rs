@@ -33,15 +33,28 @@
 //!   scopes (ABI 6, Linux 6.12).
 //!
 //! Neither available: mpv is not started ([`SandboxError`]).
+//!
+//! The same two mechanisms hold the M4 helper, which renders headless
+//! and hands frames to Teno, under a narrower profile
+//! ([`HelperGrants`], `rules::Profile`): one GPU's devices, no display
+//! socket of any kind, at most the `PipeWire` socket, no screenshot
+//! folder and nothing of the user's own folders.
 
 mod bwrap;
+mod gpu;
 mod landlock;
 pub(crate) mod rules;
 
 #[cfg(test)]
+mod helper_live_tests;
+#[cfg(test)]
 mod live_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use gpu::fake;
+pub use gpu::{Driver, Gpu, GpuError};
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -202,6 +215,55 @@ fn probe_within(bwrap: &Path, timeout: Duration) -> Result<(), SandboxError> {
     match status {
         Some(status) if status.success() => Ok(()),
         _ => Err(SandboxError::Bubblewrap),
+    }
+}
+
+/// Whether the helper gets the sound server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Sound {
+    /// No sound socket: the helper plays without sound.
+    #[default]
+    Off,
+    /// The session's `PipeWire` socket, as mpv in a window gets it. It
+    /// gives the whole graph, the microphone included (ADR 0031,
+    /// "What is still reachable"); a restricted socket from `PipeWire`'s
+    /// security context narrowed little in S5c.
+    PipeWire,
+}
+
+/// What the helper profile grants besides what every profile has (the
+/// system, its binary, `/proc`, the media, its run folder, the stream's
+/// ports).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelperGrants {
+    gpu: Gpu,
+    sound: Sound,
+}
+
+impl HelperGrants {
+    /// The helper renders on `gpu` and plays no sound.
+    #[must_use]
+    pub fn new(gpu: Gpu) -> Self {
+        Self {
+            gpu,
+            sound: Sound::Off,
+        }
+    }
+
+    /// Whether it gets the sound server.
+    #[must_use]
+    pub fn sound(mut self, sound: Sound) -> Self {
+        self.sound = sound;
+        self
+    }
+
+    pub(crate) fn gpu(&self) -> &Gpu {
+        &self.gpu
+    }
+
+    pub(crate) fn sound_server(&self) -> Sound {
+        self.sound
     }
 }
 

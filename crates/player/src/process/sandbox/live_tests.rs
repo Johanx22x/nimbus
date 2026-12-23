@@ -32,17 +32,17 @@ use serde_json::{Value, json};
 use super::super::{LaunchOptions, MpvProcess, Output};
 use super::{Access, Sandbox, mechanism};
 
-const PYTHON: &str = "/usr/bin/python3";
+pub(super) const PYTHON: &str = "/usr/bin/python3";
 
 /// Numbers the abstract sockets: unique per test, also when tests share
 /// a process (`cargo test`).
 static NEXT: AtomicU32 = AtomicU32::new(0);
-const WAIT: Duration = Duration::from_secs(10);
+pub(super) const WAIT: Duration = Duration::from_secs(10);
 
 /// Whether this machine can give `sandbox`, asked without the module:
 /// Landlock in the kernel's security modules, the kernel's release, and
 /// bubblewrap making its namespaces.
-fn this_machine_has(sandbox: Sandbox) -> bool {
+pub(super) fn this_machine_has(sandbox: Sandbox) -> bool {
     let landlock = fs::read_to_string("/sys/kernel/security/lsm")
         .is_ok_and(|lsm| lsm.trim().split(',').any(|m| m == "landlock"));
     let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
@@ -80,7 +80,7 @@ if "--version" in sys.argv:
 "#;
 
 /// The probes, kept in the stub's file (its environment is filtered).
-fn stub_source(probes: &Value) -> String {
+pub(super) fn stub_source(probes: &Value) -> String {
     format!(
         "#!{PYTHON}\n{STUB}\nPROBES = json.loads({plan:?})\n{RUN}",
         plan = probes.to_string(),
@@ -110,6 +110,12 @@ def attempt(kind, arg):
     elif kind == "tcp":
         s = socket.create_connection(("127.0.0.1", int(arg)), timeout=2)
         s.close()
+    elif kind == "udp":
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.sendto(b"x", ("127.0.0.1", int(arg)))
+        s.close()
+    elif kind == "open-dev":
+        os.close(os.open(arg, os.O_RDWR | os.O_NONBLOCK))
     elif kind == "signal":
         os.kill(int(arg), 0)
     elif kind.startswith("thread-"):
@@ -152,6 +158,8 @@ for name, kind, arg in PROBES:
         results[name] = "ok"
     except OSError as e:
         results[name] = "denied %s" % (e.errno,)
+with open("env.json", "w") as f:
+    json.dump(dict(os.environ), f)
 with open("probes.json.part", "w") as f:
     json.dump(results, f)
 os.rename("probes.json.part", "probes.json")
@@ -161,23 +169,23 @@ while sock.recv(4096):
 "#;
 
 /// The test's folders and listeners. Dropped at the end of the test.
-struct World {
-    root: tempfile::TempDir,
-    home: PathBuf,
-    runtime: PathBuf,
-    media: PathBuf,
-    shots: PathBuf,
-    episode: PathBuf,
-    allowed: TcpListener,
-    other: TcpListener,
+pub(super) struct World {
+    pub(super) root: tempfile::TempDir,
+    pub(super) home: PathBuf,
+    pub(super) runtime: PathBuf,
+    pub(super) media: PathBuf,
+    pub(super) shots: PathBuf,
+    pub(super) episode: PathBuf,
+    pub(super) allowed: TcpListener,
+    pub(super) other: TcpListener,
     _listeners: Vec<UnixListener>,
-    abstract_name: String,
+    pub(super) abstract_name: String,
     memfd: std::os::fd::OwnedFd,
     pipe: (std::io::PipeReader, std::io::PipeWriter),
 }
 
 impl World {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         // Not hidden (`.tmp…`): a hidden folder is never granted whole.
         let root = tempfile::Builder::new()
             .prefix("teno-sandbox-")
@@ -249,7 +257,7 @@ impl World {
         }
     }
 
-    fn port(listener: &TcpListener) -> String {
+    pub(super) fn port(listener: &TcpListener) -> String {
         listener.local_addr().unwrap().port().to_string()
     }
 
@@ -372,7 +380,7 @@ impl World {
 
     /// Teno through each of its threads (`/proc/<pid>/task/<tid>/`): a
     /// thread of Teno's in mpv's domain would let these through.
-    fn teno_threads(&self) -> [(&'static str, &'static str, String, bool); 4] {
+    pub(super) fn teno_threads(&self) -> [(&'static str, &'static str, String, bool); 4] {
         let pid = std::process::id();
         let memfd = self.memfd.as_raw_fd();
         let pipe = self.pipe.0.as_raw_fd();
