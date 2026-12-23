@@ -596,21 +596,22 @@ impl Sandboxed<'_> {
         io::Result<(Child, Option<sandbox::Holder>)>,
     ) {
         let granted = sandbox::Granted::new(self.session.clone(), &options.access);
+        // mpv cannot make the folder inside the sandbox. A folder that
+        // cannot be made, or whose real path is not safe, is not
+        // granted, and screenshots fail. A folder that is itself a link
+        // is refused too: it could point at a wider folder, such as all
+        // of the user's pictures. Its real path is what is granted.
         let shots = Some(self.screenshot_dir)
             .filter(|dir| self.session.folder_is_safe(dir))
-            .filter(|dir| {
-                // mpv cannot make it inside the sandbox. A folder that
-                // cannot be made, or whose real path is not safe, is
-                // not granted, and screenshots fail.
-                std::fs::create_dir_all(dir).is_ok()
-                    && std::fs::canonicalize(dir)
-                        .is_ok_and(|real| self.session.folder_is_safe(&real))
-            });
+            .filter(|dir| std::fs::create_dir_all(dir).is_ok())
+            .filter(|dir| std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()))
+            .and_then(|dir| std::fs::canonicalize(dir).ok())
+            .filter(|real| self.session.folder_is_safe(real));
         let gpu = sandbox::gpu_devices();
         let rules = sandbox::rules::rules(&sandbox::rules::Launch {
             program: self.program,
             run_dir: self.run_dir,
-            screenshot_dir: shots,
+            screenshot_dir: shots.as_deref(),
             own_config: options.own_config,
             session: self.session,
             reads: granted.reads(),

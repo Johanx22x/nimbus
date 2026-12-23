@@ -431,10 +431,13 @@ pub(crate) fn spawn(
     let child = started
         .recv()
         .map_err(|_| io::Error::other("the sandbox thread ended"))?;
-    if !hold {
-        thread
-            .join()
-            .map_err(|_| io::Error::other("the sandbox thread panicked"))?;
+    if !hold && thread.join().is_err() {
+        // Never leave an mpv running that Teno no longer tracks.
+        if let Ok(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        return Err(io::Error::other("the sandbox thread panicked"));
     }
     let child = child?;
     Ok((child, hold.then_some(Holder { _release: release })))

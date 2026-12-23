@@ -543,6 +543,31 @@ fn check(sandbox: Sandbox) {
     assert!(world.shots.join("Teno/teno-shot.png").exists());
 }
 
+/// A screenshot folder that is a link to a wider folder is not granted,
+/// so nothing can be written there through it.
+fn a_linked_screenshot_folder_is_refused(sandbox: Sandbox) {
+    let world = World::new();
+    std::os::unix::fs::symlink(&world.shots, world.shots.join("Teno")).unwrap();
+    let Some(results) = run(&world, sandbox) else {
+        return;
+    };
+    let got = results
+        .get("a new screenshot")
+        .map_or("missing", String::as_str);
+    assert_ne!(got, "ok", "{sandbox:?}");
+    assert!(!world.shots.join("teno-shot.png").exists(), "{sandbox:?}");
+}
+
+#[test]
+fn landlock_refuses_a_linked_screenshot_folder() {
+    a_linked_screenshot_folder_is_refused(Sandbox::Landlock);
+}
+
+#[test]
+fn bubblewrap_refuses_a_linked_screenshot_folder() {
+    a_linked_screenshot_folder_is_refused(Sandbox::Bubblewrap);
+}
+
 #[test]
 fn landlock_holds_mpv_to_what_it_needs() {
     check(Sandbox::Landlock);
