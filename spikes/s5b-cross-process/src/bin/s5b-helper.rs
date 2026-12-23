@@ -20,12 +20,14 @@
 //! hostile frame stays the latest one.
 
 #[allow(dead_code, clippy::all)]
+#[path = "../copy_bench.rs"]
+mod copy_bench;
+#[allow(dead_code, clippy::all)]
 #[path = "../../../s5a-headless-render/src/ffi.rs"]
 mod ffi;
 #[allow(dead_code)]
 #[path = "../../../s5a-headless-render/src/gpu.rs"]
 mod gpu;
-#[allow(dead_code, clippy::all)]
 #[path = "../hostile_fence.rs"]
 mod hostile_fence;
 
@@ -36,7 +38,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, poll};
-use s5b_cross_process::proto::{self, FrameReady, Release};
+use s5b_cross_process::proto::{self, FrameReady, HostileMode, Release};
 use s5d_dmabuf_validate::wire::{FrameMsg, MAX_PLANES, WirePlane};
 use serde_json::json;
 
@@ -236,6 +238,16 @@ fn main() {
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let node = arg(&args, "--node").ok_or("--node")?;
+    if args.iter().any(|a| a == "--copy-bench") {
+        let (w, h) = arg(&args, "--size")
+            .and_then(|s| {
+                let (a, b) = s.split_once('x')?;
+                Some((a.parse::<i32>().ok()?, b.parse::<i32>().ok()?))
+            })
+            .ok_or("--size WxH")?;
+        let iters = arg(&args, "--iters").map_or(300, |s| s.parse().unwrap_or(300));
+        return copy_bench::run(&node, w, h, iters);
+    }
     let file = arg(&args, "--file").ok_or("--file")?;
     let (w, h) = arg(&args, "--size")
         .and_then(|s| {
@@ -292,6 +304,10 @@ fn run() -> Result<(), String> {
         ("ao", "null"),
         ("hwdec", hwdec.as_str()),
         ("keep-open", "no"),
+        // Loops, so long hostile runs keep video playing; the normal
+        // bench is shorter than the 20 s test media, and the helper ends
+        // when Teno closes the socket.
+        ("loop-file", "inf"),
         ("terminal", "no"),
     ] {
         mpv_set(mpv, k, v)?;
@@ -339,7 +355,10 @@ fn run() -> Result<(), String> {
     let mut next = 0usize;
     let mut teno_gone = false;
     let t0 = Instant::now();
-    let mut hostile_next: Option<(u32, bool)> = None;
+    let mut hostile_next: Option<(u32, HostileMode)> = None;
+    // A race fence, made ahead (making one takes a Vulkan instance), to
+    // be put on the next normal frame `us` after it is sent.
+    let mut race_armed: Option<(u32, u32, HostileFence, OwnedFd)> = None;
     let mut last_slot: Option<usize> = None;
     let mut hostile_until: Option<(Instant, HostileFence)> = None;
     let mut hostile_log: Vec<String> = Vec::new();
@@ -362,7 +381,7 @@ fn run() -> Result<(), String> {
                     releases += 1;
                 }
                 Ok(Release::Slot(..)) => return Err("release of an unknown slot".into()),
-                Ok(Release::Hostile { ms, late }) => hostile_next = Some((ms, late)),
+                Ok(Release::Hostile { ms, mode }) => hostile_next = Some((ms, mode)),
                 Ok(Release::Nothing) => break,
                 Ok(Release::Eof) | Err(_) => {
                     teno_gone = true;
@@ -392,7 +411,12 @@ fn run() -> Result<(), String> {
             // this driver, so it lives until the end.
             retired.push(f);
         }
-        if let Some((ms, true)) = hostile_next
+        if let Some((ms, HostileMode::Race(us))) = hostile_next {
+            hostile_next = None;
+            let (g, f) = HostileFence::new()?;
+            race_armed = Some((ms, us, g, f));
+        }
+        if let Some((ms, HostileMode::Late)) = hostile_next
             && let Some(slot) = last_slot
         {
             hostile_next = None;
@@ -438,7 +462,7 @@ fn run() -> Result<(), String> {
                         releases += 1;
                     }
                     Ok(Release::Nothing) => {}
-                    Ok(Release::Hostile { ms, late }) => hostile_next = Some((ms, late)),
+                    Ok(Release::Hostile { ms, mode }) => hostile_next = Some((ms, mode)),
                     _ => {
                         teno_gone = true;
                         break 'outer;
@@ -451,7 +475,7 @@ fn run() -> Result<(), String> {
             }
         };
         let t = &targets[slot];
-        if let Some((ms, false)) = hostile_next {
+        if let Some((ms, HostileMode::Next)) = hostile_next {
             hostile_next = None;
             let (guard, line) = hostile_fence_on(&t.planes[0].0, slot, false)?;
             hostile_until = Some((Instant::now() + Duration::from_millis(ms.into()), guard));
@@ -534,6 +558,29 @@ fn run() -> Result<(), String> {
         if proto::send_frame(sock_fd, &frame, Some(fence.as_fd())).is_err() {
             teno_gone = true;
             break;
+        }
+        if let Some((ms, us, guard, hf)) = race_armed.take() {
+            let sent = Instant::now();
+            while sent.elapsed() < Duration::from_micros(us.into()) {
+                std::hint::spin_loop();
+            }
+            let ioc = import_write_fence(t.planes[0].0.as_fd(), hf.as_fd());
+            let at = sent.elapsed().as_micros();
+            let zero = rustix::event::Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let mut df = [PollFd::new(&t.planes[0].0, PollFlags::IN)];
+            let busy = poll(&mut df, Some(&zero)).unwrap_or(0) == 0;
+            hostile_until = Some((Instant::now() + Duration::from_millis(ms.into()), guard));
+            hostile_log.push(format!(
+                "race fence on slot {slot} seq {seq}, {at} us after the frame was sent (asked {us}): import {}, dmabuf busy {busy}, at {:.3} s",
+                match ioc {
+                    Ok(()) => "ok".to_string(),
+                    Err(e) => e.to_string(),
+                },
+                t0.elapsed().as_secs_f64()
+            ));
         }
         unsafe { mpv_render_context_report_swap(rc) };
     }

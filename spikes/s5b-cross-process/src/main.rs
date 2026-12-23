@@ -17,7 +17,13 @@ Options:
   --ignore-release    helper reuses slots without waiting for release
   --no-fence-wait     commit without waiting on the frame's fence
   --phases LIST       steady,resize,hostile-desync,hostile-resize,
-                      hostile-late-resize,kill
+                      hostile-late-resize,hostile-race,kill
+  --race-iters N      tries in the hostile-race phase (16)
+  --race-fence-ms MS  how long a race fence stays pending (800; 0 is the
+                      control: same steps, the fence signals at once)
+  --race-steps N, --race-step-us US
+                      race delays: 0, US, .. (N-1)*US, cycled (8, 200)
+  --hostile-repeat N  run the three hostile phases N times (1)
                       (default steady,resize,kill)
   --no-readiness-check  turn off the mitigation that never commits a buffer
                       that is not ready and skips sync mode while the one
@@ -46,7 +52,7 @@ use gpui::{
 use gpui_platform::application;
 use s5b_cross_process::{
     pattern::{self, Decoded},
-    proto::monotonic_ns,
+    proto::{HostileMode, monotonic_ns},
 };
 use serde_json::{Value, json};
 
@@ -62,6 +68,11 @@ struct Opts {
     capture: bool,
     readiness_check: bool,
     hostile_ms: u32,
+    race_iters: u32,
+    hostile_repeat: u32,
+    race_steps: u32,
+    race_fence_ms: u32,
+    race_step_us: u32,
 }
 
 struct Ui {
@@ -193,7 +204,20 @@ fn main() {
             .collect(),
         steady: arg(&args, "--steady").map_or(8.0, |s| s.parse().expect("--steady")),
         capture: !has("--no-capture"),
-        readiness_check: !has("--no-readiness-check"),
+        readiness_check: {
+            if has("--trace-place") {
+                video::TRACE_PLACE.store(true, Ordering::Relaxed);
+            }
+            !has("--no-readiness-check")
+        },
+        hostile_repeat: arg(&args, "--hostile-repeat")
+            .map_or(1, |s| s.parse().expect("--hostile-repeat")),
+        race_fence_ms: arg(&args, "--race-fence-ms")
+            .map_or(800, |s| s.parse().expect("--race-fence-ms")),
+        race_steps: arg(&args, "--race-steps").map_or(8, |s| s.parse().expect("--race-steps")),
+        race_step_us: arg(&args, "--race-step-us")
+            .map_or(200, |s| s.parse().expect("--race-step-us")),
+        race_iters: arg(&args, "--race-iters").map_or(16, |s| s.parse().expect("--race-iters")),
         hostile_ms: arg(&args, "--hostile-ms").map_or(3000, |s| s.parse().expect("--hostile-ms")),
     };
     let ui = Arc::new(Ui {
@@ -451,7 +475,11 @@ fn bench(ui: &Ui, v: &VideoSurface, o: &Opts) -> Value {
         p["captures"] = capture_report(&caps.lock().unwrap(), t0, t1);
         phases.insert("resize".into(), p);
     }
-    for phase in ["hostile-desync", "hostile-resize", "hostile-late-resize"] {
+    let hostile = ["hostile-desync", "hostile-resize", "hostile-late-resize"];
+    let rounds: Vec<(u32, &str)> = (0..o.hostile_repeat)
+        .flat_map(|r| hostile.iter().map(move |p| (r, *p)))
+        .collect();
+    for (round, phase) in rounds {
         if !o.phases.iter().any(|p| p == phase) {
             continue;
         }
@@ -460,7 +488,14 @@ fn bench(ui: &Ui, v: &VideoSurface, o: &Opts) -> Value {
             (s.not_ready_drops, s.sync_skipped, s.presented.len())
         };
         let t0 = monotonic_ns();
-        v.send_hostile(o.hostile_ms, phase == "hostile-late-resize");
+        v.send_hostile(
+            o.hostile_ms,
+            if phase == "hostile-late-resize" {
+                HostileMode::Late
+            } else {
+                HostileMode::Next
+            },
+        );
         if phase != "hostile-desync" {
             // Let the hostile frame be committed, then resize while its
             // buffer is not ready: S2's sync/hold path.
@@ -493,11 +528,100 @@ fn bench(ui: &Ui, v: &VideoSurface, o: &Opts) -> Value {
         p["hold_timeouts_total"] = json!(s.hold_timeouts);
         p["connection_error"] = json!(v.connection_error());
         drop(s);
-        phases.insert(phase.into(), p);
+        let key = if round == 0 {
+            phase.to_string()
+        } else {
+            format!("{phase}#{round}")
+        };
+        phases.insert(key, p);
+    }
+    if o.phases.iter().any(|p| p == "hostile-race") {
+        // The fence lands on a normal frame `race_step_us` steps after
+        // the helper sent it: around Teno's fence wait, readiness check
+        // and commit (0..1.4 ms by default).
+        // Each try resizes while the fence is pending.
+        let mut tries = Vec::new();
+        let fence_ms = o.race_fence_ms;
+        for i in 0..o.race_iters {
+            let us = (i % o.race_steps) * o.race_step_us;
+            let (n0, s0, d0) = {
+                let s = v.stats();
+                (s.not_ready_drops, s.sync_skipped, s.presented.len())
+            };
+            let t0 = monotonic_ns();
+            v.send_hostile(fence_ms, HostileMode::Race(us));
+            std::thread::sleep(Duration::from_millis(60));
+            for k in 0..3 {
+                ui.panel_w
+                    .store(if k % 2 == 0 { 420 } else { 200 }, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            std::thread::sleep(Duration::from_millis(800 + 300 - 510));
+            let t1 = monotonic_ns();
+            let s = v.stats();
+            let mut p = parent_gaps(&s.parent_presented, t0, t1);
+            p["delay_us"] = json!(us);
+            p["not_ready_drops"] = json!(s.not_ready_drops - n0);
+            p["sync_skipped"] = json!(s.sync_skipped - s0);
+            p["slowest_commit_to_present_ms"] = json!(
+                s.presented[d0..]
+                    .iter()
+                    .map(|r| ms(r.committed, r.presented))
+                    .fold(0.0f64, f64::max)
+                    .round()
+            );
+            drop(s);
+            tries.push(p);
+        }
+        let worst = tries
+            .iter()
+            .map(|p| p["gpui_worst_gap_ms"].as_f64().unwrap_or(0.0))
+            .fold(0.0f64, f64::max);
+        let frozen = tries
+            .iter()
+            .filter(|p| p["gpui_worst_gap_ms"].as_f64().unwrap_or(0.0) > 150.0)
+            .count();
+        phases.insert(
+            "hostile-race".into(),
+            json!({"tries": tries, "gpui_worst_gap_ms": worst, "tries_with_gpui_gap_over_150ms": frozen}),
+        );
     }
     stop_caps.store(true, Ordering::Relaxed);
     if let Some(t) = cap_thread {
         let _ = t.join();
+    }
+    if o.phases.iter().any(|p| p == "hostile-kill") {
+        // A fence that would stay pending for 10 minutes, the resize that
+        // freezes GPUI on it, then the helper killed by PID: does the
+        // fence (and so the window) come back when its process dies?
+        let t0 = monotonic_ns();
+        v.send_hostile(600_000, HostileMode::Next);
+        std::thread::sleep(Duration::from_millis(300));
+        for i in 0..4 {
+            ui.panel_w
+                .store(if i % 2 == 0 { 420 } else { 200 }, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        std::thread::sleep(Duration::from_millis(1000));
+        let tk = monotonic_ns();
+        let pid = v.kill_helper();
+        std::thread::sleep(Duration::from_secs(4));
+        let t1 = monotonic_ns();
+        let s = v.stats();
+        let before = parent_gaps(&s.parent_presented, t0, tk);
+        let after = parent_gaps(&s.parent_presented, tk, t1);
+        let first_after = s
+            .parent_presented
+            .iter()
+            .filter(|&&t| t >= tk)
+            .min()
+            .map(|&t| ms(tk, t));
+        drop(s);
+        phases.insert(
+            "hostile-kill".into(),
+            json!({"killed_pid": pid, "before_kill": before, "after_kill": after,
+                   "first_gpui_frame_after_kill_ms": first_after}),
+        );
     }
     if o.phases.iter().any(|p| p == "kill") {
         let t0 = monotonic_ns();

@@ -19,7 +19,7 @@
 //!   again only after its release.
 //!
 //! - test hook only, "hostile fence": 16 bytes, `TNHF`, a duration in
-//!   ms and a `late` flag. The helper then behaves as a hostile one
+//!   ms, a mode (next frame, late, race) and a delay in µs. The helper then behaves as a hostile one
 //!   would: it puts a write fence that does not signal for that long on
 //!   the next frame's dmabuf (`DMA_BUF_IOCTL_IMPORT_SYNC_FILE`) and sends
 //!   the frame without it, or with `late` on the buffer it sent last,
@@ -219,15 +219,24 @@ pub fn send_release(sock: BorrowedFd<'_>, slot: u32, seq: u64) -> Result<(), Pro
 /// waiting; `Err(Io(EPIPE))`-like errors and EOF end the helper.
 pub enum Release {
     Slot(u32, u64),
-    /// Test hook: make a buffer not ready for this many ms; `late` puts
-    /// the fence on the buffer last sent (already committed) instead of
-    /// on a new frame.
+    /// Test hook: make a buffer not ready for this many ms.
     Hostile {
         ms: u32,
-        late: bool,
+        mode: HostileMode,
     },
     Nothing,
     Eof,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostileMode {
+    /// On a new frame, sent without a fence.
+    Next,
+    /// On the buffer last sent, already committed.
+    Late,
+    /// On a normal frame, this many µs after sending it: a race against
+    /// Teno's readiness check.
+    Race(u32),
 }
 
 pub fn recv_release(sock: BorrowedFd<'_>, nonblocking: bool) -> Result<Release, ProtoError> {
@@ -240,9 +249,15 @@ pub fn recv_release(sock: BorrowedFd<'_>, nonblocking: bool) -> Result<Release, 
                 return Err(ProtoError::Truncated);
             }
             if b.len() == RELEASE_LEN && b[0..4] == HOSTILE_MAGIC {
+                let mode = match u32_at(&b, 8) {
+                    0 => HostileMode::Next,
+                    1 => HostileMode::Late,
+                    2 => HostileMode::Race(u32_at(&b, 12)),
+                    _ => return Err(ProtoError::BadFrame("hostile mode")),
+                };
                 return Ok(Release::Hostile {
                     ms: u32_at(&b, 4),
-                    late: u32_at(&b, 8) != 0,
+                    mode,
                 });
             }
             if b.len() != RELEASE_LEN || b[0..4] != RELEASE_MAGIC {
@@ -256,11 +271,17 @@ pub fn recv_release(sock: BorrowedFd<'_>, nonblocking: bool) -> Result<Release, 
     }
 }
 
-pub fn send_hostile(sock: BorrowedFd<'_>, ms: u32, late: bool) -> Result<(), ProtoError> {
+pub fn send_hostile(sock: BorrowedFd<'_>, ms: u32, mode: HostileMode) -> Result<(), ProtoError> {
+    let (m, us) = match mode {
+        HostileMode::Next => (0u32, 0u32),
+        HostileMode::Late => (1, 0),
+        HostileMode::Race(us) => (2, us),
+    };
     let mut b = [0u8; RELEASE_LEN];
     b[0..4].copy_from_slice(&HOSTILE_MAGIC);
     b[4..8].copy_from_slice(&ms.to_le_bytes());
-    b[8..12].copy_from_slice(&u32::from(late).to_le_bytes());
+    b[8..12].copy_from_slice(&m.to_le_bytes());
+    b[12..16].copy_from_slice(&us.to_le_bytes());
     send(sock, &b, &[])
 }
 
@@ -312,12 +333,20 @@ mod tests {
             recv_release(a.as_fd(), true).unwrap(),
             Release::Nothing
         ));
-        send_hostile(b.as_fd(), 3000, true).unwrap();
+        send_hostile(b.as_fd(), 3000, HostileMode::Late).unwrap();
         assert!(matches!(
             recv_release(a.as_fd(), true).unwrap(),
             Release::Hostile {
                 ms: 3000,
-                late: true
+                mode: HostileMode::Late
+            }
+        ));
+        send_hostile(b.as_fd(), 5, HostileMode::Race(700)).unwrap();
+        assert!(matches!(
+            recv_release(a.as_fd(), true).unwrap(),
+            Release::Hostile {
+                ms: 5,
+                mode: HostileMode::Race(700)
             }
         ));
         drop(b);

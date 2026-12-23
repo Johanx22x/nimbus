@@ -6,10 +6,11 @@ SPDX-License-Identifier: GPL-3.0-or-later
 # Spike S5b: cross-process attach
 
 - **Status:** pass in the headless compositor, with one mitigation that
-  must go into the real player (the buffer readiness check, below) and
-  one unexplained compositor stall, seen once in 24 hostile runs. The
-  real desktop is not measured yet: the owner checks it by hand (end of
-  this page).
+  must go into the real player (the buffer readiness check, below). The
+  7 s compositor stall first seen here was the harness's own debug log
+  stuck on disk writeback, not the hostile fence ("The 7 s stall",
+  below). The real desktop is not measured yet: the owner checks it by
+  hand (end of this page).
 - **Date:** 2026-12-23
 - **Code:** `spikes/s5b-cross-process` (binaries `s5b` and
   `s5b-helper`), run inside `spikes/headless-compositor/run.sh`.
@@ -187,16 +188,86 @@ over the 4.5 s after the request (normal: 33 ms, two 60 Hz frames).
 Repeated: hostile-resize without the check froze GPUI for 2.86–2.92 s
 in 21 of 21 runs; with the check it never did (4 of 4).
 
-**One unexplained stall.** In one of 24 runs without the check that
-included hostile-late-resize (this one ran desync, resize, late-resize,
-kill, in that order), niri's whole
-event loop stopped for 7 s, starting during hostile-late-resize and
-ending only after the helper was killed: GPUI presented nothing, and
-niri logged nothing, not even its once a second messages. The other
-23, 12 of them the same sequence, did not repeat it. It looks like niri (or
-the driver under it) waiting on our pending fence on the main thread,
-which on the real desktop would freeze the whole session. Not
-explained; listed under risks.
+**The 7 s stall** (first seen in one run without the check, in which
+niri's whole event loop stopped for 7 s) is **not caused by the
+fence**. Investigated on branch `m4/s5b-stall` with `stall-loop.sh`,
+which reruns a case in fresh harnesses and, when niri's log stops
+growing for 2.5 s, dumps every thread's state, wchan and syscall plus
+`eu-stack` of niri, Teno and the helper:
+
+- Runs: 14 runs × 6 rounds without the check (84 of each hostile
+  case), 19 runs × 3 rounds with it (57 of each, plus 304 race tries),
+  6 runs of fine race sweeps (600 tries), and a control of 3 runs (300
+  tries) with the same race steps but a fence that signals at once.
+- Stalls of 2.8–4.9 s were caught 5 times, all in runs with the
+  check on, which never froze GPUI on a fence otherwise, and one of
+  them **in the control**, where no fence stays pending.
+- They happened **at the same instant in different harnesses**:
+  17:10:21 in three independent compositors (control, race sweep,
+  with-check loop), 17:13:30 in two. Separate niri instances do not
+  share any client buffer, so the cause is outside them: both moments
+  fall in heavy disk activity of this session (release builds of the
+  spike, copies and deletes of 4 GB build trees; `/proc/pressure/io`
+  showed 6 % over 5 minutes afterwards).
+- In 4 of the 5 first dumps niri's main thread is in state D,
+  `wchan=folio_wait_bit_common`, in `write(2)` to stderr from its
+  `tracing` subscriber: the harness runs niri at `niri=debug,smithay=debug`
+  (8–22 MB of log per run) into a file on btrfs, and an append to a
+  page under writeback waits for that writeback. In the fifth, niri
+  is in `eglSwapBuffers` waiting on labwc, which also logs at debug
+  level to the same disk.
+- Synthetic load did not reproduce it (20 GB of buffered writes with
+  `sync` in 50 s, and reflinked copies of a build tree): the trigger
+  is a writeback-latency spike, not throughput. So the harness can
+  stall on its own; read single multi-second gaps in harness results
+  with that in mind, and use `HC_RUST_LOG=warn` for timing runs.
+
+**Killing the helper ends a fence freeze.** With a fence meant to stay
+pending for 10 minutes and the hostile-resize freeze in place, killing
+the helper by PID brought GPUI's next frame 37 and 173 ms later (2
+runs): the driver completes the dead process's fence. A watchdog that
+kills the helper when GPUI's own frames stop bounds any such freeze.
+
+**Racing the check on purpose.** The helper puts the fence on a normal
+frame 0 to 1400 µs after sending it (coarse steps of 200 µs, fine steps
+of 10 µs from 0 to 190 µs), around Teno's fence wait, POLLIN check and
+commit, then Teno resizes while it is pending. With the fence up to
+about 30 µs after sending, the check catches it (frame not committed);
+from about 100 µs it lands after the commit and `place()` skips sync
+mode; in between, either. In a quiet run (40 tries) every try was one
+of the two. In 904 tries with the check, GPUI froze for the fence's
+whole duration in none; the 200–1100 ms gaps seen in 4 % of tries also
+show in the control (3 %) and line up with the stalls above. What the
+two checks do not cover is a fence added after both of them and before
+niri reads Teno's commit, timed to a resize: not provoked here, and
+bounded by the watchdog.
+
+**Cost of copying (option b).** `s5b-helper --copy-bench` imports an
+exported 4K dmabuf through EGL, as Teno would, and blits it into a
+second buffer only it holds, with a native fence after each copy (300
+copies, incompressible content, RTX 5070):
+
+| | GPU time (timer query) | submit to fence signalled | CPU submit |
+|---|---|---|---|
+| 3840x2160 | 0.096 ms p50, 0.106 p99 | 0.12 ms p50, 0.42 p99 | 0.016 ms p50 |
+| 1920x1080 | 0.018 ms p50, 0.019 p99 | 0.04 ms p50, 0.27 p99 | 0.006 ms p50 |
+
+A cleared single-colour buffer copied in 0.058 ms at 4K: the driver's
+compression makes flat content cheaper, hence the noise. With a
+pending write fence on the source, the copy still finished at once:
+NVIDIA's GL does not wait on a dmabuf's implicit fence, so the copy
+cannot be stalled by the helper either (it can only copy a frame the
+helper is still writing, its own picture).
+
+What (b) would take in Teno: an EGL device-platform context on the
+render node, on Teno's receiver thread (GPUI renders with Vulkan and
+is not touched); a pool of 4 Teno-owned textures exported as dmabufs
+(S5a's export path), 4 × 33 MB more GPU memory at 4K; per frame,
+import the helper's slot once, blit, fence, wait, then attach Teno's
+buffer, so the compositor only ever sees buffers the helper cannot
+fence. The unsafe part is the EGL/GL FFI that S5a and this spike
+already wrap (about 400 lines, `ffi.rs`, `gpu.rs`, `copy_bench.rs`),
+now in Teno's own process.
 
 ## Findings
 
@@ -221,6 +292,12 @@ explained; listed under risks.
    parent's commit too. The readiness check stops this in every run.
 7. The readiness check costs one zero-timeout `poll` per frame; with
    it on, m3 matches m1.
+8. The one whole-compositor stall was the harness's debug log blocked
+   on disk writeback; it happened as well with no pending fence.
+9. A fence freeze ends when the helper dies (37–173 ms).
+10. Copying each frame into a Teno-owned buffer costs 0.1 ms of GPU
+    at 4K and 133 MB of GPU memory, and the copy does not wait on
+    implicit fences on this driver.
 
 ## Decisions
 
@@ -245,9 +322,9 @@ explained; listed under risks.
   never enter sync mode while the buffer on screen is not readable.
   Rejected: relying on the 100 ms hold limit (it releases our hold, not
   niri's blocked transaction: measured 2.9 s freeze); never using sync
-  mode (loses S2's resize correctness for every helper); copying each
-  frame into a buffer Teno owns (costs a 4K copy per frame and still
-  needs to wait for the helper's writes).
+  mode (loses S2's resize correctness for every helper). Copying each
+  frame into a buffer Teno owns is not rejected: it is the fallback
+  if the check plus a watchdog are not enough (measured above).
 - **Viewport destination only, never a source rectangle.**
 
 ## Limits of this measurement
@@ -259,9 +336,14 @@ explained; listed under risks.
   compositors; they would miss a tear that lasts one frame. They found
   none.
 - The readiness check has a gap: the helper can add a fence after
-  Teno's poll and before niri's pre-commit hook (well under a
-  millisecond). The second check in `place()` covers the resize case
-  for that race; it was not provoked on purpose.
+  Teno's poll and before niri's pre-commit hook. Provoked on purpose
+  (904 tries): the second check in `place()` covered every try that
+  landed there. A fence added after both checks and timed to a resize
+  was not provoked.
+- The real desktop runs niri's DRM backend, which can scan a client
+  buffer out directly. A fence added to a buffer on a plane could then
+  hold the output's page flips, which no client-side check sees. Not
+  testable in this harness; the watchdog bounds it, copying removes it.
 - Video only, no audio; one output, scale 1.
 - The new hostile-fence helper code and the guard that refuses any
   device other than the NVIDIA render node were exercised only on
@@ -269,10 +351,8 @@ explained; listed under risks.
 
 ## Risks
 
-- The 7 s whole-compositor stall, seen once. If a pending fence on a
-  shown buffer can block niri's main loop, no client-side check fixes
-  it; that would be for niri, or for not sharing writable buffers with
-  the helper at all.
+- The harness can stall for seconds on its own debug logging under
+  disk load; timing runs should set `HC_RUST_LOG=warn`.
 - Destroying the Vulkan instance in the test helper left its EGL
   display uninitialised (`EGL_NOT_INITIALIZED` on the next EGL call);
   the test helper now keeps it until exit. Test code only.
@@ -334,4 +414,22 @@ One case, by hand:
     --file /var/tmp/teno-s5b/media/count-1080p60.mkv --size 1920x1080 --fps 60 \
     --no-capture --no-readiness-check \
     --phases hostile-desync,hostile-resize,hostile-late-resize,kill
+```
+
+The stall loop and the copy benchmark:
+
+```sh
+CARGO_TARGET_DIR=/var/tmp/teno-s5b/target RUN_TIMEOUT=200 ./stall-loop.sh /var/tmp/teno-s5b/stall 30 \
+    --file /var/tmp/teno-s5b/media/count-1080p60.mkv --size 1920x1080 --fps 60 \
+    --no-capture --no-readiness-check --hostile-repeat 6 \
+    --phases hostile-desync,hostile-resize,hostile-late-resize,kill
+# race sweep with the check; --race-fence-ms 0 is the control
+... --race-iters 100 --race-steps 20 --race-step-us 10 --phases hostile-race,kill
+# a fence pending for 10 minutes, then the helper killed
+... --no-readiness-check --phases hostile-kill
+# copy cost, no compositor needed
+__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json \
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json \
+    /var/tmp/teno-s5b/target/release/s5b-helper --copy-bench \
+    --node /dev/dri/renderD128 --size 3840x2160 --iters 300
 ```

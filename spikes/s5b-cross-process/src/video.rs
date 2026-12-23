@@ -248,6 +248,9 @@ struct State {
     fb_done: bool,
 }
 
+/// `--trace-place`: one stderr line per geometry change.
+pub static TRACE_PLACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub struct VideoSurface {
     conn: Connection,
     surface: WlSurface,
@@ -514,6 +517,15 @@ impl VideoSurface {
             sync = false;
             self.shared.stats.lock().unwrap().sync_skipped += 1;
         }
+        if TRACE_PLACE.load(Ordering::Relaxed) {
+            let cur = ctl.current;
+            let ready = cur.map(|s| ctl.slots[s].ready(0));
+            let seq = cur.map(|s| ctl.slots[s].seq);
+            eprintln!(
+                "place t={} current={cur:?} seq={seq:?} ready={ready:?} sync={sync}",
+                proto::monotonic_ns()
+            );
+        }
         if sync {
             self.subsurface.set_sync();
             ctl.hold_since = Some(Instant::now());
@@ -562,8 +574,8 @@ impl VideoSurface {
 
     /// Test hook: ask the helper for a frame whose buffer stays not
     /// ready for `ms`.
-    pub fn send_hostile(&self, ms: u32, late: bool) -> bool {
-        proto::send_hostile(self.shared.sock.as_fd(), ms, late).is_ok()
+    pub fn send_hostile(&self, ms: u32, mode: proto::HostileMode) -> bool {
+        proto::send_hostile(self.shared.sock.as_fd(), ms, mode).is_ok()
     }
 
     /// Kills the helper by the PID we started it with.
