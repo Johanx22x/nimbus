@@ -257,3 +257,33 @@ fn a_list_of_only_unknown_languages_reads_as_none_saved() {
     let empty = read("[player]\nsubtitle_languages = []\n");
     assert_eq!(empty.subtitle_languages, Some(Vec::new()));
 }
+
+/// Playback gets the watched share, the next episode, the languages and
+/// subtitles on or off as saved, the subtitle languages following the
+/// UI language until they are set.
+#[test]
+fn playback_takes_what_is_saved() {
+    let saved = read(
+        "[player]\nwatched_at = 0.7\nauto_next = false\nsubtitles = false\n\
+         audio_languages = [\"en\"]\nsubtitle_languages = [\"pt-BR\"]\n",
+    );
+    let p = saved.play_settings("es");
+    assert_eq!(
+        p.watched_at,
+        domain::episode::WatchedThreshold::new(0.7).unwrap()
+    );
+    assert!(!p.auto_next);
+    assert!(!p.subtitles_on);
+    assert_eq!(p.audio, vec![parser::languages::from_tag("en").unwrap()]);
+    assert_eq!(
+        p.subtitles,
+        vec![parser::languages::from_tag("pt-BR").unwrap()]
+    );
+    let defaults = read("").play_settings("es");
+    assert!(defaults.auto_next && defaults.subtitles_on);
+    assert_eq!(
+        defaults.subtitles,
+        PlayPrefs::for_ui_language("es").subtitles
+    );
+    assert_eq!(defaults.audio, read("").audio_languages());
+}

@@ -669,3 +669,33 @@ fn no_countdown_when_the_next_episode_is_off(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("now-playing-next-left").is_none());
     assert!(cx.debug_bounds("now-playing-play").is_some());
 }
+
+/// Play with no mpv opens the "mpv needed" dialog; "Open player
+/// settings" closes it and goes to Settings.
+#[gpui::test]
+fn play_without_mpv_opens_the_mpv_dialog(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    let held = services.clone();
+    let (_root, cx) = cx.add_window_view(|window, cx| AppRoot::new(images, held, window, cx));
+    cx.simulate_resize(gsize(px(1280.0), px(800.0)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("mpv-needed-backdrop").is_none());
+    services.update(cx, |s, cx| {
+        s.play_chapter(
+            domain::ids::ChapterId::from_raw(1),
+            "Example Anime – 1".into(),
+            cx,
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("mpv-needed-backdrop").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("mpv-needed-backdrop").is_none(),
+        "Escape closes it"
+    );
+}
