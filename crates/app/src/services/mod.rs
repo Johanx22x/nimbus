@@ -2752,6 +2752,7 @@ mod playback_tests {
                     resumed: false,
                     cached: false,
                     auto_next: true,
+                    keeps: crate::settings::PlayKeeps::Cache,
                     snapshot: player::Snapshot::default(),
                     loading: None,
                     stream: None,

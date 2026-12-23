@@ -75,6 +75,8 @@ pub struct NowPlayingBar {
     next_at: Option<Instant>,
     /// The countdown was cancelled, or ran, for this load.
     next_done: bool,
+    /// The question at the end of a cached episode was answered.
+    keep_answered: bool,
     /// Redraws the countdowns while one runs.
     ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -135,6 +137,7 @@ impl NowPlayingBar {
             start_over_until: None,
             next_at: None,
             next_done: false,
+            keep_answered: false,
             ticker: None,
             _subscriptions: subscriptions,
         }
@@ -155,6 +158,7 @@ impl NowPlayingBar {
                 .map(|_| at + START_OVER_FOR);
             self.next_at = None;
             self.next_done = false;
+            self.keep_answered = false;
         }
         let at_end = playing.as_ref().is_some_and(|n| {
             n.auto_next
@@ -306,6 +310,64 @@ impl NowPlayingBar {
                     .child(cancel)
                     .child(play_now),
             )
+    }
+
+    /// Whether the end of `now` asks to keep it: a cached episode at its
+    /// end, with "Ask when it ends" chosen, not answered yet.
+    fn asks_keep(&self, now: &NowPlaying) -> bool {
+        now.keeps == crate::settings::PlayKeeps::Ask
+            && now.cached
+            && now.snapshot.eof
+            && !self.keep_answered
+    }
+
+    /// "Keep this episode?" with Keep and No.
+    fn ask_keep(cx: &mut Context<Self>) -> gpui::Div {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let no = super::ghost_button(
+            "now-playing-keep-no",
+            cx.t("now-playing-keep-no"),
+            cx,
+            cx.listener(|this, _, _, cx| {
+                this.keep_answered = true;
+                cx.notify();
+            }),
+        );
+        let keep = super::primary_button(
+            "now-playing-keep-yes",
+            cx.t("now-playing-keep"),
+            cx,
+            cx.listener(|this, _, _, cx| {
+                this.keep_answered = true;
+                this.services.read(cx).keep_playing(cx);
+                cx.notify();
+            }),
+        );
+        div()
+            .debug_selector(|| "now-playing".into())
+            .w_full()
+            .max_w(px(MAX_WIDTH))
+            .p(theme.spacing.md)
+            .rounded(theme.radii.xl)
+            .bg(c.surface_raised)
+            .shadow(theme.shadows.hero.clone())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(theme.spacing.md)
+            .child(
+                div()
+                    .debug_selector(|| "now-playing-keep-ask".into())
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(theme.text.body)
+                    .font_weight(theme.weights.semibold)
+                    .text_color(c.text)
+                    .truncate()
+                    .child(cx.t("now-playing-keep-ask")),
+            )
+            .child(div().flex().gap(theme.spacing.sm).child(no).child(keep))
     }
 
     /// A stream on its way to mpv: its title, where the wait stands, and
@@ -627,6 +689,7 @@ impl Render for NowPlayingBar {
         let bar = match now {
             Some(now) if now.episode.is_some() && now.snapshot.loaded => match self.next_at {
                 Some(when) => Self::countdown(&now, when, cx),
+                None if self.asks_keep(&now) => Self::ask_keep(cx),
                 None => self.bar(&now, width, cx),
             },
             Some(now) => match &now.loading {

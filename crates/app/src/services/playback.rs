@@ -208,6 +208,13 @@ pub trait Streams: Send + Sync {
     /// It stopped playing: one still coming is paused, and the cache's
     /// cap holds again.
     fn stop(&self, download: DownloadId);
+
+    /// Moves a download from the stream cache to the library (Keep).
+    ///
+    /// # Errors
+    ///
+    /// What the download service failed with.
+    fn keep(&self, download: DownloadId) -> Result<(), DownloadError>;
 }
 
 impl Streams for DownloadService {
@@ -223,6 +230,10 @@ impl Streams for DownloadService {
         if let Err(e) = self.stop_playing(download) {
             tracing::warn!("cannot settle {download} after playing it: {e}");
         }
+    }
+
+    fn keep(&self, download: DownloadId) -> Result<(), DownloadError> {
+        self.promote(download)
     }
 }
 
@@ -380,6 +391,10 @@ pub struct PlaySettings {
     pub subtitles: Vec<Lang>,
     /// Subtitles shown, likewise.
     pub subtitles_on: bool,
+    /// What playing an episode from the stream cache keeps: the cache,
+    /// the library (it is kept as it starts), or the user's answer at
+    /// its end.
+    pub keeps: crate::settings::PlayKeeps,
 }
 
 impl Default for PlaySettings {
@@ -390,6 +405,7 @@ impl Default for PlaySettings {
             audio: vec![Lang::plain(parser::release::Language::Japanese)],
             subtitles: Vec::new(),
             subtitles_on: true,
+            keeps: crate::settings::PlayKeeps::default(),
         }
     }
 }
@@ -483,6 +499,9 @@ pub struct NowPlaying {
     /// The episode is a stream kept in the cache: Keep moves it to the
     /// library.
     pub cached: bool,
+    /// What playing a cached episode keeps: with
+    /// [`crate::settings::PlayKeeps::Ask`] its end asks.
+    pub keeps: crate::settings::PlayKeeps,
     /// The next episode follows the end of this one.
     pub auto_next: bool,
     /// The player's state.
@@ -568,6 +587,7 @@ impl Playback {
             resumed,
             cached,
             auto_next: self.settings().auto_next,
+            keeps: self.settings().keeps,
             snapshot,
             loading,
             stream,
@@ -866,7 +886,7 @@ impl Playback {
         let media = resumed(media, before);
         // The load replaces the loading state once mpv has it.
         *self.loading.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        self.start(
+        let load = self.start(
             Episode::Streamed {
                 download,
                 file: index,
@@ -874,7 +894,15 @@ impl Playback {
             media,
             before,
             Some((download, handles)),
-        )
+        )?;
+        // "Save it to the library": kept as it starts playing.
+        if self.settings().keeps == crate::settings::PlayKeeps::Library && self.current().cached {
+            match streams.keep(download) {
+                Ok(()) => self.kept(download),
+                Err(e) => tracing::warn!("cannot keep {download} as it plays: {e}"),
+            }
+        }
+        Ok(load)
     }
 
     /// [`StreamHandle::check_container`] for `video`, telling the report

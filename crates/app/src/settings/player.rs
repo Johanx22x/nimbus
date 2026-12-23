@@ -183,6 +183,7 @@ impl PlayerSettings {
             audio: self.audio_languages(),
             subtitles: self.subtitle_languages(ui_language),
             subtitles_on: self.subtitles,
+            keeps: crate::settings::PlayKeeps::default(),
         }
     }
 

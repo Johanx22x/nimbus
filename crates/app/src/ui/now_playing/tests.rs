@@ -133,6 +133,7 @@ fn playing(next: bool) -> Event {
         resumed: false,
         cached: false,
         auto_next: true,
+        keeps: crate::settings::PlayKeeps::Cache,
         snapshot,
         loading: None,
         stream: None,
@@ -173,6 +174,7 @@ fn the_bar_shows_while_a_file_plays(cx: &mut TestAppContext) {
         resumed: false,
         cached: false,
         auto_next: true,
+        keeps: crate::settings::PlayKeeps::Cache,
         snapshot: Snapshot::default(),
         loading: None,
         stream: None,
@@ -334,6 +336,7 @@ fn a_loading_stream_shows_its_wait(cx: &mut TestAppContext) {
         resumed: false,
         cached: false,
         auto_next: true,
+        keeps: crate::settings::PlayKeeps::Cache,
         snapshot: Snapshot::default(),
         loading: Some(Loading {
             download: domain::ids::DownloadId::from_raw(1),
@@ -697,5 +700,41 @@ fn play_without_mpv_opens_the_mpv_dialog(cx: &mut TestAppContext) {
     assert!(
         cx.debug_bounds("mpv-needed-backdrop").is_none(),
         "Escape closes it"
+    );
+}
+
+/// With "Ask when it ends", the end of a cached episode asks to keep it;
+/// No puts the bar back, and a library episode never asks.
+#[gpui::test]
+fn the_end_of_a_cached_episode_asks_to_keep_it(cx: &mut TestAppContext) {
+    let (services, player, dir, cx) = shell(1440.0, cx);
+    let first = load(&services, &player, &dir, cx);
+    let at_end = |cached| {
+        with(move |n| {
+            n.snapshot.eof = true;
+            n.snapshot.load = Some(first);
+            n.episode = Some(Episode::Streamed {
+                download: domain::ids::DownloadId::from_raw(1),
+                file: 0,
+            });
+            n.cached = cached;
+            n.keeps = crate::settings::PlayKeeps::Ask;
+        })
+    };
+    report(&services, at_end(false), cx);
+    assert!(
+        cx.debug_bounds("now-playing-keep-ask").is_none(),
+        "not cached"
+    );
+    report(&services, at_end(true), cx);
+    assert!(cx.debug_bounds("now-playing-keep-ask").is_some());
+    assert!(cx.debug_bounds("now-playing-keep-yes").is_some());
+    click(cx, "now-playing-keep-no");
+    assert!(cx.debug_bounds("now-playing-keep-ask").is_none());
+    assert!(cx.debug_bounds("now-playing-play").is_some());
+    report(&services, at_end(true), cx);
+    assert!(
+        cx.debug_bounds("now-playing-keep-ask").is_none(),
+        "answered"
     );
 }
