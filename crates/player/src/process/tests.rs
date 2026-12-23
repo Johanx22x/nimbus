@@ -354,7 +354,23 @@ fn an_old_or_unreadable_version_is_refused() {
         MpvBinary::find_in(Some(&hanging), None),
         Err(FindError::NoVersion)
     );
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+/// An mpv slow to answer, as on a loaded machine, is still read: the
+/// check waits well past the few seconds it once did.
+#[test]
+fn a_slow_version_is_still_read() {
+    let dir = private_dir();
+    let slow = stub(
+        dir.path(),
+        "mpv",
+        &format!("{} 4\necho 'mpv v0.42.0 Copyright'", sleep_bin()),
+    );
+    assert_eq!(
+        MpvBinary::find_in(Some(&slow), None).map(|b| b.version()),
+        Ok(Version::new(0, 42, 0))
+    );
 }
 
 #[test]
