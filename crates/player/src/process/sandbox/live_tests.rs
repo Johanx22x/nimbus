@@ -23,6 +23,7 @@ use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{SocketAddr, UnixListener};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -130,7 +131,13 @@ impl World {
         fs::write(&episode, [0x1a, 0x45, 0xdf, 0xa3]).unwrap();
         fs::write(media.join("Example Show - 01.ass"), "[Script Info]\n").unwrap();
         let listen = |path: PathBuf| UnixListener::bind(path).unwrap();
-        let abstract_name = format!("teno-sandbox-test-{}", std::process::id());
+        // Unique per test, also when tests share a process (`cargo test`).
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let abstract_name = format!(
+            "teno-sandbox-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
         let abstract_listener =
             UnixListener::bind_addr(&SocketAddr::from_abstract_name(&abstract_name).unwrap())
                 .unwrap();
