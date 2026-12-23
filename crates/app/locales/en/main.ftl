@@ -903,3 +903,120 @@ entry-progress-changed = Progress changed to { $tracker } on the tracker since y
 entry-use-tracker = Use { $count }
 entry-keep-mine = Keep { $count }
 entry-favourite = Favourite
+
+## Settings → Feeds
+
+feeds-empty = No feeds yet
+feeds-add = Add feed
+feeds-test = Test
+feeds-edit = Edit
+feeds-testing = Testing…
+feeds-tag-local-http = http · local network
+feeds-tag-off = Off
+feeds-kind-rss = RSS
+feeds-kind-atom = Atom
+feeds-kind-torznab = Torznab
+feeds-file-unreadable = The feeds file cannot be read. It is left as it is until you fix it by hand.
+feeds-file-too-new = The feeds file is from a newer version. It is left as it is.
+feeds-file-invalid = { $count ->
+    [one] 1 feed in the feeds file has problems. The file is left as it is until you fix it by hand.
+   *[other] { $count } feeds in the feeds file have problems. The file is left as it is until you fix it by hand.
+}
+feeds-add-title = Add feed
+feeds-edit-title = Edit feed
+feeds-name = Name
+feeds-name-placeholder = My feed
+feeds-kind = Type
+feeds-url = Address
+feeds-url-placeholder = https://feed.example.test/rss?q={"{"}query{"}"}
+feeds-url-plain-http = Plain http: anyone on your network can read these requests, key included.
+feeds-key = API key
+feeds-key-placeholder = Paste the key
+feeds-key-saved = Key saved
+feeds-key-replace = Replace
+feeds-key-remove = Remove
+feeds-key-keep = Keep saved key
+feeds-key-memory-only = No keyring: the key is kept until { -app-name } closes.
+feeds-key-memory-locked = The keyring stayed locked: the key is kept until { -app-name } closes.
+feeds-categories = Categories
+feeds-enabled = Use in searches
+feeds-query-placeholder = Search text
+feeds-save = Save
+feeds-remove = Remove feed
+feeds-remove-confirm = Remove feed and key
+feeds-kept = { $count ->
+    [one] 1 item
+   *[other] { $count } items
+}
+feeds-dropped = { $count } left out
+feeds-skipped = { $count } unreadable
+feeds-truncated = Item limit reached
+feeds-incomplete = Ended early
+feeds-categories-count = { $count ->
+    [one] 1 category
+   *[other] { $count } categories
+}
+feeds-mode-search = Search
+feeds-mode-book = Book search
+feeds-mode-tv = TV search
+feeds-mode-movie = Movie search
+feeds-mode-music = Music search
+feeds-caps-error = Categories not read:
+feeds-name-error-empty = The feed needs a name.
+feeds-url-error-empty = The feed needs an address.
+feeds-url-error-too-long = The address is too long.
+feeds-url-error-character = The address has spaces or control characters.
+feeds-url-error-scheme = The address must start with https://
+feeds-url-error-placeholder-host = Placeholders go in the path or query, not the host.
+feeds-url-error-credentials = A user name or password does not go in the address. Put the key in the key field and write {"{"}apikey{"}"}.
+feeds-url-error-host = The host or port is not valid.
+feeds-url-error-plain-http = Plain http:// works only for this computer or your local network. Use https://
+feeds-url-error-placeholder = Unknown placeholder. Use {"{"}query{"}"}, {"{"}season{"}"}, {"{"}episode{"}"}, {"{"}category{"}"} or {"{"}apikey{"}"}.
+feeds-url-error-brace = A brace has no pair.
+feeds-url-error-key = The address holds a key. Put it in the key field and write {"{"}apikey{"}"} instead.
+feeds-url-error-category = {"{"}category{"}"} is for Torznab feeds only.
+feeds-url-error-unsupported = This address cannot be used for a feed.
+feeds-key-error-invalid = A key is up to 256 characters, with no spaces.
+feeds-key-error-corrupt = The stored key is not valid. Replace it.
+feeds-key-error-unavailable = The keyring cannot be reached.
+feeds-key-error-needed = This address needs an API key.
+feeds-error-categories = Too many categories.
+feeds-error-too-many = There are too many feeds.
+feeds-error-read-only = The feeds file has problems. Fix it by hand first.
+feeds-error-not-found = This feed is gone.
+feeds-error-failed = Something went wrong. Try again.
+feeds-error-changed = The feeds file keeps changing. Try again.
+feeds-error-save = The feeds file could not be written.
+feeds-error-delete-key = The keyring cannot be reached, so the feed and its key were kept.
+feeds-test-error-key = This feed needs its API key.
+feeds-test-error-address = The feed's address could not be built.
+feeds-test-error-local = The address is on this computer or your local network.
+feeds-test-error-not-local = The address is not on this computer or your local network.
+feeds-test-error-redirect = The feed redirected somewhere it may not go.
+feeds-test-error-refused = The feed refused access (HTTP { $status }). Check its key.
+feeds-test-error-rate-limited = The feed asks to slow down. Try again later.
+feeds-test-error-status = The feed answered with HTTP { $status }.
+feeds-test-error-too-large = The feed's answer is too large.
+feeds-test-error-indexer = The indexer answered with an error.
+feeds-test-error-not-a-feed = The answer is not a feed.
+feeds-test-error-timeout = The feed did not answer in time.
+feeds-test-error-unreachable = The feed could not be reached.
+feeds-test-error-tls = The feed's secure connection failed.
+feeds-test-error-connection = The connection to the feed failed.
+feeds-test-error-failed = The feed failed unexpectedly.
+
+## Downloads: why one failed, and why an action did not happen.
+download-failed-folder-missing = Its folder was deleted, so it was not downloaded again. Remove it, or add it again to start over.
+download-failed-bad-state = What was saved about it could not be read back. Remove it, and add it again to start over.
+download-failed-lost = The download engine no longer had it, so it was not downloaded again. Remove it, or add it again to start over.
+download-failed-no-space = There was not enough free space on the disk.
+download-failed-engine = The download engine stopped it: { $reason }
+download-error-no-space = Not enough free space: it needs { $needed } and { $available } is free, and { $margin } must stay free.
+download-error-already-added = This torrent is already in your downloads.
+download-error-not-found = That download is gone.
+download-error-feed-gone = The feed this came from was deleted or turned off, so the torrent cannot be fetched.
+download-error-not-now = That cannot be done with the download as it is now.
+download-error-other = The download could not go ahead: { $reason }
+download-held-folder-unavailable = The downloads folder is not there, as when its disk is not connected. It goes on once the folder is back.
+download-error-folder-unavailable = The downloads folder is not there, as when its disk is not connected. Connect it and try again.
+download-failed-files-missing = Some of its files were deleted or changed, so it was not downloaded again. Remove it, or add it again to start over.

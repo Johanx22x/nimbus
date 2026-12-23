@@ -9,7 +9,9 @@
 //!   <info hash>/          one per torrent, created empty by us
 //!   .state/               0700
 //!     <info hash>.torrent the validated metainfo (Metainfo::to_torrent)
-//!     <info hash>.state   selected files and the paused flag
+//!     <info hash>.state   selected files, the paused flag, the upload
+//!                         and seeding counts, the torrent's own seeding
+//!                         limits, and whether it finished seeding
 //! ```
 //!
 //! The state is ours rather than the engine's: librqbit's own session
@@ -24,6 +26,7 @@
 //! real folder directly in the root: a symlink put in its place is
 //! refused, not followed (spike S3, finding 15).
 
+use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
@@ -31,8 +34,11 @@ use std::path::{Path, PathBuf};
 
 use domain::download::InfoHash;
 
+use std::time::Duration;
+
 use crate::engine::{EngineError, FREE_SPACE_MARGIN};
 use crate::metainfo::{Limits, Metainfo};
+use crate::seeding::{Ratio, SeedEnd, SeedLimits};
 
 /// The hidden folder holding the saved state. Hex names never start with
 /// a dot, so it cannot clash with a torrent's folder.
@@ -40,7 +46,10 @@ const STATE_DIR: &str = ".state";
 /// The peer blocklist, there only while a session starts.
 const BLOCKLIST: &str = "blocked-networks";
 /// First line of a state file.
-const STATE_HEADER: &str = "teno-engine-state 1";
+const STATE_HEADER: &str = "teno-engine-state 2";
+/// First line of a state file written before the seeding counts: read
+/// back with zero counts and the default limits.
+const STATE_HEADER_V1: &str = "teno-engine-state 1";
 /// Largest state file read back: the selection of 10,000 files fits.
 const MAX_STATE_BYTES: u64 = 128 * 1024;
 
@@ -50,6 +59,34 @@ pub(crate) struct Saved {
     pub metainfo: Metainfo,
     pub selected: Vec<usize>,
     pub paused: bool,
+    /// Bytes uploaded, over every run.
+    pub uploaded: u64,
+    /// Time spent seeding, over every run.
+    pub seeding: Duration,
+    /// The torrent's own seeding limits; `None` follows the engine's.
+    pub limits: Option<SeedLimits>,
+    /// Set once seeding is over: the torrent is never started again.
+    pub finished: Option<SeedEnd>,
+}
+
+impl Saved {
+    /// A torrent just added: nothing uploaded or seeded yet.
+    pub fn new(
+        metainfo: Metainfo,
+        selected: Vec<usize>,
+        paused: bool,
+        limits: Option<SeedLimits>,
+    ) -> Self {
+        Self {
+            metainfo,
+            selected,
+            paused,
+            uploaded: 0,
+            seeding: Duration::ZERO,
+            limits,
+            finished: None,
+        }
+    }
 }
 
 /// What [`Root::load`] found for one torrent.
@@ -226,6 +263,10 @@ impl Root {
         } else {
             "paused 0\n"
         });
+        let _ = writeln!(text, "uploaded {}", saved.uploaded);
+        let _ = writeln!(text, "seeding {}", saved.seeding.as_secs());
+        let _ = writeln!(text, "limits {}", limits_text(saved.limits));
+        let _ = writeln!(text, "finished {}", finished_text(saved.finished));
         write_atomic(&dir, &dir.join(format!("{hash}.state")), text.as_bytes())
     }
 
@@ -297,9 +338,11 @@ impl Root {
             return None;
         }
         let mut lines = text.lines();
-        if lines.next()? != STATE_HEADER {
-            return None;
-        }
+        let v1 = match lines.next()? {
+            STATE_HEADER => false,
+            STATE_HEADER_V1 => true,
+            _ => return None,
+        };
         let selected: Vec<usize> = lines
             .next()?
             .strip_prefix("selected")?
@@ -312,6 +355,15 @@ impl Root {
             "paused 1" => true,
             _ => return None,
         };
+        let (uploaded, seeding, limits, finished) = if v1 {
+            (0, Duration::ZERO, None, None)
+        } else {
+            let uploaded = lines.next()?.strip_prefix("uploaded ")?.parse().ok()?;
+            let seeding = lines.next()?.strip_prefix("seeding ")?.parse().ok()?;
+            let limits = parse_limits(lines.next()?.strip_prefix("limits ")?).ok()?;
+            let finished = parse_finished(lines.next()?.strip_prefix("finished ")?).ok()?;
+            (uploaded, Duration::from_secs(seeding), limits, finished)
+        };
         if lines.next().is_some() {
             return None;
         }
@@ -323,8 +375,63 @@ impl Root {
             metainfo,
             selected,
             paused,
+            uploaded,
+            seeding,
+            limits,
+            finished,
         })
     }
+}
+
+/// `default`, or `<ratio in hundredths or -> <seconds or ->`.
+fn limits_text(limits: Option<SeedLimits>) -> String {
+    match limits {
+        None => "default".to_owned(),
+        Some(l) => format!(
+            "{} {}",
+            l.ratio
+                .map_or_else(|| "-".to_owned(), |r| r.hundredths().to_string()),
+            l.time
+                .map_or_else(|| "-".to_owned(), |t| t.as_secs().to_string()),
+        ),
+    }
+}
+
+/// `None` for `default`; an error when unreadable.
+fn parse_limits(text: &str) -> Result<Option<SeedLimits>, ()> {
+    if text == "default" {
+        return Ok(None);
+    }
+    let (ratio, time) = text.split_once(' ').ok_or(())?;
+    let ratio = match ratio {
+        "-" => None,
+        n => Some(Ratio::from_hundredths(n.parse().map_err(drop)?)),
+    };
+    let time = match time {
+        "-" => None,
+        n => Some(Duration::from_secs(n.parse().map_err(drop)?)),
+    };
+    Ok(Some(SeedLimits { ratio, time }))
+}
+
+fn finished_text(finished: Option<SeedEnd>) -> &'static str {
+    match finished {
+        None => "no",
+        Some(SeedEnd::Ratio) => "ratio",
+        Some(SeedEnd::Time) => "time",
+        Some(SeedEnd::Stopped) => "stopped",
+    }
+}
+
+/// `None` for `no`; an error when unreadable.
+fn parse_finished(text: &str) -> Result<Option<SeedEnd>, ()> {
+    Ok(match text {
+        "no" => None,
+        "ratio" => Some(SeedEnd::Ratio),
+        "time" => Some(SeedEnd::Time),
+        "stopped" => Some(SeedEnd::Stopped),
+        _ => return Err(()),
+    })
 }
 
 /// The folder must be a real folder, ours, with no access for group or
@@ -416,5 +523,69 @@ mod tests {
         assert_eq!(state & 0o777, 0o700);
         // Opening it again accepts it.
         Root::open(root.path()).expect("reopen");
+    }
+
+    fn metainfo() -> Metainfo {
+        let mut bytes = b"d4:infod6:lengthi10e4:name21:Example Manga v01.cbz\
+12:piece lengthi16384e6:pieces20:"
+            .to_vec();
+        bytes.extend_from_slice(&[7; 20]);
+        bytes.extend_from_slice(b"ee");
+        Metainfo::from_torrent(&bytes).expect("valid")
+    }
+
+    #[test]
+    fn seeding_counts_and_limits_round_trip() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = Root::open(&temp.path().join("engine")).expect("root");
+        let hash = metainfo().info_hashes.primary();
+        root.create_folder(hash).expect("folder");
+        let cases = [
+            (None, None),
+            (Some(SeedLimits::UNLIMITED), Some(SeedEnd::Stopped)),
+            (Some(SeedLimits::DEFAULT), Some(SeedEnd::Ratio)),
+            (
+                Some(SeedLimits {
+                    ratio: None,
+                    time: Some(Duration::from_secs(90)),
+                }),
+                Some(SeedEnd::Time),
+            ),
+        ];
+        for (limits, finished) in cases {
+            let saved = Saved {
+                uploaded: 12_345,
+                seeding: Duration::from_secs(3_600),
+                finished,
+                ..Saved::new(metainfo(), vec![0], true, limits)
+            };
+            root.save(&saved).expect("save");
+            let loaded = root.load().expect("load");
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].saved.as_ref(), Some(&saved));
+        }
+    }
+
+    #[test]
+    fn a_first_version_state_reads_with_zero_counts() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = Root::open(&temp.path().join("engine")).expect("root");
+        let saved = Saved::new(metainfo(), vec![0], false, None);
+        root.save(&saved).expect("save");
+        let hash = saved.metainfo.info_hashes.primary();
+        let file = root.state_dir().join(format!("{hash}.state"));
+        fs::write(&file, "teno-engine-state 1\nselected 0\npaused 0\n").expect("write");
+        assert_eq!(root.load().expect("load")[0].saved.as_ref(), Some(&saved));
+        // Anything else odd is unreadable, not guessed at.
+        for bad in [
+            "teno-engine-state 2\nselected 0\npaused 0\n",
+            "teno-engine-state 2\nselected 0\npaused 0\nuploaded x\nseeding 0\nlimits default\nfinished no\n",
+            "teno-engine-state 2\nselected 0\npaused 0\nuploaded 0\nseeding 0\nlimits 1\nfinished no\n",
+            "teno-engine-state 2\nselected 0\npaused 0\nuploaded 0\nseeding 0\nlimits default\nfinished maybe\n",
+            "teno-engine-state 3\nselected 0\npaused 0\n",
+        ] {
+            fs::write(&file, bad).expect("write");
+            assert_eq!(root.load().expect("load")[0].saved, None, "{bad:?}");
+        }
     }
 }

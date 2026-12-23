@@ -12,15 +12,17 @@ use std::fs;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use domain::magnet::Magnet;
 use torrent::fake::FakeEngine;
 use torrent::metainfo::MetainfoError;
 use torrent::names::NameError;
+use torrent::seeding::ManualClock;
 use torrent::{
-    AddRequest, Cancel, Engine, EngineError, Failure, InspectOptions, Listen, NetworkSettings,
-    RemoveData, Source, TorrentState,
+    AddRequest, Cancel, Clock, Engine, EngineError, Failure, InspectOptions, Listen,
+    NetworkSettings, RateLimits, Ratio, RemoveData, SeedEnd, SeedLimits, Source, TorrentState,
 };
 
 use common::{B, PIECE, d, enc, fixture, offline, s, tree, v1_single, v2_single, wait_for};
@@ -42,6 +44,89 @@ fn open(kind: Kind, root: &Path) -> Box<dyn Engine> {
     }
 }
 
+/// An engine on `root` with its own clock and settings.
+fn open_with(
+    kind: Kind,
+    root: &Path,
+    network: &NetworkSettings,
+    clock: &Arc<ManualClock>,
+) -> Box<dyn Engine> {
+    let clock: Arc<dyn Clock> = clock.clone();
+    match kind {
+        Kind::Fake => {
+            let fake = FakeEngine::with_root(root)
+                .expect("fake engine")
+                .with_clock(clock);
+            fake.set_network(network.clone()).expect("settings");
+            Box::new(fake)
+        }
+        Kind::Session => Box::new(common::session_with_clock(root, network.clone(), clock)),
+    }
+}
+
+/// Torrents of fixtures `seeds`, every file selected, whole on disk and
+/// paused, with their own seeding limits: added, their files written
+/// into the folders the engine made, then the engine restarted so it
+/// checks them. The fake is told they are complete.
+fn complete_torrents(
+    kind: Kind,
+    root: &Path,
+    network: &NetworkSettings,
+    clock: &Arc<ManualClock>,
+    seeds: &[(u64, Option<SeedLimits>)],
+) -> (Box<dyn Engine>, Vec<torrent::metainfo::Metainfo>) {
+    let mut metas = Vec::new();
+    {
+        let engine = open_with(kind, root, network, clock);
+        for &(seed, seeding) in seeds {
+            let fx = fixture(seed);
+            let meta = inspect(&*engine, &fx.torrent);
+            let hash = meta.info_hashes.primary();
+            let all: Vec<usize> = (0..meta.files.len()).collect();
+            engine
+                .add(AddRequest {
+                    seeding,
+                    ..request(meta.clone(), &all, true)
+                })
+                .expect("add");
+            let folder = root.join(hash.to_string());
+            for (path, bytes) in &fx.files {
+                let file = path.iter().fold(folder.clone(), |p, c| p.join(c));
+                fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+                fs::write(file, bytes).expect("write");
+            }
+            metas.push(meta);
+        }
+        engine.shutdown();
+    }
+    let engine = match kind {
+        Kind::Fake => {
+            let clock: Arc<dyn Clock> = clock.clone();
+            let fake = FakeEngine::with_root(root)
+                .expect("fake engine")
+                .with_clock(clock);
+            fake.set_network(network.clone()).expect("settings");
+            for meta in &metas {
+                fake.complete(meta.info_hashes.primary()).expect("complete");
+            }
+            Box::new(fake) as Box<dyn Engine>
+        }
+        Kind::Session => open_with(kind, root, network, clock),
+    };
+    for meta in &metas {
+        wait_for(
+            &*engine,
+            meta.info_hashes.primary(),
+            SHORT,
+            "complete",
+            |s| s.is_finished() && s.state != TorrentState::Checking,
+        );
+    }
+    (engine, metas)
+}
+
+const HOUR: Duration = Duration::from_hours(1);
+
 /// Inspects a .torrent the way the app will, before adding it.
 fn inspect(engine: &dyn Engine, bytes: &[u8]) -> torrent::metainfo::Metainfo {
     let source = Source::from_torrent(bytes).expect("valid torrent");
@@ -56,6 +141,7 @@ fn request(metainfo: torrent::metainfo::Metainfo, selected: &[usize], paused: bo
         selected: selected.to_vec(),
         paused,
         peers: Vec::new(),
+        seeding: None,
     }
 }
 
@@ -518,6 +604,343 @@ fn unsafe_roots_are_refused(kind: Kind) {
     assert_eq!(opened, Err(EngineError::UnsafeRoot("open to other users")));
 }
 
+/// Seeding stops at the time limit; the time counts only while seeding,
+/// carries over a restart, and a finished torrent stays finished, files
+/// kept, until it is removed.
+fn seeding_ends_by_time_and_survives_restarts(kind: Kind) {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("engine");
+    let clock = Arc::new(ManualClock::new());
+    let network = NetworkSettings {
+        seeding: SeedLimits {
+            ratio: None,
+            time: Some(HOUR),
+        },
+        ..offline()
+    };
+    let (engine, metas) = complete_torrents(kind, &root, &network, &clock, &[(40, None)]);
+    let hash = metas[0].info_hashes.primary();
+    engine.resume(hash).expect("resume");
+    let seeding = |s: &torrent::Stats| s.state == TorrentState::Seeding;
+    wait_for(&*engine, hash, SHORT, "seeding", seeding);
+    let stats = wait_for(&*engine, hash, SHORT, "limits", seeding);
+    assert_eq!(stats.seed_limits, network.seeding);
+    assert_eq!(stats.seeding_time, Duration::ZERO);
+
+    clock.advance(Duration::from_mins(40));
+    wait_for(&*engine, hash, SHORT, "40 minutes", |s| {
+        seeding(s) && s.seeding_time == Duration::from_mins(40)
+    });
+
+    // Paused time is not seeding time.
+    engine.pause(hash).expect("pause");
+    wait_for(&*engine, hash, SHORT, "paused", |s| {
+        s.state == TorrentState::Paused
+    });
+    clock.advance(5 * HOUR);
+    engine.resume(hash).expect("resume");
+    let stats = wait_for(&*engine, hash, SHORT, "seeding again", seeding);
+    assert_eq!(stats.seeding_time, Duration::from_mins(40));
+
+    // A restart keeps the count, even the part too recent for a periodic
+    // save: shutting down saves it.
+    let saved = Duration::from_mins(42);
+    clock.advance(Duration::from_mins(2));
+    wait_for(&*engine, hash, SHORT, "saved", |s| s.seeding_time == saved);
+    let kept = saved + Duration::from_secs(30);
+    clock.advance(Duration::from_secs(30));
+    wait_for(&*engine, hash, SHORT, "30 s more", |s| {
+        s.seeding_time == kept
+    });
+    engine.shutdown();
+    drop(engine);
+    let engine = reopen_complete(kind, &root, &network, &clock, hash);
+    let stats = wait_for(&*engine, hash, SHORT, "seeding after restart", seeding);
+    assert_eq!(stats.seeding_time, kept);
+
+    clock.advance(Duration::from_mins(18));
+    let stats = wait_for(&*engine, hash, SHORT, "finished", |s| {
+        s.state == TorrentState::Finished(SeedEnd::Time)
+    });
+    assert!(stats.seeding_time >= HOUR);
+    assert!(stats.is_finished(), "{stats:?}");
+    let folder = root.join(hash.to_string());
+    let fx = fixture(40);
+    assert_eq!(
+        fs::read(folder.join("Example Manga v01.cbz")).expect("kept"),
+        fx.files[0].1
+    );
+
+    // Final: nothing starts it again.
+    assert_eq!(engine.resume(hash), Err(EngineError::Finished));
+    assert_eq!(engine.select(hash, &[0]), Err(EngineError::Finished));
+    assert_eq!(
+        engine.set_seeding(hash, Some(SeedLimits::UNLIMITED)),
+        Err(EngineError::Finished)
+    );
+    engine
+        .pause(hash)
+        .expect("pausing a finished torrent is harmless");
+    engine.stop_seeding(hash).expect("already stopped");
+    engine.shutdown();
+    drop(engine);
+    let engine = open_with(kind, &root, &network, &clock);
+    std::thread::sleep(Duration::from_millis(300));
+    let stats = wait_for(&*engine, hash, SHORT, "still finished", |s| {
+        s.state == TorrentState::Finished(SeedEnd::Time)
+    });
+    assert_eq!(stats.have_bytes, stats.selected_bytes);
+    assert_eq!(engine.resume(hash), Err(EngineError::Finished));
+    engine.remove(hash, RemoveData::Delete).expect("remove");
+    assert!(!folder.exists());
+    assert_eq!(engine.stats().len(), 0);
+}
+
+/// Opens the engine again on `root`. The fake forgets what it has across
+/// a restart, as it never reads the files, so it is told; the session
+/// checks them. Either way the torrent comes back complete.
+fn reopen_complete(
+    kind: Kind,
+    root: &Path,
+    network: &NetworkSettings,
+    clock: &Arc<ManualClock>,
+    hash: domain::download::InfoHash,
+) -> Box<dyn Engine> {
+    match kind {
+        Kind::Session => open_with(kind, root, network, clock),
+        Kind::Fake => {
+            let clock: Arc<dyn Clock> = clock.clone();
+            let fake = FakeEngine::with_root(root)
+                .expect("fake engine")
+                .with_clock(clock);
+            fake.set_network(network.clone()).expect("settings");
+            fake.complete(hash).expect("complete");
+            Box::new(fake)
+        }
+    }
+}
+
+/// A torrent's own limits win over the default, the default applies
+/// live, and the user can stop seeding at any time once complete.
+fn seeding_overrides_and_stop(kind: Kind) {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("engine");
+    let clock = Arc::new(ManualClock::new());
+    let network = NetworkSettings {
+        seeding: SeedLimits::UNLIMITED,
+        ..offline()
+    };
+    let (engine, metas) = complete_torrents(
+        kind,
+        &root,
+        &network,
+        &clock,
+        &[(41, None), (42, Some(SeedLimits::UNLIMITED)), (43, None)],
+    );
+    let [a, b, c] = [0, 1, 2].map(|i| metas[i].info_hashes.primary());
+    for hash in [a, b, c] {
+        engine.resume(hash).expect("resume");
+        wait_for(&*engine, hash, SHORT, "seeding", |s| {
+            s.state == TorrentState::Seeding
+        });
+    }
+
+    // No seeding by default from now on: a and c finish, b has its own.
+    let no_seeding = NetworkSettings {
+        seeding: SeedLimits::NONE,
+        ..network.clone()
+    };
+    engine.set_network(no_seeding.clone()).expect("live");
+    for hash in [a, c] {
+        wait_for(&*engine, hash, SHORT, "finished by the default", |s| {
+            s.state == TorrentState::Finished(SeedEnd::Ratio)
+        });
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    clock.advance(1000 * HOUR);
+    let stats = wait_for(&*engine, b, SHORT, "b keeps seeding", |s| {
+        s.state == TorrentState::Seeding
+    });
+    assert_eq!(stats.seed_limits, SeedLimits::UNLIMITED);
+
+    // Back on the default: b finishes too.
+    engine.set_seeding(b, None).expect("default");
+    wait_for(&*engine, b, SHORT, "b on the default", |s| {
+        s.state == TorrentState::Finished(SeedEnd::Ratio)
+    });
+
+    // An incomplete torrent cannot stop seeding; a seeding one can.
+    let meta = inspect(&*engine, &fixture(44).torrent);
+    let partial = engine.add(request(meta, &[0], true)).expect("add");
+    assert_eq!(engine.stop_seeding(partial), Err(EngineError::NotComplete));
+    let ratio = Ratio::from_hundredths(250);
+    let own = SeedLimits {
+        ratio: Some(ratio),
+        time: None,
+    };
+    engine.set_seeding(partial, Some(own)).expect("own limits");
+    let stats = wait_for(&*engine, partial, SHORT, "own limits", |s| {
+        s.seed_limits == own
+    });
+    assert_eq!(stats.state, TorrentState::Paused);
+    assert_eq!(engine.set_seeding(a, None), Err(EngineError::Finished));
+
+    // stop_seeding, on the paused but complete seeder from a fresh set.
+    engine
+        .set_network(network.clone())
+        .expect("unlimited again");
+    let temp2 = tempfile::tempdir().expect("temp");
+    let root2 = temp2.path().join("engine");
+    let (engine2, metas2) = complete_torrents(kind, &root2, &network, &clock, &[(45, None)]);
+    let other = metas2[0].info_hashes.primary();
+    engine2.resume(other).expect("resume");
+    wait_for(&*engine2, other, SHORT, "seeding", |s| {
+        s.state == TorrentState::Seeding
+    });
+    engine2.stop_seeding(other).expect("stop");
+    wait_for(&*engine2, other, SHORT, "stopped", |s| {
+        s.state == TorrentState::Finished(SeedEnd::Stopped)
+    });
+    assert!(root2.join(other.to_string()).is_dir(), "files kept");
+    for hash in [a, b, c, partial] {
+        engine.remove(hash, RemoveData::Delete).expect("remove");
+    }
+}
+
+/// Rate caps: 0 is no cap, a cap below one block is raised to one, and
+/// caps apply without restarting anything.
+fn rate_limits_are_checked_and_apply_live(kind: Kind) {
+    let temp = tempfile::tempdir().expect("temp");
+    let engine = open(kind, &temp.path().join("engine"));
+    assert_eq!(
+        RateLimits::from_bytes_per_second(0, 0),
+        RateLimits::default()
+    );
+    // A cap below one block is raised to one block, and reads back so.
+    let small = NetworkSettings {
+        rate_limits: RateLimits::from_bytes_per_second(1, 16 * 1024 - 1),
+        ..offline()
+    };
+    engine.set_network(small).expect("rounded up");
+    assert_eq!(
+        engine.network().rate_limits,
+        RateLimits::from_bytes_per_second(torrent::MIN_RATE_LIMIT, torrent::MIN_RATE_LIMIT)
+    );
+    engine.set_network(offline()).expect("no caps");
+    assert_eq!(engine.network(), offline());
+    let meta = inspect(&*engine, &fixture(46).torrent);
+    let hash = engine.add(request(meta, &[0], false)).expect("add");
+    let capped = NetworkSettings {
+        rate_limits: RateLimits::from_bytes_per_second(64 * 1024, torrent::MIN_RATE_LIMIT),
+        ..offline()
+    };
+    assert!(!offline().needs_restart(&capped));
+    engine.set_network(capped.clone()).expect("caps");
+    assert_eq!(engine.network(), capped);
+    wait_for(&*engine, hash, SHORT, "kept", |s| {
+        s.state == TorrentState::Downloading
+    });
+}
+
+/// Saved counts at their largest, as a damaged or hostile state file may
+/// hold, saturate instead of overflowing on the next tick.
+fn huge_saved_counts_saturate(kind: Kind) {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("engine");
+    let clock = Arc::new(ManualClock::new());
+    let network = NetworkSettings {
+        seeding: SeedLimits::UNLIMITED,
+        ..offline()
+    };
+    let (engine, metas) = complete_torrents(kind, &root, &network, &clock, &[(48, None)]);
+    let hash = metas[0].info_hashes.primary();
+    engine.shutdown();
+    drop(engine);
+    let state_file = root.join(".state").join(format!("{hash}.state"));
+    let text = fs::read_to_string(&state_file).expect("state");
+    let text: String = text
+        .lines()
+        .map(|line| match line.split_once(' ') {
+            Some(("uploaded" | "seeding", _)) => {
+                format!("{} {}\n", line.split(' ').next().expect("key"), u64::MAX)
+            }
+            _ => format!("{line}\n"),
+        })
+        .collect();
+    fs::write(&state_file, text).expect("write");
+
+    let engine = reopen_complete(kind, &root, &network, &clock, hash);
+    engine.resume(hash).expect("resume");
+    wait_for(&*engine, hash, SHORT, "seeding", |s| {
+        s.state == TorrentState::Seeding
+    });
+    clock.advance(HOUR);
+    std::thread::sleep(Duration::from_millis(200));
+    clock.advance(HOUR);
+    // Each call ticks: one that overflowed would fail here.
+    engine.pause(hash).expect("pause");
+    let stats = wait_for(&*engine, hash, SHORT, "paused", |s| {
+        s.state == TorrentState::Paused
+    });
+    assert!(stats.seeding_time >= Duration::from_secs(u64::MAX));
+    assert_eq!(stats.uploaded_bytes, u64::MAX);
+}
+
+/// A torrent finished while its state could not be saved is still saved
+/// as finished later, so the next start does not seed it again.
+fn a_finish_saved_late_is_still_final(kind: Kind) {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("engine");
+    let clock = Arc::new(ManualClock::new());
+    let network = NetworkSettings {
+        seeding: SeedLimits::UNLIMITED,
+        ..offline()
+    };
+    let (engine, metas) = complete_torrents(kind, &root, &network, &clock, &[(49, None)]);
+    let hash = metas[0].info_hashes.primary();
+    engine.resume(hash).expect("resume");
+    wait_for(&*engine, hash, SHORT, "seeding", |s| {
+        s.state == TorrentState::Seeding
+    });
+    let state_dir = root.join(".state");
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o500)).expect("chmod");
+    let probe = state_dir.join("probe");
+    if fs::File::create(&probe).is_ok() {
+        // Running as root: the mode does not stop the save.
+        fs::remove_file(probe).expect("rm");
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+        return;
+    }
+    assert!(
+        matches!(engine.stop_seeding(hash), Err(EngineError::Io(..))),
+        "the save fails"
+    );
+    wait_for(&*engine, hash, SHORT, "finished anyway", |s| {
+        s.state == TorrentState::Finished(SeedEnd::Stopped)
+    });
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+    if matches!(kind, Kind::Session) {
+        // The real engine tries again on its next ticks, not only at
+        // shutdown: a crash now would not seed it again either.
+        let file = state_dir.join(format!("{hash}.state"));
+        let deadline = Instant::now() + SHORT;
+        while !fs::read_to_string(&file)
+            .expect("state")
+            .contains("finished stopped")
+        {
+            assert!(Instant::now() < deadline, "never saved as finished");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    engine.shutdown();
+    drop(engine);
+    let engine = reopen_complete(kind, &root, &network, &clock, hash);
+    wait_for(&*engine, hash, SHORT, "still finished", |s| {
+        s.state == TorrentState::Finished(SeedEnd::Stopped)
+    });
+    assert_eq!(engine.resume(hash), Err(EngineError::Finished));
+}
+
 macro_rules! contract {
     ($($name:ident),* $(,)?) => {
         mod fake {
@@ -541,7 +964,73 @@ contract!(
     altered_metainfo_is_refused,
     no_space_is_refused,
     unsafe_roots_are_refused,
+    seeding_ends_by_time_and_survives_restarts,
+    seeding_overrides_and_stop,
+    rate_limits_are_checked_and_apply_live,
+    huge_saved_counts_saturate,
+    a_finish_saved_late_is_still_final,
 );
+
+/// The ratio counts uploads over every run, and the fake's rates are
+/// held to the caps (the real engine's caps are in the swarm tests).
+#[test]
+fn fake_ratio_counts_uploads_over_restarts() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("engine");
+    let clock = Arc::new(ManualClock::new());
+    let network = NetworkSettings {
+        seeding: SeedLimits {
+            ratio: Some(Ratio::from_hundredths(100)),
+            time: None,
+        },
+        rate_limits: RateLimits::from_bytes_per_second(32 * 1024, 20 * 1024),
+        ..offline()
+    };
+    let as_fake = |root: &Path| {
+        let clock: Arc<dyn Clock> = clock.clone();
+        let fake = FakeEngine::with_root(root).expect("fake").with_clock(clock);
+        fake.set_network(network.clone()).expect("settings");
+        fake
+    };
+    let fake = as_fake(&root);
+    let meta = inspect(&fake, &fixture(47).torrent);
+    let hash = fake.add(request(meta, &[0], false)).expect("add");
+    fake.set_rates(hash, 1_000_000, 1_000_000).expect("rates");
+    let stats = wait_for(&fake, hash, SHORT, "downloading", |s| {
+        s.state == TorrentState::Downloading
+    });
+    assert_eq!(
+        (stats.download_rate, stats.upload_rate),
+        (32 * 1024, 20 * 1024)
+    );
+    fake.complete(hash).expect("complete");
+    let size = stats.selected_bytes;
+    fake.add_uploaded(hash, size / 2).expect("upload");
+    let stats = wait_for(&fake, hash, SHORT, "seeding", |s| {
+        s.state == TorrentState::Seeding
+    });
+    assert_eq!(stats.download_rate, 0, "nothing to receive");
+    assert!((stats.ratio() - 0.5).abs() < 0.01, "{}", stats.ratio());
+    fake.shutdown();
+    drop(fake);
+
+    let fake = as_fake(&root);
+    let stats = wait_for(&fake, hash, SHORT, "back", |_| true);
+    assert_eq!(stats.uploaded_bytes, size / 2);
+    fake.complete(hash).expect("complete");
+    fake.add_uploaded(hash, size - size / 2 - 1)
+        .expect("upload");
+    wait_for(&fake, hash, SHORT, "just short", |s| {
+        s.state == TorrentState::Seeding
+    });
+    fake.add_uploaded(hash, 1).expect("upload");
+    let stats = wait_for(&fake, hash, SHORT, "ratio reached", |s| {
+        s.state == TorrentState::Finished(SeedEnd::Ratio)
+    });
+    assert_eq!(stats.uploaded_bytes, size);
+    assert!((stats.ratio() - 1.0).abs() < f64::EPSILON);
+    assert_eq!(stats.upload_rate, 0);
+}
 
 /// Torrents whose paths would leave their folder, or break on disk, are
 /// refused before any engine sees them: `Source` only holds validated

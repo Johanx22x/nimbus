@@ -6,7 +6,12 @@
 //! line, both ends included).
 //!
 //! The ranges are those of [`domain::net::is_local_ip`], so trackers and
-//! peers follow one rule; a test below holds the two together.
+//! peers follow one rule; a test below holds the two together, and one
+//! in [`crate::session`] checks what librqbit reads back. librqbit turns
+//! a range's last address into the one after it, saturating, so the very
+//! last address of each family (`255.255.255.255`, `ffff:…:ffff`) is
+//! never blocked: the broadcast address and a reserved multicast scope,
+//! neither of which a peer can have.
 
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -184,8 +189,10 @@ mod tests {
             .any(|(first, last)| (first..=last).contains(&ip))
     }
 
-    /// Every range `is_local_ip` documents, first and last address, is
-    /// blocked whole: a range added there and not here fails this list.
+    /// Every range `is_local_ip` documents, first and last address, is in
+    /// our ranges. A copy of the ranges by hand: what librqbit reads from
+    /// the list, against `is_local_ip` itself, is checked in
+    /// `session::tests::librqbit_reads_the_blocklist_as_is_local_ip`.
     #[test]
     fn every_local_range_is_blocked() {
         let v4: [(&str, &str); 13] = [

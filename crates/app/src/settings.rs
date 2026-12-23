@@ -44,6 +44,31 @@ pub struct Settings {
     pub reading: ReadingMemory,
     /// The sidebar's state.
     pub sidebar: SidebarSettings,
+    /// How the download engine reaches the network.
+    pub network: NetworkPrefs,
+}
+
+/// The download engine's network choices the user makes. Saved as
+/// `[network]`. Settings → Network edits them (M2 plan, PR 17); every
+/// other engine setting keeps the engine's safe default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkPrefs {
+    /// Connect to peers on this machine or the local network, and let
+    /// them connect. Off by default: a torrent from a public feed must
+    /// not make the engine probe the user's LAN.
+    pub allow_lan: bool,
+}
+
+impl NetworkPrefs {
+    /// The engine's settings for these choices.
+    #[must_use]
+    pub fn engine_settings(&self) -> torrent::NetworkSettings {
+        torrent::NetworkSettings {
+            allow_lan: self.allow_lan,
+            ..torrent::NetworkSettings::default()
+        }
+    }
 }
 
 /// The sidebar, as the user left it. Saved as `[sidebar]`.
@@ -371,6 +396,28 @@ pub enum PageFit {
 pub struct LibrarySettings {
     /// Absolute paths of the folders.
     pub folders: Vec<PathBuf>,
+    /// The managed folder downloaded manga goes to (ADR 0020), absolute;
+    /// `None`, or a relative path, means `~/Manga`. The engine keeps its
+    /// own files in `.engine` inside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downloads_folder: Option<PathBuf>,
+}
+
+impl LibrarySettings {
+    /// The managed downloads folder, or `None` without a home directory.
+    #[must_use]
+    pub fn downloads_folder(&self) -> Option<PathBuf> {
+        match &self.downloads_folder {
+            Some(path) if path.is_absolute() => Some(path.clone()),
+            _ => directories::UserDirs::new().map(|dirs| dirs.home_dir().join("Manga")),
+        }
+    }
+
+    /// The download engine's root inside the downloads folder (ADR 0020).
+    #[must_use]
+    pub fn engine_root(&self) -> Option<PathBuf> {
+        self.downloads_folder().map(|folder| folder.join(".engine"))
+    }
 }
 
 /// Frame pacing. The embedded player will lift the unfocused-window cap
@@ -708,6 +755,55 @@ mod tests {
         let store = SettingsStore::load(path);
         assert_eq!(store.get().performance.inactive_frame_interval_ms, Some(5));
         assert_eq!(store.get().language, None);
+    }
+
+    #[test]
+    fn lan_peers_stay_off_unless_the_file_turns_them_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, "language = \"en\"\n").unwrap();
+        let store = SettingsStore::load(path.clone());
+        assert!(!store.get().network.allow_lan);
+        assert!(!store.get().network.engine_settings().allow_lan);
+        assert_eq!(
+            store.get().network.engine_settings(),
+            torrent::NetworkSettings::default()
+        );
+
+        fs::write(&path, "[network]\nallow_lan = true\n").unwrap();
+        let mut store = SettingsStore::load(path.clone());
+        let engine = store.get().network.engine_settings();
+        assert!(engine.allow_lan);
+        assert_eq!(
+            engine.listen,
+            torrent::Listen::Off,
+            "only the LAN switch moves"
+        );
+        assert!(!engine.dht && !engine.upnp);
+
+        store.update(|s| s.network.allow_lan = false);
+        store.save().unwrap();
+        assert!(!SettingsStore::load(path).get().network.allow_lan);
+    }
+
+    #[test]
+    fn the_engine_lives_in_the_downloads_folder() {
+        let library = LibrarySettings {
+            folders: Vec::new(),
+            downloads_folder: Some(PathBuf::from("/srv/books")),
+        };
+        assert_eq!(
+            library.engine_root(),
+            Some(PathBuf::from("/srv/books/.engine"))
+        );
+        let relative = LibrarySettings {
+            folders: Vec::new(),
+            downloads_folder: Some(PathBuf::from("books")),
+        };
+        if let Some(root) = relative.engine_root() {
+            assert!(root.is_absolute(), "{root:?}");
+            assert!(root.ends_with("Manga/.engine"), "{root:?}");
+        }
     }
 
     #[test]

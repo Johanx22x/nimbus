@@ -450,7 +450,7 @@ struct Stamp {
 }
 
 /// The feeds and the file they came from.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FeedsStore {
     path: PathBuf,
     feeds: Vec<Feed>,

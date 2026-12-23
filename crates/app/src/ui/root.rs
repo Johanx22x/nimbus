@@ -24,6 +24,7 @@ use super::{
         model as entry_model,
         undo::{UndoBar, UndoEvent},
     },
+    feeds::FeedsView,
     first_run::{Finished, FirstRunView},
     folders::FoldersView,
     home::{HomeView, OpenTrending},
@@ -44,6 +45,7 @@ use crate::{
         instance::InstanceEvent,
         uri::{AppUri, UriError, UriTarget},
     },
+    feeds::FeedsService,
     i18n::Translate,
     images::ImageCache,
     links::{LinkEvent, LinkInbox},
@@ -206,8 +208,14 @@ impl AppRoot {
             LoginView::new(account.clone(), services.clone(), cx).with_images(images.clone(), cx)
         });
         let folders = cx.new(|cx| FoldersView::new(services.clone(), cx));
-        let settings =
-            cx.new(|cx| SettingsView::new(services.clone(), login.clone(), folders.clone(), cx));
+        let feed_service = cx
+            .try_global::<FeedsService>()
+            .cloned()
+            .unwrap_or_else(FeedsService::detached);
+        let feeds = cx.new(|cx| FeedsView::new(feed_service, cx));
+        let settings = cx.new(|cx| {
+            SettingsView::new(services.clone(), login.clone(), folders.clone(), feeds, cx)
+        });
         let first_run = cx.new(|cx| {
             FirstRunView::new(
                 services.clone(),
@@ -747,6 +755,12 @@ impl AppRoot {
         if self.history.current() != Route::Library {
             self.images.update(cx, |images, _| images.cancel_prefetch());
         }
+        // The feed editor is a modal of the settings screen: left open on
+        // another screen, it would hold Tab where nothing is drawn.
+        if self.history.current() != Route::Settings {
+            let feeds = self.settings.read(cx).feeds().clone();
+            feeds.update(cx, FeedsView::close_editor);
+        }
         // Opened first, then told it is shown: shown first, a page would
         // start again the reads of the work it had open before.
         if let Route::Work(work) = self.history.current() {
@@ -1243,6 +1257,35 @@ mod tests {
         assert!(
             cx.debug_bounds("login-problem").is_some(),
             "no sign-in was started, so the link is refused on screen"
+        );
+    }
+
+    #[gpui::test]
+    fn leaving_settings_closes_the_feed_editor_and_lets_go_of_tab(cx: &mut TestAppContext) {
+        init(cx);
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services(cx), window, cx));
+        cx.run_until_parked();
+        root.update(cx, |r, cx| r.navigate(Route::Settings, cx));
+        let settings = root.read_with(cx, |r, _| r.settings_view().clone());
+        settings.update(cx, |s, cx| {
+            s.show(super::super::settings::Section::Feeds, cx);
+        });
+        cx.run_until_parked();
+        let feeds = settings.read_with(cx, |s, _| s.feeds().clone());
+        let before = cx.update(|_, cx| crate::ui::open_modals(cx));
+        cx.update(|window, cx| feeds.update(cx, |f, cx| f.open_editor(None, window, cx)));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| crate::ui::open_modals(cx)), before + 1);
+
+        root.update(cx, |r, cx| r.navigate(Route::Library, cx));
+        cx.run_until_parked();
+        assert!(feeds.read_with(cx, |f, _| f.editor().is_none()));
+        assert_eq!(
+            cx.update(|_, cx| crate::ui::open_modals(cx)),
+            before,
+            "no trap is left on a screen not drawn"
         );
     }
 
