@@ -1,0 +1,143 @@
+<!--
+SPDX-FileCopyrightText: 2026 The Teno contributors
+SPDX-License-Identifier: GPL-3.0-or-later
+-->
+
+# ADR-0035: The video importer is a crate with one unsafe module
+
+- **Status:** Accepted: the maintainer's decision, 2026-12-23, under the
+  owner's M4 delegation. The owner reviews it with the pull request.
+- **Date:** 2026-12-23
+- **Type:** Two-way door. The importer is one crate behind
+  `player::FrameSink` and a handful of calls from the app; its only
+  `unsafe` code is one file.
+
+## Context
+
+The player helper (ADR 0034) hands Teno checked dmabufs through a
+`FrameSink`. Showing them in Teno's window is what spikes S2 and S5b
+proved:
+
+- a `wl_subsurface` of GPUI's surface, placed below it, that takes no
+  input;
+- a `wp_viewport` with the destination only;
+- S2's sync and hold on a resize;
+- buffers imported with `create`, a pool of four, and releases sent
+  back by slot and sequence;
+- S5b's readiness check, and never sync mode while the buffer on screen
+  is unreadable;
+- a watchdog that kills the helper when GPUI's frames stop behind a
+  helper buffer. S5b's stall investigation found that killing the helper
+  frees GPUI within 37 to 173 ms.
+
+All of it needs a Wayland connection of our own on GPUI's `wl_display`
+(`Backend::from_foreign_display`) and a proxy for GPUI's `wl_surface`
+(`ObjectId::from_ptr`). Both calls are `unsafe`, and the workspace
+forbids `unsafe` code except in `render/src/ffi/` (ADR 0033).
+
+## Criteria
+
+These were set before the options were compared.
+
+1. **The `unsafe` code is as small as it can be.** It is in one place,
+   each block says why it is sound, and `scripts/unsafe-policy.sh`
+   allows that place and no other.
+2. **The app crate keeps `unsafe_code = "forbid"`.**
+3. **S5b's rules can be tested without a compositor**, as a state
+   machine.
+4. **No new dependency.** Only crates already in the tree through GPUI,
+   at GPUI's versions, so that both connections share one libwayland.
+5. **Teno never touches the picture.** No copy on the CPU or the GPU:
+   the compositor imports the helper's buffers.
+
+## Alternatives
+
+- **Do nothing**: keep M3's separate window. The owner chose video in
+  the window for M4 (ADR 0031).
+- **A module of `crates/app`.** The app's manifest would have to lift
+  `forbid` to `deny` for the whole crate, its largest one. Fails
+  criterion 2.
+- **A copy into a GPUI texture** (S5b's option b). It measured about
+  0.1 ms of GPU time per 4K frame. But GPUI 0.3's renderer cannot import
+  a dmabuf without a patch. Fails criteria 4 and 5.
+- **GPUI's own connection, without `unsafe`.** GPUI 0.3 exposes only raw
+  handles, so there is no safe way to reach it.
+- **A crate, `video`, with `unsafe` only in `src/ffi.rs`** (chosen). The
+  rest of the crate is safe code: the state machine, the Wayland
+  requests and the sink.
+
+## Decision
+
+- **The crate.** `crates/video` has three parts:
+  - `src/ffi.rs`, with `borrow(window)`. It returns our connection and
+    GPUI's surface. These are the two `unsafe` calls, made only after the
+    handles are checked to be Wayland ones; `from_ptr` also checks the
+    interface.
+  - `src/machine.rs`, with S5b's rules as a pure state machine that
+    returns the requests to make.
+  - `src/surface.rs`, with `VideoSurface` (`attach`, `place`, `painted`,
+    `sink`, `shutdown`) and the `FrameSink` it makes for each helper
+    session. One event thread runs our queue and the machine's timers.
+- **Lints.** As in render: `unsafe_code = "deny"`, with only
+  `src/ffi.rs` allowing it, and `clippy::undocumented_unsafe_blocks` on.
+  `scripts/unsafe-policy.sh` allows exactly two places,
+  `crates/render/src/ffi/` and `crates/video/src/ffi.rs`, and only those
+  two crates' manifests.
+- **The safety model.** The `wl_display` must outlive our backend, and
+  GPUI's `wl_surface` must outlive our uses of it:
+  - `VideoSurface::shutdown` joins the event thread and drops every
+    Wayland object and every clone of the connection. Sinks the player
+    still holds keep only plain state.
+  - The app calls `shutdown` when its window closes and when it quits,
+    before GPUI's client goes.
+  - GPUI's surface is used only from the window's own drawing (`place`,
+    `painted`), so the window is alive whenever it is used.
+
+  The app has to keep this rule; Rust cannot check it. It is the model
+  spike S2 used, and the alternative is no video in the window.
+- **Buffers.**
+  - The helper renders at a 16:9 size chosen when its session starts,
+    from the area's width in physical pixels, between 640 and 3840.
+  - The area shows that shape fitted and centred (`video::fit`), and mpv
+    letterboxes other shapes inside the buffer.
+  - So a resize never stretches the picture and needs no new pool: the
+    compositor scales the buffer with the viewport.
+- **The watchdog.** GPUI's drawing asks for presentation feedback on its
+  next commit. The helper is killed when that frame has gone unpresented
+  for 1 s **and** the buffer on screen is not readable.
+  - A late frame while the buffer is readable (a hidden window, a busy
+    compositor) cannot be the helper's doing, so it is left alone.
+  - The kill goes through `player::process::HelperKill`, which the
+    player hands each sink. It signals only a process that has not been
+    reaped.
+  - The player then uses the window player for the rest of its life, as
+    when the helper cannot start. The load that was playing ends as it
+    does when mpv crashes.
+- **The app.**
+  - It attaches a `VideoSurface` to the main window when the window
+    opens.
+  - While a helper session is live and a file is loaded, the content
+    column shows the video area. The area is black, with a hole where
+    the video is once a frame is on the subsurface.
+  - The window is transparent only while the area shows, and the root
+    paints its background around the hole, not under it.
+
+## Consequences
+
+- `docs/process.md` names `video` as the second crate allowed to lift
+  the unsafe-code rule.
+- `player::FrameSink` gains `helper(HelperKill)`. It is a provided
+  method, so existing sinks are unchanged.
+- Video in the window needs a Wayland window. On X11 the attach fails,
+  and Settings → Player offers only the separate window.
+- The end-to-end test runs the real crate in the headless compositor
+  (`spikes/headless-compositor/run.sh`), on renderD128 only.
+
+## What would reopen it
+
+- GPUI exposes its connection, or imports dmabufs itself. The `unsafe`
+  module, or the whole subsurface, would then go.
+- A frame-protocol version with a fence fd (ADR 0034). The readiness
+  check could then wait on the fence instead of polling.
+- Compositors apply sync subsurface commits without waiting on unready
+  buffers. The watchdog would then never fire and could go.
