@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+SPDX-FileCopyrightText: 2026 The Teno contributors
+SPDX-License-Identifier: GPL-3.0-or-later
+
+Fictional test data (ADR 0004).
+-->
+<caps>
+  <server version="1.0" title="Example Indexer"/>
+  <limits max="100" default="50"/>
+  <searching>
+    <search available="yes" supportedParams="q"/>
+    <tv-search available="yes" supportedParams="q, season ,ep,"/>
+    <movie-search available="no" supportedParams="q"/>
+  </searching>
+  <categories>
+    <category id="5000" name="Category A">
+      <subcat id="5070" name="Category A1"/>
+      <subcat id="nope" name="Not a number"/>
+    </category>
+    <category id="8000" name="Category B"/>
+  </categories>
+</caps>

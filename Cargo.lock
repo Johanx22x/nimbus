@@ -203,6 +203,7 @@ dependencies = [
  "fetch",
  "fluent-bundle",
  "fluent-syntax",
+ "getrandom 0.3.4",
  "gpui",
  "gpui_platform",
  "image",
@@ -215,6 +216,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sources",
  "storage",
  "tempfile",
  "toml 1.2.3+spec-1.1.0",
@@ -222,6 +224,7 @@ dependencies = [
  "tracing-subscriber",
  "tracker",
  "unic-langid",
+ "url",
  "zbus 5.19.0",
  "zeroize",
  "zip",
@@ -1406,6 +1409,9 @@ dependencies = [
 [[package]]
 name = "domain"
 version = "0.0.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "downcast-rs"
@@ -4115,6 +4121,7 @@ dependencies = [
 name = "parser"
 version = "0.0.0"
 dependencies = [
+ "domain",
  "proptest",
 ]
 
@@ -5332,6 +5339,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
 name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5508,6 +5526,15 @@ dependencies = [
 [[package]]
 name = "sources"
 version = "0.0.0"
+dependencies = [
+ "domain",
+ "jiff",
+ "proptest",
+ "quick-xml 0.42.0",
+ "thiserror 2.0.21",
+ "url",
+ "zeroize",
+]
 
 [[package]]
 name = "spin"
@@ -6005,6 +6032,13 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 [[package]]
 name = "torrent"
 version = "0.0.0"
+dependencies = [
+ "domain",
+ "icu_normalizer",
+ "proptest",
+ "sha1",
+ "sha2",
+]
 
 [[package]]
 name = "tracing"

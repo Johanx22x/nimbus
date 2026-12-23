@@ -19,6 +19,7 @@
 
 pub mod account;
 pub mod desktop;
+pub mod feeds;
 pub mod i18n;
 pub mod images;
 pub mod licences;

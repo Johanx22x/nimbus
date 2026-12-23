@@ -304,6 +304,148 @@ CREATE TABLE entry_conflicts (
 ) STRICT;
 ";
 
+/// Version 8: torrent downloads and their files (ADR 0020).
+///
+/// - `downloads` has one live row per info hash: a removed row keeps
+///   its records until its cleanup is done and it is purged, and the same
+///   torrent may meanwhile be added again as a new row. `kind` says which
+///   managed folder its placed paths are relative to: manga and anime each
+///   have their own. `torrent` is the validated
+///   metainfo (a `.torrent`, or the metadata a magnet fetched), so a
+///   restart resumes without the network; `magnet` is kept when the
+///   download was added by one. `feed_id` names an entry of the feeds
+///   file and may outlive it. `tracker` and `remote_id` are the entry it
+///   was picked for; `work_id` the local work its files went to.
+/// - `downloaded` and `uploaded` are bytes over the download's whole life
+///   and never go down (see download.rs).
+/// - `error` is set exactly when the state is `failed`.
+/// - `delete_library_copy` is the user's choice when removing: set only
+///   on a removed row, which waits for the engine folder (and, if set,
+///   the placed files) to be deleted before it is purged. Keeping it in
+///   the row means a crash halfway through still knows what to delete.
+///   Only a removed row may be deleted.
+/// - `download_files` lists the torrent's files, each `rel_path` once.
+///   `rel_path` is inside the engine folder; `intent_path` and
+///   `placed_path` inside the managed folder of the download's `kind`,
+///   copied from the download (and held to it by the foreign key) so the
+///   database itself keeps paths unique per kind. Volume numbers are
+///   thousandths, as `chapters.number`. A file not selected is `skipped`.
+///   A pending file may hold the path placement is about to create
+///   (`intent_path`); a placed file, and only one, has its path, its
+///   modification time and its content hash, which removal compares
+///   before it deletes anything. Once placed, a file's record no longer
+///   changes and stays until its download is removed.
+/// - The folder may hold the user's own files, so a placed path is the
+///   only record of what Teno put there: no two files of the same kind,
+///   of any download, removed ones included, hold the same intended or
+///   placed path. Paths are compared as exact bytes: Linux file names are
+///   case-sensitive. On a case-insensitive file system two records could
+///   name one file; the size, time and hash check before deleting is
+///   then what keeps the other file.
+/// - `download_folders` lists the work folders Teno created itself in a
+///   managed folder (recorded right after creating one, never for one
+///   that was already there), so removal may delete a work folder only
+///   if it is listed and empty.
+const V8: &str = r"
+CREATE TABLE downloads (
+    id                  INTEGER PRIMARY KEY,
+    info_hash           BLOB NOT NULL CHECK (length(info_hash) IN (20, 32)),
+    kind                TEXT NOT NULL CHECK (kind IN ('manga', 'anime')),
+    name                TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 512),
+    torrent             BLOB CHECK (length(torrent) BETWEEN 1 AND 8388608),
+    magnet              TEXT CHECK (length(magnet) BETWEEN 1 AND 8192),
+    feed_id             TEXT CHECK (length(feed_id) BETWEEN 1 AND 64),
+    release_title       TEXT NOT NULL CHECK (length(release_title) BETWEEN 1 AND 512),
+    tracker             TEXT,
+    remote_id           TEXT CHECK (length(remote_id) BETWEEN 1 AND 256),
+    work_id             INTEGER REFERENCES works(id) ON DELETE SET NULL,
+    state               TEXT NOT NULL CHECK (state IN ('metadata', 'queued', 'downloading',
+                            'paused', 'verifying', 'placing', 'seeding', 'done', 'failed',
+                            'removed')),
+    error               TEXT CHECK (length(error) BETWEEN 1 AND 1024),
+    selected_bytes      INTEGER NOT NULL DEFAULT 0 CHECK (selected_bytes >= 0),
+    downloaded          INTEGER NOT NULL DEFAULT 0 CHECK (downloaded >= 0),
+    uploaded            INTEGER NOT NULL DEFAULT 0 CHECK (uploaded >= 0),
+    added_at            INTEGER NOT NULL,
+    completed_at        INTEGER,
+    seed_until          INTEGER,
+    delete_library_copy INTEGER NOT NULL DEFAULT 0 CHECK (delete_library_copy IN (0, 1)),
+    UNIQUE (id, kind),
+    CHECK (torrent IS NOT NULL OR magnet IS NOT NULL),
+    CHECK ((tracker IS NULL) = (remote_id IS NULL)),
+    CHECK ((error IS NOT NULL) = (state = 'failed')),
+    CHECK (delete_library_copy = 0 OR state = 'removed')
+) STRICT;
+CREATE UNIQUE INDEX downloads_live_hash ON downloads (info_hash) WHERE state != 'removed';
+CREATE INDEX downloads_work ON downloads (work_id);
+CREATE INDEX downloads_remote ON downloads (tracker, remote_id);
+CREATE TRIGGER downloads_purge_only_removed BEFORE DELETE ON downloads
+    WHEN OLD.state != 'removed'
+BEGIN
+    SELECT RAISE(ABORT, 'a download is removed before it is purged');
+END;
+CREATE TRIGGER downloads_removed_is_final BEFORE UPDATE OF state ON downloads
+    WHEN OLD.state = 'removed' AND NEW.state != 'removed'
+BEGIN
+    SELECT RAISE(ABORT, 'a removed download stays removed');
+END;
+
+CREATE TABLE download_files (
+    download_id     INTEGER NOT NULL,
+    kind            TEXT NOT NULL,
+    file_index      INTEGER NOT NULL CHECK (file_index >= 0),
+    rel_path        BLOB NOT NULL CHECK (length(rel_path) >= 1),
+    size            INTEGER NOT NULL CHECK (size >= 0),
+    selected        INTEGER NOT NULL CHECK (selected IN (0, 1)),
+    volume_from     INTEGER CHECK (volume_from >= 0),
+    volume_to       INTEGER CHECK (volume_to >= volume_from),
+    status          TEXT NOT NULL CHECK (status IN ('pending', 'placed', 'unreadable',
+                        'skipped')),
+    intent_path     BLOB CHECK (length(intent_path) >= 1),
+    placed_path     BLOB CHECK (length(placed_path) >= 1),
+    placed_modified INTEGER,
+    placed_hash     BLOB CHECK (length(placed_hash) = 32),
+    PRIMARY KEY (download_id, file_index),
+    UNIQUE (download_id, rel_path),
+    FOREIGN KEY (download_id, kind) REFERENCES downloads (id, kind) ON DELETE CASCADE,
+    CHECK ((volume_from IS NULL) = (volume_to IS NULL)),
+    CHECK ((selected = 0) = (status = 'skipped')),
+    CHECK ((placed_path IS NOT NULL) = (status = 'placed')),
+    CHECK ((placed_modified IS NOT NULL) = (status = 'placed')),
+    CHECK ((placed_hash IS NOT NULL) = (status = 'placed')),
+    CHECK (intent_path IS NULL OR status = 'pending')
+) STRICT;
+CREATE UNIQUE INDEX download_files_paths
+    ON download_files (kind, coalesce(placed_path, intent_path))
+    WHERE placed_path IS NOT NULL OR intent_path IS NOT NULL;
+CREATE TRIGGER download_files_placed_stay BEFORE UPDATE ON download_files
+    WHEN OLD.status = 'placed'
+     AND (NEW.status IS NOT 'placed'
+          OR NEW.placed_path IS NOT OLD.placed_path
+          OR NEW.placed_modified IS NOT OLD.placed_modified
+          OR NEW.placed_hash IS NOT OLD.placed_hash
+          OR NEW.download_id IS NOT OLD.download_id
+          OR NEW.file_index IS NOT OLD.file_index
+          OR NEW.rel_path IS NOT OLD.rel_path
+          OR NEW.kind IS NOT OLD.kind)
+BEGIN
+    SELECT RAISE(ABORT, 'a placed file keeps its record');
+END;
+CREATE TRIGGER download_files_placed_kept BEFORE DELETE ON download_files
+    WHEN OLD.status = 'placed'
+     AND EXISTS (SELECT 1 FROM downloads WHERE id = OLD.download_id AND state != 'removed')
+BEGIN
+    SELECT RAISE(ABORT, 'a placed file keeps its record until its download is removed');
+END;
+
+CREATE TABLE download_folders (
+    kind       TEXT NOT NULL CHECK (kind IN ('manga', 'anime')),
+    path       BLOB NOT NULL CHECK (length(path) >= 1),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (kind, path)
+) STRICT, WITHOUT ROWID;
+";
+
 const LIST: &[M<'static>] = &[
     M::up(V1).foreign_key_check(),
     M::up(V2),
@@ -312,6 +454,7 @@ const LIST: &[M<'static>] = &[
     M::up(V5),
     M::up(V6),
     M::up(V7),
+    M::up(V8).foreign_key_check(),
 ];
 
 /// Every migration, oldest first.
@@ -495,5 +638,308 @@ mod tests {
             .query_row("SELECT count(*) FROM outbox", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 1, "only the remote work's change is left");
+    }
+
+    /// A version 7 database with something in every table, as a device
+    /// that has read, synced, edited its entries and met a conflict would
+    /// have.
+    fn realistic_v7() -> rusqlite::Connection {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        Migrations::from_slice(&LIST[..7])
+            .to_latest(&mut conn)
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders (id, path) VALUES (1, x'2f6c6962'), (2, x'2f6d616e6761');
+             INSERT INTO works (id, folder_id, kind, title, path, missing_since)
+                 VALUES (1, 1, 'manga', 'Example Series', x'45', NULL),
+                        (2, 1, 'manga', 'Another Example', x'41', 90),
+                        (3, 2, 'anime', 'Example Show', x'53', NULL);
+             INSERT INTO volumes (id, work_id, number) VALUES (1, 1, 1000), (2, 1, 2000);
+             INSERT INTO chapters (id, work_id, volume_id, number, path, size, modified, hash)
+                 VALUES (1, 1, 1, NULL, x'7631', 10, 1, zeroblob(32)),
+                        (2, 1, 2, NULL, x'7632', 20, 2, randomblob(32)),
+                        (3, 2, NULL, 1500, x'6331', 30, 3, randomblob(32));
+             INSERT INTO chapter_progress (chapter_id, page, completed, updated_at, completed_at)
+                 VALUES (1, 40, 1, 100, 100), (2, 3, 0, 110, NULL);
+             INSERT INTO tracker_state (tracker, signed_out, owner, owner_since, adopted_by,
+                                        session_open)
+                 VALUES ('t', 0, 'a', NULL, 'a', 1);
+             INSERT INTO tracker_links (work_id, tracker, remote_id, status, score,
+                                        remote_progress, synced_at, device_progress,
+                                        rewatch_from)
+                 VALUES (1, 't', '101', 'current', 80, 2, 120, 2, NULL),
+                        (2, 't', '102', 'repeating', NULL, 0, 130, 5, 5);
+             INSERT INTO outbox (work_id, tracker, chapters, enqueued_at, owner)
+                 VALUES (1, 't', 3, 140, 'a');
+             INSERT INTO outbox (remote_kind, remote_id, adds, tracker, chapters, status,
+                                 enqueued_at, owner)
+                 VALUES ('manga', '103', 1, 't', 0, 'planning', 150, 'a');
+             INSERT INTO sync_conflicts VALUES
+                 ('t', 'a', 1, 2, 'current', 2, 4, 'current', 160, 0, 'current', 161, 1, 0, 0);
+             INSERT INTO remote_lists VALUES ('t', 'a', '[]', 170);
+             INSERT INTO entry_edits (tracker, owner, remote_kind, remote_id, field, value,
+                                      base, not_before, cause, enqueued_at, attempts,
+                                      last_error)
+                 VALUES ('t', 'a', 'manga', '101', 'score', 'c:point100:850', 'c:point100:800',
+                         NULL, NULL, 180, 0, NULL),
+                        ('t', 'a', 'manga', '101', 'completed', 'd:2026-12-01', 'd:', NULL,
+                         'status', 181, 1, 'timed out'),
+                        ('t', 'a', 'manga', '102', 'delete', 'b:1', 'b:0', 300, NULL, 182, 0,
+                         NULL);
+             INSERT INTO entry_conflicts (tracker, owner, remote_kind, remote_id, field, base,
+                                          local, local_at, remote, remote_entry, remote_at)
+                 VALUES ('t', 'a', 'anime', '201', 'notes', 't:', 't:mine', 190, 't:theirs',
+                         NULL, 191);",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// Row counts of every table that existed at version 7.
+    fn counts(conn: &rusqlite::Connection) -> Vec<(&'static str, i64)> {
+        [
+            "folders",
+            "works",
+            "volumes",
+            "chapters",
+            "chapter_progress",
+            "tracker_state",
+            "tracker_links",
+            "outbox",
+            "sync_conflicts",
+            "remote_lists",
+            "entry_edits",
+            "entry_conflicts",
+        ]
+        .into_iter()
+        .map(|t| {
+            let n = conn
+                .query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap();
+            (t, n)
+        })
+        .collect()
+    }
+
+    #[test]
+    fn a_version_7_database_gains_downloads_and_keeps_every_row() {
+        let mut conn = realistic_v7();
+        let before = counts(&conn);
+        let links: Vec<(i64, Option<i64>)> = conn
+            .prepare("SELECT work_id, rewatch_from FROM tracker_links ORDER BY work_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(usize::try_from(version).unwrap(), LATEST);
+        assert_eq!(counts(&conn), before, "every row stays");
+        let after: Vec<(i64, Option<i64>)> = conn
+            .prepare("SELECT work_id, rewatch_from FROM tracker_links ORDER BY work_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(after, links, "links keep their values");
+        let found: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM works_fts WHERE works_fts MATCH 'example'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 3, "title search still finds the works");
+        let downloads: i64 = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM downloads) + (SELECT count(*) FROM download_files)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(downloads, 0, "no download to begin with");
+        let ok: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
+    }
+
+    /// A migrated database with one queued download of two files.
+    fn v8_with_a_download() -> rusqlite::Connection {
+        let mut conn = realistic_v7();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO downloads (id, info_hash, kind, name, magnet, release_title, work_id,
+                                    state, added_at)
+                 VALUES (1, zeroblob(20), 'manga', 'Example Series v01', 'magnet:?xt=urn:btih:00',
+                         'Example Series v01', 1, 'queued', 200);
+             INSERT INTO download_files (download_id, kind, file_index, rel_path, size,
+                                         selected, volume_from, volume_to, status)
+                 VALUES (1, 'manga', 0, x'61', 5, 1, 1000, 1000, 'pending'),
+                        (1, 'manga', 1, x'62', 5, 0, NULL, NULL, 'skipped');",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn the_version_8_schema_refuses_what_a_download_cannot_be() {
+        let conn = v8_with_a_download();
+        let file =
+            |values: &str| format!("INSERT INTO download_files VALUES (1, 'manga', {values})");
+        let row = |cols: &str, values: &str| {
+            format!(
+                "INSERT INTO downloads (info_hash, kind, name, magnet, release_title, state, added_at
+                     {cols}) VALUES (randomblob(20), 'manga', 'n', 'm', 'r', 'queued', 1 {values})"
+            )
+        };
+        let bad = [
+            // An info hash of neither version.
+            "INSERT INTO downloads (info_hash, kind, name, magnet, release_title, state, added_at)
+                 VALUES (zeroblob(21), 'manga', 'n', 'm', 'r', 'queued', 1)"
+                .to_owned(),
+            // The same torrent twice.
+            "INSERT INTO downloads (info_hash, kind, name, magnet, release_title, state, added_at)
+                 VALUES (zeroblob(20), 'manga', 'n', 'm', 'r', 'queued', 1)"
+                .to_owned(),
+            // Neither a torrent nor a magnet.
+            "INSERT INTO downloads (info_hash, kind, name, release_title, state, added_at)
+                 VALUES (randomblob(20), 'manga', 'n', 'r', 'queued', 1)"
+                .to_owned(),
+            // A kind outside the set.
+            "INSERT INTO downloads (info_hash, kind, name, magnet, release_title, state, added_at)
+                 VALUES (randomblob(20), 'book', 'n', 'm', 'r', 'queued', 1)"
+                .to_owned(),
+            // A state outside the set.
+            "INSERT INTO downloads (info_hash, kind, name, magnet, release_title, state, added_at)
+                 VALUES (randomblob(20), 'manga', 'n', 'm', 'r', 'finished', 1)"
+                .to_owned(),
+            // Failed without a reason, a reason without a failure.
+            "INSERT INTO downloads (info_hash, kind, name, magnet, release_title, state, added_at)
+                 VALUES (randomblob(20), 'manga', 'n', 'm', 'r', 'failed', 1)"
+                .to_owned(),
+            row(", error", ", 'why'"),
+            // A tracker without its entry.
+            row(", tracker", ", 't'"),
+            // A work that does not exist.
+            row(", work_id", ", 99"),
+            // Negative counters.
+            row(", downloaded", ", -1"),
+            row(", uploaded", ", -1"),
+            // Deleting the library copy of a download that is not removed.
+            row(", delete_library_copy", ", 1"),
+            // A torrent over 8 MiB.
+            row(", torrent", ", zeroblob(8388609)"),
+            // Files: a range running backwards, half a range, a selected
+            // file marked skipped, a placed file without its path or its
+            // identity, a path without placement, an intent on a file that
+            // is not pending, a duplicate index, a duplicate path, a
+            // download that does not exist, and a kind other than the
+            // download's.
+            file("5, x'71', 1, 1, 2000, 1000, 'pending', NULL, NULL, NULL, NULL"),
+            file("5, x'71', 1, 1, 1000, NULL, 'pending', NULL, NULL, NULL, NULL"),
+            file("5, x'71', 1, 1, NULL, NULL, 'skipped', NULL, NULL, NULL, NULL"),
+            file("5, x'71', 1, 1, NULL, NULL, 'placed', NULL, NULL, NULL, NULL"),
+            file("5, x'71', 1, 1, NULL, NULL, 'placed', NULL, x'70', NULL, zeroblob(32)"),
+            file("5, x'71', 1, 1, NULL, NULL, 'placed', NULL, x'70', 1, NULL"),
+            file("5, x'71', 1, 1, NULL, NULL, 'pending', NULL, x'70', NULL, NULL"),
+            file("5, x'71', 1, 0, NULL, NULL, 'skipped', x'70', NULL, NULL, NULL"),
+            file("0, x'71', 1, 1, NULL, NULL, 'pending', NULL, NULL, NULL, NULL"),
+            file("5, x'61', 1, 1, NULL, NULL, 'pending', NULL, NULL, NULL, NULL"),
+            "INSERT INTO download_files VALUES
+                 (9, 'manga', 0, x'61', 1, 1, NULL, NULL, 'pending', NULL, NULL, NULL, NULL)"
+                .to_owned(),
+            "INSERT INTO download_files VALUES
+                 (1, 'anime', 5, x'71', 1, 1, NULL, NULL, 'pending', NULL, NULL, NULL, NULL)"
+                .to_owned(),
+        ];
+        for sql in &bad {
+            assert!(conn.execute(sql, []).is_err(), "refused: {sql}");
+        }
+        // Removing the work keeps the download.
+        conn.execute("DELETE FROM works WHERE id = 1", []).unwrap();
+        let work: Option<i64> = conn
+            .query_row("SELECT work_id FROM downloads", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(work, None);
+    }
+
+    #[test]
+    fn the_version_8_schema_keeps_placed_records_while_a_download_lives() {
+        let conn = v8_with_a_download();
+
+        // A placed file keeps its record while its download is live.
+        conn.execute(
+            "UPDATE download_files SET status = 'placed', placed_path = x'70',
+                 placed_modified = 1, placed_hash = zeroblob(32) WHERE file_index = 0",
+            [],
+        )
+        .unwrap();
+        for sql in [
+            "UPDATE download_files SET status = 'unreadable', placed_path = NULL,
+                 placed_modified = NULL, placed_hash = NULL WHERE file_index = 0",
+            "UPDATE download_files SET placed_path = x'71' WHERE file_index = 0",
+            "UPDATE download_files SET placed_hash = randomblob(32) WHERE file_index = 0",
+            "UPDATE download_files SET rel_path = x'63' WHERE file_index = 0",
+            "DELETE FROM download_files WHERE file_index = 0",
+            // Nor is a live download deleted, which would take it along.
+            "DELETE FROM downloads",
+            // Nor does another file of the same kind hold its path, even
+            // as an intent.
+            "UPDATE download_files SET intent_path = x'70' WHERE file_index = 1",
+        ] {
+            assert!(conn.execute(sql, []).is_err(), "refused: {sql}");
+        }
+        // Another torrent of the other kind may use the same path.
+        conn.execute_batch(
+            "INSERT INTO downloads (id, info_hash, kind, name, magnet, release_title, state,
+                                    added_at)
+                 VALUES (2, randomblob(20), 'anime', 'n', 'm', 'r', 'queued', 1);
+             INSERT INTO download_files VALUES
+                 (2, 'anime', 0, x'61', 1, 1, NULL, NULL, 'pending', x'70', NULL, NULL, NULL);",
+        )
+        .unwrap();
+        // Removed, the torrent may be added again, and the removed row
+        // stays removed.
+        conn.execute("UPDATE downloads SET state = 'removed' WHERE id = 1", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO downloads (info_hash, kind, name, magnet, release_title, state, added_at)
+                 VALUES (zeroblob(20), 'manga', 'n', 'm', 'r', 'queued', 1)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute("UPDATE downloads SET state = 'queued' WHERE id = 1", [])
+                .is_err()
+        );
+        // Removing the download takes its files with it.
+        conn.execute("DELETE FROM downloads WHERE id = 1", [])
+            .unwrap();
+        let files: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM download_files WHERE download_id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(files, 0);
+        // Work folders are recorded once per kind and path.
+        conn.execute_batch(
+            "INSERT INTO download_folders VALUES ('manga', x'45', 1), ('anime', x'45', 1);",
+        )
+        .unwrap();
+        for sql in [
+            "INSERT INTO download_folders VALUES ('manga', x'45', 2)",
+            "INSERT INTO download_folders VALUES ('book', x'46', 2)",
+            "INSERT INTO download_folders VALUES ('manga', x'', 2)",
+        ] {
+            assert!(conn.execute(sql, []).is_err(), "refused: {sql}");
+        }
     }
 }

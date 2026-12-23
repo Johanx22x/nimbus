@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+SPDX-FileCopyrightText: 2026 The Teno contributors
+SPDX-License-Identifier: GPL-3.0-or-later
+
+Fictional test data (ADR 0004).
+-->
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:torznab="https://example.org/ns/torznab">
+  <channel>
+    <atom:link href="https://indexer.example.org/api" rel="self" type="application/rss+xml"/>
+    <title>Example Indexer</title>
+    <item>
+      <title>Sample Title S01E02 1080p</title>
+      <guid>https://indexer.example.org/details/42</guid>
+      <link>https://indexer.example.org/download/42</link>
+      <pubDate>Mon, 02 Mar 2026 18:00:00 +0100</pubDate>
+      <size>1610612736</size>
+      <enclosure url="https://indexer.example.org/download/42" length="1610612736" type="application/x-bittorrent"/>
+      <torznab:attr name="category" value="5000"/>
+      <torznab:attr name="category" value="5070"/>
+      <torznab:attr name="size" value="1610612736"/>
+      <torznab:attr name="seeders" value="40"/>
+      <torznab:attr name="peers" value="55"/>
+      <torznab:attr name="infohash" value="1111111111111111111111111111111111111111"/>
+      <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:1111111111111111111111111111111111111111&amp;dn=Sample+Title"/>
+      <torznab:attr name="downloadvolumefactor" value="0"/>
+      <torznab:attr name="uploadvolumefactor" value="1"/>
+      <torznab:attr name="grabs" value="7"/>
+    </item>
+    <item>
+      <title>Sample Title S01E03 720p</title>
+      <guid>https://indexer.example.org/details/43</guid>
+      <torznab:attr name="infohash" value="2222222222222222222222222222222222222222"/>
+      <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:3333333333333333333333333333333333333333"/>
+      <torznab:attr name="seeders" value="lots"/>
+      <torznab:attr name="peers" value="9"/>
+    </item>
+  </channel>
+</rss>

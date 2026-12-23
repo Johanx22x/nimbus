@@ -20,9 +20,11 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 serde_json = "1"
 app = { path = "../crates/app" }
+domain = { path = "../crates/domain" }
 fetch = { path = "../crates/fetch" }
 parser = { path = "../crates/parser" }
 reader = { path = "../crates/reader" }
+sources = { path = "../crates/sources" }
 tracker = { path = "../crates/tracker" }
 # Not used directly. The fuzz build turns debug assertions on for the
 # crates but not for proc macros, and GPUI's macros only define the
@@ -91,6 +93,20 @@ bench = false
 [[bin]]
 name = "fetch_url"
 path = "fuzz_targets/fetch_url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "feed"
+path = "fuzz_targets/feed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "url_template"
+path = "fuzz_targets/url_template.rs"
 test = false
 doc = false
 bench = false

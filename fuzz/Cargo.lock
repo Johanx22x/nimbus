@@ -181,6 +181,7 @@ dependencies = [
  "domain",
  "fetch",
  "fluent-bundle",
+ "getrandom 0.3.4",
  "gpui",
  "gpui_platform",
  "image",
@@ -192,12 +193,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sources",
  "storage",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
  "tracker",
  "unic-langid",
+ "url",
  "zbus 5.19.0",
  "zeroize",
 ]
@@ -3857,6 +3860,9 @@ dependencies = [
 [[package]]
 name = "parser"
 version = "0.0.0"
+dependencies = [
+ "domain",
+]
 
 [[package]]
 name = "paste"
@@ -5080,6 +5086,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sources"
+version = "0.0.0"
+dependencies = [
+ "domain",
+ "jiff",
+ "quick-xml 0.42.0",
+ "thiserror 2.0.21",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5304,12 +5322,14 @@ name = "teno-fuzz"
 version = "0.0.0"
 dependencies = [
  "app",
+ "domain",
  "fetch",
  "gpui",
  "libfuzzer-sys",
  "parser",
  "reader",
  "serde_json",
+ "sources",
  "tracker",
 ]
 

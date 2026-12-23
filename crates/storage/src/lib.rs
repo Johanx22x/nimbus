@@ -52,6 +52,7 @@
 mod catalog_cache;
 mod codec;
 mod conflict;
+mod download;
 mod entry;
 mod error;
 mod library;
@@ -64,6 +65,7 @@ mod store;
 mod tracker;
 
 pub use catalog_cache::{Cached, CatalogCache, DEFAULT_MAX_BYTES as CATALOG_CACHE_MAX_BYTES};
+pub use download::Added;
 pub use entry::{EditQueued, NewEdit};
 pub use error::{Error, Result};
 pub use library::ScanReport;

@@ -23,18 +23,21 @@ fetch = { path = "../fetch" }
 parser = { path = "../parser" }
 pixels = { path = "../pixels" }
 reader = { path = "../reader" }
+sources = { path = "../sources" }
 storage = { path = "../storage" }
 tracker = { path = "../tracker" }
 async-channel = "2.5"
 directories = "6"
 fluent-bundle = "0.16"
+# Random feed ids; already in the tree through the tracker crate.
+getrandom = "0.3"
 # Pinned exactly: GPUI upgrades are deliberate (ADR 0002). Features as in spike S1.
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
 # Local days and times for the airing schedule; already in the tree through GPUI.
 jiff = "0.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-rustix = { version = "1", features = ["net", "process"] }
+rustix = { version = "1", features = ["fs", "net", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Content digests of library files; already in the tree through oo7.
@@ -43,6 +46,8 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unic-langid = "0.9"
+# Internationalised feed hosts to punycode; already in the tree through `sources`.
+url = "2.5.9"
 zbus = "5.19"
 zeroize = "1"
 

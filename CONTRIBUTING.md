@@ -88,6 +88,8 @@ outside the main workspace with its own lock file:
 | `tracker_response` | Every read of the tracker adapter, from one canned body |
 | `tracker_text` | Text sanitising, image URLs, tokens, login redirects, backups |
 | `fetch_url` | Image URLs and redirects against the allowlist, the cache index |
+| `feed` | A torrent feed or capabilities document, under small limits (`sources`) |
+| `url_template` | A source's URL template and a query: validation, expansion (`sources`) |
 
 They need [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and a
 nightly compiler. With only a stable one, `RUSTC_BOOTSTRAP=1` lets it take
