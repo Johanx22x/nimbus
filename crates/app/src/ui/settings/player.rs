@@ -179,6 +179,7 @@ pub fn mpv_problem(state: &MpvState) -> Option<&'static str> {
     Some(match state {
         MpvState::Missing => "player-mpv-error-not-found",
         MpvState::TooOld { .. } => "player-mpv-error-too-old",
+        MpvState::NoSandbox { .. } => "player-mpv-error-no-sandbox",
         MpvState::Refused { problem, .. } => match problem {
             FindError::NotFound => "player-mpv-error-not-found",
             FindError::NotAbsolute => "folders-error-not-absolute",
@@ -616,6 +617,7 @@ impl PlayerView {
             MpvState::Refused { .. } | MpvState::Failed { .. } => {
                 (cx.t("player-mpv-refused"), c.error)
             }
+            MpvState::NoSandbox { .. } => (cx.t("player-mpv-no-sandbox"), c.error),
         };
         let label = div()
             .flex()
@@ -668,7 +670,10 @@ impl PlayerView {
         let path = mpv
             .path()
             .map(|p| SharedString::from(p.display().to_string()));
-        let error = self.mpv_error.as_ref().and_then(|state| {
+        // A chosen mpv that was refused, else no sandbox for the one
+        // found.
+        let no_sandbox = matches!(mpv, MpvState::NoSandbox { .. }).then_some(&mpv);
+        let error = self.mpv_error.as_ref().or(no_sandbox).and_then(|state| {
             let id = mpv_problem(state)?;
             let mut args = FluentArgs::new();
             if let MpvState::TooOld { version, .. } = state {
@@ -1067,10 +1072,10 @@ impl MpvNeeded {
     /// The message id of its title.
     #[must_use]
     pub fn title(&self) -> &'static str {
-        if matches!(self.state, MpvState::TooOld { .. }) {
-            "mpv-needed-newer"
-        } else {
-            "mpv-needed"
+        match self.state {
+            MpvState::TooOld { .. } => "mpv-needed-newer",
+            MpvState::NoSandbox { .. } => "mpv-needed-sandbox",
+            _ => "mpv-needed",
         }
     }
 }

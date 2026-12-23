@@ -224,6 +224,9 @@ pub enum PlayerState {
     Missing(player::process::FindError),
     /// mpv was found but could not be started.
     Failed,
+    /// mpv was found, and no sandbox can be made for it here (ADR
+    /// 0031): it is not started.
+    NoSandbox(player::process::SandboxError),
 }
 
 /// The services entity: the latest snapshots and the sync state, and the

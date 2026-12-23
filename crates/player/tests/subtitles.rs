@@ -175,7 +175,7 @@ fn fonts_come_from_the_fonts_folder_of_the_file() {
         .find_map(|l| l.split_once(&chosen).map(|(_, to)| to.to_owned()))
         .expect("no font chosen for the style");
     assert!(!pick.starts_with('/'), "a system font was chosen: {pick}");
-    let shots = fs::read_dir(rig.shots.path()).unwrap().count();
+    let shots = fs::read_dir(rig.shot_folder()).unwrap().count();
     assert_eq!(shots, 1);
     rig.player.shutdown();
 }

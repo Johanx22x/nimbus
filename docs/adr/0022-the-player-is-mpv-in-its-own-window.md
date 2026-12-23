@@ -96,7 +96,9 @@ starting the process and choosing the channel are not built yet.
   embedded player in M4.
 - **No sandbox in M3 (Q15):** the flag set, a separate process and a
   cleared environment are the control. Running mpv under a sandbox is
-  an accepted risk for M3, revisited in the M4 audit.
+  an accepted risk for M3, revisited in the M4 audit. *Superseded by
+  [ADR 0031](0031-mpv-runs-in-a-sandbox.md): mpv now runs in a
+  sandbox.*
 
 ## Consequences
 
@@ -156,5 +158,8 @@ starting the process and choosing the channel are not built yet.
 - Accepted risk, revisited at the M3 and M4 audits: descriptors that
   Teno inherited, or that a C library opened without close-on-exec,
   reach mpv; closing them in the child needs `unsafe` code.
+- 2026-12-23: Q15 is mitigated by [ADR 0031](0031-mpv-runs-in-a-sandbox.md).
+  The process is reused across episodes only while the sandbox it was
+  started in grants the next file's folder or stream port.
 - Not built yet: sweeping run folders a crashed Teno left behind, at
   start under the single-instance lock.

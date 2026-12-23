@@ -100,3 +100,50 @@ fn passes(name: &OsStr) -> bool {
             })
         })
 }
+
+/// Of [`ALLOWED`], what the helper also gets: locale and GPU driver
+/// selection. Not the display, the base folders or the sound server's
+/// variables: the helper's are set to its own folders (`helper.rs`).
+const HELPER_ALLOWED: &[&str] = &[
+    "LANG",
+    "__GLX_VENDOR_LIBRARY_NAME",
+    "__EGL_VENDOR_LIBRARY_FILENAMES",
+    "__NV_PRIME_RENDER_OFFLOAD",
+    "__NV_PRIME_RENDER_OFFLOAD_PROVIDER",
+    "__VK_LAYER_NV_optimus",
+    "__NV_DISABLE_EXPLICIT_SYNC",
+    "DRI_PRIME",
+    "LIBVA_DRIVER_NAME",
+    "NVD_BACKEND",
+    "VDPAU_DRIVER",
+    "VK_DRIVER_FILES",
+    "VK_ICD_FILENAMES",
+];
+
+/// Prefixes no variable the helper gets may have, whatever the lists
+/// say: the session bus, the compositor.
+pub(crate) const NEVER_FOR_HELPER: &[&str] = &["DBUS_", "WAYLAND_"];
+
+/// The variables of `vars` the helper gets, in their order: those of
+/// [`HELPER_ALLOWED`], and the `LC_` and `MESA_` ones that [`allowed`]
+/// passes. Never one that starts with [`NEVER_FOR_HELPER`].
+pub(crate) fn helper_allowed(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    vars.into_iter()
+        .filter(|(name, _)| {
+            name.to_str().is_some_and(|n| {
+                HELPER_ALLOWED.contains(&n)
+                    || (passes(name) && ALLOWED_PREFIXES.iter().any(|p| n.starts_with(p)))
+            })
+        })
+        .filter(|(name, _)| !for_helper_never(name))
+        .collect()
+}
+
+/// A name starting with one of [`NEVER_FOR_HELPER`]; one that is not
+/// UTF-8 too.
+pub(crate) fn for_helper_never(name: &OsStr) -> bool {
+    name.to_str()
+        .is_none_or(|n| NEVER_FOR_HELPER.iter().any(|p| n.starts_with(p)))
+}

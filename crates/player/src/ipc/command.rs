@@ -150,6 +150,26 @@ impl Target {
         matches!(self.0, TargetKind::File(_))
     }
 
+    /// The local file's path.
+    pub(crate) fn local_path(&self) -> Option<&Path> {
+        match &self.0 {
+            TargetKind::File(s) => Some(Path::new(s)),
+            TargetKind::Loopback(_) => None,
+        }
+    }
+
+    /// The loopback URL's port (checked when it was made).
+    pub(crate) fn port(&self) -> Option<u16> {
+        let TargetKind::Loopback(url) = &self.0 else {
+            return None;
+        };
+        let rest = url
+            .strip_prefix("http://127.0.0.1:")
+            .or_else(|| url.strip_prefix("http://[::1]:"))?;
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        rest[..digits].parse().ok()
+    }
+
     fn as_str(&self) -> &str {
         match &self.0 {
             TargetKind::File(s) | TargetKind::Loopback(s) => s,
@@ -310,6 +330,13 @@ impl FontsDir {
             return Err(TargetError::NotRegularFile);
         }
         Ok(Self(Target::file_path(&canonical)?.as_str().to_owned()))
+    }
+}
+
+impl FontsDir {
+    /// The canonical folder.
+    pub(crate) fn path(&self) -> &Path {
+        Path::new(&self.0)
     }
 }
 
