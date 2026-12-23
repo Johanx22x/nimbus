@@ -321,12 +321,36 @@ impl Mpv {
         })
     }
 
+    /// A reference to the core for another thread: the render thread
+    /// makes its [`RenderContext`](crate::RenderContext) from it while
+    /// this thread keeps the events.
+    #[must_use]
+    pub fn core(&self) -> Core {
+        Core {
+            handle: Arc::clone(&self.handle),
+        }
+    }
+
     /// A handle that interrupts [`Mpv::wait_event`] from another thread.
     #[must_use]
     pub fn waker(&self) -> Waker {
         Waker {
             handle: Arc::clone(&self.handle),
         }
+    }
+}
+
+/// The core, as another thread holds it: it can make a render context
+/// and keeps the core alive, but cannot wait for events, which stay with
+/// the one [`Mpv`].
+#[derive(Clone)]
+pub struct Core {
+    pub(crate) handle: Arc<Handle>,
+}
+
+impl std::fmt::Debug for Core {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Core").finish_non_exhaustive()
     }
 }
 

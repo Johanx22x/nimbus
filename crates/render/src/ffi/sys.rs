@@ -103,11 +103,11 @@ pub const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
 pub const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 pub const GL_RENDERER: u32 = 0x1F01;
 pub const GL_NO_ERROR: u32 = 0;
-#[cfg(test)]
+#[cfg(any(test, feature = "readback"))]
 pub const GL_PACK_ALIGNMENT: u32 = 0x0D05;
-#[cfg(test)]
+#[cfg(any(test, feature = "readback"))]
 pub const GL_RGBA: u32 = 0x1908;
-#[cfg(test)]
+#[cfg(any(test, feature = "readback"))]
 pub const GL_UNSIGNED_BYTE: u32 = 0x1401;
 
 /// The GL entry points used. With glvnd they dispatch to whichever
@@ -127,9 +127,9 @@ pub struct Gl {
     pub get_error: unsafe extern "C" fn() -> u32,
     pub get_string: unsafe extern "C" fn(u32) -> *const u8,
     pub image_target_texture: unsafe extern "C" fn(u32, Ptr),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "readback"))]
     pub read_pixels: unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, Ptr),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "readback"))]
     pub pixel_storei: unsafe extern "C" fn(u32, i32),
 }
 

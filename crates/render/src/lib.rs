@@ -40,7 +40,7 @@
 //! let options = OptionSet::for_helper(["--hwdec=auto-safe"], &ConfigPolicy::Isolated)?;
 //! let mpv = Mpv::new(&options)?;
 //! let params = RenderParams { advanced_control: true, ..RenderParams::default() };
-//! let mut rc = RenderContext::new(&mpv, &context, params)?;
+//! let mut rc = RenderContext::new(&mpv.core(), &context, params)?;
 //! let allow = AllowList::new([FormatModifier {
 //!     fourcc: Fourcc::ABGR8888,
 //!     modifier: Modifier(0x0300_0000_00e0_8014),
@@ -73,9 +73,11 @@ pub mod slots;
 
 use std::path::PathBuf;
 
+#[cfg(feature = "readback")]
+pub use ffi::read_back;
 pub use ffi::{
-    Context, Display, Event, FrameInfo, GbmDevice, Mpv, RenderContext, RenderOptions, RenderParams,
-    RenderTarget, UpdateFlags, UpdateSignal, Waker,
+    Context, Core, Display, Event, FrameInfo, GbmDevice, Mpv, RenderContext, RenderOptions,
+    RenderParams, RenderTarget, UpdateFlags, UpdateSignal, Waker,
 };
 pub use format::{AllowList, DriverModifier, FormatModifier, Fourcc, Modifier, Strategy};
 pub use frame::{BufferLayout, BufferView, Frame, PlaneLayout, PoolConfig, PoolConfigError};

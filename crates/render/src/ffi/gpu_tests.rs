@@ -304,7 +304,7 @@ fn play_and_read_back(strategy: fn(&BufferLayout) -> Option<Strategy>) {
         advanced_control: true,
         drm_render_fd: None,
     };
-    let mut rc = RenderContext::new(&mpv, &ctx, params).unwrap();
+    let mut rc = RenderContext::new(&mpv.core(), &ctx, params).unwrap();
 
     // The core thread: load, then read hwdec-current once decoding runs.
     // The render thread never calls into the core (advanced control).
@@ -500,7 +500,7 @@ fn gpu_a_target_of_another_context_is_refused() {
     let target = RenderTarget::export(&other, 64, 64, Fourcc::ABGR8888).unwrap();
     let options = OptionSet::for_helper(["--ao=null"], &ConfigPolicy::Isolated).unwrap();
     let mpv = Mpv::new(&options).unwrap();
-    let mut rc = RenderContext::new(&mpv, &ctx, RenderParams::default()).unwrap();
+    let mut rc = RenderContext::new(&mpv.core(), &ctx, RenderParams::default()).unwrap();
     let err = rc.render(&target, RenderOptions::default()).unwrap_err();
     assert!(matches!(err, crate::Error::Buffer(_)), "{err}");
 }

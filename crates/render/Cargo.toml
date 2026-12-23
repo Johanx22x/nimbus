@@ -15,6 +15,11 @@ publish.workspace = true
 # helper may depend on this crate: Teno's own process must never link
 # libmpv (ADR 0033).
 
+[features]
+# `read_back`: import a frame's dmabuf and read its pixels, for the
+# helper's end-to-end test. Never enabled by a normal dependency.
+readback = []
+
 [dependencies]
 # Safe system calls: the render node, the eventfd the update callback
 # writes to, poll on fences, lseek on dmabufs. Already in the tree.

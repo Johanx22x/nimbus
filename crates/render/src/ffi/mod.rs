@@ -25,8 +25,10 @@ mod gpu_tests;
 
 pub use egl::{Context, Display};
 pub use gbm::GbmDevice;
-pub use mpv::{Event, Mpv, Waker};
+pub use mpv::{Core, Event, Mpv, Waker};
 pub use render::{
     FrameInfo, RenderContext, RenderOptions, RenderParams, UpdateFlags, UpdateSignal,
 };
 pub use target::RenderTarget;
+#[cfg(feature = "readback")]
+pub use target::read_back;

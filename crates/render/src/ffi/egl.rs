@@ -162,9 +162,9 @@ fn load_gl() -> Result<Gl, Error> {
         get_error: entry!("glGetError"),
         get_string: entry!("glGetString"),
         image_target_texture: entry!("glEGLImageTargetTexture2DOES"),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "readback"))]
         read_pixels: entry!("glReadPixels"),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "readback"))]
         pixel_storei: entry!("glPixelStorei"),
     })
 }
