@@ -9,8 +9,9 @@
 //!   the stored download and, while the engine runs, its numbers. They
 //!   are read off the UI thread when the services say something changed
 //!   ([`Changed::Status`], at most once a second for the downloads'
-//!   numbers; never for where the player is in the episode it plays,
-//!   which it reports four times a second), and the screen draws again
+//!   numbers; for where the player is in the episode it plays, which it
+//!   reports four times a second, only once that was saved, as the rows
+//!   show it), and the screen draws again
 //!   only when what it shows changed: no timer, no redraw per frame.
 //! - **Filters**: all, active, seeding, done, and the ones that need the
 //!   user (failed, waiting, a link left as it was), with their counts.
@@ -1025,9 +1026,9 @@ impl DownloadsView {
             if *changed != Changed::Status {
                 return;
             }
-            // Where the player is in the same episode shows nowhere here,
-            // and comes four times a second while it plays: only a start
-            // waiting for its episode reads again for it.
+            // Where the player is in the same episode shows here only as
+            // saved, and comes four times a second while it plays: only a
+            // start waiting for its episode reads again for it.
             let reports = services.read(cx).same_episode_reports();
             let moved = std::mem::replace(&mut this.reports_seen, reports) != reports;
             if !moved || this.starting.is_some() {

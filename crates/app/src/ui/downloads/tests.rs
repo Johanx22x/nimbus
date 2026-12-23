@@ -1132,6 +1132,44 @@ fn reports_of_where_the_player_is_read_nothing(cx: &mut TestAppContext) {
     assert_eq!(s.control.reads.load(SeqCst), reads + 3, "the downloads");
 }
 
+/// A report after the player saved where it is reads again: the row
+/// shows where the episode was left ("Watching · 08:15") and whether it
+/// was watched, from what was saved.
+#[gpui::test]
+fn a_report_after_a_saved_position_reads_again(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut s = open(Counting::of_rows(many(1), None), 1280.0, cx);
+    let report = |s: &mut Screen<'_>, at: f64| {
+        let mut snapshot = player::Snapshot::default();
+        snapshot.position = player::ipc::MediaTime::from_secs(at);
+        let now = crate::services::playback::NowPlaying {
+            episode: Some(Episode::Chapter(ChapterId::from_raw(1))),
+            snapshot,
+            ..crate::services::playback::NowPlaying::default()
+        };
+        s.services.update(s.cx, |services, cx| {
+            services.apply(
+                crate::services::worker::Event::NowPlaying(Arc::new(now)),
+                cx,
+            );
+        });
+        s.cx.run_until_parked();
+    };
+    report(&mut s, 0.0);
+    report(&mut s, 0.25);
+    let reads = s.control.reads.load(SeqCst);
+    s.services
+        .read_with(s.cx, |services, _| services.count_progress_save());
+    report(&mut s, 10.0);
+    assert_eq!(s.control.reads.load(SeqCst), reads + 1, "saved");
+    report(&mut s, 10.25);
+    assert_eq!(
+        s.control.reads.load(SeqCst),
+        reads + 1,
+        "nothing saved since"
+    );
+}
+
 /// The role, label and toggled state of the node of the last
 /// accessibility tree whose element is `id`.
 fn a11y_toggle(s: &mut Screen<'_>, id: &str) -> Vec<(String, Option<String>, Option<String>)> {
