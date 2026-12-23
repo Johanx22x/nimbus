@@ -474,3 +474,56 @@ fn a_cached_episode_done_seeding_still_plays(cx: &mut TestAppContext) {
         Some(PlayRequest::Stream { file: 0, .. })
     ));
 }
+
+/// Starting a stream may wait a minute for its first bytes: a second
+/// Play meanwhile starts nothing more, and Play works again once the
+/// episode plays or fails.
+#[gpui::test]
+fn a_second_play_while_the_first_starts_does_nothing(cx: &mut TestAppContext) {
+    let mut s = screen(
+        vec![anime(1, DownloadState::Seeding, true)],
+        vec![(1, vec![video(0, 7, None)])],
+        1280.0,
+        cx,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let store = storage::Store::open(dir.path().join("library.sqlite3")).unwrap();
+    let playback = Arc::new(crate::services::playback::Playback::new(
+        Arc::new(player::FakePlayer::new()),
+        store.clone(),
+        Arc::new(crate::services::playback::StoreSink(store)),
+        Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+    ));
+    s.services
+        .update(s.cx, |services, _| services.set_playback(playback));
+    let take = |s: &mut Screen<'_>| s.view.update(s.cx, |v, _| v.played.take());
+    s.click(sel("play", id(1)));
+    assert!(take(&mut s).is_some());
+    s.click(sel("play", id(1)));
+    assert_eq!(take(&mut s), None, "still starting");
+    // It failed: Play works again.
+    s.services.update(s.cx, |services, _| {
+        services.set_play_failed(crate::services::playback::PlaybackError::NotPlayable);
+    });
+    s.changed();
+    s.click(sel("play", id(1)));
+    assert!(take(&mut s).is_some());
+    // It plays, then stops: Play works again.
+    let now = |episode| NowPlaying {
+        episode,
+        snapshot: Snapshot::default(),
+    };
+    s.services.update(s.cx, |services, _| {
+        services.set_now_playing(Some(now(Some(Episode::Streamed {
+            download: id(1),
+            file: 0,
+        }))));
+    });
+    s.changed();
+    s.services.update(s.cx, |services, _| {
+        services.set_now_playing(Some(now(None)));
+    });
+    s.changed();
+    s.click(sel("play", id(1)));
+    assert!(take(&mut s).is_some());
+}

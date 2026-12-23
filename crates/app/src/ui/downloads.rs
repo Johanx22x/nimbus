@@ -443,6 +443,17 @@ pub enum PlayRequest {
 }
 
 impl PlayRequest {
+    /// The episode it plays, as playback names it.
+    fn episode(&self) -> Option<Episode> {
+        Some(match *self {
+            Self::Chapter { chapter, .. } => Episode::Chapter(chapter),
+            Self::Stream { download, file, .. } => Episode::Streamed {
+                download,
+                file: u32::try_from(file).ok()?,
+            },
+        })
+    }
+
     /// What Play on `item` asks for, with its title as "Work · Episode N".
     fn of(item: &Item, cx: &gpui::App) -> Option<Self> {
         let video = item.to_play()?;
@@ -986,6 +997,10 @@ pub struct DownloadsView {
     frames: usize,
     /// What Play last asked for.
     played: Option<PlayRequest>,
+    /// The download whose episode Play is starting, and that episode,
+    /// until it plays or fails: a stream may wait a minute for its first
+    /// bytes, and a second start of it meanwhile would load it twice.
+    starting: Option<(DownloadId, Episode)>,
 }
 
 impl EventEmitter<Navigate> for DownloadsView {}
@@ -1027,6 +1042,7 @@ impl DownloadsView {
             opener: None,
             frames: 0,
             played: None,
+            starting: None,
         }
     }
 
@@ -1174,6 +1190,12 @@ impl DownloadsView {
     /// Takes rows as read; draws again only if what is shown changed.
     fn take(&mut self, read: &Read, cx: &mut Context<Self>) {
         let services = self.services.read(cx);
+        if let Some((_, episode)) = self.starting
+            && (services.play_failed().is_some()
+                || services.now_playing().and_then(|n| n.episode) == Some(episode))
+        {
+            self.starting = None;
+        }
         let mut items: Vec<Item> = read
             .rows
             .iter()
@@ -1234,10 +1256,14 @@ impl DownloadsView {
     /// Plays `item`'s next episode: the services start it off the UI
     /// thread, and what plays arrives as their news.
     fn play(&mut self, item: &Item, cx: &mut Context<Self>) {
+        if self.starting.is_some_and(|(id, _)| id == item.id) {
+            return;
+        }
         let Some(request) = PlayRequest::of(item, cx) else {
             return;
         };
         self.played = Some(request.clone());
+        let episode = request.episode();
         self.services.update(cx, |services, cx| match request {
             PlayRequest::Chapter { chapter, title } => services.play_chapter(chapter, title, cx),
             PlayRequest::Stream {
@@ -1247,6 +1273,10 @@ impl DownloadsView {
                 title,
             } => services.play_stream(download, file, companions, title, cx),
         });
+        // Refused at once (no player): nothing is starting.
+        if self.services.read(cx).play_failed().is_none() {
+            self.starting = episode.map(|e| (item.id, e));
+        }
     }
 
     /// Calls the service for `act`, once: a second press while it runs,
