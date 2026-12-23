@@ -1671,15 +1671,14 @@ fn cached_episode_four(
     store.download_add(&new, vec![video, subtitles]).unwrap().id
 }
 
-/// The shell at `width` over a library database: "Example Anime" on
-/// disk with episodes 1 and 2, linked to the listed entry 1, and a
-/// cached stream of its episode 4, as one started from an episode row,
-/// the Downloads screen or before a restart.
-fn library_shell(width: f32, cx: &mut TestAppContext) -> (Library, &mut VisualTestContext) {
-    init(cx);
-    let dir = tempfile::tempdir().unwrap();
-    let store = storage::Store::open(dir.path().join("library.sqlite3")).unwrap();
-    let anime = dir.path().join("Anime");
+/// "Example Anime" scanned from `dir` with episodes 1 and 2: the work,
+/// and the chapter of episode 2.
+fn example_anime_on_disk(
+    store: &storage::Store,
+    dir: &std::path::Path,
+    at: domain::time::Timestamp,
+) -> (domain::ids::WorkId, domain::ids::ChapterId) {
+    let anime = dir.join("Anime");
     std::fs::create_dir_all(anime.join("Example Anime")).unwrap();
     for n in ["01", "02"] {
         std::fs::write(
@@ -1688,7 +1687,6 @@ fn library_shell(width: f32, cx: &mut TestAppContext) -> (Library, &mut VisualTe
         )
         .unwrap();
     }
-    let at = domain::time::Timestamp::from_millis(1_800_000_000_000);
     store
         .upsert_library(
             crate::services::scan::scan(&anime, &crate::services::scan::KnownFiles::new()).unwrap(),
@@ -1703,6 +1701,19 @@ fn library_shell(width: f32, cx: &mut TestAppContext) -> (Library, &mut VisualTe
         .find(|c| c.number.map(domain::library::Number::floor) == Some(2))
         .unwrap()
         .id;
+    (work, chapter)
+}
+
+/// The shell at `width` over a library database: "Example Anime" on
+/// disk with episodes 1 and 2, linked to the listed entry 1, and a
+/// cached stream of its episode 4, as one started from an episode row,
+/// the Downloads screen or before a restart.
+fn library_shell(width: f32, cx: &mut TestAppContext) -> (Library, &mut VisualTestContext) {
+    init(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let store = storage::Store::open(dir.path().join("library.sqlite3")).unwrap();
+    let at = domain::time::Timestamp::from_millis(1_800_000_000_000);
+    let (work, chapter) = example_anime_on_disk(&store, dir.path(), at);
     let key = domain::tracker::TrackerKey::new("example-tracker").unwrap();
     let entry = crate::services::convert::to_domain_remote(tracker::RemoteId(1));
     store

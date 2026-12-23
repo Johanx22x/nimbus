@@ -633,8 +633,39 @@ pub const DATED_FROM: f32 = 560.0;
 /// The leading action column of an anime's list.
 const ACTION_W: f32 = 44.0;
 
-/// The column of a row's state chip.
+/// The column of a row's state chip; under [`DATED_FROM`] it is as wide
+/// as its chip, which keeps the title some room.
 const STATE_W: f32 = 110.0;
+
+/// The widths a list's columns take: narrower under [`DATED_FROM`].
+#[derive(Clone, Copy)]
+struct Grid {
+    /// The padding at each end of a row.
+    pad: f32,
+    /// The number column.
+    number: f32,
+    /// The state column, when it has a fixed width.
+    state: Option<f32>,
+}
+
+impl Grid {
+    /// The columns of a list `width` wide.
+    fn at(width: Pixels) -> Self {
+        if width < px(DATED_FROM) {
+            Self {
+                pad: 12.0,
+                number: 40.0,
+                state: None,
+            }
+        } else {
+            Self {
+                pad: 16.0,
+                number: 64.0,
+                state: Some(STATE_W),
+            }
+        }
+    }
+}
 
 /// The column after the state, of an anime's list: Find, or Other
 /// releases.
@@ -669,6 +700,7 @@ pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> 
         play: l.play.clone(),
         find: l.find.clone(),
     };
+    let grid = Grid::at(l.width);
     let marked = tier != Tier::Plain;
     let flash = nav.flash.get();
     let row_els: Vec<AnyElement> = items[from..to]
@@ -684,6 +716,7 @@ pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> 
                         kind: l.kind,
                         lit: flash == Some(ix),
                         dated,
+                        grid,
                     };
                     row(r, &at, l.open.clone(), &actions, cx)
                 }
@@ -734,7 +767,7 @@ pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> 
         .max_w_full()
         .flex()
         .flex_col()
-        .child(columns(l.kind, dated, &actions, cx))
+        .child(columns(l.kind, dated, grid, &actions, cx))
         .child(body);
     let list = super::focusable(list, &theme).into_any_element();
     let tools = marked.then(|| tools(nav, &items, tier, l.kind, next, cx));
@@ -1115,7 +1148,7 @@ fn tools<V: TrackedHost>(
 
 /// The column titles over the rows; with Play, an empty one over the
 /// action column, and with Find, the room of its icon after the state.
-fn columns(kind: RemoteKind, dated: bool, actions: &Actions, cx: &App) -> AnyElement {
+fn columns(kind: RemoteKind, dated: bool, grid: Grid, actions: &Actions, cx: &App) -> AnyElement {
     let theme = Theme::get(cx);
     let c = theme.colors;
     div()
@@ -1123,7 +1156,7 @@ fn columns(kind: RemoteKind, dated: bool, actions: &Actions, cx: &App) -> AnyEle
         .flex_none()
         .flex()
         .items_center()
-        .px(px(16.0))
+        .px(px(grid.pad))
         .border_b_1()
         .border_color(c.border)
         .text_size(theme.text.small)
@@ -1132,7 +1165,7 @@ fn columns(kind: RemoteKind, dated: bool, actions: &Actions, cx: &App) -> AnyEle
         .when(actions.play.is_some(), |d| {
             d.child(div().w(px(ACTION_W)).flex_none())
         })
-        .child(div().w(px(64.0)).flex_none().child("#"))
+        .child(div().w(px(grid.number)).flex_none().child("#"))
         .child(div().flex_1().min_w_0().child(cx.t("work-list-title")))
         .when(dated, |d| {
             d.child(div().w(px(130.0)).flex_none().child(cx.t(match kind {
@@ -1140,7 +1173,7 @@ fn columns(kind: RemoteKind, dated: bool, actions: &Actions, cx: &App) -> AnyEle
                 RemoteKind::Manga => "work-list-released",
             })))
         })
-        .child(div().w(px(STATE_W)).flex_none())
+        .children(grid.state.map(|w| div().w(px(w)).flex_none()))
         .when(actions.find.is_some(), |d| {
             d.child(div().w(px(TOOL_W)).flex_none())
         })
@@ -1230,6 +1263,7 @@ struct RowAt {
     kind: RemoteKind,
     lit: bool,
     dated: bool,
+    grid: Grid,
 }
 
 /// What an anime's rows do: Play, and Find or Other releases.
@@ -1282,14 +1316,14 @@ fn row<V: 'static>(
         .flex_none()
         .flex()
         .items_center()
-        .px(px(16.0))
+        .px(px(at.grid.pad))
         .border_b_1()
         .border_color(c.border)
         .when_some(fill, gpui::Styled::bg)
         .children(action)
         .child(
             div()
-                .w(px(64.0))
+                .w(px(at.grid.number))
                 .flex_none()
                 .text_size(theme.text.caption)
                 .font_weight(theme.weights.bold)
@@ -1318,7 +1352,7 @@ fn row<V: 'static>(
                     .children(r.date.clone()),
             )
         })
-        .child(state_cell(chip))
+        .child(state_cell(chip, at.grid))
         .children(tool)
         .children(resume)
         .when_some(opens, |d, (open, chapter)| {
@@ -1331,9 +1365,9 @@ fn row<V: 'static>(
 }
 
 /// A row's state column: its chip.
-fn state_cell(chip: Option<AnyElement>) -> gpui::Div {
+fn state_cell(chip: Option<AnyElement>, grid: Grid) -> gpui::Div {
     div()
-        .w(px(STATE_W))
+        .when_some(grid.state, |d, w| d.w(px(w)))
         .flex_none()
         .flex()
         .justify_end()

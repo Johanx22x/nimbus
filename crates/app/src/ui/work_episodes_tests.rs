@@ -582,7 +582,10 @@ fn fits(cx: &mut TestAppContext, w: f32, dated: bool) {
     assert!(list.left() >= rig.left - px(0.5), "{list:?}");
     let play = rig.bounds("work-row-play-5").expect("Play");
     let find = rig.bounds("work-row-find-5").expect("Find");
-    assert!(play.left() >= list.left() && find.right() <= list.right() + px(0.5));
+    assert!(
+        play.left() >= list.left() && find.right() <= list.right() + px(0.5),
+        "{w}: {play:?} {find:?} in {list:?}"
+    );
     // A row on disk with its chip and Other releases, side by side.
     let releases = rig.bounds("work-row-releases-3").expect("Other releases");
     let chip = rig.bounds("work-row-state-3").expect("its chip");
