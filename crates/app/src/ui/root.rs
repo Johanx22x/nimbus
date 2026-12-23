@@ -2496,7 +2496,10 @@ mod tests {
             "[Example Subs] Example Anime - 04 [1080p]",
             1,
         )]);
-        let (root, cx) = root_with_find_episodes(&feeds, cx);
+        // Opened as unsure, as a one-click with no sure pick does: Change
+        // later opens it as asked for.
+        let (root, cx) = root_with_find_episodes_for(&feeds, cx, |open| open.unsure = true);
+        cx.run_until_parked();
         let press = |selector: &'static str, cx: &mut gpui::VisualTestContext| {
             let at = cx.debug_bounds(selector).expect(selector);
             cx.simulate_click(at.center(), gpui::Modifiers::none());
@@ -2507,6 +2510,10 @@ mod tests {
         let files = press("find-ep-download-0", cx);
         let mode = files.read_with(cx, |f, _| f.anime_files().map(|a| a.mode));
         assert_eq!(mode, Some(Mode::Download));
+        assert!(
+            root.read_with(cx, |r, _| r.picked_from.is_none()),
+            "a download offers no Change"
+        );
         assert!(cx.debug_bounds("find-episodes").is_none(), "in its place");
         // This root has no library database: Back leads to the dialog.
         let back = cx.debug_bounds("files-back").expect("why it cannot go on");

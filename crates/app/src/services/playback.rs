@@ -719,7 +719,7 @@ impl Playback {
     }
 
     /// `next` is the stream on its way now: the wait of the one before,
-    /// if any, is given up.
+    /// if any, is given up. The report hears of any change.
     fn replace_loading(&self, next: Option<Waiting>) {
         let told = next.is_some();
         let old = std::mem::replace(&mut *self.waiting(), next);

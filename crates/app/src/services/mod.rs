@@ -176,6 +176,12 @@ fn ready_player(
     PlayerState::Ready { version, playback }
 }
 
+/// Whether a play that ended in `error` is reported as failed: a
+/// stream another play replaced is not, as that play reports its own.
+fn reported(error: &playback::PlaybackError) -> bool {
+    !matches!(error, playback::PlaybackError::Replaced)
+}
+
 /// An episode asked to play, as a failure to play it is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayAsked {
@@ -1063,6 +1069,12 @@ impl Services {
         self.play_failed = Some(Arc::new(error));
     }
 
+    /// Streams and keeps through `service`, as if it had started.
+    #[cfg(test)]
+    pub(crate) fn set_download_service(&mut self, service: Arc<downloads::DownloadService>) {
+        self.download_service = Some(service);
+    }
+
     /// `asked` was the last episode asked to play.
     #[cfg(test)]
     pub(crate) fn set_play_asked(&mut self, asked: PlayAsked) {
@@ -1359,10 +1371,8 @@ impl Services {
         let events = self.events.clone();
         cx.background_executor()
             .spawn(async move {
-                // A stream another play replaced is no failure: that
-                // play reports its own.
                 if let Err(e) = f(&playback)
-                    && !matches!(e, playback::PlaybackError::Replaced)
+                    && reported(&e)
                 {
                     tracing::warn!("cannot play the episode: {e}");
                     if let Some(events) = events {
@@ -2926,6 +2936,17 @@ mod playback_tests {
                 Some(downloads::DownloadError::NotFound)
             ));
         });
+    }
+
+    /// A stream another play replaced is not reported as failed; every
+    /// other failure is, a cancel too (screens waiting on it stop).
+    #[test]
+    fn only_a_replaced_stream_goes_unreported() {
+        assert!(!reported(&playback::PlaybackError::Replaced));
+        assert!(reported(&playback::PlaybackError::NotPlayable));
+        assert!(reported(&playback::PlaybackError::Stream(
+            downloads::DownloadError::Engine(torrent::EngineError::Cancelled)
+        )));
     }
 
     /// A failure to play says what was asked for: the title, and the
