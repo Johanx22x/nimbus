@@ -1023,30 +1023,29 @@ impl Playback {
                         .ok()
                         .flatten()
                 });
-                let (audio, subtitle, subtitles_on) = match &saved {
-                    Some(saved) => (
+                let (audio, subtitle, subtitles_on) = if let Some(saved) = &saved {
+                    (
                         matching(tracks, TrackKind::Audio, &saved.audio),
                         matching(tracks, TrackKind::Sub, &saved.subtitle),
                         saved.subtitles_on,
-                    ),
-                    None => {
-                        // Only what differs from mpv's own pick is asked for.
-                        let settings = self.settings();
-                        let unless_playing = |kind, id: Option<TrackId>| {
-                            id.filter(|id| tracks.selected(kind).is_none_or(|t| t.id != *id))
-                        };
-                        (
-                            unless_playing(
-                                TrackKind::Audio,
-                                preferred(tracks, TrackKind::Audio, &settings.audio),
-                            ),
-                            unless_playing(
-                                TrackKind::Sub,
-                                preferred(tracks, TrackKind::Sub, &settings.subtitles),
-                            ),
-                            settings.subtitles_on,
-                        )
-                    }
+                    )
+                } else {
+                    // Only what differs from mpv's own pick is asked for.
+                    let settings = self.settings();
+                    let unless_playing = |kind, id: Option<TrackId>| {
+                        id.filter(|id| tracks.selected(kind).is_none_or(|t| t.id != *id))
+                    };
+                    (
+                        unless_playing(
+                            TrackKind::Audio,
+                            preferred(tracks, TrackKind::Audio, &settings.audio),
+                        ),
+                        unless_playing(
+                            TrackKind::Sub,
+                            preferred(tracks, TrackKind::Sub, &settings.subtitles),
+                        ),
+                        settings.subtitles_on,
+                    )
                 };
                 if let Some(id) = audio {
                     self.control(Control::AudioTrack(TrackSelection::Id(id)));
