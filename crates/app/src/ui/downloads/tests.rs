@@ -118,6 +118,12 @@ impl DownloadControl for Counting {
         self.call(format!("keep link {id}"), |s| s.keep_link(id))
     }
 
+    fn settle_link(&self, id: DownloadId, choice: LinkChoice) -> Result<(), DownloadError> {
+        self.call(format!("settle link {id} {choice:?}"), |s| {
+            s.settle_link(id, choice)
+        })
+    }
+
     fn library_folder(&self, id: DownloadId) -> Result<Option<PathBuf>, DownloadError> {
         self.calls.lock().unwrap().push(format!("folder {id}"));
         match &self.service {
@@ -411,6 +417,49 @@ fn numbers_and_reasons_are_said_in_our_words(cx: &mut TestAppContext) {
         "{seeding:?}"
     );
     assert!(seeding.iter().any(|t| t == "0 h of 72 h"), "{seeding:?}");
+    // A private torrent has no ratio limit by default, and says why.
+    let mut private = s.item(st.seeding);
+    let live = private.live.as_mut().expect("seeding live");
+    live.private = true;
+    live.ratio_waived = true;
+    live.seed_limits = live.seed_limits.default_for(true);
+    let private = s.cx.update(|_, cx| {
+        numbers(&private, cx)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        private
+            .iter()
+            .any(|t| t == "Ratio 0.00, no limit: private torrent"),
+        "{private:?}"
+    );
+    assert!(private.iter().any(|t| t == "0 h of 72 h"), "{private:?}");
+    // A private torrent whose own limits have no ratio says only its
+    // ratio: the private default did not take one away.
+    let mut own = s.item(st.seeding);
+    let live = own.live.as_mut().expect("seeding live");
+    live.private = true;
+    live.seed_limits.ratio = None;
+    let own = s.cx.update(|_, cx| {
+        numbers(&own, cx)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    });
+    assert!(own.iter().any(|t| t == "Ratio 0.00"), "{own:?}");
+    // A public torrent with no ratio limit says only its ratio.
+    let mut public = s.item(st.seeding);
+    let live = public.live.as_mut().expect("seeding live");
+    live.seed_limits.ratio = None;
+    let public = s.cx.update(|_, cx| {
+        numbers(&public, cx)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    });
+    assert!(public.iter().any(|t| t == "Ratio 0.00"), "{public:?}");
     let failed = s.item(st.failed);
     let words = s.cx.update(|_, cx| match failed.note {
         Some(Note::Failed(r)) => r.message(cx.global::<I18n>()),
@@ -557,9 +606,18 @@ fn a_link_conflict_offers_the_work_and_keeping_the_link(cx: &mut TestAppContext)
     st.fx.service.note_conflict(st.done);
     let mut s = open(Counting::over(&st.fx.service), 1280.0, cx);
     let item = s.item(st.done);
-    assert_eq!(item.note, Some(Note::Conflict));
+    assert!(item.note.as_ref().is_some_and(Note::is_conflict));
     assert_eq!(item.group, Group::Attention);
-    assert_eq!(item.acts(), [Act::OpenWork, Act::KeepLink, Act::Remove]);
+    assert_eq!(
+        item.acts(),
+        [
+            Act::OpenWork,
+            Act::KeepLink,
+            Act::LinkPicked,
+            Act::Unlink,
+            Act::Remove
+        ]
+    );
     let route = item.work.expect("the tracker entry it was picked for");
     s.click(sel("open-work", st.done));
     assert_eq!(*s.went.borrow(), [route]);
@@ -571,6 +629,100 @@ fn a_link_conflict_offers_the_work_and_keeping_the_link(cx: &mut TestAppContext)
     assert_eq!(s.calls(), [format!("keep link {}", st.done)]);
     assert_eq!(s.item(st.done).note, None);
     assert_eq!(s.item(st.done).group, Group::Done);
+}
+
+/// The line names both entries when their titles are known, and says
+/// it plainly otherwise; the other two answers call the service.
+#[gpui::test]
+fn a_link_conflict_names_both_entries_and_can_relink_or_unlink(cx: &mut TestAppContext) {
+    let st = states();
+    st.fx.service.note_conflict(st.done);
+    let mut s = open(Counting::over(&st.fx.service), 1280.0, cx);
+    let line = |current: Option<&str>, picked: Option<&str>, s: &mut Screen<'_>| {
+        let (current, picked) = (
+            current.map(SharedString::from),
+            picked.map(SharedString::from),
+        );
+        s.cx.update(|_, cx| conflict_text(current.as_ref(), picked.as_ref(), cx).to_string())
+    };
+    assert_eq!(
+        line(Some("Lantern Atlas"), Some("Salt Road"), &mut s),
+        "Its work is linked to Lantern Atlas on the tracker, not to Salt Road."
+    );
+    assert_eq!(
+        line(None, Some("Salt Road"), &mut s),
+        "Its work is linked to another tracker entry, and the link was left as it is."
+    );
+    let labels =
+        s.cx.update(|_, cx| [Act::LinkPicked, Act::Unlink].map(|a| cx.t(a.label()).to_string()));
+    assert_eq!(labels, ["Link to this download's entry", "Unlink"]);
+    let Some(Note::Conflict { picked, .. }) = s.item(st.done).note else {
+        panic!("a conflict");
+    };
+    assert!(picked.is_some(), "the title it was picked under");
+    s.click(sel("link-picked", st.done));
+    assert_eq!(
+        s.calls(),
+        [format!("settle link {} Picked", st.done)],
+        "the service settles it"
+    );
+}
+
+/// The entry the work is linked to is the one its own local work's link
+/// names, not another work's; the picked one is the download's target.
+#[gpui::test]
+fn a_link_conflict_names_the_entry_its_work_is_linked_to(cx: &mut TestAppContext) {
+    use crate::services::{
+        convert,
+        library::tests::work,
+        model::{LocalSnapshot, RemoteSnapshot},
+        worker::Event,
+    };
+    use tracker::{ListStatus, MediaKind as RKind, RemoteId, fake};
+    globals(cx);
+    let st = states();
+    let services = cx.new(|_| Services::detached());
+    let remote = RemoteSnapshot {
+        entries: vec![
+            fake::entry(RKind::Manga, 4, "Lantern Atlas", ListStatus::Current, 0),
+            fake::entry(RKind::Manga, 6, "Salt Road", ListStatus::Planning, 0),
+        ],
+        ..RemoteSnapshot::default()
+    };
+    // Another work, linked to the picked entry, comes first.
+    let local = LocalSnapshot {
+        works: vec![
+            work(8, "Salt Road", 1, 0, Some(6)),
+            work(7, "Example Manga", 1, 0, Some(4)),
+        ],
+    };
+    services.update(cx, |s, cx| {
+        s.apply(Event::Remote(Arc::new(remote)), cx);
+        s.apply(Event::Local(Arc::new(local)), cx);
+    });
+    let mut d = st.fx.stored(st.done);
+    d.work = Some(domain::ids::WorkId::from_raw(7));
+    d.target = Some(domain::download::DownloadTarget {
+        tracker: domain::tracker::TrackerKey::new("example-tracker").unwrap(),
+        remote_id: convert::to_domain_remote(RemoteId(6)),
+    });
+    let note = services.read_with(cx, |s, _| conflict_note(&d, s));
+    assert_eq!(
+        note,
+        Note::Conflict {
+            current: Some("Lantern Atlas".into()),
+            picked: Some("Salt Road".into()),
+        }
+    );
+}
+
+#[gpui::test]
+fn unlinking_a_conflict_asks_the_service(cx: &mut TestAppContext) {
+    let st = states();
+    st.fx.service.note_conflict(st.done);
+    let mut s = open(Counting::over(&st.fx.service), 1280.0, cx);
+    s.click(sel("unlink", st.done));
+    assert_eq!(s.calls(), [format!("settle link {} Unlink", st.done)]);
 }
 
 #[gpui::test]
@@ -918,4 +1070,55 @@ fn changes_during_a_read_are_read_once_more(cx: &mut TestAppContext) {
     s.cx.run_until_parked();
     assert_eq!(s.item(id).state, DownloadState::Seeding, "the latest");
     assert_eq!(s.control.reads.load(SeqCst), reads + 2, "one read more");
+}
+
+/// The role, label and toggled state of the node of the last
+/// accessibility tree whose element is `id`.
+fn a11y_toggle(s: &mut Screen<'_>, id: &str) -> Vec<(String, Option<String>, Option<String>)> {
+    s.cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let json =
+        s.cx.update(|window, _| window.debug_a11y_tree_json())
+            .expect("a tree was built");
+    let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let element = format!("Name({id:?})");
+    tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|n| n["element_id"].as_str() == Some(element.as_str()))
+        .map(|n| {
+            (
+                n["aria"]["role"].as_str().unwrap_or_default().to_owned(),
+                n["aria"]["label"].as_str().map(str::to_owned),
+                n["aria"]["toggled"].as_str().map(str::to_owned),
+            )
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn the_library_copy_box_is_a_checkbox_for_a_screen_reader(cx: &mut TestAppContext) {
+    use crate::i18n::Translate as _;
+    let st = states();
+    let mut s = open(Counting::over(&st.fx.service), 1280.0, cx);
+    s.cx.simulate_accessibility_activation();
+    s.click(sel("remove", st.done));
+    let label =
+        s.cx.update(|_, cx| cx.t("downloads-remove-library").to_string());
+    assert_eq!(
+        a11y_toggle(&mut s, "downloads-remove-library"),
+        [(
+            "CheckBox".to_owned(),
+            Some(label.clone()),
+            Some("False".to_owned())
+        )]
+    );
+    s.click("downloads-remove-library");
+    assert_eq!(
+        a11y_toggle(&mut s, "downloads-remove-library"),
+        [("CheckBox".to_owned(), Some(label), Some("True".to_owned()))],
+        "ticked"
+    );
 }

@@ -825,3 +825,17 @@ fn a_normal_two_hundred_page_volume_still_opens() {
     assert_eq!(book.len(), 200);
     assert!(book.read_page(199).is_ok());
 }
+
+#[test]
+fn a_page_says_it_renders_once_it_was_rendered() {
+    let (scan, _) = jpeg_page(160, 240);
+    let book = open(pdf(&[scan, PdfPage::Vector], PdfOptions::default())).unwrap();
+    // Nothing is known before a read, and nothing is read to know.
+    assert!(!book.renders_page(0));
+    assert!(!book.renders_page(1));
+    book.read_page(0).unwrap();
+    book.read_page(1).unwrap();
+    assert!(!book.renders_page(0), "a scan is taken out as stored");
+    assert!(book.renders_page(1), "a vector page is drawn");
+    assert!(!book.renders_page(2), "past the end");
+}

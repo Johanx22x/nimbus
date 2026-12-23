@@ -881,3 +881,140 @@ fn a_present_work_whose_files_all_changed_keeps_its_id() {
     assert_eq!(now, ids);
     assert_eq!(remote_of(&f, series).as_deref(), Some("101"));
 }
+
+/// A link keeps the tracker's cover address while it points at the same
+/// entry, a stale entry or an oversized address writes nothing, and
+/// moving the link to another entry forgets the old cover.
+#[test]
+fn a_link_keeps_its_cover_until_it_moves_to_another_entry() {
+    let f = Fixture::new();
+    f.store.upsert_library(sample(folder()), at(10)).unwrap();
+    let series = f.store.works(None).unwrap()[0].id;
+    let tracker = TrackerKey::new("example").unwrap();
+    let cover = "https://img.example.test/cover/101.jpg".to_owned();
+    link_and_queue(&f, series, "101");
+    assert_eq!(f.store.link_covers(&tracker).unwrap(), []);
+    let id = |s: &str| RemoteId::new(s).unwrap();
+    let set = |remote: &str, url: Option<String>| {
+        f.store
+            .set_link_covers(&tracker, vec![(series, id(remote), url)])
+            .unwrap()
+    };
+    assert_eq!(set("101", Some(cover.clone())), 1);
+    assert_eq!(set("101", Some(cover.clone())), 0, "unchanged: no write");
+    assert_eq!(set("202", Some("https://img.example.test/x".into())), 0);
+    assert_eq!(set("101", Some("x".repeat(2049))), 1, "too long: cleared");
+    assert_eq!(f.store.link_covers(&tracker).unwrap(), []);
+    set("101", Some(cover.clone()));
+    assert_eq!(
+        f.store.link_covers(&tracker).unwrap(),
+        [(series, cover.clone())]
+    );
+
+    // Linked again to the same entry, as sync does: the cover stays.
+    link_and_queue(&f, series, "101");
+    assert_eq!(f.store.link_covers(&tracker).unwrap(), [(series, cover)]);
+    // To another entry: it goes.
+    link_and_queue(&f, series, "202");
+    assert_eq!(f.store.link_covers(&tracker).unwrap(), []);
+    let other = TrackerKey::new("example-2").unwrap();
+    assert_eq!(f.store.link_covers(&other).unwrap(), []);
+}
+
+/// A user's unlink is remembered for that tracker only, until the work
+/// is linked to it again; an unknown work is refused.
+#[test]
+fn a_users_unlink_holds_until_the_work_is_linked_again() {
+    let f = Fixture::new();
+    f.store.upsert_library(sample(folder()), at(10)).unwrap();
+    let series = f.store.works(None).unwrap()[0].id;
+    let tracker = TrackerKey::new("example").unwrap();
+    let other = TrackerKey::new("example-2").unwrap();
+    link_and_queue(&f, series, "101");
+    assert!(f.store.auto_link_off(&tracker).unwrap().is_empty());
+    assert!(f.store.unlink_by_user(series, &tracker).unwrap());
+    assert_eq!(f.store.link(series, &tracker).unwrap(), None);
+    assert_eq!(
+        f.store
+            .auto_link_off(&tracker)
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [series]
+    );
+    assert!(f.store.auto_link_off(&other).unwrap().is_empty());
+    assert!(
+        !f.store.unlink_by_user(series, &tracker).unwrap(),
+        "no link left"
+    );
+    link_and_queue(&f, series, "202");
+    assert!(
+        f.store.auto_link_off(&tracker).unwrap().is_empty(),
+        "linked again"
+    );
+    assert!(matches!(
+        f.store.unlink_by_user(WorkId::from_raw(9999), &tracker),
+        Err(storage::Error::NotFound { .. })
+    ));
+}
+
+/// This device's side of the sync base belongs to the entry it was
+/// taken against: relinking the same entry keeps it, moving the link to
+/// another entry starts without one.
+#[test]
+fn a_link_moved_to_another_entry_forgets_the_device_base() {
+    let f = Fixture::new();
+    f.store.upsert_library(sample(folder()), at(10)).unwrap();
+    let series = f.store.works(None).unwrap()[0].id;
+    let tracker = TrackerKey::new("example").unwrap();
+    link_and_queue(&f, series, "101");
+    f.store
+        .set_device_bases(&tracker, vec![(series, RemoteId::new("101").unwrap(), 7)])
+        .unwrap();
+    // A base taken against another entry is not kept.
+    f.store
+        .set_device_bases(&tracker, vec![(series, RemoteId::new("202").unwrap(), 9)])
+        .unwrap();
+    link_and_queue(&f, series, "101");
+    assert_eq!(
+        f.store.device_bases(&tracker).unwrap().get(&series),
+        Some(&7)
+    );
+    link_and_queue(&f, series, "202");
+    assert_eq!(f.store.device_bases(&tracker).unwrap().get(&series), None);
+}
+
+/// A pass writes what a link mirrors only while the work is still linked
+/// to the entry it read: a link moved or removed since stays as it is.
+#[test]
+fn refreshing_a_link_never_moves_or_restores_it() {
+    let f = Fixture::new();
+    f.store.upsert_library(sample(folder()), at(10)).unwrap();
+    let series = f.store.works(None).unwrap()[0].id;
+    let tracker = TrackerKey::new("example").unwrap();
+    link_and_queue(&f, series, "101");
+    let mirrored = |remote: &str| TrackerLink {
+        work: series,
+        tracker: tracker.clone(),
+        remote_id: RemoteId::new(remote).unwrap(),
+        status: Some(domain::tracker::ListStatus::Current),
+        score: Some(domain::tracker::Score::new(70).unwrap()),
+        remote_progress: Some(4),
+        synced_at: Some(at(20)),
+    };
+    assert!(f.store.refresh_link(mirrored("101")).unwrap());
+    assert_eq!(
+        f.store.link(series, &tracker).unwrap(),
+        Some(mirrored("101"))
+    );
+    assert_eq!(f.store.outbox_dequeue(&tracker, 10).unwrap().len(), 1);
+
+    assert!(!f.store.refresh_link(mirrored("202")).unwrap(), "moved");
+    assert_eq!(
+        f.store.link(series, &tracker).unwrap(),
+        Some(mirrored("101"))
+    );
+    assert!(f.store.remove_link(series, &tracker).unwrap());
+    assert!(!f.store.refresh_link(mirrored("101")).unwrap(), "removed");
+    assert_eq!(f.store.link(series, &tracker).unwrap(), None);
+}

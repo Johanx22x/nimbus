@@ -77,6 +77,7 @@ impl Render for ReaderView {
             Presentation::Mini => self.render_mini(window, cx),
         };
         self.load_missing(cx);
+        self.sharpen_later(cx);
         let tracking = self.resizing.is_some()
             || self.drag.is_some()
             || self.pan.is_some()

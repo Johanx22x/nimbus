@@ -261,6 +261,36 @@ pub struct Repacked {
     pub pages: usize,
 }
 
+/// How often a [`throttled`] check asks again, at most: a removed
+/// download's repack stops within this much after the next entry.
+pub const CANCEL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// `check`, asked on the first call and then again only once `interval`
+/// has passed since it was last asked; once it says yes, every later
+/// call says yes without asking. For a cancel check that costs a
+/// database read, given to [`Repacker::repack`], which calls it on every
+/// entry.
+pub fn throttled(interval: Duration, check: impl Fn() -> bool) -> impl Fn() -> bool {
+    let last = std::cell::Cell::new(None::<Instant>);
+    let said = std::cell::Cell::new(false);
+    move || {
+        if said.get() {
+            return true;
+        }
+        let now = Instant::now();
+        if last
+            .get()
+            .is_some_and(|at| now.duration_since(at) < interval)
+        {
+            return false;
+        }
+        last.set(Some(now));
+        let yes = check();
+        said.set(yes);
+        yes
+    }
+}
+
 /// Set once the app quits: every run stops and its tool is killed.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -315,6 +345,15 @@ impl Repacker {
     #[must_use]
     pub fn available() -> bool {
         Self::system().is_some()
+    }
+
+    /// Whether the system's repacker ([`Repacker::system`]) runs without
+    /// a sandbox, as when bubblewrap is missing or failed its check
+    /// (logged at warn level once a session). `false` without one.
+    /// Blocks as [`Repacker::system`] does.
+    #[must_use]
+    pub fn unsandboxed() -> bool {
+        Self::system().is_some_and(|r| !r.tool.is_sandboxed())
     }
 
     /// The tool it runs.

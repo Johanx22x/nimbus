@@ -774,3 +774,76 @@ fn an_add_for_another_account_is_held_for_it() {
         .unwrap();
     assert_eq!(f.store.outbox_dequeue(&tracker, 10).unwrap().len(), 1);
 }
+
+/// A link moved to another entry takes nothing queued for the old one
+/// with it: those changes were about that entry. Kept on the same entry,
+/// or linked for the first time, the queue stays.
+#[test]
+fn moving_a_link_to_another_entry_drops_what_was_queued_for_the_old_one() {
+    let (f, a, b, tracker) = setup();
+    let other = TrackerKey::new("other").unwrap();
+    f.store
+        .outbox_enqueue(a, &tracker, update(3), at(1))
+        .unwrap();
+    f.store.set_link(link_to(a, &tracker)).unwrap();
+    f.store.set_link(link_to(a, &tracker)).unwrap();
+    f.store
+        .outbox_enqueue(b, &tracker, update(2), at(2))
+        .unwrap();
+    f.store.outbox_enqueue(a, &other, update(4), at(3)).unwrap();
+    f.store.set_link(link_to(a, &other)).unwrap();
+    assert_eq!(pending(&f, &tracker), [3, 2], "the same entry keeps it");
+
+    f.store
+        .set_link(TrackerLink {
+            remote_id: RemoteId::new("202").unwrap(),
+            ..link_to(a, &tracker)
+        })
+        .unwrap();
+    assert_eq!(pending(&f, &tracker), [2], "only the moved work's row went");
+    assert_eq!(
+        pending(&f, &other),
+        [4],
+        "another tracker's link is its own"
+    );
+}
+
+/// Moving a link drops only what the account that owns the state now
+/// queued for the old entry. Another account's changes are held for it
+/// and were never about this account's link (a switch resets the links):
+/// when it signs in again they are all that is left of its reading.
+#[test]
+fn moving_a_link_keeps_another_accounts_held_changes() {
+    let (f, a, _, tracker) = setup();
+    f.store
+        .claim_tracker(&tracker, &account("1"), at(5))
+        .unwrap();
+    f.store.set_link(link_to(a, &tracker)).unwrap();
+    f.store
+        .outbox_enqueue(a, &tracker, update(50), at(10))
+        .unwrap();
+    f.store
+        .claim_tracker(&tracker, &account("2"), at(20))
+        .unwrap();
+    f.store.set_link(link_to(a, &tracker)).unwrap();
+    f.store
+        .outbox_enqueue(a, &tracker, update(2), at(30))
+        .unwrap();
+
+    f.store
+        .set_link(TrackerLink {
+            remote_id: RemoteId::new("202").unwrap(),
+            ..link_to(a, &tracker)
+        })
+        .unwrap();
+    assert_eq!(pending(&f, &tracker), Vec::<u32>::new(), "its own row went");
+    assert_eq!(
+        f.store.outbox_held(&tracker).unwrap(),
+        1,
+        "the other's stays"
+    );
+    f.store
+        .claim_tracker(&tracker, &account("1"), at(40))
+        .unwrap();
+    assert_eq!(pending(&f, &tracker), [50]);
+}

@@ -10,7 +10,8 @@
 //!    from the tracker. Without one, changes stay in the outbox.
 //! 2. Reads both lists (one request each) and the custom list names.
 //! 3. Links local works to entries whose title matches exactly one entry
-//!    of the same kind ([`auto_link`]); no catalogue search.
+//!    of the same kind ([`auto_link`]); no catalogue search, and never a
+//!    work the user unlinked ([`storage::Store::unlink_by_user`]).
 //! 4. Plans with [`tracker::sync::plan`] and pushes with
 //!    [`tracker::sync::push`]: the tracker crate owns the rules, and its
 //!    HTTP client owns the rate limiter.
@@ -462,6 +463,11 @@ fn link_from(work: WorkId, key: &TrackerKey, entry: &ListEntry, now: SystemTime)
         remote_progress: Some(entry.progress.count),
         synced_at: Some(Timestamp::from_system_time(now)),
     }
+}
+
+/// Whether `link` mirrors anything of its entry: a sync saw it.
+fn mirrors_something(link: &TrackerLink) -> bool {
+    link.status.is_some() || link.remote_progress.is_some()
 }
 
 /// Whether two links say the same, ignoring when they were synced.
@@ -1085,12 +1091,15 @@ impl Engine {
         let mut links: BTreeMap<WorkId, TrackerLink> = BTreeMap::new();
         let mut kinds: BTreeMap<WorkId, library::MediaKind> = BTreeMap::new();
         let mut unlinked = Vec::new();
+        // Works the user unlinked are not matched by title again.
+        let refused = store.auto_link_off(key)?;
         for work in store.works(None)? {
             kinds.insert(work.id, work.kind);
             match store.link(work.id, key)? {
                 Some(l) => {
                     links.insert(work.id, l);
                 }
+                None if refused.contains(&work.id) => {}
                 None => unlinked.push((work.id, work.kind, work.title)),
             }
         }
@@ -1132,13 +1141,64 @@ impl Engine {
             links.insert(work, link);
             links_changed = true;
         }
+        // A link that mirrors nothing yet (moved to another entry by the
+        // user, which dropped what was queued for the old one, or made by
+        // placing a download) is a work linked just now: once its entry is
+        // in the lists, it catches up or is asked about exactly as one
+        // linked by its title. A change queued for it since decides by
+        // itself, against no base (below).
+        let queued: BTreeSet<WorkId> = store
+            .outbox_dequeue(key, usize::MAX >> 1)?
+            .into_iter()
+            .filter_map(|o| o.work())
+            .collect();
+        let asked: BTreeSet<WorkId> = store.sync_conflicts(key)?.iter().map(|c| c.work).collect();
+        for (work, link) in &mut links {
+            if mirrors_something(link) || queued.contains(work) || asked.contains(work) {
+                continue;
+            }
+            let Some(entry) = work_key(work, link).and_then(|wk| {
+                remote
+                    .entries
+                    .iter()
+                    .find(|e| e.media.kind == wk.kind && e.media.id == wk.id)
+            }) else {
+                continue;
+            };
+            let read = counted_read(store, *work, owner.as_ref(), None)?;
+            let untouched =
+                entry.progress.count == 0 && entry.status == tracker::ListStatus::Planning;
+            if untouched && read > entry.progress.count {
+                let update = ProgressUpdate {
+                    chapters: read,
+                    volumes: None,
+                    status: None,
+                };
+                store.outbox_enqueue_for(
+                    *work,
+                    key,
+                    Some(&account),
+                    update,
+                    Timestamp::from_system_time(now),
+                )?;
+            }
+            // Written only while the link is still on that entry: the
+            // user may have moved or removed it since it was read.
+            let fresh = link_from(*work, key, entry, now);
+            if store.refresh_link(fresh.clone())? {
+                *link = fresh;
+                links_changed = true;
+            }
+        }
         let by_work: BTreeMap<WorkId, WorkKey> = links
             .iter()
             .filter_map(|(w, l)| Some((*w, work_key(w, l)?)))
             .collect();
         // What the last sync saw, field by field (ADR 0016): a work waiting
         // for the user keeps the base its conflict was found against; else
-        // the lists the last pass kept; else what the link mirrors.
+        // the lists the last pass kept; else what the link mirrors. A link
+        // that mirrors nothing has no base: whatever the lists held for its
+        // entry, nothing is known of this device's side of it.
         let waiting: BTreeMap<WorkId, SyncConflict> = store
             .sync_conflicts(key)?
             .into_iter()
@@ -1186,10 +1246,13 @@ impl Engine {
                     device: c.base.device,
                 })
                 .or_else(|| {
-                    seen.get(wk).or(mirrored.as_ref()).map(|b| Base {
-                        device: device_bases.get(work).copied(),
-                        ..*b
-                    })
+                    mirrors_something(link)
+                        .then(|| seen.get(wk).or(mirrored.as_ref()))
+                        .flatten()
+                        .map(|b| Base {
+                            device: device_bases.get(work).copied(),
+                            ..*b
+                        })
                 });
             // This device's own reading: what it would send, and what can
             // or cannot follow the tracker down.
@@ -1364,13 +1427,21 @@ impl Engine {
 
         // Works waiting for the user, kept for the next start and the
         // indicator. Their links keep the base they were found against.
-        let held: Vec<SyncConflict> = by_work
-            .iter()
-            .filter_map(|(work, wk)| {
-                let c = conflicts.iter().find(|c| c.key == *wk)?;
-                Some(domain_conflict(*work, c))
-            })
-            .collect();
+        // A work the user moved to another entry or unlinked since its
+        // link was read is not asked about: the question was the old
+        // entry's.
+        let mut held: Vec<SyncConflict> = Vec::new();
+        for (work, wk) in &by_work {
+            let Some(c) = conflicts.iter().find(|c| c.key == *wk) else {
+                continue;
+            };
+            let moved = store
+                .link(*work, key)?
+                .is_none_or(|l| l.remote_id != links[work].remote_id);
+            if !moved {
+                held.push(domain_conflict(*work, c));
+            }
+        }
         store.set_sync_conflicts(key, &account, held.clone())?;
 
         // Mirror the tracker's state into the links of linked works.
@@ -1397,6 +1468,9 @@ impl Engine {
                 OutboxTarget::Remote { .. } => None,
             })
             .collect();
+        // The links were read before the pushes: one the user moved or
+        // removed since keeps what the user did, and nothing found for
+        // its old entry is written to it.
         let mut device_now = Vec::new();
         for (work, wk) in &by_work {
             if held.iter().any(|c| c.work == *work) {
@@ -1404,17 +1478,35 @@ impl Engine {
             }
             if let Some(entry) = entries.get(wk) {
                 let fresh = link_from(*work, key, entry, now);
-                if !same_state(&fresh, &links[work]) {
-                    store.set_link(fresh)?;
+                if !same_state(&fresh, &links[work]) && store.refresh_link(fresh.clone())? {
                     links_changed = true;
                 }
                 if !still_queued.contains(work) {
                     let read = counted_read(store, *work, owner.as_ref(), None)?;
-                    device_now.push((*work, read));
+                    device_now.push((*work, fresh.remote_id, read));
                 }
             }
         }
         store.set_device_bases(key, device_now)?;
+        // The tracker's cover of each linked entry, kept with the link so
+        // the work keeps it once the entry leaves the lists. The lists'
+        // cover wins over one a page kept; an entry listed with none
+        // leaves what is kept, so a page's cover is not cleared by every
+        // pass and written again by every visit.
+        let covers = by_work
+            .iter()
+            .filter_map(|(work, wk)| {
+                let cover = entries.get(wk)?.cover.as_ref()?;
+                Some((
+                    *work,
+                    convert::to_domain_remote(wk.id),
+                    Some(cover.as_str().to_owned()),
+                ))
+            })
+            .collect();
+        if store.set_link_covers(key, covers)? > 0 {
+            links_changed = true;
+        }
         // A rewatch ends once the tracker is back where this device was.
         let caught_up: Vec<WorkId> = rewatches
             .iter()

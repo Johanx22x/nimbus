@@ -143,6 +143,8 @@ struct Recorder {
     complete: Mutex<Vec<DownloadId>>,
     lists: Mutex<Vec<Vec<activity::Download>>>,
     moved: Mutex<Vec<PathBuf>>,
+    /// Calls of the service's `links_changed`.
+    links: AtomicUsize,
 }
 
 impl Hooks for Recorder {
@@ -195,6 +197,10 @@ impl Fixture {
         setup.library = library;
         setup.clock = Arc::clone(&clock) as Arc<dyn Clock>;
         setup.tracker = Some(TrackerKey::new("example-tracker").unwrap());
+        let links = Arc::clone(&recorder);
+        setup.links_changed = Arc::new(move || {
+            links.links.fetch_add(1, Ordering::SeqCst);
+        });
         let service = DownloadService::new(setup);
         Self {
             dir,
@@ -1092,6 +1098,108 @@ fn a_link_conflict_shows_until_the_user_keeps_the_link() {
         fx.service.keep_link(DownloadId::from_raw(9999)),
         Err(DownloadError::NotFound)
     ));
+}
+
+/// A conflicted download whose files went into a work linked to the
+/// tracker's entry 9, while it was picked for entry 4242.
+fn conflicted(seed: u8) -> (Fixture, DownloadId, WorkId, TrackerKey) {
+    use domain::library::{ChapterFile, ContentHash, ScannedChapter, ScannedLibrary, ScannedWork};
+    let (fx, id) = seeding_download(Fixture::new(), seed);
+    fx.store
+        .upsert_library(
+            ScannedLibrary {
+                folder: fx.manga(),
+                works: vec![ScannedWork {
+                    path: PathBuf::from("Example Manga"),
+                    title: "Example Manga".into(),
+                    kind: MediaKind::Manga,
+                    chapters: vec![ScannedChapter {
+                        volume: Number::whole(1),
+                        number: Number::whole(1),
+                        title: None,
+                        file: ChapterFile {
+                            path: PathBuf::from("Example Manga/Example Manga v01.cbz"),
+                            size: 10,
+                            modified: Timestamp::from_millis(1),
+                            hash: ContentHash::from_bytes([seed; 32]),
+                        },
+                    }],
+                }],
+            },
+            Timestamp::from_millis(3),
+        )
+        .unwrap();
+    let work = fx.store.works(None).unwrap()[0].id;
+    fx.store.download_set_work(id, work).unwrap();
+    let tracker = TrackerKey::new("example-tracker").unwrap();
+    fx.store
+        .set_link(domain::tracker::TrackerLink {
+            work,
+            tracker: tracker.clone(),
+            remote_id: convert::to_domain_remote(RemoteId(9)),
+            status: Some(domain::tracker::ListStatus::Current),
+            score: None,
+            remote_progress: Some(3),
+            synced_at: None,
+        })
+        .unwrap();
+    fx.service.note_conflict(id);
+    (fx, id, work, tracker)
+}
+
+#[test]
+fn a_link_conflict_can_link_the_work_to_the_picked_entry() {
+    let (fx, id, work, tracker) = conflicted(78);
+    // Through the trait the Downloads screen calls.
+    let control: &dyn DownloadControl = &*fx.service;
+    control.settle_link(id, LinkChoice::Picked).unwrap();
+    let link = fx.store.link(work, &tracker).unwrap().expect("linked");
+    assert_eq!(link.remote_id, convert::to_domain_remote(RemoteId(4242)));
+    assert_eq!(
+        (link.status, link.remote_progress),
+        (None, None),
+        "the old entry's state does not carry over"
+    );
+    assert!(!fx.stored(id).link_conflict);
+    assert_eq!(
+        fx.recorder.links.load(Ordering::SeqCst),
+        1,
+        "library read again"
+    );
+}
+
+#[test]
+fn a_link_conflict_can_unlink_the_work_or_keep_it() {
+    let (fx, id, work, tracker) = conflicted(79);
+    fx.service.settle_link(id, LinkChoice::Keep).unwrap();
+    assert_eq!(
+        fx.store.link(work, &tracker).unwrap().map(|l| l.remote_id),
+        Some(convert::to_domain_remote(RemoteId(9))),
+        "kept"
+    );
+    assert!(!fx.stored(id).link_conflict);
+    assert_eq!(
+        fx.recorder.links.load(Ordering::SeqCst),
+        0,
+        "nothing changed"
+    );
+    fx.service.note_conflict(id);
+    fx.service.settle_link(id, LinkChoice::Unlink).unwrap();
+    assert_eq!(fx.store.link(work, &tracker).unwrap(), None);
+    assert!(
+        fx.store.auto_link_off(&tracker).unwrap().contains(&work),
+        "sync does not link it again by title"
+    );
+    assert!(!fx.stored(id).link_conflict);
+    assert_eq!(fx.recorder.links.load(Ordering::SeqCst), 1);
+    // Without a work there is nothing to link.
+    let (fx, other) = seeding_download(Fixture::new(), 80);
+    fx.service.note_conflict(other);
+    assert!(matches!(
+        fx.service.settle_link(other, LinkChoice::Picked),
+        Err(DownloadError::NotFound)
+    ));
+    assert!(fx.stored(other).link_conflict, "still shown");
 }
 
 /// Placement does not run again for a placed download, so the conflict
@@ -2137,6 +2245,7 @@ fn the_engines_own_words_never_reach_the_user() {
         EngineError::MetadataTimeout,
         EngineError::Cancelled,
         EngineError::Mismatch("metainfo"),
+        EngineError::PrivateMismatch,
         EngineError::AlreadyAdded,
         EngineError::NotFound,
         EngineError::InvalidSelection,
@@ -2195,6 +2304,11 @@ fn the_engines_own_words_never_reach_the_user() {
     let timeout = DownloadError::Engine(EngineError::MetadataTimeout).message(&en);
     let no_peers = DownloadError::Engine(EngineError::NoPeerSource).message(&en);
     assert_ne!(timeout, no_peers);
+    // A private flag read wrongly is not a damaged torrent.
+    assert_ne!(
+        DownloadError::Engine(EngineError::PrivateMismatch).message(&en),
+        DownloadError::Engine(EngineError::Mismatch("file list")).message(&en)
+    );
     assert!(
         DownloadError::Engine(EngineError::NoSpace {
             needed: 2 << 30,

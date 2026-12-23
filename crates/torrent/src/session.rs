@@ -18,6 +18,12 @@
 //!   ([the engine root](crate#the-engine-root));
 //! - local service discovery off; `UPnP` only with a listener and the
 //!   setting on; no listener unless [`Listen::On`];
+//! - private torrents (BEP 27) as librqbit reads them: no DHT, local
+//!   discovery or peer exchange for them, and only their own first
+//!   tracker. Every add checks that librqbit read the flag as
+//!   [`Metainfo::private`] says, and refuses the torrent otherwise. A
+//!   magnet link has no flag, so its metadata may be looked up on DHT,
+//!   when on, before the flag is known;
 //! - unless [`NetworkSettings::allow_lan`], a blocklist of every local
 //!   and private network ([`domain::net::is_local_ip`]), so peers there
 //!   are neither called nor let in, wherever their address came from:
@@ -599,20 +605,33 @@ impl Engine for Session {
     }
 
     fn subscribe(&self) -> async_channel::Receiver<Vec<Stats>> {
-        let rx = self
-            .shared
-            .subscribers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .add();
-        // The first snapshot at once, not at the next tick.
-        let stats = self.stats();
-        self.shared
-            .subscribers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .publish(&stats);
-        rx
+        // The first snapshot at once, not at the next tick. Taken, and
+        // the receiver added, under the engine's lock, as every tick
+        // publishes: a tick's older snapshot cannot reach the new
+        // receiver after this one.
+        let added = self.with_session(|shared| async move {
+            let mut inner = shared.inner.lock().await;
+            let stats = if inner.stopped {
+                Vec::new()
+            } else {
+                tick(&shared, &mut inner).await;
+                snapshot(&inner)
+            };
+            let mut subscribers = shared
+                .subscribers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let rx = subscribers.add();
+            subscribers.publish(&stats);
+            Ok(rx)
+        });
+        added.unwrap_or_else(|_| {
+            self.shared
+                .subscribers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .add()
+        })
     }
 
     fn network(&self) -> NetworkSettings {
@@ -966,18 +985,51 @@ async fn add_to_session(
         AddTorrentResponse::AlreadyManaged(..) => return Err(EngineError::AlreadyAdded),
         AddTorrentResponse::ListOnly(_) => return Err(EngineError::Mismatch("add response")),
     };
-    let checks = handle.info_hash() == id
-        && handle.output_folder() == folder.as_path()
-        && handle
-            .with_metadata(|m| same_files(&m.info, &saved.metainfo))
-            .unwrap_or(false);
-    if !checks {
+    let checked = added_as_saved(
+        handle.info_hash() == id,
+        handle.output_folder() == folder.as_path(),
+        handle
+            .with_metadata(|m| {
+                (
+                    same_files(&m.info, &saved.metainfo),
+                    m.info.info().private == saved.metainfo.private,
+                )
+            })
+            .ok(),
+    );
+    if let Err(e) = checked {
         let _ = session
             .delete(TorrentIdOrHash::Id(handle.id()), false)
             .await;
-        return Err(EngineError::Mismatch("file list"));
+        return Err(e);
     }
     Ok(handle)
+}
+
+/// Whether the torrent the engine added is the one saved: the same info
+/// hash and folder, and, once its metadata is there, the same files and
+/// private flag (`files_private`). Each mismatch names what differs.
+fn added_as_saved(
+    hash: bool,
+    folder: bool,
+    files_private: Option<(bool, bool)>,
+) -> Result<(), EngineError> {
+    if !hash {
+        return Err(EngineError::Mismatch("info hash"));
+    }
+    if !folder {
+        return Err(EngineError::Mismatch("folder"));
+    }
+    match files_private {
+        None => Err(EngineError::Mismatch("metadata")),
+        Some((false, _)) => Err(EngineError::Mismatch("file list")),
+        // librqbit keeps a private torrent (BEP 27) off DHT, local
+        // service discovery and peer exchange, and announces it only to
+        // its own trackers, by the flag it read itself: it must be the
+        // one we read.
+        Some((true, false)) => Err(EngineError::PrivateMismatch),
+        Some((true, true)) => Ok(()),
+    }
 }
 
 async fn inspect(
@@ -1141,7 +1193,9 @@ fn entry_stats(info_hash: InfoHash, entry: &Entry, default: SeedLimits) -> Stats
         peers: 0,
         seeders: 0,
         seeding_time: saved.map_or(Duration::ZERO, |s| s.seeding),
-        seed_limits: saved.and_then(|s| s.limits).unwrap_or(default),
+        seed_limits: saved.map_or(default, |s| s.limits_or(default)),
+        private: saved.is_some_and(|s| s.metainfo.private),
+        ratio_waived: saved.is_some_and(|s| s.ratio_waived(default)),
     };
     if let Some(end) = saved.and_then(|s| s.finished)
         && entry.failure.is_none()
@@ -1235,7 +1289,7 @@ async fn tick(shared: &Shared, inner: &mut Inner) {
         let complete = size > 0 && have >= size;
         let end = (complete && matches!(state, TorrentState::Seeding | TorrentState::Paused))
             .then(|| {
-                let limits = saved.limits.unwrap_or(default);
+                let limits = saved.limits_or(default);
                 seeding_done(&limits, saved.uploaded, size, saved.seeding)
             })
             .flatten();
@@ -1325,7 +1379,7 @@ async fn tick_loop(shared: Arc<Shared>, every: Duration) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        let stats = {
+        {
             let mut inner = shared.inner.lock().await;
             if inner.stopped {
                 return;
@@ -1338,21 +1392,17 @@ async fn tick_loop(shared: Arc<Shared>, every: Duration) {
                 panic!("a tick panicked, as the test asked");
             }
             tick(&shared, &mut inner).await;
-            let wanted = !shared
+            // Published under the engine's lock, as `subscribe` publishes
+            // its first snapshot: readers get snapshots in the order they
+            // were taken, never an older one last.
+            let mut subscribers = shared
                 .subscribers
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty();
-            if !wanted {
-                continue;
+                .unwrap_or_else(PoisonError::into_inner);
+            if !subscribers.is_empty() {
+                subscribers.publish(&snapshot(&inner));
             }
-            snapshot(&inner)
-        };
-        shared
-            .subscribers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .publish(&stats);
+        }
     }
 }
 
@@ -1363,6 +1413,37 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::atomic::Ordering;
     use std::time::Instant;
+
+    /// An added torrent that is not the saved one says what differs: a
+    /// private flag read otherwise is its own error, not the file list.
+    #[test]
+    fn an_added_torrent_names_what_differs_from_the_saved_one() {
+        assert_eq!(added_as_saved(true, true, Some((true, true))), Ok(()));
+        assert_eq!(
+            added_as_saved(true, true, Some((true, false))),
+            Err(EngineError::PrivateMismatch)
+        );
+        assert_eq!(
+            added_as_saved(true, true, Some((false, true))),
+            Err(EngineError::Mismatch("file list"))
+        );
+        assert_eq!(
+            added_as_saved(true, true, Some((false, false))),
+            Err(EngineError::Mismatch("file list"))
+        );
+        assert_eq!(
+            added_as_saved(true, true, None),
+            Err(EngineError::Mismatch("metadata"))
+        );
+        assert_eq!(
+            added_as_saved(true, false, Some((true, true))),
+            Err(EngineError::Mismatch("folder"))
+        );
+        assert_eq!(
+            added_as_saved(false, true, Some((true, true))),
+            Err(EngineError::Mismatch("info hash"))
+        );
+    }
 
     fn offline() -> NetworkSettings {
         NetworkSettings {

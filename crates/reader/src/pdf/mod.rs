@@ -32,7 +32,7 @@ use std::io::{Cursor, Read};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -110,6 +110,8 @@ struct Shared {
     /// The pages the reader wants, and a count of how often it said so.
     wanted: Mutex<Range<usize>>,
     wanted_generation: AtomicU64,
+    /// By page: rendered from vector content when last read.
+    rendered: Vec<AtomicBool>,
 }
 
 impl PdfSource {
@@ -201,6 +203,7 @@ impl PdfSource {
                 pool: Arc::clone(&POOL),
                 wanted: Mutex::new(0..usize::MAX),
                 wanted_generation: AtomicU64::new(0),
+                rendered: (0..count).map(|_| AtomicBool::new(false)).collect(),
             }),
             pages,
         })
@@ -239,7 +242,9 @@ impl PdfSource {
     fn read(&self, index: usize, target: TargetSize) -> Result<Vec<u8>, ReaderError> {
         check_index(index, self.pages.len())?;
         let asked = self.shared.wanted_generation.load(Ordering::SeqCst);
-        match self.shared.extract(index)? {
+        let extracted = self.shared.extract(index)?;
+        self.shared.rendered[index].store(extracted.is_none(), Ordering::SeqCst);
+        match extracted {
             Some(Extracted::Jpeg(bytes)) => Ok(bytes),
             Some(Extracted::Pixels {
                 width,
@@ -450,6 +455,13 @@ impl PageSource for PdfSource {
 
     fn read_page_at(&self, index: usize, target: TargetSize) -> Result<Vec<u8>, ReaderError> {
         self.read(index, target)
+    }
+
+    fn renders_page(&self, index: usize) -> bool {
+        self.shared
+            .rendered
+            .get(index)
+            .is_some_and(|r| r.load(Ordering::SeqCst))
     }
 
     fn want(&self, pages: Range<usize>) {

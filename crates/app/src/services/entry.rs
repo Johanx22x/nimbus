@@ -581,8 +581,13 @@ impl Services {
     }
 
     /// Notes the tracker's cover of `key` as a page showed it, for
-    /// [`Services::work_cover`].
-    pub fn note_cover(&mut self, key: WorkKey, cover: Option<tracker::ImageUrl>) {
+    /// [`Services::work_cover`], and keeps it with the link of each local
+    /// work linked to `key`, so the library shows it after a restart too,
+    /// with the entry off the lists.
+    pub fn note_cover(&mut self, key: WorkKey, cover: Option<tracker::ImageUrl>, cx: &gpui::App) {
+        if let Some(url) = &cover {
+            self.keep_link_cover(key, url, cx);
+        }
         match cover {
             Some(url) => {
                 self.known_covers.insert(key, url);
@@ -591,6 +596,47 @@ impl Services {
                 self.known_covers.remove(&key);
             }
         }
+    }
+
+    /// Writes `url` as the cover kept with the link of each local work
+    /// linked to `key` that does not keep it yet, off the UI thread. The
+    /// lists' cover of the entry wins: with one, a pass keeps that, and
+    /// a page's own pick, which may differ, is not written over it, so
+    /// visits and passes do not keep rewriting it.
+    fn keep_link_cover(&self, key: WorkKey, url: &tracker::ImageUrl, cx: &gpui::App) {
+        let (Some(store), Some(tracker)) = (self.store.clone(), self.tracker_key.clone()) else {
+            return;
+        };
+        let listed_cover = self
+            .remote
+            .entries
+            .iter()
+            .any(|e| e.media.kind == key.kind && e.media.id == key.id && e.cover.is_some());
+        if listed_cover {
+            return;
+        }
+        let remote = convert::to_domain_remote(key.id);
+        let covers: Vec<_> = self
+            .local()
+            .works
+            .iter()
+            .filter(|w| {
+                convert::to_remote_kind(w.work.kind) == key.kind
+                    && w.link.as_ref().is_some_and(|l| l.remote_id == remote)
+                    && w.link_cover.as_ref() != Some(url)
+            })
+            .map(|w| (w.work.id, remote.clone(), Some(url.as_str().to_owned())))
+            .collect();
+        if covers.is_empty() {
+            return;
+        }
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(e) = store.set_link_covers(&tracker, covers) {
+                    tracing::warn!("cannot keep the tracker's cover with its link: {e}");
+                }
+            })
+            .detach();
     }
 
     /// The tracker's cover of `key`: from the lists, a work being added,
@@ -652,7 +698,8 @@ impl Services {
                 let by_work = work.and_then(|id| find(Key::Local(id)));
                 let url = remote
                     .and_then(|key| self.work_cover(key))
-                    .or_else(|| by_work.and_then(|i| i.list_cover().cloned()));
+                    .or_else(|| by_work.and_then(|i| i.tracker_cover().cloned()))
+                    .or_else(|| by_entry.and_then(|i| i.tracker_cover().cloned()));
                 let file = by_work
                     .and_then(|i| i.cover.clone())
                     .or_else(|| by_entry.and_then(|i| i.cover.clone()));

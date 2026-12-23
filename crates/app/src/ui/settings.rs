@@ -91,7 +91,20 @@ pub struct SettingsView {
     feeds: Entity<FeedsView>,
     network: Entity<NetworkView>,
     scroll: SmoothScrollHandle,
+    /// Whether RAR, 7z and tar archives are repacked without a sandbox
+    /// (ADR 0028); blocks, so asked off the UI thread once Library is
+    /// first shown.
+    unsandboxed_check: fn() -> bool,
+    /// What [`Self::unsandboxed_check`] said; `None` until it answers.
+    unsandboxed: Option<bool>,
+    unsandboxed_task: Option<gpui::Task<()>>,
 }
+
+/// The real check, outside tests: they must not run the system's tools.
+#[cfg(not(test))]
+const UNSANDBOXED: fn() -> bool = crate::services::repack::Repacker::unsandboxed;
+#[cfg(test)]
+const UNSANDBOXED: fn() -> bool = || false;
 
 impl SettingsView {
     /// The screen, showing the shared account panel, folder editor and
@@ -115,7 +128,56 @@ impl SettingsView {
             feeds,
             network,
             scroll: SmoothScrollHandle::new(),
+            unsandboxed_check: UNSANDBOXED,
+            unsandboxed: None,
+            unsandboxed_task: None,
         }
+    }
+
+    /// Replaces the sandbox check, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_unsandboxed_check(&mut self, check: fn() -> bool) {
+        self.unsandboxed_check = check;
+    }
+
+    /// Asks once, off the UI thread, whether archives are repacked
+    /// without a sandbox.
+    fn check_sandbox(&mut self, cx: &mut Context<Self>) {
+        if self.unsandboxed.is_some() || self.unsandboxed_task.is_some() {
+            return;
+        }
+        let check = self.unsandboxed_check;
+        let answer = cx.background_spawn(async move { check() });
+        self.unsandboxed_task = Some(cx.spawn(async move |this, cx| {
+            let unsandboxed = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.unsandboxed = Some(unsandboxed);
+                this.unsandboxed_task = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Settings → Library: the folders, and one line when archives are
+    /// repacked without a sandbox.
+    fn library(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.check_sandbox(cx);
+        let theme = Theme::get(cx).clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.md)
+            .child(Self::title(cx.t("settings-library"), cx))
+            .child(self.folders.clone())
+            .when(self.unsandboxed == Some(true), |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "settings-repack-unsandboxed".into())
+                        .text_color(theme.colors.text_muted)
+                        .child(cx.t("settings-repack-unsandboxed")),
+                )
+            })
+            .into_any_element()
     }
 
     /// The feeds list.
@@ -538,13 +600,7 @@ impl SettingsView {
         let beside = cb.width >= NAV_WIDTH + NAV_GAP + SECTION_MIN;
         let body = match self.section {
             Section::Tracker => self.tracker(cx),
-            Section::Library => div()
-                .flex()
-                .flex_col()
-                .gap(theme.spacing.md)
-                .child(Self::title(cx.t("settings-library"), cx))
-                .child(self.folders.clone())
-                .into_any_element(),
+            Section::Library => self.library(cx),
             Section::Reader => Self::reader(cx),
             Section::Player => Self::later("settings-player", cx),
             Section::Feeds => div()
