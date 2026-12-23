@@ -45,7 +45,7 @@
 //!     fourcc: Fourcc::ABGR8888,
 //!     modifier: Modifier(0x0300_0000_00e0_8014),
 //! }]);
-//! let mut pool = BufferPool::new(&context, None, PoolConfig::new(1920, 1080, 3)?, &allow, Generation(1))?;
+//! let mut pool = BufferPool::new(&context, None, PoolConfig::new(1920, 1080, 3)?, &allow)?;
 //! loop {
 //!     rc.signal().wait(None)?;
 //!     if !rc.update()?.frame {
@@ -81,7 +81,7 @@ pub use format::{AllowList, DriverModifier, FormatModifier, Fourcc, Modifier, St
 pub use frame::{BufferLayout, BufferView, Frame, PlaneLayout, PoolConfig, PoolConfigError};
 pub use options::{ConfigPolicy, MpvOption, OptionError, OptionSet, OptionValue};
 pub use pool::BufferPool;
-pub use slots::{Generation, Release, SlotError, SlotId, SlotTable};
+pub use slots::{Generation, Release, Sequence, SlotError, SlotId, SlotTable};
 
 /// Everything that can fail in the render core.
 #[derive(Debug, thiserror::Error)]
@@ -129,6 +129,15 @@ pub enum Error {
     /// No EGL device for this render node initialised.
     #[error("no usable EGL device for {0:?}")]
     NoDevice(PathBuf),
+    /// The GBM device is on another GPU than the EGL display; both are
+    /// given as their sysfs device paths.
+    #[error("the GBM device ({gbm:?}) is not on the display's GPU ({display:?})")]
+    GpuMismatch {
+        /// The display's GPU.
+        display: PathBuf,
+        /// The GBM device's GPU.
+        gbm: PathBuf,
+    },
     /// This GPU's EGL display is already open in this process; open one
     /// [`Display`] per GPU and make every context on it.
     #[error("the EGL display for {0:?} is already open")]

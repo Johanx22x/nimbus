@@ -52,7 +52,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | directories | MIT OR Apache-2.0 | XDG paths: the database (`storage` crate) and app settings | in use (M1) |
 | toml | MIT OR Apache-2.0 | Config | in use (app settings) |
 | serde | MIT OR Apache-2.0 | Serialisation | in use (`tracker`, app) |
-| tracing, tracing-subscriber | MIT | Logs | in use (app) |
+| tracing, tracing-subscriber | MIT | Logs; tracing alone in `render` | in use (app, `render`) |
 | zbus | MIT | Single instance and link handoff over D-Bus (`org.freedesktop.Application`); reduce-motion preference from the Settings portal | in use (app) |
 | fluent-bundle, unic-langid | Apache-2.0 OR MIT | UI strings (Fluent) and language tags | in use (app) |
 | async-channel | Apache-2.0 OR MIT | Hands D-Bus, socket and worker events to the UI thread; the engine's stats stream; the player's events | in use (app, `torrent`, `player`) |

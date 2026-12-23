@@ -8,7 +8,8 @@
 //! [`crate::format::strategies`] on the first buffer, and keeps the first
 //! whose layout is on the allow-list; the other buffers are made the same
 //! way and must come out in the same layout. A resize is a new pool with
-//! the next [`Generation`].
+//! the next [`Generation`], which the pool takes from a process-wide
+//! counter.
 //!
 //! The loop is:
 //!
@@ -18,12 +19,13 @@
 //! ```
 
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::Error;
 use crate::ffi::{Context, FrameInfo, GbmDevice, RenderTarget};
 use crate::format::{AllowList, Strategy, strategies};
 use crate::frame::{BufferLayout, BufferView, Frame, PoolConfig};
-use crate::slots::{Generation, Release, SlotId, SlotTable};
+use crate::slots::{Generation, Release, Sequence, SlotId, SlotTable};
 
 /// Render targets and their slots.
 #[derive(Debug)]
@@ -31,8 +33,16 @@ pub struct BufferPool {
     targets: Vec<RenderTarget>,
     slots: SlotTable,
     layout: BufferLayout,
-    sequence: u64,
     strategy: Strategy,
+}
+
+/// The last generation handed out in this process.
+static GENERATION: AtomicU32 = AtomicU32::new(0);
+
+fn next_generation() -> Generation {
+    // Wrapping after 2^32 pools is harmless: releases that old are long
+    // gone.
+    Generation(GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1))
 }
 
 fn make(
@@ -65,7 +75,11 @@ impl BufferPool {
     /// that is on `allow` and renders here. `gbm` is needed only for the
     /// allocating strategies.
     ///
+    /// The pool takes the next [`Generation`] of the process: the caller
+    /// does not choose it, so two pools never share one.
+    ///
     /// # Errors
+    /// [`Error::GpuMismatch`] if `gbm` is on another GPU than `context`;
     /// [`Error::NoFormat`] with each strategy's failure when none works;
     /// [`Error::Buffer`] if a later buffer comes out in another layout.
     pub fn new(
@@ -73,11 +87,10 @@ impl BufferPool {
         gbm: Option<&GbmDevice>,
         config: PoolConfig,
         allow: &AllowList,
-        generation: Generation,
     ) -> Result<Self, Error> {
         let display = context.display();
         let tried = strategies(allow, |f| display.render_modifiers(f).unwrap_or_default());
-        Self::with_strategies(context, gbm, config, allow, generation, tried)
+        Self::with_strategies(context, gbm, config, allow, tried)
     }
 
     /// [`BufferPool::new`] with the strategies given.
@@ -86,9 +99,17 @@ impl BufferPool {
         gbm: Option<&GbmDevice>,
         config: PoolConfig,
         allow: &AllowList,
-        generation: Generation,
         tried: Vec<Strategy>,
     ) -> Result<Self, Error> {
+        if let Some(gbm) = gbm {
+            let display = context.display();
+            if gbm.device() != display.device() {
+                return Err(Error::GpuMismatch {
+                    display: display.device().to_owned(),
+                    gbm: gbm.device().to_owned(),
+                });
+            }
+        }
         let mut failures = Vec::new();
         let mut first = None;
         for strategy in tried {
@@ -112,9 +133,8 @@ impl BufferPool {
         }
         Ok(Self {
             targets,
-            slots: SlotTable::new(config.count(), generation),
+            slots: SlotTable::new(config.count(), next_generation()),
             layout,
-            sequence: 0,
             strategy,
         })
     }
@@ -170,11 +190,13 @@ impl BufferPool {
         self.slots.acquire()
     }
 
-    /// The render target of a slot.
+    /// The render target of a slot to render into.
     ///
     /// # Errors
-    /// No such slot.
+    /// No such slot, or it is not acquired: a buffer the consumer may be
+    /// reading, or one free for another frame, is never handed out.
     pub fn target(&self, slot: SlotId) -> Result<&RenderTarget, Error> {
+        self.slots.check_rendering(slot)?;
         Ok(self
             .targets
             .get(usize::from(slot.0))
@@ -192,9 +214,7 @@ impl BufferPool {
         fence: OwnedFd,
         info: Option<FrameInfo>,
     ) -> Result<Frame<'_>, Error> {
-        self.slots.submit(slot)?;
-        self.sequence += 1;
-        let sequence = self.sequence;
+        let sequence = self.slots.submit(slot)?;
         Ok(Frame {
             buffer: self.view(slot)?,
             fence,
@@ -212,11 +232,17 @@ impl BufferPool {
         Ok(self.slots.abandon(slot)?)
     }
 
-    /// The consumer let go of a buffer.
+    /// The consumer let go of frame `sequence`, in `slot` of
+    /// `generation`.
     ///
     /// # Errors
     /// A release of this generation that breaks the protocol.
-    pub fn release(&mut self, generation: Generation, slot: SlotId) -> Result<Release, Error> {
-        Ok(self.slots.release(generation, slot)?)
+    pub fn release(
+        &mut self,
+        generation: Generation,
+        slot: SlotId,
+        sequence: Sequence,
+    ) -> Result<Release, Error> {
+        Ok(self.slots.release(generation, slot, sequence)?)
     }
 }

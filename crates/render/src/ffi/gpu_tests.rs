@@ -28,11 +28,12 @@ use super::{
     Context, Display, Event, GbmDevice, Mpv, RenderContext, RenderOptions, RenderParams,
     RenderTarget,
 };
+use crate::device::sysfs_device;
 use crate::format::{AllowList, FormatModifier, Fourcc, Modifier, Strategy};
 use crate::frame::{BufferLayout, PoolConfig};
 use crate::options::{ConfigPolicy, OptionSet};
 use crate::pool::BufferPool;
-use crate::slots::Generation;
+use crate::slots::{Generation, Release, Sequence, SlotError};
 
 const W: u32 = 1920;
 const H: u32 = 1080;
@@ -41,9 +42,20 @@ fn node() -> PathBuf {
     let node = PathBuf::from(
         std::env::var("RENDER_TEST_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into()),
     );
-    // The owner's iGPU must never get these buffers (S5 rules).
-    assert_ne!(node, Path::new("/dev/dri/renderD129"), "not on the iGPU");
+    assert!(!is_the_igpu(&node), "{} is the iGPU", node.display());
     node
+}
+
+/// The owner's Intel iGPU must never get these buffers (S5 rules), under
+/// any name: a link (`/dev/dri/by-path/...`), its primary node, or
+/// another node of the same PCI device.
+fn is_the_igpu(node: &Path) -> bool {
+    let igpu = Path::new("/dev/dri/renderD129");
+    let canonical = |p: &Path| std::fs::canonicalize(p).ok();
+    let same_node = canonical(node).is_some() && canonical(node) == canonical(igpu);
+    let same_gpu = sysfs_device(node).is_some() && sysfs_device(node) == sysfs_device(igpu);
+    // Unresolvable: refuse, it cannot be shown not to be the iGPU.
+    canonical(node).is_none() || same_node || same_gpu
 }
 
 /// Generates the quadrant file once.
@@ -54,7 +66,9 @@ fn media() -> PathBuf {
     if out.exists() {
         return out;
     }
-    let tmp = dir.join("quad-1080p30.part.mkv");
+    // Tests run in parallel processes: each writes its own file, and the
+    // first rename wins.
+    let tmp = dir.join(format!("quad-1080p30.{}.part.mkv", std::process::id()));
     let colour = |c: &str| format!("color=c={c}:s=960x540:r=30:d=2");
     for encoder in [
         ["-c:v", "hevc_nvenc", "-cq", "20"],
@@ -85,8 +99,12 @@ fn media() -> PathBuf {
             .status()
             .expect("ffmpeg runs");
         if status.success() {
-            std::fs::rename(&tmp, &out).unwrap();
-            return out;
+            let renamed = std::fs::rename(&tmp, &out);
+            let _ = std::fs::remove_file(&tmp);
+            if renamed.is_ok() || out.exists() {
+                return out;
+            }
+            renamed.unwrap();
         }
     }
     panic!("ffmpeg could not make the test media");
@@ -97,6 +115,28 @@ fn fd_kind(fd: BorrowedFd<'_>) -> String {
         .unwrap()
         .display()
         .to_string()
+}
+
+/// Whether an fd has `FD_CLOEXEC`, from `/proc/self/fdinfo` (the
+/// `flags` line, octal, with `O_CLOEXEC` = `02000000`).
+fn is_cloexec(fd: BorrowedFd<'_>) -> bool {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).unwrap();
+    let flags = info
+        .lines()
+        .find_map(|l| l.strip_prefix("flags:"))
+        .map(|v| u32::from_str_radix(v.trim(), 8).unwrap())
+        .unwrap();
+    flags & 0o2_000_000 != 0
+}
+
+/// Every plane fd of the pool is close-on-exec: the helper may start
+/// processes (mpv does), which must not inherit the buffers.
+fn check_cloexec(pool: &BufferPool) {
+    for b in pool.buffers() {
+        for fd in &b.fds {
+            assert!(is_cloexec(*fd), "a dmabuf fd is close-on-exec");
+        }
+    }
 }
 
 fn wait_fence(fence: &OwnedFd) {
@@ -202,14 +242,8 @@ fn gpu_linear_is_never_rendered_where_the_driver_only_samples_it() {
         fourcc: Fourcc::ABGR8888,
         modifier: Modifier::LINEAR,
     }]);
-    let err = BufferPool::new(
-        &ctx,
-        Some(&gbm),
-        PoolConfig::new(W, H, 3).unwrap(),
-        &allow,
-        Generation(1),
-    )
-    .unwrap_err();
+    let err =
+        BufferPool::new(&ctx, Some(&gbm), PoolConfig::new(W, H, 3).unwrap(), &allow).unwrap_err();
     // Only the export was tried, and its tiled layout was refused.
     match err {
         crate::Error::NoFormat(why) => assert_eq!(why.len(), 1, "{why:?}"),
@@ -235,21 +269,23 @@ fn play_and_read_back(strategy: fn(&BufferLayout) -> Option<Strategy>) {
     let gbm = GbmDevice::open(&node).unwrap();
     let allow = renderable(&display, Fourcc::ABGR8888);
     let config = PoolConfig::new(W, H, 3).unwrap();
-    let mut pool = BufferPool::new(&ctx, Some(&gbm), config, &allow, Generation(1)).unwrap();
+    let mut pool = BufferPool::new(&ctx, Some(&gbm), config, &allow).unwrap();
+    let first_generation = pool.generation();
     if let Some(s) = strategy(pool.layout()) {
         drop(pool);
-        pool = BufferPool::with_strategies(
-            &ctx,
-            Some(&gbm),
-            config,
-            &allow,
-            Generation(2),
-            vec![s.clone()],
-        )
-        .unwrap();
+        pool =
+            BufferPool::with_strategies(&ctx, Some(&gbm), config, &allow, vec![s.clone()]).unwrap();
         assert_eq!(pool.strategy(), &s);
+        // A new pool, a new generation, chosen by the pool.
+        assert_ne!(pool.generation(), first_generation);
     }
+    check_cloexec(&pool);
     assert_eq!(pool.buffers().len(), 3);
+    // Nothing is acquired yet: no target to render into.
+    assert!(matches!(
+        pool.target(crate::slots::SlotId(0)),
+        Err(crate::Error::Slot(SlotError::NotRendering(_)))
+    ));
     for b in pool.buffers() {
         check_layout(b.layout, &b.fds);
     }
@@ -311,7 +347,7 @@ fn play_and_read_back(strategy: fn(&BufferLayout) -> Option<Strategy>) {
     let mut checked = false;
     let mut pending_at_dup = 0;
     let mut hwdec = None;
-    while !(checked && hwdec.is_some()) {
+    while !(checked && hwdec.is_some() && frames >= 30) {
         assert!(
             Instant::now() < deadline,
             "frames {frames}, checked {checked}, hwdec {hwdec:?}"
@@ -331,7 +367,10 @@ fn play_and_read_back(strategy: fn(&BufferLayout) -> Option<Strategy>) {
         let info = rc.next_frame_info().unwrap();
         rc.render(pool.target(slot).unwrap(), RenderOptions::default())
             .unwrap();
+        // GL reads are ordered after the render in the same context.
+        let ours = (frames == 9).then(|| pool.target(slot).unwrap().read_rgba().unwrap());
         let fence = ctx.fence().unwrap();
+        assert!(is_cloexec(fence.as_fd()), "the fence is close-on-exec");
         {
             let mut pf = [PollFd::new(&fence, PollFlags::IN)];
             let zero = rustix::event::Timespec {
@@ -344,18 +383,23 @@ fn play_and_read_back(strategy: fn(&BufferLayout) -> Option<Strategy>) {
         }
         let frame = pool.submit(slot, fence, info).unwrap();
         frames += 1;
-        assert_eq!(frame.sequence, frames);
+        assert_eq!(frame.sequence, Sequence(frames));
+        let sequence = frame.sequence;
         assert_eq!(frame.buffer.slot, slot);
         assert_eq!(fd_kind(frame.fence.as_fd()), "anon_inode:sync_file");
         wait_fence(&frame.fence);
-        if frames == 10 {
+        if let Some(ours) = ours {
             // The consumer's view: only the fds and the layout.
             let imported =
                 RenderTarget::import(&ctx2, frame.buffer.layout.clone(), dup(&frame.buffer.fds))
                     .unwrap();
             let theirs = imported.read_rgba().unwrap();
             drop(frame);
-            let ours = pool.target(slot).unwrap().read_rgba().unwrap();
+            // A presented buffer is not handed out for rendering.
+            assert!(matches!(
+                pool.target(slot),
+                Err(crate::Error::Slot(SlotError::NotRendering(_)))
+            ));
             assert!(
                 theirs == ours,
                 "the importer reads what the producer rendered"
@@ -366,10 +410,13 @@ fn play_and_read_back(strategy: fn(&BufferLayout) -> Option<Strategy>) {
             drop(frame);
         }
         assert_eq!(
-            pool.release(Generation(99), slot).unwrap(),
-            crate::slots::Release::Stale
+            pool.release(Generation(u32::MAX), slot, sequence).unwrap(),
+            Release::Stale
         );
-        pool.release(pool.generation(), slot).unwrap();
+        assert_eq!(
+            pool.release(pool.generation(), slot, sequence).unwrap(),
+            Release::Freed
+        );
         rc.report_swap();
     }
     stop.store(true, Ordering::Relaxed);
@@ -407,6 +454,41 @@ fn gpu_gbm_pool_plays_and_reads_back_too() {
             modifiers: vec![l.modifier],
         })
     });
+}
+
+#[test]
+#[ignore = "needs the NVIDIA GPU; see the module docs"]
+fn gpu_a_gbm_device_on_another_gpu_is_refused() {
+    let display = Display::open(&node()).unwrap();
+    let ctx = display.create_context().unwrap();
+    let mut gbm = GbmDevice::open(&node()).unwrap();
+    assert_eq!(gbm.device(), display.device());
+    let allow = renderable(&display, Fourcc::ABGR8888);
+    let config = PoolConfig::new(64, 64, 3).unwrap();
+    BufferPool::new(&ctx, Some(&gbm), config, &allow).unwrap();
+    // As if it were opened on another GPU (never the iGPU for real).
+    gbm.device = PathBuf::from("/sys/devices/pci0000:00/0000:00:02.0");
+    let err = BufferPool::new(&ctx, Some(&gbm), config, &allow).unwrap_err();
+    assert!(matches!(err, crate::Error::GpuMismatch { .. }), "{err}");
+}
+
+#[test]
+fn the_igpu_is_refused_under_any_name() {
+    assert!(is_the_igpu(Path::new("/dev/dri/renderD129")));
+    assert!(is_the_igpu(Path::new("/dev/dri/../dri/renderD129")));
+    assert!(is_the_igpu(Path::new("/dev/dri/no-such-node")));
+    if Path::new("/dev/dri/renderD128").exists() && Path::new("/dev/dri/renderD129").exists() {
+        assert!(!is_the_igpu(Path::new("/dev/dri/renderD128")));
+    }
+    if let Ok(entries) = std::fs::read_dir("/dev/dri/by-path") {
+        for e in entries.flatten() {
+            if std::fs::canonicalize(e.path()).ok().as_deref()
+                == Some(Path::new("/dev/dri/renderD129"))
+            {
+                assert!(is_the_igpu(&e.path()), "{}", e.path().display());
+            }
+        }
+    }
 }
 
 #[test]

@@ -20,6 +20,9 @@ publish.workspace = true
 # writes to, poll on fences, lseek on dmabufs. Already in the tree.
 rustix = { version = "1", default-features = false, features = ["event", "fs", "std"] }
 thiserror = "2.0.21"
+# The one log line when a teardown has to leak GPU objects. Already in
+# the tree (app).
+tracing = "0.1"
 
 [dev-dependencies]
 proptest = "1.12.0"

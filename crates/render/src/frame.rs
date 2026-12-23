@@ -26,7 +26,7 @@
 use std::os::fd::{BorrowedFd, OwnedFd};
 
 use crate::format::{Fourcc, Modifier};
-use crate::slots::{Generation, SlotId};
+use crate::slots::{Generation, Sequence, SlotId};
 
 /// One plane of a buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,8 +75,9 @@ pub struct Frame<'a> {
     /// A `sync_file` that signals when the GPU has finished the frame
     /// (`EGL_ANDROID_native_fence_sync`).
     pub fence: OwnedFd,
-    /// Counts the frames the pool has submitted, from 1.
-    pub sequence: u64,
+    /// Counts the frames the pool has submitted, from 1; the consumer's
+    /// release names it.
+    pub sequence: Sequence,
     /// When mpv wants the frame on screen, in microseconds of
     /// `mpv_get_time_us`; `None` when mpv gives none (redraws, display
     /// sync modes).

@@ -63,6 +63,21 @@ const REQUIRED: [&str; 7] = [
     "EGL_ANDROID_native_fence_sync",
 ];
 
+/// Sets `FD_CLOEXEC` on an fd a driver made.
+///
+/// NVIDIA's EGL export (620.85) gives dmabuf fds without it (checked by
+/// the GPU tests through `/proc/self/fdinfo`), and mpv starts processes:
+/// without the flag they would inherit every buffer. There is a window
+/// between the driver making the fd and this call in which another
+/// thread's `fork` and `exec` could still inherit it; no driver API here
+/// takes a flag to close it.
+pub(crate) fn set_cloexec(fd: &OwnedFd) -> Result<(), Error> {
+    rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC).map_err(|e| Error::Os {
+        call: "fcntl(F_SETFD, FD_CLOEXEC)",
+        source: e.into(),
+    })
+}
+
 fn egl_error(call: &'static str) -> Error {
     // SAFETY: eglGetError has no preconditions.
     let code = unsafe { sys::eglGetError() };
@@ -158,6 +173,8 @@ pub(crate) struct DisplayInner {
     pub(crate) dpy: Ptr,
     pub(crate) ext: EglExt,
     node: PathBuf,
+    /// The GPU, as its canonical sysfs device path.
+    device: PathBuf,
     vendor: String,
     extensions: String,
 }
@@ -227,7 +244,7 @@ impl Display {
             .collect();
         let mut last = Error::NoDevice(node.to_owned());
         for i in matching_devices(&nodes, &wanted, sysfs_device) {
-            match Self::init(ext, devices[i], node) {
+            match Self::init(ext, devices[i], node, &wanted) {
                 // Open already: a later listing of the same GPU would only
                 // fail for another reason and hide this one.
                 r @ (Ok(_) | Err(Error::AlreadyOpen(_))) => return r,
@@ -237,7 +254,7 @@ impl Display {
         Err(last)
     }
 
-    fn init(ext: EglExt, device: Ptr, node: &Path) -> Result<Self, Error> {
+    fn init(ext: EglExt, device: Ptr, node: &Path, gpu: &Path) -> Result<Self, Error> {
         let attribs = [sys::EGL_NONE];
         // SAFETY: device is an EGLDeviceEXT from eglQueryDevicesEXT and the
         // attribute list is terminated.
@@ -267,6 +284,7 @@ impl Display {
             dpy,
             ext,
             node: node.to_owned(),
+            device: gpu.to_owned(),
             vendor: String::new(),
             extensions: String::new(),
         };
@@ -291,6 +309,12 @@ impl Display {
     #[must_use]
     pub fn node(&self) -> &Path {
         &self.inner.node
+    }
+
+    /// The GPU, as its canonical sysfs device path.
+    #[must_use]
+    pub fn device(&self) -> &Path {
+        &self.inner.device
     }
 
     /// `EGL_VENDOR`.
@@ -524,6 +548,8 @@ impl Context {
             return Err(e);
         }
         // SAFETY: a new fd from eglDupNativeFenceFDANDROID, owned by no one.
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        set_cloexec(&fd)?;
+        Ok(fd)
     }
 }

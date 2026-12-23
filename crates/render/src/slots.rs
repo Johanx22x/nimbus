@@ -13,13 +13,20 @@
 //! *Presented* means the consumer (Teno, then the compositor) may still be
 //! reading the buffer; only the consumer's release frees it. Without
 //! explicit sync on niri, `wl_buffer.release` is that signal (plan,
-//! option 2b).
+//! option 2b). Only a slot in *Rendering* may be rendered into
+//! ([`SlotTable::check_rendering`]).
+//!
+//! Every submit gets the next [`Sequence`], and a release names the
+//! sequence of the frame it releases. So a late duplicate release of an
+//! earlier frame cannot free the slot once it holds a newer frame: it is
+//! [`Release::Stale`] and ignored.
 //!
 //! A pool is reallocated on every resize, so a release can arrive for a
 //! buffer of the pool before. Each pool has a [`Generation`]; a release
-//! for another generation is [`Release::Stale`] and ignored, while a
-//! release of the current generation that does not match a presented
-//! slot is a [`SlotError`]: the consumer broke the protocol.
+//! for another generation is also [`Release::Stale`]. A release of the
+//! current generation that cannot be right (a slot that does not exist,
+//! a sequence never sent, the same frame released twice) is a
+//! [`SlotError`]: the consumer broke the protocol.
 //!
 //! Free slots are handed out oldest-released first, so the buffer the
 //! compositor let go of last is the last to be overwritten.
@@ -40,6 +47,10 @@ pub struct SlotId(pub u8);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Generation(pub u32);
 
+/// The number of a submitted frame within its pool, from 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Sequence(pub u64);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Free,
@@ -53,13 +64,15 @@ pub enum SlotError {
     /// No such slot in this pool.
     #[error("no slot {0:?} in the pool")]
     Unknown(SlotId),
-    /// Submitted or abandoned while not being rendered.
+    /// Rendered into, submitted or abandoned while not being rendered.
     #[error("slot {0:?} is not being rendered")]
     NotRendering(SlotId),
-    /// Released while not presented: a double release, or a release of a
-    /// buffer that was never sent.
+    /// The frame in the slot was released already.
     #[error("slot {0:?} is not presented")]
     NotPresented(SlotId),
+    /// A release names a frame the pool never sent.
+    #[error("no frame {0:?} was sent")]
+    NotSent(Sequence),
 }
 
 /// What a release did.
@@ -67,17 +80,27 @@ pub enum SlotError {
 pub enum Release {
     /// The slot is free again.
     Freed,
-    /// The release was for an earlier pool and changed nothing.
+    /// The release was for an earlier pool, or an earlier frame of the
+    /// slot, and changed nothing.
     Stale,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    state: State,
+    /// The last frame submitted in it.
+    last: Option<Sequence>,
 }
 
 /// The state of every slot of one pool.
 #[derive(Clone, Debug)]
 pub struct SlotTable {
     generation: Generation,
-    states: Vec<State>,
+    slots: Vec<Slot>,
     /// Free slots, oldest-released first.
     free: VecDeque<SlotId>,
+    /// The last sequence handed out.
+    sequence: u64,
 }
 
 impl SlotTable {
@@ -86,8 +109,15 @@ impl SlotTable {
     pub fn new(count: u8, generation: Generation) -> Self {
         Self {
             generation,
-            states: vec![State::Free; usize::from(count)],
+            slots: vec![
+                Slot {
+                    state: State::Free,
+                    last: None,
+                };
+                usize::from(count)
+            ],
             free: (0..count).map(SlotId).collect(),
+            sequence: 0,
         }
     }
 
@@ -100,13 +130,13 @@ impl SlotTable {
     /// How many slots the pool has.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.states.len()
+        self.slots.len()
     }
 
     /// Whether the pool has no slots.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.states.is_empty()
+        self.slots.is_empty()
     }
 
     /// How many slots are free.
@@ -119,27 +149,47 @@ impl SlotTable {
     /// consumer holds every buffer.
     pub fn acquire(&mut self) -> Option<SlotId> {
         let slot = self.free.pop_front()?;
-        self.states[usize::from(slot.0)] = State::Rendering;
+        self.slots[usize::from(slot.0)].state = State::Rendering;
         Some(slot)
     }
 
-    fn state(&self, slot: SlotId) -> Result<State, SlotError> {
-        self.states
+    fn slot(&self, slot: SlotId) -> Result<Slot, SlotError> {
+        self.slots
             .get(usize::from(slot.0))
             .copied()
             .ok_or(SlotError::Unknown(slot))
     }
 
-    /// The frame in `slot` was sent to the consumer.
+    fn set(&mut self, slot: SlotId, state: State) {
+        self.slots[usize::from(slot.0)].state = state;
+    }
+
+    /// Whether `slot` may be rendered into: acquired and not yet
+    /// submitted or abandoned.
+    ///
+    /// # Errors
+    /// No such slot, or it is not being rendered.
+    pub fn check_rendering(&self, slot: SlotId) -> Result<(), SlotError> {
+        if self.slot(slot)?.state == State::Rendering {
+            Ok(())
+        } else {
+            Err(SlotError::NotRendering(slot))
+        }
+    }
+
+    /// The frame in `slot` was sent to the consumer; its sequence.
     ///
     /// # Errors
     /// The slot is not being rendered.
-    pub fn submit(&mut self, slot: SlotId) -> Result<(), SlotError> {
-        if self.state(slot)? != State::Rendering {
-            return Err(SlotError::NotRendering(slot));
-        }
-        self.states[usize::from(slot.0)] = State::Presented;
-        Ok(())
+    pub fn submit(&mut self, slot: SlotId) -> Result<Sequence, SlotError> {
+        self.check_rendering(slot)?;
+        self.sequence += 1;
+        let seq = Sequence(self.sequence);
+        self.slots[usize::from(slot.0)] = Slot {
+            state: State::Presented,
+            last: Some(seq),
+        };
+        Ok(seq)
     }
 
     /// Rendering into `slot` failed; it is free again, first in line.
@@ -147,28 +197,40 @@ impl SlotTable {
     /// # Errors
     /// The slot is not being rendered.
     pub fn abandon(&mut self, slot: SlotId) -> Result<(), SlotError> {
-        if self.state(slot)? != State::Rendering {
-            return Err(SlotError::NotRendering(slot));
-        }
-        self.states[usize::from(slot.0)] = State::Free;
+        self.check_rendering(slot)?;
+        self.set(slot, State::Free);
         // Nobody read it, so it is the safest to overwrite.
         self.free.push_front(slot);
         Ok(())
     }
 
-    /// The consumer let go of `slot` of `generation`.
+    /// The consumer let go of frame `sequence` in `slot` of `generation`.
     ///
     /// # Errors
-    /// For this generation, a slot that does not exist or is not
-    /// presented.
-    pub fn release(&mut self, generation: Generation, slot: SlotId) -> Result<Release, SlotError> {
+    /// For this generation: a slot that does not exist, a sequence never
+    /// sent, or the slot's latest frame released twice.
+    pub fn release(
+        &mut self,
+        generation: Generation,
+        slot: SlotId,
+        sequence: Sequence,
+    ) -> Result<Release, SlotError> {
         if generation != self.generation {
             return Ok(Release::Stale);
         }
-        if self.state(slot)? != State::Presented {
+        let s = self.slot(slot)?;
+        if sequence.0 == 0 || sequence.0 > self.sequence {
+            return Err(SlotError::NotSent(sequence));
+        }
+        if s.last != Some(sequence) {
+            // An earlier frame of this slot (or a confused one): the slot
+            // has moved on, so this release says nothing about it now.
+            return Ok(Release::Stale);
+        }
+        if s.state != State::Presented {
             return Err(SlotError::NotPresented(slot));
         }
-        self.states[usize::from(slot.0)] = State::Free;
+        self.set(slot, State::Free);
         self.free.push_back(slot);
         Ok(Release::Freed)
     }
@@ -188,12 +250,40 @@ mod tests {
         let s = t.acquire().unwrap();
         assert_eq!(s, SlotId(0));
         assert_eq!(t.free_count(), 2);
-        t.submit(s).unwrap();
+        assert_eq!(t.check_rendering(s), Ok(()));
+        let seq = t.submit(s).unwrap();
+        assert_eq!(seq, Sequence(1));
+        assert_eq!(t.check_rendering(s), Err(SlotError::NotRendering(s)));
         assert_eq!(t.free_count(), 2);
-        assert_eq!(t.release(G, s), Ok(Release::Freed));
+        assert_eq!(t.release(G, s, seq), Ok(Release::Freed));
         assert_eq!(t.free_count(), 3);
         assert_eq!(t.generation(), G);
         assert!(SlotTable::new(0, G).is_empty());
+    }
+
+    #[test]
+    fn only_an_acquired_slot_may_be_rendered_into() {
+        let mut t = SlotTable::new(3, G);
+        assert_eq!(
+            t.check_rendering(SlotId(0)),
+            Err(SlotError::NotRendering(SlotId(0)))
+        );
+        assert_eq!(
+            t.check_rendering(SlotId(3)),
+            Err(SlotError::Unknown(SlotId(3)))
+        );
+        let s = t.acquire().unwrap();
+        t.abandon(s).unwrap();
+        assert_eq!(t.check_rendering(s), Err(SlotError::NotRendering(s)));
+    }
+
+    #[test]
+    fn sequences_count_submits_across_slots() {
+        let mut t = SlotTable::new(3, G);
+        let a = t.acquire().unwrap();
+        let b = t.acquire().unwrap();
+        assert_eq!(t.submit(b), Ok(Sequence(1)));
+        assert_eq!(t.submit(a), Ok(Sequence(2)));
     }
 
     #[test]
@@ -203,11 +293,9 @@ mod tests {
         let b = t.acquire().unwrap();
         let c = t.acquire().unwrap();
         assert_eq!(t.acquire(), None);
-        for s in [a, b, c] {
-            t.submit(s).unwrap();
-        }
-        t.release(G, c).unwrap();
-        t.release(G, a).unwrap();
+        let seqs: Vec<Sequence> = [a, b, c].iter().map(|&s| t.submit(s).unwrap()).collect();
+        t.release(G, c, seqs[2]).unwrap();
+        t.release(G, a, seqs[0]).unwrap();
         assert_eq!(t.acquire(), Some(c));
         assert_eq!(t.acquire(), Some(a));
         assert_eq!(t.acquire(), None);
@@ -227,25 +315,58 @@ mod tests {
     }
 
     #[test]
+    fn a_late_duplicate_release_cannot_free_a_slot_presented_again() {
+        let mut t = SlotTable::new(3, G);
+        let s = t.acquire().unwrap();
+        let first = t.submit(s).unwrap();
+        assert_eq!(t.release(G, s, first), Ok(Release::Freed));
+        // The slot comes round again (oldest-released first), with a
+        // newer frame in it.
+        t.acquire().unwrap();
+        t.acquire().unwrap();
+        assert_eq!(t.acquire(), Some(s));
+        let again = t.submit(s).unwrap();
+        // The first release, arriving again late, is ignored.
+        assert_eq!(t.release(G, s, first), Ok(Release::Stale));
+        assert_eq!(t.check_rendering(s), Err(SlotError::NotRendering(s)));
+        assert_eq!(t.release(G, s, again), Ok(Release::Freed));
+    }
+
+    #[test]
     fn protocol_breaks_are_errors_and_stale_releases_are_ignored() {
         let mut t = SlotTable::new(3, G);
         assert_eq!(
-            t.release(G, SlotId(0)),
-            Err(SlotError::NotPresented(SlotId(0)))
+            t.release(G, SlotId(0), Sequence(1)),
+            Err(SlotError::NotSent(Sequence(1)))
         );
-        assert_eq!(t.release(G, SlotId(3)), Err(SlotError::Unknown(SlotId(3))));
+        assert_eq!(
+            t.release(G, SlotId(3), Sequence(1)),
+            Err(SlotError::Unknown(SlotId(3)))
+        );
         assert_eq!(t.submit(SlotId(9)), Err(SlotError::Unknown(SlotId(9))));
         assert_eq!(t.submit(SlotId(1)), Err(SlotError::NotRendering(SlotId(1))));
         let s = t.acquire().unwrap();
-        assert_eq!(t.release(G, s), Err(SlotError::NotPresented(s)));
-        t.submit(s).unwrap();
+        let seq = t.submit(s).unwrap();
         assert_eq!(t.submit(s), Err(SlotError::NotRendering(s)));
         assert_eq!(t.abandon(s), Err(SlotError::NotRendering(s)));
-        assert_eq!(t.release(Generation(6), s), Ok(Release::Stale));
-        assert_eq!(t.release(Generation(99), SlotId(200)), Ok(Release::Stale));
+        assert_eq!(
+            t.release(G, s, Sequence(0)),
+            Err(SlotError::NotSent(Sequence(0)))
+        );
+        assert_eq!(
+            t.release(G, s, Sequence(2)),
+            Err(SlotError::NotSent(Sequence(2)))
+        );
+        // Another slot's frame: that slot never held it.
+        assert_eq!(t.release(G, SlotId(2), seq), Ok(Release::Stale));
+        assert_eq!(t.release(Generation(6), s, seq), Ok(Release::Stale));
+        assert_eq!(
+            t.release(Generation(99), SlotId(200), Sequence(9)),
+            Ok(Release::Stale)
+        );
         assert_eq!(t.free_count(), 2);
-        assert_eq!(t.release(G, s), Ok(Release::Freed));
-        assert_eq!(t.release(G, s), Err(SlotError::NotPresented(s)));
+        assert_eq!(t.release(G, s, seq), Ok(Release::Freed));
+        assert_eq!(t.release(G, s, seq), Err(SlotError::NotPresented(s)));
     }
 
     #[derive(Clone, Debug)]
@@ -253,7 +374,7 @@ mod tests {
         Acquire,
         Submit(u8),
         Abandon(u8),
-        Release(bool, u8),
+        Release(bool, u8, u64),
     }
 
     fn op() -> impl Strategy<Value = Op> {
@@ -261,30 +382,36 @@ mod tests {
             Just(Op::Acquire),
             (0u8..5).prop_map(Op::Submit),
             (0u8..5).prop_map(Op::Abandon),
-            (any::<bool>(), 0u8..5).prop_map(|(g, s)| Op::Release(g, s)),
+            (any::<bool>(), 0u8..5, 0u64..12).prop_map(|(g, s, q)| Op::Release(g, s, q)),
         ]
     }
 
     proptest! {
-        /// Under any sequence of calls, a slot is never handed out twice
-        /// and the free count is the slots not handed out.
+        /// Under any sequence of calls, a slot is never handed out twice,
+        /// the free count is the slots not handed out, and only the
+        /// latest frame of a presented slot frees it.
         #[test]
         fn no_slot_is_handed_out_twice(ops in proptest::collection::vec(op(), 0..60)) {
             let mut t = SlotTable::new(4, G);
             let mut out: Vec<SlotId> = Vec::new();
+            let mut latest: Vec<(SlotId, Sequence)> = Vec::new();
             for op in ops {
                 match op {
                     Op::Acquire => if let Some(s) = t.acquire() {
                         prop_assert!(!out.contains(&s));
                         out.push(s);
                     },
-                    Op::Submit(s) => { let _ = t.submit(SlotId(s)); }
+                    Op::Submit(s) => if let Ok(q) = t.submit(SlotId(s)) {
+                        latest.retain(|&(x, _)| x != SlotId(s));
+                        latest.push((SlotId(s), q));
+                    },
                     Op::Abandon(s) => if t.abandon(SlotId(s)).is_ok() {
                         out.retain(|&o| o != SlotId(s));
                     },
-                    Op::Release(current, s) => {
+                    Op::Release(current, s, q) => {
                         let g = if current { G } else { Generation(0) };
-                        if t.release(g, SlotId(s)) == Ok(Release::Freed) {
+                        if t.release(g, SlotId(s), Sequence(q)) == Ok(Release::Freed) {
+                            prop_assert!(latest.contains(&(SlotId(s), Sequence(q))));
                             out.retain(|&o| o != SlotId(s));
                         }
                     }

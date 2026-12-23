@@ -18,7 +18,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::null_mut;
 use std::rc::Rc;
 
-use super::egl::{Context, ContextInner};
+use super::egl::{Context, ContextInner, set_cloexec};
 use super::gbm::{GbmBo, GbmDevice};
 use super::sys::{self, EGLint, Ptr};
 use crate::Error;
@@ -62,8 +62,10 @@ struct Parts<'a> {
 
 impl Drop for Parts<'_> {
     fn drop(&mut self) {
-        if self.ctx.make_current().is_err() {
-            // The objects die with the context.
+        if let Err(e) = self.ctx.make_current() {
+            // The GL names die with the context, the image with the
+            // display.
+            tracing::warn!("leaking a render target's GL objects: {e}");
             return;
         }
         let gl = &self.ctx.gl;
@@ -175,16 +177,16 @@ impl RenderTarget {
             return Err(egl_error("eglCreateImageKHR(texture)"));
         }
         let (mut code, mut planes) = (0, 0);
-        let mut modifiers = [0u64; 4];
-        // SAFETY: a live image; modifiers has room for 4 planes, the most
-        // the extension reports.
+        // First the plane count alone (null modifiers, which the extension
+        // allows), so that the modifiers array is never too small.
+        // SAFETY: a live image; the out pointers are valid or null.
         let ok = unsafe {
             (d.ext.export_query)(
                 d.dpy,
                 parts.image,
                 &raw mut code,
                 &raw mut planes,
-                modifiers.as_mut_ptr(),
+                null_mut(),
             )
         };
         if ok == 0 {
@@ -193,6 +195,21 @@ impl RenderTarget {
         let planes = usize::try_from(planes).unwrap_or(0);
         if !(1..=4).contains(&planes) {
             return Err(Error::Buffer("an export with no or more than 4 planes"));
+        }
+        let mut modifiers = [0u64; 4];
+        // SAFETY: a live image; modifiers has room for the `planes` (at
+        // most 4, checked) entries EGL writes.
+        let ok = unsafe {
+            (d.ext.export_query)(
+                d.dpy,
+                parts.image,
+                &raw mut code,
+                null_mut(),
+                modifiers.as_mut_ptr(),
+            )
+        };
+        if ok == 0 {
+            return Err(egl_error("eglExportDMABUFImageQueryMESA"));
         }
         let mut raw_fds = [-1; 4];
         let mut strides: [EGLint; 4] = [0; 4];
@@ -221,6 +238,9 @@ impl RenderTarget {
             // -1 means "same fd as plane 0" in the extension; not seen on
             // either driver, and the frame protocol sends one fd a plane.
             return Err(Error::Buffer("an export that shares a plane's fd"));
+        }
+        for fd in &fds {
+            set_cloexec(fd)?;
         }
         let plane_layouts = (0..planes)
             .map(|p| {

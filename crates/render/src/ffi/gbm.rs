@@ -15,13 +15,15 @@
 #![allow(unsafe_code)]
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rustix::fs::{Mode, OFlags};
 
+use super::egl::set_cloexec;
 use super::sys::{self, Ptr};
 use crate::Error;
+use crate::device::sysfs_device;
 use crate::format::{Fourcc, Modifier};
 use crate::frame::{BufferLayout, PlaneLayout};
 
@@ -42,6 +44,8 @@ impl Drop for DeviceInner {
 /// A GBM device on a DRM render node.
 pub struct GbmDevice {
     inner: Rc<DeviceInner>,
+    /// The GPU, as its canonical sysfs device path.
+    pub(crate) device: PathBuf,
 }
 
 impl std::fmt::Debug for GbmDevice {
@@ -68,8 +72,9 @@ impl GbmDevice {
     /// Opens a GBM device on a render node, such as `/dev/dri/renderD128`.
     ///
     /// # Errors
-    /// The node cannot be opened or GBM refuses it.
+    /// The node cannot be opened, is not a GPU's, or GBM refuses it.
     pub fn open(node: &Path) -> Result<Self, Error> {
+        let device = sysfs_device(node).ok_or_else(|| Error::NoDevice(node.to_owned()))?;
         let fd =
             rustix::fs::open(node, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty()).map_err(|e| {
                 Error::Os {
@@ -88,7 +93,14 @@ impl GbmDevice {
         }
         Ok(Self {
             inner: Rc::new(DeviceInner { dev, _fd: fd }),
+            device,
         })
+    }
+
+    /// The GPU, as its canonical sysfs device path.
+    #[must_use]
+    pub fn device(&self) -> &Path {
+        &self.device
     }
 
     /// A rendering buffer in `fourcc` with one of `modifiers`, its layout
@@ -151,7 +163,9 @@ impl GbmDevice {
                 });
             }
             // SAFETY: a new dmabuf fd that nobody else owns.
-            fds.push(unsafe { OwnedFd::from_raw_fd(fd) });
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            set_cloexec(&fd)?;
+            fds.push(fd);
             layout.planes.push(PlaneLayout {
                 // SAFETY: p is a plane of bo.
                 offset: unsafe { sys::gbm_bo_get_offset(bo.bo, p) },

@@ -347,7 +347,8 @@ impl Drop for RenderContext {
         // that fails, the render context, the core and the fds are all
         // leaked: destroying the core under a live render context, or
         // closing an fd mpv may still use, would be worse.
-        if self.ctx.make_current().is_err() {
+        if let Err(e) = self.ctx.make_current() {
+            tracing::warn!("leaking the mpv render context and core: {e}");
             return;
         }
         // SAFETY: the GL context is current; after this mpv calls the

@@ -199,14 +199,28 @@ pub struct mpv_event_end_file {
 }
 
 /// `mpv_node` with the union reduced to the one member used here: the
-/// list pointer of `MPV_FORMAT_NODE_ARRAY`. Every member of the C union
-/// is pointer-sized or smaller on the targets Teno ships, so the layout
-/// is the same.
+/// list pointer of `MPV_FORMAT_NODE_ARRAY`.
+///
+/// The C union's largest members (`int64_t`, `double`, pointers) are 8
+/// bytes with 8-byte alignment on 64-bit targets, so there the union is
+/// one 8-byte, 8-aligned field, like the pointer here, and `format`
+/// follows at offset 8. On a 32-bit target the pointer would be 4 bytes
+/// while the union stays 8: the asserts below stop the build there.
 #[repr(C)]
 pub struct mpv_node {
     pub list: *mut mpv_node_list,
     pub format: c_int,
 }
+
+const _: () = {
+    assert!(
+        size_of::<usize>() == 8,
+        "mpv_node is declared for 64-bit targets only"
+    );
+    assert!(size_of::<mpv_node>() == 16);
+    assert!(align_of::<mpv_node>() == 8);
+    assert!(std::mem::offset_of!(mpv_node, format) == 8);
+};
 
 #[repr(C)]
 pub struct mpv_node_list {
