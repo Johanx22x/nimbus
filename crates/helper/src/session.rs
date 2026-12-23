@@ -40,8 +40,9 @@ pub enum Incoming {
     },
     /// The (fourcc, modifier) pairs to allocate in.
     Formats(Vec<(u32, u64)>),
-    /// Teno no longer reads a slot. `sequence` names the frame when the
-    /// protocol carries it; without it, the last frame sent in the slot.
+    /// Teno no longer reads a slot. `sequence` names the frame (protocol
+    /// version 1 carries it); without it, the last frame sent in the
+    /// slot.
     Released {
         /// The slot.
         slot: u32,
@@ -115,6 +116,8 @@ pub enum Action {
     SendFrame {
         /// The slot.
         slot: u8,
+        /// The frame's sequence in its pool, echoed in its release.
+        sequence: u64,
     },
     /// End the session.
     Exit,
@@ -311,7 +314,7 @@ impl Session {
             return Vec::new();
         };
         self.sent.insert(slot, sequence);
-        vec![Action::SendFrame { slot }]
+        vec![Action::SendFrame { slot, sequence }]
     }
 
     /// Rendering failed: tell Teno. The loop gives the slot back itself.
@@ -448,7 +451,13 @@ mod tests {
         assert_eq!(s.fence_signalled(), [], "nothing in flight");
         s.rendered(0, 1);
         assert!(!s.may_render(), "one frame in flight");
-        assert_eq!(s.fence_signalled(), [Action::SendFrame { slot: 0 }]);
+        assert_eq!(
+            s.fence_signalled(),
+            [Action::SendFrame {
+                slot: 0,
+                sequence: 1
+            }]
+        );
         assert!(s.may_render());
         assert_eq!(s.fence_signalled(), [], "sent once");
     }

@@ -32,8 +32,8 @@ use rustix::io::Errno;
 use crate::session::{Action, Failure, Outgoing, Session};
 use crate::wire;
 
-/// Buffers in the pool: one on screen, one queued, one being drawn.
-pub const POOL_SLOTS: u8 = 3;
+/// Buffers in the pool: four, as spike S5b settled on.
+pub const POOL_SLOTS: u8 = 4;
 
 /// Why the render thread ended.
 #[derive(Debug)]
@@ -314,7 +314,7 @@ fn apply(
                     let _ = pool.release(pool.generation(), SlotId(slot), Sequence(sequence));
                 }
             }
-            Action::SendFrame { slot } => {
+            Action::SendFrame { slot, sequence } => {
                 let Some(pool) = gpu.pool.as_ref() else {
                     continue;
                 };
@@ -322,7 +322,7 @@ fn apply(
                 let Some(view) = buffers.iter().find(|b| b.slot == SlotId(slot)) else {
                     continue;
                 };
-                let message = wire::frame_ready(slot, pool.layout())
+                let message = wire::frame_ready(slot, sequence, pool.layout())
                     .map_err(|e| End::Session(e.to_owned()))?;
                 let fds: Vec<_> = view.fds.iter().map(AsFd::as_fd).collect();
                 channel.send(&message, &fds).map_err(fail)?;

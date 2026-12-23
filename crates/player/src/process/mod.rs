@@ -241,6 +241,10 @@ pub enum SpawnError {
     /// mpv did not answer, or went away, before it was ready.
     #[error("mpv did not answer")]
     NoAnswer(#[source] ipc::Error),
+    /// The helper's frame session did not start: no hello in time, or
+    /// an error instead.
+    #[error("the helper's frame session did not start")]
+    Frames(crate::frames::SessionEnd),
     /// A security flag read back with another value: something (a
     /// configuration file, an unknown mpv build) overrode it.
     #[error("mpv did not apply {0}")]

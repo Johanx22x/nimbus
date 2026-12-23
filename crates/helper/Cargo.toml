@@ -24,6 +24,9 @@ render = { path = "../render" }
 rustix = { version = "1", default-features = false, features = ["event", "net", "std", "stdio"] }
 
 [dev-dependencies]
+# The player's events, waited on with a deadline.
+async-channel = "2.5"
+domain = { path = "../domain" }
 # The end-to-end test drives the helper as Teno does.
 player = { path = "../player" }
 render = { path = "../render", features = ["readback"] }

@@ -3,11 +3,10 @@
 
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Mutex;
-use std::time::Duration;
 
-use frame::channel::{Channel, HelperEnd};
+use frame::channel::HelperEnd;
 use frame::validate::{AB24, DMA_BUF_MAGIC, MOD_LINEAR};
-use frame::{FdFacts, FormatPair, FrameReady, Plane, Tranche};
+use frame::{FdFacts, FileId, FormatPair, Plane, Tranche};
 
 use super::*;
 
@@ -21,6 +20,7 @@ fn feedback() -> Feedback {
     Feedback {
         interface_version: 4,
         main_device: MAIN,
+        main_exporter: Some("drm".to_owned()),
         tranches: vec![Tranche {
             target_device: MAIN,
             pairs: vec![FormatPair {
@@ -31,7 +31,7 @@ fn feedback() -> Feedback {
     }
 }
 
-fn frame(slot: u32, width: u32) -> FrameReady {
+fn frame(slot: u32, sequence: u64, width: u32) -> FrameReady {
     let mut planes = [Plane::default(); 4];
     planes[0] = Plane {
         offset: 0,
@@ -49,18 +49,28 @@ fn frame(slot: u32, width: u32) -> FrameReady {
         planes,
         pts_ns: 0,
         duration_ns: 0,
+        sequence,
     }
 }
 
-/// One fd of `magic` big enough for the frame.
-fn fd(magic: u64) -> Vec<ReceivedFd<()>> {
-    vec![ReceivedFd {
-        fd: (),
-        facts: FdFacts {
-            fs_magic: magic,
-            size: Some(1 << 20),
-        },
-    }]
+/// One dmabuf of the main device's exporter, its identity by slot.
+fn dmabuf(slot: u32) -> Vec<ReceivedFd<()>> {
+    fd(DMA_BUF_MAGIC, slot)
+}
+
+fn fd(magic: u64, slot: u32) -> Vec<ReceivedFd<()>> {
+    vec![ReceivedFd::for_tests(
+        (),
+        FdFacts::for_tests(
+            magic,
+            Some(1 << 20),
+            Some("drm"),
+            Some(FileId {
+                dev: 1,
+                ino: u64::from(slot) + 100,
+            }),
+        ),
+    )]
 }
 
 fn hello(pool_slots: u32) -> ToTeno {
@@ -70,10 +80,14 @@ fn hello(pool_slots: u32) -> ToTeno {
     }
 }
 
-/// A session past its hello and the pool reset for `SIZE`.
-fn running() -> Session {
-    let mut s = Session::new(feedback(), SIZE);
-    let steps = s.receive::<()>(hello(3), vec![]);
+fn now() -> Instant {
+    Instant::now()
+}
+
+/// A driver past its hello and the pool reset for `SIZE`.
+fn running() -> Driver {
+    let mut d = Driver::new(feedback(), SIZE);
+    let steps = d.receive::<()>(hello(4), vec![], now());
     let [
         Step::Send(ToHelper::Formats(list)),
         Step::Send(ToHelper::SetSize { serial, size }),
@@ -85,17 +99,24 @@ fn running() -> Session {
     assert_eq!(list.main_device(), MAIN);
     assert_eq!((*serial, *size), (1, SIZE));
     assert!(matches!(
-        s.receive::<()>(ToTeno::PoolReset { serial: 1 }, vec![])
+        d.receive::<()>(ToTeno::PoolReset { serial: 1 }, vec![], now())
             .as_slice(),
         [Step::Reset]
     ));
-    s
+    d
+}
+
+fn ended(steps: &[Step<()>]) -> Option<SessionEnd> {
+    match steps {
+        [Step::Notice(FrameNotice::Ended(why))] => Some(*why),
+        _ => None,
+    }
 }
 
 #[test]
 fn the_session_starts_with_hello_then_formats_and_size() {
     assert_eq!(
-        Session::start(),
+        Driver::start(),
         ToHelper::Hello {
             min_version: VERSION,
             max_version: VERSION
@@ -106,39 +127,43 @@ fn the_session_starts_with_hello_then_formats_and_size() {
 
 #[test]
 fn a_hello_teno_does_not_speak_ends_the_session() {
-    for bad in [
-        ToTeno::Hello {
-            version: VERSION + 1,
-            pool_slots: 3,
-        },
-        hello(0),
-        hello(MAX_SLOTS + 1),
-        ToTeno::PoolReset { serial: 1 },
-        ToTeno::FrameReady(frame(0, 64)),
-    ] {
-        let mut s = Session::new(feedback(), SIZE);
-        let steps = s.receive::<()>(bad.clone(), vec![]);
-        assert!(
-            matches!(
-                steps.as_slice(),
-                [Step::Notice(FrameNotice::Ended(SessionEnd::Protocol))]
-            ),
-            "{bad:?}: {steps:?}"
-        );
-        assert!(s.ended());
-        assert!(s.receive::<()>(hello(3), vec![]).is_empty());
+    let cases = [
+        (
+            ToTeno::Hello {
+                version: VERSION + 1,
+                pool_slots: 3,
+            },
+            SessionEnd::Protocol,
+        ),
+        (
+            hello(0),
+            SessionEnd::Session(frame::SessionError::PoolSlots(0)),
+        ),
+        (
+            hello(5),
+            SessionEnd::Session(frame::SessionError::PoolSlots(5)),
+        ),
+        (ToTeno::PoolReset { serial: 1 }, SessionEnd::Protocol),
+        (ToTeno::FrameReady(frame(0, 1, 64)), SessionEnd::Protocol),
+    ];
+    for (bad, why) in cases {
+        let mut d = Driver::new(feedback(), SIZE);
+        let steps = d.receive::<()>(bad.clone(), vec![], now());
+        assert_eq!(ended(&steps), Some(why), "{bad:?}");
+        assert!(d.ended());
+        assert!(d.receive::<()>(hello(3), vec![], now()).is_empty());
     }
-    let mut s = running();
-    assert!(matches!(
-        s.receive::<()>(hello(3), vec![]).as_slice(),
-        [Step::Notice(FrameNotice::Ended(SessionEnd::Protocol))]
-    ));
+    let mut d = running();
+    assert_eq!(
+        ended(&d.receive::<()>(hello(3), vec![], now())),
+        Some(SessionEnd::Protocol)
+    );
 }
 
 #[test]
 fn a_frame_is_checked_and_the_first_reports_its_format() {
-    let mut s = running();
-    let steps = s.receive(ToTeno::FrameReady(frame(1, 64)), fd(DMA_BUF_MAGIC));
+    let mut d = running();
+    let steps = d.receive(ToTeno::FrameReady(frame(1, 1, 64)), dmabuf(1), now());
     let [
         Step::Notice(FrameNotice::Format { fourcc, modifier }),
         Step::Frame(valid),
@@ -147,67 +172,113 @@ fn a_frame_is_checked_and_the_first_reports_its_format() {
         panic!("{steps:?}");
     };
     assert_eq!((*fourcc, *modifier), (AB24, MOD_LINEAR));
-    assert_eq!(valid.slot(), 1);
+    assert_eq!((valid.slot(), valid.sequence(), valid.serial()), (1, 1, 1));
     // The report comes once.
-    let steps = s.receive(ToTeno::FrameReady(frame(2, 64)), fd(DMA_BUF_MAGIC));
+    let steps = d.receive(ToTeno::FrameReady(frame(2, 2, 64)), dmabuf(2), now());
     assert!(matches!(steps.as_slice(), [Step::Frame(_)]), "{steps:?}");
 }
 
 #[test]
-fn a_rejected_frame_hands_its_slot_back_and_too_many_end_the_session() {
-    let mut s = running();
+fn a_rejected_frame_hands_its_slot_back_with_its_sequence() {
+    let mut d = running();
     // Not a dmabuf.
-    for _ in 1..MAX_REJECTS {
-        let steps = s.receive(ToTeno::FrameReady(frame(2, 64)), fd(0x0102_1994));
-        assert!(matches!(steps.as_slice(), [Step::Release(2)]), "{steps:?}");
-    }
-    // An accepted frame starts the count again.
-    let steps = s.receive(ToTeno::FrameReady(frame(2, 64)), fd(DMA_BUF_MAGIC));
-    assert!(matches!(
-        steps.as_slice(),
-        [Step::Notice(_), Step::Frame(_)]
-    ));
-    for _ in 1..MAX_REJECTS {
-        // A slot outside the pool has nothing to hand back.
-        let steps = s.receive(ToTeno::FrameReady(frame(3, 64)), fd(DMA_BUF_MAGIC));
-        assert!(steps.is_empty(), "{steps:?}");
-    }
-    let steps = s.receive(ToTeno::FrameReady(frame(3, 64)), fd(DMA_BUF_MAGIC));
+    let steps = d.receive(
+        ToTeno::FrameReady(frame(2, 5, 64)),
+        fd(0x0102_1994, 2),
+        now(),
+    );
     assert!(
         matches!(
             steps.as_slice(),
-            [Step::Notice(FrameNotice::Ended(SessionEnd::Rejected(
-                Reject::SlotOutOfRange(3)
-            )))]
+            [Step::Send(ToHelper::FrameReleased {
+                slot: 2,
+                sequence: 5
+            })]
         ),
         "{steps:?}"
     );
-    assert!(s.ended());
+    // Of another size.
+    let steps = d.receive(ToTeno::FrameReady(frame(2, 6, 32)), dmabuf(2), now());
+    assert!(matches!(
+        steps.as_slice(),
+        [Step::Send(ToHelper::FrameReleased {
+            slot: 2,
+            sequence: 6
+        })]
+    ));
 }
 
 #[test]
-fn frames_are_held_to_the_size_the_helper_acknowledged() {
-    // Before any pool reset, no frame passes.
-    let mut s = Session::new(feedback(), SIZE);
-    let _ = s.receive::<()>(hello(3), vec![]);
-    let steps = s.receive(ToTeno::FrameReady(frame(0, 64)), fd(DMA_BUF_MAGIC));
-    assert!(matches!(steps.as_slice(), [Step::Release(0)]), "{steps:?}");
-    // A reset for an older request does not count.
-    assert!(
-        s.receive::<()>(ToTeno::PoolReset { serial: 9 }, vec![])
-            .is_empty()
+fn too_many_rejects_end_the_session() {
+    let mut d = running();
+    let t = now();
+    let mut last = Vec::new();
+    for seq in 1..=u64::try_from(frame::session::MAX_REJECTS).unwrap() + 1 {
+        last = d.receive(ToTeno::FrameReady(frame(0, seq, 32)), dmabuf(0), t);
+    }
+    assert_eq!(
+        ended(&last),
+        Some(SessionEnd::Session(frame::SessionError::TooManyRejects))
     );
-    let steps = s.receive(ToTeno::FrameReady(frame(0, 64)), fd(DMA_BUF_MAGIC));
-    assert!(matches!(steps.as_slice(), [Step::Release(0)]), "{steps:?}");
-    // After the right one, a frame of another size is still refused.
-    let _ = s.receive::<()>(ToTeno::PoolReset { serial: 1 }, vec![]);
-    let steps = s.receive(ToTeno::FrameReady(frame(0, 32)), fd(DMA_BUF_MAGIC));
-    assert!(matches!(steps.as_slice(), [Step::Release(0)]), "{steps:?}");
-    let steps = s.receive(ToTeno::FrameReady(frame(0, 64)), fd(DMA_BUF_MAGIC));
+}
+
+#[test]
+fn a_held_slot_is_freed_once_by_its_release() {
+    let mut d = running();
+    let steps = d.receive(ToTeno::FrameReady(frame(0, 1, 64)), dmabuf(0), now());
     assert!(matches!(
         steps.as_slice(),
         [Step::Notice(_), Step::Frame(_)]
     ));
+    // The compositor holds slot 0: another frame there is refused, and
+    // nothing is released for it (that would free the frame on screen).
+    let steps = d.receive(ToTeno::FrameReady(frame(0, 2, 64)), dmabuf(0), now());
+    assert!(steps.is_empty(), "{steps:?}");
+    let release = Released {
+        serial: 1,
+        slot: 0,
+        sequence: 1,
+    };
+    let steps = d.released::<()>(release);
+    assert!(matches!(
+        steps.as_slice(),
+        [Step::Send(ToHelper::FrameReleased {
+            slot: 0,
+            sequence: 1
+        })]
+    ));
+    // Twice: stale, nothing sent.
+    assert!(d.released::<()>(release).is_empty());
+    // A release from an older pool frees nothing.
+    assert!(
+        d.released::<()>(Released {
+            serial: 0,
+            ..release
+        })
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_pool_reset_must_answer_the_size_asked_for() {
+    let mut d = Driver::new(feedback(), SIZE);
+    let _ = d.receive::<()>(hello(4), vec![], now());
+    assert!(matches!(
+        ended(&d.receive::<()>(ToTeno::PoolReset { serial: 9 }, vec![], now())),
+        Some(SessionEnd::Session(frame::SessionError::UnexpectedSerial {
+            got: 9,
+            ..
+        }))
+    ));
+    // A frame before any reset ends it too.
+    let mut d = Driver::new(feedback(), SIZE);
+    let _ = d.receive::<()>(hello(4), vec![], now());
+    assert_eq!(
+        ended(&d.receive(ToTeno::FrameReady(frame(0, 1, 64)), dmabuf(0), now())),
+        Some(SessionEnd::Session(
+            frame::SessionError::FrameBeforePoolReset
+        ))
+    );
 }
 
 #[test]
@@ -216,20 +287,18 @@ fn an_error_from_the_helper_ends_the_session() {
         code: ErrorCode::NoUsableFormat,
         detail: 0,
     };
-    let mut s = running();
-    assert!(matches!(
-        s.receive::<()>(error.clone(), vec![]).as_slice(),
-        [Step::Notice(FrameNotice::Ended(SessionEnd::Helper(
-            ErrorCode::NoUsableFormat
-        )))]
-    ));
+    let mut d = running();
+    assert_eq!(
+        ended(&d.receive::<()>(error.clone(), vec![], now())),
+        Some(SessionEnd::Helper(ErrorCode::NoUsableFormat))
+    );
     // Even before the hello (a helper whose GPU failed says so at once).
-    let mut s = Session::new(feedback(), SIZE);
-    assert!(matches!(
-        s.receive::<()>(error, vec![]).as_slice(),
-        [Step::Notice(FrameNotice::Ended(SessionEnd::Helper(_)))]
-    ));
-    assert!(s.lost::<()>(SessionEnd::Closed).is_empty(), "ended once");
+    let mut d = Driver::new(feedback(), SIZE);
+    assert_eq!(
+        ended(&d.receive::<()>(error, vec![], now())),
+        Some(SessionEnd::Helper(ErrorCode::NoUsableFormat))
+    );
+    assert!(d.lost::<()>(SessionEnd::Closed).is_empty(), "ended once");
 }
 
 /// A sink that keeps what it was given.
@@ -281,11 +350,12 @@ fn the_thread_speaks_the_protocol_over_a_socket_and_hands_back_what_it_drops() {
                 frames: Vec::new(),
                 resets: 0,
             };
-            run(teno, &mut sink, &|n| notices.lock().unwrap().push(n));
+            let greeted = greet(teno, std::time::Duration::from_secs(5)).unwrap();
+            run(greeted, &mut sink, &|n| notices.lock().unwrap().push(n));
             sink
         });
-        assert_eq!(helper.recv().unwrap(), Session::start());
-        helper.send(&hello(3), &[]).unwrap();
+        assert_eq!(helper.recv().unwrap(), Driver::start());
+        helper.send(&hello(4), &[]).unwrap();
         assert!(matches!(helper.recv().unwrap(), ToHelper::Formats(_)));
         assert!(matches!(
             helper.recv().unwrap(),
@@ -295,9 +365,15 @@ fn the_thread_speaks_the_protocol_over_a_socket_and_hands_back_what_it_drops() {
         // A memfd is not a dmabuf: rejected, and the slot comes back.
         let fd = memfd();
         helper
-            .send(&ToTeno::FrameReady(frame(2, 64)), &[fd.as_fd()])
+            .send(&ToTeno::FrameReady(frame(2, 7, 64)), &[fd.as_fd()])
             .unwrap();
-        assert_eq!(helper.recv().unwrap(), ToHelper::FrameReleased { slot: 2 });
+        assert_eq!(
+            helper.recv().unwrap(),
+            ToHelper::FrameReleased {
+                slot: 2,
+                sequence: 7
+            }
+        );
         drop(helper);
         let sink = teno_side.join().unwrap();
         assert_eq!(sink.resets, 1);
@@ -310,26 +386,75 @@ fn the_thread_speaks_the_protocol_over_a_socket_and_hands_back_what_it_drops() {
 }
 
 #[test]
-fn a_release_is_sent_once_whether_called_or_dropped() {
-    let (teno, helper) = ends();
-    let end = Arc::new(TenoEnd::new(Channel::from_fd(teno)));
+fn a_release_goes_to_the_session_thread_once_whether_called_or_dropped() {
+    let (to, releases) = mpsc::channel();
+    let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap());
     let release = |slot| FrameRelease {
-        end: Arc::clone(&end),
-        slot,
+        frame: Released {
+            serial: 1,
+            slot,
+            sequence: u64::from(slot),
+        },
+        to: to.clone(),
+        wake: Arc::clone(&wake),
         done: false,
     };
     let first = release(1);
     assert_eq!(first.slot(), 1);
     first.release();
     drop(release(2));
-    assert_eq!(helper.recv().unwrap(), ToHelper::FrameReleased { slot: 1 });
-    assert_eq!(helper.recv().unwrap(), ToHelper::FrameReleased { slot: 2 });
-    // Nothing more: each went once.
-    rustix::net::sockopt::set_socket_timeout(
-        &helper,
-        rustix::net::sockopt::Timeout::Recv,
-        Some(Duration::from_millis(50)),
-    )
-    .unwrap();
-    assert!(helper.recv().is_err());
+    let got: Vec<u32> = releases.try_iter().map(|r| r.slot).collect();
+    assert_eq!(got, [1, 2]);
+    // The thread was woken.
+    let mut fds = [PollFd::new(&*wake, PollFlags::IN)];
+    let zero = rustix::event::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    assert_eq!(poll(&mut fds, Some(&zero)).unwrap(), 1);
+    // After the session is gone a release is dropped quietly.
+    drop(releases);
+    drop(release(3));
+}
+
+#[test]
+fn the_greeting_waits_for_the_helpers_hello_and_nothing_else() {
+    use std::time::Duration;
+    // No answer: given up on in time.
+    let (teno, helper) = ends();
+    let started = Instant::now();
+    assert_eq!(
+        greet(teno, Duration::from_millis(50)).unwrap_err(),
+        SessionEnd::Channel
+    );
+    assert!(started.elapsed() >= Duration::from_millis(50));
+    assert_eq!(helper.recv().unwrap(), Driver::start());
+    // An error, then something else, then a hello, each answered.
+    let cases = [
+        (
+            ToTeno::Error {
+                code: ErrorCode::Render,
+                detail: 0,
+            },
+            Err(SessionEnd::Helper(ErrorCode::Render)),
+        ),
+        (ToTeno::PoolReset { serial: 1 }, Err(SessionEnd::Protocol)),
+        (hello(4), Ok(())),
+    ];
+    for (answer, want) in cases {
+        let (teno, helper) = ends();
+        helper.send(&answer, &[]).unwrap();
+        assert_eq!(
+            greet(teno, Duration::from_secs(5)).map(|_| ()),
+            want,
+            "{answer:?}"
+        );
+    }
+    // A helper that is gone.
+    let (teno, helper) = ends();
+    drop(helper);
+    assert_eq!(
+        greet(teno, Duration::from_secs(5)).unwrap_err(),
+        SessionEnd::Closed
+    );
 }

@@ -380,27 +380,25 @@ impl Worker {
                 fallback,
             } => {
                 if !self.fell_back {
-                    if let Ok((process, notices, socket)) = HelperMpv::spawn(helper, access) {
-                        {
-                            let mut sink = sink();
-                            let to = self.notices_to.clone();
-                            let frames = thread::Builder::new()
-                                .name("helper-frames".into())
-                                .spawn(move || {
-                                    crate::frames::run(socket, sink.as_mut(), &|notice| {
-                                        let _ = to.send(Inbox::Frames(generation, notice));
-                                    });
-                                })
-                                .ok();
-                            if frames.is_some() {
-                                return Some((
-                                    Process::Helper {
-                                        helper: process,
-                                        frames,
-                                    },
-                                    notices,
-                                ));
-                            }
+                    if let Ok((process, notices, greeted)) = HelperMpv::spawn(helper, access) {
+                        let mut sink = sink();
+                        let to = self.notices_to.clone();
+                        let frames = thread::Builder::new()
+                            .name("helper-frames".into())
+                            .spawn(move || {
+                                crate::frames::run(greeted, sink.as_mut(), &|notice| {
+                                    let _ = to.try_send(Inbox::Frames(generation, notice));
+                                });
+                            })
+                            .ok();
+                        if frames.is_some() {
+                            return Some((
+                                Process::Helper {
+                                    helper: process,
+                                    frames,
+                                },
+                                notices,
+                            ));
                         }
                     }
                     self.fell_back = true;

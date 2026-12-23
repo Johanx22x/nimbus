@@ -12,7 +12,6 @@
 
 use std::ffi::OsString;
 use std::net::Shutdown;
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -23,6 +22,7 @@ use super::helper::{HelperOptions, HelperProcess};
 use super::{
     Access, EVENT_QUEUE, Exit, Notice, Output, SpawnError, WRITE_TIMEOUT, flags, read, verify,
 };
+use crate::frames::Greeted;
 use crate::ipc::{Client, connect};
 
 /// How the helper is started: the binary, its options (with the GPU
@@ -80,15 +80,15 @@ impl std::fmt::Debug for HelperMpv {
 impl HelperMpv {
     /// Starts the helper for media that needs `access`, connects, and
     /// reads every security flag back. The receiver gets mpv's events
-    /// and, last, [`Notice::Exited`]; the fd is Teno's end of the frame
-    /// socket.
+    /// and, last, [`Notice::Exited`]; [`Greeted`] is the frame session,
+    /// past the helper's hello, for [`crate::frames::run`].
     ///
     /// # Errors
     /// [`SpawnError`]; a helper that started is stopped again first.
     pub fn spawn(
         launch: &HelperLaunch,
         access: &Access,
-    ) -> Result<(Self, Receiver<Notice>, OwnedFd), SpawnError> {
+    ) -> Result<(Self, Receiver<Notice>, Greeted), SpawnError> {
         let options = launch.options.clone().access(access.clone());
         let node = launch
             .render_node()
@@ -136,8 +136,12 @@ impl HelperMpv {
             reader: Some(ipc_thread),
             process,
         };
+        // Before anything else goes over the IPC: the helper answers the
+        // hello once it can render (see `frames::greet`).
+        let greeted =
+            crate::frames::greet(frames, super::START_TIMEOUT).map_err(SpawnError::Frames)?;
         verify(&helper.client, &checks)?;
-        Ok((helper, notices, frames))
+        Ok((helper, notices, greeted))
     }
 
     /// The connection to the helper's core.

@@ -196,3 +196,140 @@ fn a_binary_that_fails_the_checks_is_not_started() {
             .unwrap_err();
     assert!(matches!(err, super::SpawnError::Binary(_)), "{err:?}");
 }
+
+#[test]
+fn a_helper_that_never_says_hello_is_not_used() {
+    let tree = crate::process::sandbox::fake::Tree::new();
+    let (_dir, runtime, bin) = script("exit 0");
+    let launch = super::super::HelperLaunch::new(&bin, options(&tree, &runtime));
+    let err = super::super::HelperMpv::spawn(&launch, &super::Access::new()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            super::SpawnError::Frames(crate::frames::SessionEnd::Closed)
+        ),
+        "{err:?}"
+    );
+    // Nothing is left of it.
+    let player = runtime.join(domain::product::BINARY).join("player");
+    assert_eq!(std::fs::read_dir(player).unwrap().count(), 0);
+}
+
+/// A sink the fall back never uses.
+struct Unused;
+
+impl crate::frames::FrameSink for Unused {
+    fn feedback(&self) -> frame::Feedback {
+        frame::Feedback::default()
+    }
+    fn size(&self) -> frame::Size {
+        frame::Size {
+            width: 1,
+            height: 1,
+        }
+    }
+    fn frame(
+        &mut self,
+        _: frame::ValidatedFrame<std::os::fd::OwnedFd>,
+        _: crate::frames::FrameRelease,
+    ) {
+        unreachable!("no helper ran");
+    }
+}
+
+/// Opens a file in a `HelperPlayer` whose helper exits at once, and
+/// returns the events until the load ended.
+fn open_without_a_helper(fallback: bool) -> Option<Vec<crate::PlayerEvent>> {
+    use crate::Player;
+    let binary = match crate::process::MpvBinary::find(None) {
+        Ok(binary) => binary,
+        Err(e) => {
+            eprintln!("no usable mpv ({e}); skipped");
+            return None;
+        }
+    };
+    let tree = crate::process::sandbox::fake::Tree::new();
+    let (dir, runtime, bin) = script("exit 0");
+    let media = std::fs::canonicalize(dir.path()).unwrap().join("a.mkv");
+    std::fs::write(&media, b"not a video").unwrap();
+    let launch = super::super::HelperLaunch::new(&bin, options(&tree, &runtime));
+    let shots = runtime.join("shots");
+    let window = crate::process::LaunchOptions::new(&runtime, &shots)
+        .output(crate::process::Output::Headless)
+        .sandbox(crate::process::sandbox::for_tests());
+    let player = crate::HelperPlayer::new(
+        launch,
+        || Box::new(Unused),
+        fallback.then_some((binary, window)),
+    )
+    .unwrap();
+    let events = player.events();
+    let media = crate::Media::new(
+        crate::Location::file(&media).unwrap(),
+        domain::media::Container::Matroska,
+        "Example",
+    )
+    .unwrap();
+    let _ = player.open(media).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut seen = Vec::new();
+    while std::time::Instant::now() < deadline {
+        match events.try_recv() {
+            Ok(event) => {
+                let ended = matches!(event, crate::PlayerEvent::Ended { .. });
+                seen.push(event);
+                if ended {
+                    player.shutdown();
+                    return Some(seen);
+                }
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+    panic!("the load never ended: {seen:?}");
+}
+
+#[test]
+fn the_window_player_stands_in_when_the_helper_cannot_start() {
+    let Some(events) = open_without_a_helper(true) else {
+        return;
+    };
+    assert!(
+        events.contains(&crate::PlayerEvent::Output(crate::VideoOutput::Window)),
+        "{events:?}"
+    );
+    // mpv started and tried the file (it is not a video).
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            crate::PlayerEvent::Ended {
+                reason: crate::EndReason::Failed,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn without_a_fall_back_the_load_is_unavailable() {
+    let Some(events) = open_without_a_helper(false) else {
+        return;
+    };
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, crate::PlayerEvent::Output(_))),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            crate::PlayerEvent::Ended {
+                reason: crate::EndReason::Unavailable,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+}

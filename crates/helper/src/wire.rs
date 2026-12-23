@@ -32,9 +32,9 @@ pub fn incoming(message: ToHelper) -> Incoming {
                 .map(|p| (p.fourcc, p.modifier))
                 .collect(),
         ),
-        ToHelper::FrameReleased { slot } => Incoming::Released {
+        ToHelper::FrameReleased { slot, sequence } => Incoming::Released {
             slot,
-            sequence: None,
+            sequence: Some(sequence),
         },
         ToHelper::Shutdown => Incoming::Shutdown,
     }
@@ -64,13 +64,14 @@ pub fn outgoing(message: &Outgoing) -> ToTeno {
     }
 }
 
-/// The frame message for the buffer of `slot` with `layout`. Version 1
-/// carries no presentation time the render thread could know without
-/// asking the core (which it must never wait on), so both times are 0.
+/// The frame message for frame `sequence` in the buffer of `slot` with
+/// `layout`. The render thread knows no presentation time without asking
+/// the core (which it must never wait on), so both times are 0: "as soon
+/// as possible" (pacing is S5e's).
 ///
 /// # Errors
 /// A layout with no planes or more than the protocol carries.
-pub fn frame_ready(slot: u8, layout: &BufferLayout) -> Result<ToTeno, &'static str> {
+pub fn frame_ready(slot: u8, sequence: u64, layout: &BufferLayout) -> Result<ToTeno, &'static str> {
     let n_planes = layout.planes.len();
     if !(1..=frame::wire::MAX_PLANES).contains(&n_planes) {
         return Err("a buffer of one to four planes");
@@ -97,6 +98,7 @@ pub fn frame_ready(slot: u8, layout: &BufferLayout) -> Result<ToTeno, &'static s
         planes,
         pts_ns: 0,
         duration_ns: 0,
+        sequence,
     }))
 }
 
@@ -139,10 +141,13 @@ mod tests {
                 Incoming::Formats(vec![(0x3432_4241, 7)]),
             ),
             (
-                ToHelper::FrameReleased { slot: 2 },
+                ToHelper::FrameReleased {
+                    slot: 2,
+                    sequence: 9,
+                },
                 Incoming::Released {
                     slot: 2,
-                    sequence: None,
+                    sequence: Some(9),
                 },
             ),
             (ToHelper::Shutdown, Incoming::Shutdown),
@@ -223,7 +228,7 @@ mod tests {
                 stride: 7680,
             }],
         };
-        let ToTeno::FrameReady(f) = frame_ready(2, &layout).unwrap() else {
+        let ToTeno::FrameReady(f) = frame_ready(2, 11, &layout).unwrap() else {
             panic!("not a frame");
         };
         assert_eq!(f.slot, 2);
@@ -231,15 +236,16 @@ mod tests {
         assert_eq!(f.fourcc, Fourcc::ABGR8888.0);
         assert_eq!(f.modifier, 0x0300_0000_00e0_8014);
         assert_eq!(f.n_planes, 1);
+        assert_eq!(f.sequence, 11);
         assert_eq!((f.planes[0].offset, f.planes[0].stride), (16, 7680));
         assert_eq!((f.planes[1].offset, f.planes[1].stride), (0, 0));
         let wire = ToTeno::FrameReady(f);
         assert_eq!(ToTeno::parse(&wire.encode()).unwrap(), wire);
         let mut none = layout.clone();
         none.planes.clear();
-        assert!(frame_ready(0, &none).is_err());
+        assert!(frame_ready(0, 1, &none).is_err());
         let mut five = layout;
         five.planes = vec![five.planes[0]; 5];
-        assert!(frame_ready(0, &five).is_err());
+        assert!(frame_ready(0, 1, &five).is_err());
     }
 }
