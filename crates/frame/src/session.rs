@@ -4,7 +4,7 @@
 //! Teno's state for one helper session: which slots the compositor
 //! holds, which size is current, and how often the helper is refused.
 //!
-//! [`crate::validate`] judges one frame on its own; this type judges it
+//! [`validate`](mod@crate::validate) judges one frame on its own; this type judges it
 //! against what came before, so that the helper cannot:
 //!
 //! - send a frame for a slot whose buffer the compositor still holds
