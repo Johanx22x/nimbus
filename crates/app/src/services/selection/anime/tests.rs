@@ -676,6 +676,42 @@ fn each_video_names_the_entry_it_is_an_episode_of() {
     assert_eq!(c.entries(), BTreeMap::new(), "only the videos chosen");
 }
 
+/// With no chain to place season numbers on, every video reads as the
+/// page's own entry: none is named, so a reading that cannot tell the
+/// seasons apart never files the second season's episode 4 under the
+/// first, nor replaces an entry recorded on a known chain.
+#[test]
+fn no_entry_is_named_without_a_chain_to_place_it_on() {
+    let m = metainfo(
+        "Example Anime",
+        &[
+            ("Example Anime S01E04.mkv", 1400),
+            ("Example Anime S02E04.mkv", 1400),
+        ],
+    );
+    let have = AnimeHoldings::default();
+    for target in [SEASON_1, SEASON_2] {
+        let unknown = Episodes::new(target, Some(MediaFormat::Tv), None, None);
+        let mut c = AnimeChoice::download(&m, context(&unknown, &have));
+        c.all();
+        assert_eq!(c.videos().len(), 2);
+        assert_eq!(c.entries(), BTreeMap::new(), "from {target:?}'s page");
+    }
+    let cut = fake_chain(&[(2, Some(12), true)]);
+    let cut = Episodes::new(
+        SEASON_2,
+        Some(MediaFormat::Tv),
+        None,
+        Some(&tracker::SeasonChain {
+            cut_before: true,
+            ..cut
+        }),
+    );
+    let mut c = AnimeChoice::download(&m, context(&cut, &have));
+    c.all();
+    assert_eq!(c.entries(), BTreeMap::new(), "a chain cut before its start");
+}
+
 #[test]
 fn a_video_read_across_entries_or_as_an_extra_keeps_its_own_season() {
     let m = metainfo(
