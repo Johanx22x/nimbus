@@ -20,8 +20,9 @@
 //! of it (New, "4 of 12 on disk", On disk, Watched, "Watching · 12:40"),
 //! how sure the match is when it is not exact (Likely, Ambiguous) and its
 //! best release's chips; under them the release's name on up to two
-//! lines and its facts. A release read more than one way shows a compact
-//! select of its readings in place of the coverage, preselected as
+//! lines and its facts, the seeders coloured by how healthy the swarm
+//! is. A release read more than one way shows a compact select of its
+//! readings in place of the coverage, preselected as
 //! [`AnimeResults::apply`] does; the groups follow the chosen reading.
 //! Every row is as tall as the tallest needs, its tags and buttons
 //! wrapped as they are drawn. Every row has Download and Play
@@ -48,10 +49,10 @@ use domain::{
 };
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, HighlightStyle,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, ScrollStrategy,
-    SharedString, StatefulInteractiveElement as _, Styled, Task, UniformListScrollHandle, Window,
-    div, prelude::FluentBuilder as _, px, relative, uniform_list,
+    SharedString, StatefulInteractiveElement as _, Styled, StyledText, Task,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, relative, uniform_list,
 };
 use parser::{
     anime::{BitDepth, Resolution, Source, VideoCodec},
@@ -1270,7 +1271,8 @@ impl FindEpisodes {
             .debug_selector(move || format!("find-ep-item-{at}"))
     }
 
-    /// Size, seeders, leechers, age, then the feed's name.
+    /// Size, seeders by how healthy they are, leechers, age, then the
+    /// feed's name.
     fn facts(&self, found: &AnimeFound, now: SystemTime, cx: &App) -> gpui::Div {
         let theme = Theme::get(cx);
         let feed = self.results.feeds.as_ref().and_then(|rows| {
@@ -1278,12 +1280,27 @@ impl FindEpisodes {
                 .find(|r| r.id == found.feed)
                 .map(|r| r.name.clone())
         });
+        let (text, seeders) = facts_parts(found, feed.as_deref(), now, cx);
+        let styled = match (seeders, found.release.item.seeders) {
+            (Some(range), Some(n)) => match seeders_color(seeder_health(n), theme) {
+                Some(color) => StyledText::new(text).with_highlights([(
+                    range,
+                    HighlightStyle {
+                        color: Some(color.into()),
+                        font_weight: Some(theme.weights.semibold),
+                        ..HighlightStyle::default()
+                    },
+                )]),
+                None => StyledText::new(text),
+            },
+            _ => StyledText::new(text),
+        };
         div()
             .text_size(theme.text.small)
             .line_height(relative(theme.line.card))
             .text_color(theme.colors.text_muted)
             .truncate()
-            .child(facts_text(found, feed.as_deref(), now, cx))
+            .child(styled)
     }
 
     /// The height of every row as drawn in a list `list_w` wide: the
@@ -1465,8 +1482,22 @@ pub fn facts_text(
     now: SystemTime,
     cx: &App,
 ) -> SharedString {
+    facts_parts(found, feed, now, cx).0
+}
+
+/// What parts of the facts line are joined with.
+const SEP: &str = " · ";
+
+/// [`facts_text`], with where the seeders are in it.
+fn facts_parts(
+    found: &AnimeFound,
+    feed: Option<&str>,
+    now: SystemTime,
+    cx: &App,
+) -> (SharedString, Option<std::ops::Range<usize>>) {
     let item = &found.release.item;
     let mut parts: Vec<String> = Vec::new();
+    let mut seeders = None;
     if let Some(size) = item.size {
         parts.push(crate::feeds::find::size_text(size));
     }
@@ -1476,6 +1507,7 @@ pub fn facts_text(
         cx.t_args(key, &a).to_string()
     };
     if let Some(s) = item.seeders {
+        seeders = Some(parts.len());
         parts.push(count("find-seeders", s));
     }
     if let Some(l) = item.leechers {
@@ -1487,7 +1519,43 @@ pub fn facts_text(
     if let Some(feed) = feed {
         parts.push(domain::text::single_line(feed));
     }
-    parts.join(" · ").into()
+    let range = seeders.map(|at| {
+        let start: usize = parts[..at].iter().map(|p| p.len() + SEP.len()).sum();
+        start..start + parts[at].len()
+    });
+    (parts.join(SEP).into(), range)
+}
+
+/// How healthy a release's swarm is, by its seeders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Health {
+    /// None or one: it may never finish.
+    Low,
+    /// A few.
+    Fair,
+    /// Ten or more.
+    Good,
+}
+
+/// The health of a swarm of `seeders`.
+#[must_use]
+pub fn seeder_health(seeders: u32) -> Health {
+    match seeders {
+        0..=1 => Health::Low,
+        2..=9 => Health::Fair,
+        _ => Health::Good,
+    }
+}
+
+/// The colour seeders of `health` are drawn in; none for the facts
+/// line's own.
+#[must_use]
+pub fn seeders_color(health: Health, theme: &Theme) -> Option<gpui::Rgba> {
+    match health {
+        Health::Low => Some(theme.colors.error),
+        Health::Fair => None,
+        Health::Good => Some(theme.colors.success),
+    }
 }
 
 /// One span in words: "Episode 4", "Episodes 1–12", with its season

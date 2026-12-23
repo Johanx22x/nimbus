@@ -1053,3 +1053,30 @@ fn a_batch_without_seasons_names_none(cx: &mut TestAppContext) {
         .update(p.cx, |v, cx| group_text(&groups[0], &v.on, cx).to_string());
     assert_eq!(shown, "Episodes 1–4");
 }
+
+#[gpui::test]
+fn seeders_are_coloured_by_health(cx: &mut TestAppContext) {
+    assert_eq!(seeder_health(0), Health::Low);
+    assert_eq!(seeder_health(1), Health::Low);
+    assert_eq!(seeder_health(2), Health::Fair);
+    assert_eq!(seeder_health(9), Health::Fair);
+    assert_eq!(seeder_health(10), Health::Good);
+    assert_eq!(seeder_health(u32::MAX), Health::Good);
+    let theme = Theme::shelf_dark("sans-serif".into());
+    assert_eq!(seeders_color(Health::Low, &theme), Some(theme.colors.error));
+    assert_eq!(seeders_color(Health::Fair, &theme), None);
+    assert_eq!(
+        seeders_color(Health::Good, &theme),
+        Some(theme.colors.success)
+    );
+    // The colour lands on the seeders and nothing else of the line.
+    let feeds = Feeds::new();
+    anime_feed(&feeds, &[("[Example Subs] Example Anime - 04 [1080p]", 12)]);
+    let p = open(&feeds, SEASON_1, cx);
+    p.view.update(p.cx, |v, cx| {
+        let found = &v.results.found[0];
+        let (text, range) = facts_parts(found, Some("Anime Feed"), SystemTime::now(), cx);
+        assert_eq!(&text[range.unwrap()], "12 seeders");
+        assert!(text.ends_with("Anime Feed"));
+    });
+}
