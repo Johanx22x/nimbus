@@ -17,6 +17,9 @@
 //!   a work with an entry on the tracker, picks a release for it
 //!   (one-click Play, ADR 0030). A row not out yet has none.
 //! - **Find** is on a row out yet with neither a file nor a stream.
+//! - **Other releases** is on a row out yet with a file or a stream, for
+//!   a work with an entry on the tracker: the release list for that
+//!   episode, to play or download another release of it.
 //! - **The resume bar** shows how far a partly watched episode got: the
 //!   player's position while it plays, else the one saved.
 //! - **The note**: "Streaming" while it streams, the saved time on the
@@ -163,13 +166,12 @@ pub fn episode_rows(facts: Facts<'_>, say: &dyn Fn(Note) -> SharedString) -> Vec
                 .or_else(|| saved.and_then(thousandths))
         };
         let streaming = playing.is_some_and(|_| cached.is_some());
+        let listable = remote && row.state != State::NotAired && row.number.is_some();
+        let held = on.is_some() || cached.is_some();
         row.watch = Watch {
             play,
-            find: remote
-                && on.is_none()
-                && cached.is_none()
-                && row.state != State::NotAired
-                && row.number.is_some(),
+            find: listable && !held,
+            releases: listable && held,
             resume,
             at_secs: saved
                 .filter(|p| !watched && p.position_millis() > 0)
