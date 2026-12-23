@@ -34,6 +34,8 @@ use jiff::{
 };
 use tracker::{MediaCard, sync::WorkKey as RemoteKey};
 
+#[cfg(test)]
+mod plus_one_tests;
 mod sections;
 
 pub use sections::pair_fits;

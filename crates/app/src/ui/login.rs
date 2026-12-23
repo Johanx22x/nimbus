@@ -369,7 +369,7 @@ impl LoginView {
                             .child(div().flex_1().min_w(px(220.0)).child(header(
                                 badge(Icon::Offline, cx),
                                 cx.t("login-unverified-title"),
-                                Some(cx.t("login-unverified")),
+                                None,
                                 cx,
                             )))
                             .child(ghost_button(
@@ -384,11 +384,10 @@ impl LoginView {
                     }
                     (session, _) => {
                         let theme = Theme::get(cx);
-                        let note = if session == SessionState::Expired {
-                            "login-expired"
-                        } else {
-                            "login-signed-out"
-                        };
+                        // An expired sign-in says so; signed out needs no
+                        // more than the title.
+                        let note =
+                            (session == SessionState::Expired).then(|| cx.t("login-expired"));
                         div()
                             .flex()
                             .flex_col()
@@ -396,7 +395,7 @@ impl LoginView {
                             .child(header(
                                 badge(Icon::SignIn, cx),
                                 cx.t("login-not-connected"),
-                                Some(cx.t(note)),
+                                note,
                                 cx,
                             ))
                             .child(self.connect_buttons(cx))
@@ -564,7 +563,6 @@ pub fn screen(login: &Entity<LoginView>, cx: &gpui::App) -> gpui::AnyElement {
                         .flex_col()
                         .gap(theme.spacing.lg)
                         .child(super::headline(cx.t("login-title"), cx))
-                        .child(hint(cx.t("login-pitch"), cx))
                         .child(login.clone()),
                 ),
         );

@@ -102,30 +102,10 @@ impl FirstRunView {
     fn body(&self, step: FirstRunStep, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::get(cx).clone();
         let column = || div().flex().flex_col().gap(theme.spacing.lg);
-        // The step's text: 15 px on 1.5 lines, a comfortable measure.
-        let lead = |key: &str, cx: &Context<Self>| {
-            div()
-                .max_w(px(520.0))
-                .text_size(theme.text.base)
-                .line_height(relative(theme.line.base))
-                .text_color(theme.colors.text_sub)
-                .child(cx.t(key))
-        };
         match step {
-            FirstRunStep::Welcome => column()
-                .child(lead("first-run-welcome-body", cx))
-                .into_any_element(),
-            FirstRunStep::Folders => column()
-                .child(lead("first-run-folders-body", cx))
-                .child(self.folders.clone())
-                .into_any_element(),
-            FirstRunStep::Tracker => column()
-                .child(lead("first-run-tracker-body", cx))
-                .child(self.login.clone())
-                .into_any_element(),
-            FirstRunStep::Done => column()
-                .child(lead("first-run-done-body", cx))
-                .into_any_element(),
+            FirstRunStep::Welcome | FirstRunStep::Done => column().into_any_element(),
+            FirstRunStep::Folders => column().child(self.folders.clone()).into_any_element(),
+            FirstRunStep::Tracker => column().child(self.login.clone()).into_any_element(),
         }
     }
 }

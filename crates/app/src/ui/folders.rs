@@ -381,7 +381,6 @@ impl Render for FoldersView {
                         ))
                     }),
             )
-            .child(muted(cx.t("folders-type-note"), cx))
             .child(
                 div()
                     .flex()
