@@ -204,7 +204,11 @@ and downloading to watch later should go straight to the library.
   whose, so each video records the entry the file selection matched it
   to on the chain (`download_files.remote_id`,
   `StartRequest::entries`, `Store::download_set_entries`), the latest
-  start that names it replacing the earlier; a join records its own. A
+  start that names it replacing the earlier; a join records its own.
+  Only a reading on a chain known from its start names an entry (with
+  no chain every video reads as the page's own, whatever its season),
+  and only for a video whose stored episodes are the ones that start
+  read, since a file's episodes are kept from its first start. A
   page shows a cached video when that entry is its own, or, for a video
   with none (recorded before V10, or from a reading across entries), when
   the download was picked for it, as before. This is the matcher's
