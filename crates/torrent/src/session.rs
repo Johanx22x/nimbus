@@ -15,7 +15,11 @@
 //!   `output_folder`, with `only_files` set to the selection;
 //! - no session persistence, no DHT persistence, no fast-resume files:
 //!   nothing is written outside the root, which keeps our own saved state
-//!   ([the engine root](crate#the-engine-root));
+//!   ([the engine root](crate#the-engine-root)). Fast resume is ours: the
+//!   pieces of a complete torrent are recorded with what their files
+//!   looked like, and the next start hands them to librqbit when the
+//!   files are unchanged, through our patch of it (`src/verified.rs`,
+//!   `vendor/librqbit/TENO-PATCH.md`);
 //! - local service discovery off; `UPnP` only with a listener and the
 //!   setting on; no listener unless [`Listen::On`];
 //! - private torrents (BEP 27) as librqbit reads them: no DHT, local
@@ -96,6 +100,7 @@ use crate::streaming::{
     Streams, View, ViewState, wait_on,
 };
 use crate::subscribers::Subscribers;
+use crate::verified::Records;
 
 /// librqbit's blocking permits (`runtime_worker_threads`). Each of its open
 /// file streams holds one for its whole life, and its disk writes need
@@ -158,6 +163,8 @@ struct Shared {
     subscribers: Mutex<Subscribers>,
     /// The loopback stream server and its routes.
     streams: Streams,
+    /// The verified-pieces records read at start, for librqbit to take.
+    records: Arc<Records>,
     /// Ticks of the tick loop left to panic in, for the test that it
     /// survives one.
     #[cfg(test)]
@@ -207,6 +214,9 @@ struct Entry {
     /// selected bytes it had: out of librqbit, its state and files the
     /// move's alone until it is in place.
     moving: Option<u64>,
+    /// The librqbit torrent whose pieces were last recorded as verified
+    /// ([`crate::verified`]), while it held them all.
+    recorded: Option<Weak<ManagedTorrent>>,
 }
 
 /// Which librqbit run of a torrent was seen last: librqbit makes a new
@@ -266,6 +276,7 @@ impl Session {
             }),
             subscribers: Mutex::new(Subscribers::default()),
             streams: Streams::default(),
+            records: Arc::default(),
             #[cfg(test)]
             panic_ticks: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
@@ -281,11 +292,17 @@ impl Session {
         let shared = this.shared.clone();
         this.block(async move {
             let mut inner = shared.inner.lock().await;
-            let session = build_session(shared.roots.first(), &inner.network).await?;
+            let session =
+                build_session(shared.roots.first(), &inner.network, &shared.records).await?;
             inner.session = Some(session.clone());
             // Moves cut short first: each torrent is then in one root.
             shared.roots.recover();
             let loaded = shared.roots.load()?;
+            // Before librqbit opens a file, and before the sweep.
+            let mut records: BTreeMap<InfoHash, Vec<u8>> = BTreeMap::new();
+            for root in shared.roots.each() {
+                records.extend(root.take_verified());
+            }
             if let Ok(cache) = shared.roots.get(RootKind::Cache) {
                 cache.sweep(
                     &loaded
@@ -304,7 +321,19 @@ impl Session {
                     }
                     // Done seeding: never handed to librqbit again.
                     Some(saved) if saved.finished.is_some() => Entry::finished(kind, root, saved),
-                    Some(saved) => resume_saved(kind, root, &session, &inner.network, saved).await,
+                    Some(saved) => {
+                        if let (Some(text), Ok(v1)) =
+                            (records.remove(&loaded.info_hash), v1_hash(&saved.metainfo))
+                        {
+                            shared.records.insert(
+                                v1,
+                                text,
+                                saved.metainfo.clone(),
+                                root.folder(loaded.info_hash),
+                            );
+                        }
+                        resume_saved(kind, root, &session, &inner.network, saved).await
+                    }
                 };
                 inner.torrents.insert(loaded.info_hash, entry);
             }
@@ -400,6 +429,7 @@ impl Entry {
             run: Run::default(),
             finish_unsaved: false,
             moving: None,
+            recorded: None,
         }
     }
 
@@ -414,6 +444,7 @@ impl Entry {
             run: Run::default(),
             finish_unsaved: false,
             moving: None,
+            recorded: None,
         }
     }
 
@@ -475,6 +506,7 @@ impl Engine for Session {
                             run: Run::default(),
                             finish_unsaved: false,
                             moving: None,
+                            recorded: None,
                         },
                     );
                     Ok(hash)
@@ -910,12 +942,15 @@ impl Engine for Session {
                 old.stop().await;
             }
             let previous = std::mem::replace(&mut inner.network, settings);
-            let session = match build_session(shared.roots.first(), &inner.network).await {
+            let session = match build_session(shared.roots.first(), &inner.network, &shared.records)
+                .await
+            {
                 Ok(session) => session,
                 Err(e) => {
                     // Back to the settings that worked.
                     inner.network = previous;
-                    match build_session(shared.roots.first(), &inner.network).await {
+                    match build_session(shared.roots.first(), &inner.network, &shared.records).await
+                    {
                         Ok(session) => {
                             restore_all(&session, &mut inner).await;
                             inner.session = Some(session);
@@ -983,6 +1018,11 @@ impl Engine for Session {
         else {
             return;
         };
+        // Records being written give up: a sync can take seconds.
+        self.shared
+            .records
+            .stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         // Streams first: their responses end before librqbit does.
         self.shared.streams.shutdown();
         let shared = self.shared.clone();
@@ -1118,6 +1158,7 @@ async fn resume_saved(
             run: Run::default(),
             finish_unsaved: false,
             moving: None,
+            recorded: None,
         },
         Err(e) => {
             let failure = match e {
@@ -1147,6 +1188,7 @@ async fn restart(
 async fn build_session(
     root: &Root,
     network: &NetworkSettings,
+    records: &Arc<Records>,
 ) -> Result<Arc<librqbit::Session>, EngineError> {
     // librqbit reads its blocklist from a URL once, while the session
     // starts; the file is ours, in the state folder, and goes with it.
@@ -1155,7 +1197,7 @@ async fn build_session(
     } else {
         Some(root.write_blocklist(&crate::lan::blocklist())?)
     };
-    let built = build_session_with(root.path(), network, blocklist.as_deref()).await;
+    let built = build_session_with(root.path(), network, blocklist.as_deref(), records).await;
     if blocklist.is_some() {
         root.remove_blocklist();
     }
@@ -1166,6 +1208,7 @@ async fn build_session_with(
     root: &Path,
     network: &NetworkSettings,
     blocklist: Option<&Path>,
+    records: &Arc<Records>,
 ) -> Result<Arc<librqbit::Session>, EngineError> {
     let mut last = EngineError::Settings("listen ports");
     // A port found free can be taken before librqbit binds it: try again.
@@ -1199,6 +1242,7 @@ async fn build_session_with(
             disable_trackers: !network.trackers,
             fastresume: false,
             persistence: None,
+            verified_bitfields: Some(records.clone()),
             runtime_worker_threads: Some(BLOCKING_PERMITS),
             listen,
             disable_local_service_discovery: true,
@@ -1579,6 +1623,7 @@ async fn tick(shared: &Shared, inner: &mut Inner) {
     let now = shared.clock.now();
     let default = inner.network.seeding;
     let mut done = Vec::new();
+    let mut to_record = Vec::new();
     for (hash, entry) in &mut inner.torrents {
         // Its state is the move's until it is in place.
         if entry.moving.is_some() {
@@ -1611,6 +1656,24 @@ async fn tick(shared: &Shared, inner: &mut Inner) {
             .saturating_add(entry.meter.seeded(state == TorrentState::Seeding, now));
         let size = selected_bytes(&saved.metainfo, &saved.selected);
         let complete = size > 0 && have >= size;
+        // Every selected piece held: librqbit writes to these files no
+        // more, so what they are now is what the next start can trust.
+        let held = complete && matches!(state, TorrentState::Seeding | TorrentState::Paused);
+        let recorded = entry
+            .recorded
+            .as_ref()
+            .is_some_and(|r| std::ptr::eq(r.as_ptr(), Arc::as_ptr(handle)));
+        if !held {
+            entry.recorded = None;
+        } else if !recorded {
+            entry.recorded = Some(Arc::downgrade(handle));
+            to_record.push((
+                entry.root.clone(),
+                *hash,
+                saved.metainfo.clone(),
+                handle.id(),
+            ));
+        }
         let end = (complete && matches!(state, TorrentState::Seeding | TorrentState::Paused))
             .then(|| {
                 let limits = saved.limits_or(default);
@@ -1627,11 +1690,43 @@ async fn tick(shared: &Shared, inner: &mut Inner) {
     let Some(session) = inner.session.clone() else {
         return;
     };
+    record_verified(&session, &shared.records, to_record);
     for (hash, end) in done {
         if let Some(entry) = inner.torrents.get_mut(&hash) {
             let _ = finish(shared, &session, entry, end).await;
         }
     }
+}
+
+/// Records the pieces each of `torrents` holds as verified, off the
+/// engine's threads: each file synced, then stamped
+/// ([`crate::verified::record`]). Missed by a shutdown that comes first,
+/// which costs the next start a full check, never a wrong piece.
+fn record_verified(
+    session: &Arc<librqbit::Session>,
+    records: &Arc<Records>,
+    torrents: Vec<(Root, InfoHash, Metainfo, usize)>,
+) {
+    if torrents.is_empty() {
+        return;
+    }
+    let api = librqbit::Api::new(session.clone(), None);
+    let jobs: Vec<_> = torrents
+        .into_iter()
+        .filter_map(|(root, hash, metainfo, id)| {
+            let (bits, _) = api.api_dump_haves(TorrentIdOrHash::Id(id)).ok()?;
+            Some((root, hash, metainfo, bits.as_raw_slice().to_vec()))
+        })
+        .collect();
+    let records = records.clone();
+    tokio::task::spawn_blocking(move || {
+        for (root, hash, metainfo, bits) in jobs {
+            let folder = root.folder(hash);
+            if let Some(text) = crate::verified::record(&metainfo, &bits, &folder, &records.stop) {
+                let _ = root.save_verified(hash, &text);
+            }
+        }
+    });
 }
 
 /// Ends a torrent's seeding: saved as finished first, so a crash midway
@@ -2226,7 +2321,7 @@ mod tests {
             .build()
             .expect("runtime");
         let session = runtime
-            .block_on(build_session(&root, &offline()))
+            .block_on(build_session(&root, &offline(), &Arc::default()))
             .expect("session");
         let unblockable: [IpAddr; 2] = [
             Ipv4Addr::BROADCAST.into(),
@@ -2285,5 +2380,213 @@ mod tests {
         assert!(session.blocklist.has("192.168.1.1".parse().expect("ip")));
         assert!(!session.blocklist.has("192.0.2.1".parse().expect("ip")));
         runtime.block_on(session.stop());
+    }
+
+    /// A one-file torrent of `data` in pieces of 16 KiB, its hashes right.
+    fn pieced(data: &[u8]) -> Metainfo {
+        use sha1::Digest as _;
+        let hashes: Vec<u8> = data
+            .chunks(16 * 1024)
+            .flat_map(|c| <[u8; 20]>::from(sha1::Sha1::digest(c)))
+            .collect();
+        let mut bytes = format!(
+            "d4:infod6:lengthi{}e4:name20:Example Anime 02.mkv12:piece lengthi16384e6:pieces{}:",
+            data.len(),
+            hashes.len()
+        )
+        .into_bytes();
+        bytes.extend_from_slice(&hashes);
+        bytes.extend_from_slice(b"ee");
+        Metainfo::from_torrent(&bytes).expect("valid")
+    }
+
+    fn episode_bytes() -> Vec<u8> {
+        (0..40 * 16 * 1024u32)
+            .map(|i| u8::try_from((i * 7 + i / 977) % 251).expect("fits"))
+            .collect()
+    }
+
+    /// Waits for `path` to exist: a record is written off the engine's
+    /// threads once the torrent is complete.
+    fn wait_file(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "{path:?} never came");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The torrent's stats once librqbit is done checking it.
+    fn checked(engine: &Session, hash: InfoHash) -> Stats {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let all = engine.stats();
+            if let Some(s) = all.iter().find(|s| s.info_hash == hash)
+                && s.state != TorrentState::Checking
+            {
+                return s.clone();
+            }
+            assert!(Instant::now() < deadline, "{all:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    struct Restart {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        hash: InfoHash,
+        file: PathBuf,
+        record: PathBuf,
+        len: u64,
+    }
+
+    impl Restart {
+        fn start(&self) -> Session {
+            Session::start(SessionConfig {
+                stats_interval: Duration::from_millis(50),
+                network: offline(),
+                ..SessionConfig::new(self.root.clone())
+            })
+            .expect("start")
+        }
+    }
+
+    /// A paused torrent with its whole file on disk, checked in full once,
+    /// so its record is there.
+    fn restart_setup() -> Restart {
+        let temp = tempfile::tempdir().expect("temp");
+        let root = temp.path().join("engine");
+        let data = episode_bytes();
+        let engine = Session::start(SessionConfig {
+            stats_interval: Duration::from_millis(50),
+            network: offline(),
+            ..SessionConfig::new(root.clone())
+        })
+        .expect("start");
+        let hash = engine
+            .add(AddRequest {
+                metainfo: pieced(&data),
+                selected: vec![0],
+                paused: true,
+                peers: Vec::new(),
+                seeding: None,
+                root: RootKind::Manga,
+            })
+            .expect("add");
+        checked(&engine, hash);
+        let record = root.join(".state").join(format!("{hash}.verified"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!record.exists(), "no piece held, nothing recorded");
+        engine.shutdown();
+        let file = root.join(hash.to_string()).join("Example Anime 02.mkv");
+        std::fs::write(&file, &data).expect("write");
+        let setup = Restart {
+            _temp: temp,
+            root,
+            hash,
+            file,
+            record,
+            len: data.len() as u64,
+        };
+        let engine = setup.start();
+        assert_eq!(checked(&engine, hash).have_bytes, setup.len);
+        assert_eq!(engine.shared.records.trusted.load(Ordering::SeqCst), 0);
+        wait_file(&setup.record);
+        engine.shutdown();
+        setup
+    }
+
+    /// A restart hands the record to librqbit, which takes every piece
+    /// without reading them all again. The record is gone as soon as the
+    /// start has read it, and written again once the torrent is complete
+    /// in the new run, with the files as librqbit left them.
+    #[test]
+    fn a_restart_takes_the_recorded_pieces() {
+        let setup = restart_setup();
+        let engine = setup.start();
+        assert_eq!(checked(&engine, setup.hash).have_bytes, setup.len);
+        assert_eq!(engine.shared.records.trusted.load(Ordering::SeqCst), 1);
+        // Written while the engine runs, not at shutdown: a run that does
+        // not end cleanly leaves it too.
+        wait_file(&setup.record);
+        engine.shutdown();
+        let before = std::fs::read(&setup.record).expect("record");
+        let engine = setup.start();
+        // Deleted on start; written again, with new stamps, if the torrent
+        // is complete already.
+        assert_ne!(std::fs::read(&setup.record).ok(), Some(before));
+        assert_eq!(checked(&engine, setup.hash).have_bytes, setup.len);
+        assert_eq!(engine.shared.records.trusted.load(Ordering::SeqCst), 1);
+        engine.shutdown();
+    }
+
+    /// A file written after the shutdown: the record is dropped, every
+    /// piece checked, and the changed one is not held.
+    #[test]
+    fn a_file_changed_after_shutdown_is_checked_again() {
+        use std::os::unix::fs::FileExt as _;
+        let setup = restart_setup();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&setup.file)
+            .expect("open");
+        f.write_all_at(b"x", 30 * 16 * 1024 + 5).expect("write");
+        drop(f);
+        let engine = setup.start();
+        let stats = checked(&engine, setup.hash);
+        assert_eq!(engine.shared.records.trusted.load(Ordering::SeqCst), 0);
+        assert_eq!(stats.have_bytes, setup.len - 16 * 1024);
+        engine.shutdown();
+    }
+
+    /// A torrent missing pieces is not recorded, paused or not: librqbit
+    /// would write to its files again.
+    #[test]
+    fn an_incomplete_torrent_is_not_recorded() {
+        let setup = restart_setup();
+        let data = std::fs::read(&setup.file).expect("read");
+        std::fs::write(&setup.file, &data[..data.len() / 2]).expect("cut");
+        let engine = setup.start();
+        let stats = checked(&engine, setup.hash);
+        assert_eq!(stats.have_bytes, setup.len / 2);
+        assert_eq!(stats.state, TorrentState::Paused);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!setup.record.exists());
+        engine.shutdown();
+    }
+
+    /// A record cut short: not trusted, every piece checked.
+    #[test]
+    fn a_truncated_record_is_not_trusted() {
+        let setup = restart_setup();
+        let text = std::fs::read(&setup.record).expect("read");
+        std::fs::write(&setup.record, &text[..text.len() / 2]).expect("cut");
+        let engine = setup.start();
+        assert_eq!(checked(&engine, setup.hash).have_bytes, setup.len);
+        assert_eq!(engine.shared.records.trusted.load(Ordering::SeqCst), 0);
+        // Deleted on start, perhaps written whole again since.
+        assert_ne!(
+            std::fs::read(&setup.record).ok(),
+            Some(text[..text.len() / 2].to_vec())
+        );
+        engine.shutdown();
+    }
+
+    /// A record is for one start only: a torrent librqbit starts again in
+    /// the same run (the session rebuilt for new network settings) is
+    /// checked in full.
+    #[test]
+    fn a_record_serves_one_start_only() {
+        let setup = restart_setup();
+        let engine = setup.start();
+        checked(&engine, setup.hash);
+        let network = NetworkSettings {
+            trackers: true,
+            ..offline()
+        };
+        engine.set_network(network).expect("settings");
+        assert_eq!(checked(&engine, setup.hash).have_bytes, setup.len);
+        assert_eq!(engine.shared.records.trusted.load(Ordering::SeqCst), 1);
+        engine.shutdown();
     }
 }

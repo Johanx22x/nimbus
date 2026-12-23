@@ -14,6 +14,9 @@
 //!                         and seeding counts, the torrent's own seeding
 //!                         limits, and whether it finished seeding
 //!     <info hash>.move    the journal of a move out of this root
+//!     <info hash>.verified the pieces of a complete torrent and its
+//!                         files' stamps (crate::verified); read and
+//!                         deleted on start
 //! ```
 //!
 //! Each root keeps the state of its own torrents, so a root on a disk
@@ -27,8 +30,9 @@
 //! file re-adds every torrent it lists on start, with overwrite on, so a
 //! folder the user removed would be downloaded again without a word (the
 //! M2 plan's flow F7 wants it marked failed). Its fast-resume bitfields
-//! need that same session store, so a restart checks the pieces on disk
-//! again; for manga volumes that is a short read.
+//! need that same session store, so ours are kept here too: the
+//! `.verified` record of [`crate::verified`], which our librqbit patch
+//! hands over. Without one, a start checks every piece on disk again.
 //!
 //! Every path here is built from the root and an info hash in hex, never
 //! from a torrent's names. A torrent folder is accepted only when it is a
@@ -285,12 +289,56 @@ impl Root {
         write_atomic(&dir, &dir.join(format!("{hash}.state")), text.as_bytes())
     }
 
+    /// Saves the verified-pieces record of a torrent ([`crate::verified`]).
+    pub fn save_verified(&self, hash: InfoHash, text: &str) -> Result<(), EngineError> {
+        let dir = self.state_dir();
+        write_atomic(&dir, &dir.join(format!("{hash}.verified")), text.as_bytes())
+    }
+
+    /// Every verified-pieces record in the root, each deleted as it is
+    /// read, so none outlives the start that read it. One that cannot be
+    /// read, or is over [`crate::verified::MAX_RECORD_BYTES`], is deleted
+    /// and left out; so is one that cannot be deleted, as it might be read
+    /// again after a run that does not end cleanly.
+    pub fn take_verified(&self) -> Vec<(InfoHash, Vec<u8>)> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(self.state_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(prefix) = name.strip_suffix(".verified") else {
+                // A record cut short as it was written.
+                if name.ends_with(".verified.tmp") {
+                    let _ = fs::remove_file(&path);
+                }
+                continue;
+            };
+            let text = read_capped(&path, crate::verified::MAX_RECORD_BYTES);
+            if fs::remove_file(&path).is_err() {
+                continue;
+            }
+            if let (Some(hash), Some(text)) = (own_hash(prefix), text) {
+                out.push((hash, text));
+            }
+        }
+        out
+    }
+
     /// Forgets a torrent's state. Missing files are fine.
     pub fn forget(&self, hash: InfoHash) -> Result<bool, EngineError> {
         let dir = self.state_dir();
         let mut any = false;
         // The state file first: without it, a leftover .torrent is ignored.
-        for name in [format!("{hash}.state"), format!("{hash}.torrent")] {
+        for name in [
+            format!("{hash}.state"),
+            format!("{hash}.torrent"),
+            format!("{hash}.verified"),
+        ] {
             match fs::remove_file(dir.join(name)) {
                 Ok(()) => any = true,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -552,7 +600,6 @@ impl RootSet {
     }
 
     /// Each folder once.
-    #[cfg(test)]
     pub fn each(&self) -> Vec<Root> {
         self.distinct().map(|(_, root)| root.clone()).collect()
     }

@@ -19,6 +19,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 serde_json = "1"
+sha2 = "0.11"
 app = { path = "../crates/app" }
 domain = { path = "../crates/domain" }
 fetch = { path = "../crates/fetch" }
@@ -44,6 +45,7 @@ ignored = ["gpui"]
 # its own does not inherit them, and the crates fuzzed are built against
 # the patched code.
 [patch.crates-io]
+librqbit = { path = "../vendor/librqbit" }
 librqbit-tracker-comms = { path = "../vendor/librqbit-tracker-comms" }
 hayro-syntax = { path = "../vendor/hayro-syntax" }
 
@@ -165,6 +167,13 @@ bench = false
 [[bin]]
 name = "engine_state"
 path = "fuzz_targets/engine_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "engine_verified"
+path = "fuzz_targets/engine_verified.rs"
 test = false
 doc = false
 bench = false

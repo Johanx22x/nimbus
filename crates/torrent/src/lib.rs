@@ -46,6 +46,7 @@ pub mod stream;
 pub mod streaming;
 mod subscribers;
 pub mod trackers;
+mod verified;
 
 pub use bencode::DecodeError;
 pub use engine::{
@@ -97,5 +98,32 @@ pub mod fuzzing {
             selected: saved.selected,
             round_trips,
         })
+    }
+
+    /// The verified-pieces record a complete torrent in `folder` gets
+    /// for the pieces in `bits` (`crate::verified`).
+    #[must_use]
+    pub fn write_verified(
+        metainfo: &Metainfo,
+        bits: &[u8],
+        folder: &std::path::Path,
+    ) -> Option<String> {
+        crate::verified::record(
+            metainfo,
+            bits,
+            folder,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+
+    /// A verified-pieces record read as a start reads it: the bitfield
+    /// librqbit would be handed, if any.
+    #[must_use]
+    pub fn read_verified(
+        text: &[u8],
+        metainfo: &Metainfo,
+        folder: &std::path::Path,
+    ) -> Option<Vec<u8>> {
+        crate::verified::trusted(text, metainfo, folder)
     }
 }
