@@ -565,7 +565,7 @@ pub struct StartRequest {
     pub anime: BTreeMap<usize, AnimeFile>,
     /// The tracker entry each video is an episode of, by index, as the
     /// file selection matched it on the season chain
-    /// ([`super::selection::AnimeChoice::entries`]): that entry's page
+    /// ([`super::selection::anime::AnimeChoice::entries`]): that entry's page
     /// shows it from the stream cache. A video not in it is `work`'s.
     /// Empty for manga.
     pub entries: BTreeMap<usize, tracker::RemoteId>,
