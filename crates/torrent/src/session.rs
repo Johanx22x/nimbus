@@ -2471,6 +2471,22 @@ mod tests {
         engine.shutdown();
     }
 
+    /// A torrent missing pieces is not recorded, paused or not: librqbit
+    /// would write to its files again.
+    #[test]
+    fn an_incomplete_torrent_is_not_recorded() {
+        let setup = restart_setup();
+        let data = std::fs::read(&setup.file).expect("read");
+        std::fs::write(&setup.file, &data[..data.len() / 2]).expect("cut");
+        let engine = setup.start();
+        let stats = checked(&engine, setup.hash);
+        assert_eq!(stats.have_bytes, setup.len / 2);
+        assert_eq!(stats.state, TorrentState::Paused);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!setup.record.exists());
+        engine.shutdown();
+    }
+
     /// A record cut short: not trusted, every piece checked.
     #[test]
     fn a_truncated_record_is_not_trusted() {
