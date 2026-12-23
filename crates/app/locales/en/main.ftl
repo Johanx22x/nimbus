@@ -211,6 +211,7 @@ work-bubble-episode = Ep { $number }
 work-bubble-chapter = Ch { $number }
 work-nothing-on-disk = No chapters on disk. Add the folder that holds them in Settings.
 work-no-episodes = No episodes to show.
+work-no-chapters = No chapters or volumes to show.
 remote-work-loading = Loading from the tracker…
 remote-work-not-in-lists = Not in your lists yet
 remote-work-add-planning = ＋ Add to Planning
@@ -393,9 +394,19 @@ reader-expand = Full view
 reader-mode-single = Single
 reader-mode-spread = Two pages
 reader-mode-webtoon = Strip
+reader-immersive-on = Hide the bars
+reader-immersive-off = Show the bars
+reader-zoom-out = Zoom out
+reader-zoom-in = Zoom in
+reader-zoom-percent = { $percent }%
+reader-size = Size
+reader-size-small = Small
+reader-size-medium = Medium
+reader-size-large = Large
+reader-fit-page = Fit page
 reader-fit-width = Fit width
 reader-fit-height = Fit height
-reader-fit-original = Original
+reader-fit-original = Original size (100%)
 reader-page-of = Page { $page } of { $count }
 reader-pages-of = Pages { $first }–{ $last } of { $count }
 reader-loading = Loading page…
@@ -1070,6 +1081,37 @@ find-no-number = No volume or chapter
 find-new = New
 find-partly-new = { $owned } of { $total } on disk
 find-owned = On disk
+find-age-today = today
+find-age-days = { $count ->
+    [one] 1 day ago
+   *[other] { $count } days ago
+}
+find-age-months = { $count ->
+    [one] 1 month ago
+   *[other] { $count } months ago
+}
+find-age-years = { $count ->
+    [one] 1 year ago
+   *[other] { $count } years ago
+}
+find-seeders = { $count ->
+    [one] 1 seeder
+   *[other] { $count } seeders
+}
+find-leechers = { $count ->
+    [one] 1 leecher
+   *[other] { $count } leechers
+}
+find-lang-english = EN
+find-lang-japanese = JP
+find-lang-raw = Raw
+find-lang-spanish = ES
+find-lang-french = FR
+find-lang-german = DE
+find-lang-italian = IT
+find-lang-portuguese = PT
+find-lang-chinese = ZH
+find-lang-korean = KO
 
 download-error-root-in-use = Downloads still use the current folder. Finish or remove them first.
 
@@ -1167,6 +1209,10 @@ downloads-remove-facts-done-delete = The files it added to the library are delet
 downloads-cancel = Cancel
 downloads-remove-confirm = Remove
 downloads-engine-failed = The download engine did not start, so downloads are not moving.
+downloads-strays = { $count ->
+    [one] A torrent in the downloads folder belongs to no download. It is paused and kept, with its files; nothing was deleted.
+   *[other] { $count } torrents in the downloads folder belong to no download. They are paused and kept, with their files; nothing was deleted.
+}
 
 ## Choosing a torrent's files (flow F3) and the first download (flow F5)
 

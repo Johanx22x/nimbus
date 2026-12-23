@@ -651,3 +651,164 @@ fn the_focused_row_stays_in_view_when_it_moves(cx: &mut TestAppContext) {
     assert_eq!(p.groups()[last].best(), first);
     assert!(p.drawn(&format!("find-group-{last}")), "scrolled to it");
 }
+
+#[gpui::test]
+fn each_row_shows_its_release_name_and_language(cx: &mut TestAppContext) {
+    let feeds = Feeds::new();
+    let (_, a) = feeds.add("Feed A", PLAIN);
+    a.put([
+        release("x", "[Group A] Example Manga v01 [EN]", 9),
+        release("x", "Example Manga v01 (Digital) [Raw]", 3),
+        release("x", "Example Manga v02\n(Digital)", 4),
+    ]);
+    let mut p = open(&feeds, None, None, cx);
+    let groups = p.groups();
+    assert_eq!(groups.len(), 2);
+    // The group's line under what it covers is its best release's name.
+    for gi in 0..2 {
+        assert!(p.drawn(&format!("find-release-{gi}")), "release line {gi}");
+    }
+    let best = p.view.read_with(p.cx, |v, _| {
+        release_text(&v.results().found[groups[0].best()]).to_string()
+    });
+    assert_eq!(best, "[Group A] Example Manga v01 [EN]");
+    let second = p.view.read_with(p.cx, |v, _| {
+        release_text(&v.results().found[groups[1].best()]).to_string()
+    });
+    assert_eq!(second, "Example Manga v02 (Digital)", "one line");
+    // A language only where the name says one.
+    assert!(p.drawn("find-lang-0"));
+    assert!(!p.drawn("find-lang-1"));
+    let text = p.cx.update(|_, cx| language_text(Language::English, cx));
+    assert_eq!(text.as_ref(), "EN");
+
+    // Every release of an open group shows its own name and language.
+    p.click("find-expand-0");
+    assert!(p.drawn("find-item-release-0-0"));
+    assert!(p.drawn("find-item-release-0-1"));
+    assert!(p.drawn("find-item-lang-0-0"));
+    assert!(p.drawn("find-item-lang-0-1"));
+
+    let before = p.frames();
+    p.cx.executor().advance_clock(Duration::from_secs(30));
+    p.cx.run_until_parked();
+    assert_eq!(p.frames(), before, "idle");
+}
+
+#[gpui::test]
+fn every_row_is_as_wide_as_the_list(cx: &mut TestAppContext) {
+    let feeds = Feeds::new();
+    let (_, a) = feeds.add("Feed A", PLAIN);
+    a.put([
+        release("x", "Example Manga v01", 1),
+        release("x", "Example Manga v01 (Digital)", 2),
+        release(
+            "x",
+            "Example Manga v02-10 (Digital) (Colour) [EN] [Group A]",
+            3,
+        ),
+        release("x", "Example Manga c100", 4),
+    ]);
+    let mut p = open(&feeds, None, None, cx);
+    p.click("find-expand-0");
+    for width in [360.0, 1280.0, 2560.0] {
+        p.cx.simulate_resize(size(px(width), px(1000.0)));
+        p.cx.run_until_parked();
+        let body = p.cx.debug_bounds("find-body").unwrap();
+        let rows: Vec<_> = (0..5)
+            .map(|ix| {
+                p.cx.debug_bounds(leak(&format!("find-row-{ix}")))
+                    .unwrap_or_else(|| panic!("row {ix} at {width}"))
+            })
+            .collect();
+        let inner = body.size.width - px(SIDE * 2.0);
+        for (ix, row) in rows.iter().enumerate() {
+            assert!(
+                (row.right() - rows[0].right()).abs() < px(0.5),
+                "row {ix} ends with the others at {width}: {row:?} {:?}",
+                rows[0]
+            );
+            if ix == 0 || ix > 2 {
+                assert!(
+                    (row.size.width - rows[0].size.width).abs() < px(0.5),
+                    "group row {ix} as wide as the others at {width}"
+                );
+            }
+            // As wide as the list, less a scrollbar at most.
+            assert!(
+                row.size.width + px(ITEM_INSET) + px(20.0) >= inner,
+                "row {ix} fills the list at {width}: {row:?} in {body:?}"
+            );
+            assert!(row.right() <= body.right(), "inside at {width}");
+        }
+        // The buttons sit on the right edge, each row's at the same place.
+        let picks: Vec<_> = [
+            "find-pick-0",
+            "find-pick-0-0",
+            "find-pick-0-1",
+            "find-pick-1",
+            "find-pick-2",
+        ]
+        .iter()
+        .map(|s| {
+            p.cx.debug_bounds(s)
+                .unwrap_or_else(|| panic!("{s} at {width}"))
+        })
+        .collect();
+        for pick in &picks {
+            assert!(
+                (pick.right() - picks[0].right()).abs() < px(0.5),
+                "picks aligned at {width}: {picks:?}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn ages_read_in_the_largest_whole_unit(cx: &mut TestAppContext) {
+    globals(cx);
+    let now = SystemTime::UNIX_EPOCH + Duration::from_hours(60 * 365 * 24);
+    let ago = |days: u64| now - Duration::from_hours(days * 24);
+    let cases: &[(SystemTime, &str, &str)] = &[
+        (now + Duration::from_hours(1), "today", "hoy"),
+        (now - Duration::from_hours(1), "today", "hoy"),
+        (ago(1), "1 day ago", "hace 1 día"),
+        (ago(3), "3 days ago", "hace 3 días"),
+        (ago(29), "29 days ago", "hace 29 días"),
+        (ago(30), "1 month ago", "hace 1 mes"),
+        (ago(250), "8 months ago", "hace 8 meses"),
+        (ago(364), "11 months ago", "hace 11 meses"),
+        (ago(365), "1 year ago", "hace 1 año"),
+        (ago(3719), "10 years ago", "hace 10 años"),
+    ];
+    for (language, pick) in [("en", 1), ("es", 2)] {
+        cx.update(|cx| cx.set_global(I18n::new(language)));
+        for case in cases {
+            let want = if pick == 1 { case.1 } else { case.2 };
+            let got = cx.update(|cx| age(case.0, now, cx));
+            assert_eq!(got.as_ref(), want, "{language}");
+        }
+    }
+}
+
+#[gpui::test]
+fn seeders_and_leechers_are_said_in_words(cx: &mut TestAppContext) {
+    globals(cx);
+    for (language, s1, l0) in [
+        ("en", "1 seeder", "0 leechers"),
+        ("es", "1 semilla", "0 descargando"),
+    ] {
+        cx.update(|cx| cx.set_global(I18n::new(language)));
+        let (a, b) = cx.update(|cx| {
+            let mut a = FluentArgs::new();
+            a.set("count", 1);
+            let mut b = FluentArgs::new();
+            b.set("count", 0);
+            (
+                cx.t_args("find-seeders", &a).to_string(),
+                cx.t_args("find-leechers", &b).to_string(),
+            )
+        });
+        assert_eq!((a.as_str(), b.as_str()), (s1, l0));
+    }
+}

@@ -214,6 +214,7 @@ work-bubble-episode = Ep. { $number }
 work-bubble-chapter = Cap. { $number }
 work-nothing-on-disk = No hay capítulos en disco. Añade la carpeta que los contiene en Ajustes.
 work-no-episodes = No hay episodios que mostrar.
+work-no-chapters = No hay capítulos ni tomos que mostrar.
 remote-work-loading = Cargando desde el tracker…
 remote-work-not-in-lists = Aún no está en tus listas
 remote-work-add-planning = ＋ Añadir a Pendiente
@@ -396,9 +397,19 @@ reader-expand = Vista completa
 reader-mode-single = Una página
 reader-mode-spread = Dos páginas
 reader-mode-webtoon = Tira
+reader-immersive-on = Ocultar las barras
+reader-immersive-off = Mostrar las barras
+reader-zoom-out = Alejar
+reader-zoom-in = Acercar
+reader-zoom-percent = { $percent } %
+reader-size = Tamaño
+reader-size-small = Pequeño
+reader-size-medium = Mediano
+reader-size-large = Grande
+reader-fit-page = Ajustar a la página
 reader-fit-width = Ajustar al ancho
 reader-fit-height = Ajustar al alto
-reader-fit-original = Original
+reader-fit-original = Tamaño original (100 %)
 reader-page-of = Página { $page } de { $count }
 reader-pages-of = Páginas { $first }–{ $last } de { $count }
 reader-loading = Cargando página…
@@ -1078,6 +1089,37 @@ find-no-number = Sin tomo ni capítulo
 find-new = Nuevo
 find-partly-new = { $owned } de { $total } en disco
 find-owned = En disco
+find-age-today = hoy
+find-age-days = { $count ->
+    [one] hace 1 día
+   *[other] hace { $count } días
+}
+find-age-months = { $count ->
+    [one] hace 1 mes
+   *[other] hace { $count } meses
+}
+find-age-years = { $count ->
+    [one] hace 1 año
+   *[other] hace { $count } años
+}
+find-seeders = { $count ->
+    [one] 1 semilla
+   *[other] { $count } semillas
+}
+find-leechers = { $count ->
+    [one] 1 descargando
+   *[other] { $count } descargando
+}
+find-lang-english = EN
+find-lang-japanese = JP
+find-lang-raw = Raw
+find-lang-spanish = ES
+find-lang-french = FR
+find-lang-german = DE
+find-lang-italian = IT
+find-lang-portuguese = PT
+find-lang-chinese = ZH
+find-lang-korean = KO
 
 download-error-root-in-use = Hay descargas que aún usan la carpeta actual. Termínalas o quítalas antes.
 
@@ -1175,6 +1217,10 @@ downloads-remove-facts-done-delete = Se borran los archivos que añadió a la bi
 downloads-cancel = Cancelar
 downloads-remove-confirm = Quitar
 downloads-engine-failed = El motor de descargas no arrancó, así que las descargas no avanzan.
+downloads-strays = { $count ->
+    [one] Un torrent de la carpeta de descargas no pertenece a ninguna descarga. Está en pausa y se conserva con sus archivos; no se ha borrado nada.
+   *[other] { $count } torrents de la carpeta de descargas no pertenecen a ninguna descarga. Están en pausa y se conservan con sus archivos; no se ha borrado nada.
+}
 
 ## Choosing a torrent's files (flow F3) and the first download (flow F5)
 

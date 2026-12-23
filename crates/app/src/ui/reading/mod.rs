@@ -44,12 +44,15 @@ use crate::{
     images::ImageCache,
     nav::WorkKey,
     prefs::Prefs,
-    reader_view::{Book, Fit, Mode, Presentation, ReaderEvent, ReaderView},
+    reader_view::{
+        Book, Corner, DOCK_DEFAULT, Fit, Layout, MiniSize, Mode, Presentation, ReaderEvent,
+        ReaderView,
+    },
     services::{
         Services, library,
         model::{self, ChapterRow},
     },
-    settings::{PageFit, ReadMode, ReadingMode},
+    settings::{PageFit, ReadMode, ReaderLayout, ReadingMode},
     theme::Theme,
 };
 
@@ -148,9 +151,83 @@ pub fn default_mode(mode: ReadMode) -> Mode {
 #[must_use]
 pub fn fit_of(fit: PageFit) -> Fit {
     match fit {
-        PageFit::Page | PageFit::Height => Fit::Height,
+        PageFit::Page => Fit::Page,
+        PageFit::Height => Fit::Height,
         PageFit::Width => Fit::Width,
     }
+}
+
+/// The names the settings file gives the mini card's corners.
+const CORNER_KEYS: [(Corner, &str); 4] = [
+    (Corner::TopLeft, "top-left"),
+    (Corner::TopRight, "top-right"),
+    (Corner::BottomLeft, "bottom-left"),
+    (Corner::BottomRight, "bottom-right"),
+];
+
+/// The names the settings file gives fits.
+const FIT_KEYS: [(Fit, &str); 4] = [
+    (Fit::Page, "page"),
+    (Fit::Width, "width"),
+    (Fit::Height, "height"),
+    (Fit::Original, "original"),
+];
+
+/// The reader's layout as the settings file kept it, with `default` the
+/// fit of modes it does not name. The strip scrolls pages as wide as the
+/// stage unless they were left at their own size.
+#[must_use]
+pub fn layout_of(stored: &ReaderLayout, default: Fit) -> Layout {
+    let fits = [Mode::Single, Mode::Spread, Mode::Webtoon].map(|mode| {
+        let stored = stored
+            .fits
+            .get(stored_mode(mode).key())
+            .and_then(|key| FIT_KEYS.iter().find(|(_, k)| k == key))
+            .map(|(fit, _)| *fit);
+        let fit = stored.unwrap_or(default);
+        if mode == Mode::Webtoon && fit != Fit::Original {
+            Fit::Width
+        } else {
+            fit
+        }
+    });
+    Layout {
+        fits,
+        immersive: stored.immersive,
+        dock_width: stored.dock_width.unwrap_or(DOCK_DEFAULT),
+        mini_width: stored.mini_width.unwrap_or(MiniSize::Small.width()),
+        corner: stored
+            .mini_corner
+            .as_deref()
+            .and_then(|key| CORNER_KEYS.iter().find(|(_, k)| *k == key))
+            .map_or_else(Corner::default, |(corner, _)| *corner),
+    }
+}
+
+/// Writes the reader's layout into what the settings file keeps. Only
+/// fits that differ from what `default` would give are written.
+pub fn store_layout(layout: Layout, default: Fit, stored: &mut ReaderLayout) {
+    let unset = layout_of(&ReaderLayout::default(), default);
+    for mode in [Mode::Single, Mode::Spread, Mode::Webtoon] {
+        let ix = crate::reader_view::mode_index(mode);
+        let key = stored_mode(mode).key().to_owned();
+        if layout.fits[ix] == unset.fits[ix] {
+            stored.fits.remove(&key);
+        } else if let Some((_, name)) = FIT_KEYS.iter().find(|(f, _)| *f == layout.fits[ix]) {
+            stored.fits.insert(key, (*name).to_owned());
+        }
+    }
+    stored.immersive = layout.immersive;
+    #[allow(clippy::float_cmp)]
+    let width = (layout.dock_width != DOCK_DEFAULT).then_some(layout.dock_width);
+    stored.dock_width = width;
+    #[allow(clippy::float_cmp)]
+    let mini = (layout.mini_width != MiniSize::Small.width()).then_some(layout.mini_width);
+    stored.mini_width = mini;
+    stored.mini_corner = (layout.corner != Corner::default())
+        .then(|| CORNER_KEYS.iter().find(|(c, _)| *c == layout.corner))
+        .flatten()
+        .map(|(_, key)| (*key).to_owned());
 }
 
 /// The stored mode for the reader's.
@@ -442,6 +519,7 @@ impl Reading {
         let row = &open.rows[open.index];
         let settings = Prefs::settings(cx);
         let defaults = settings.reader;
+        let layout = layout_of(&settings.reader_layout, fit_of(defaults.fit));
         let mode = settings
             .reading
             .mode(open.work)
@@ -456,13 +534,13 @@ impl Reading {
         let images = self.images.clone();
         let view = cx.new(|cx| {
             let mut view = ReaderView::new(book, open.start, mode, images, cx);
-            view.set_fit(fit_of(defaults.fit), cx);
             let direction = if defaults.rtl {
                 Direction::RightToLeft
             } else {
                 Direction::LeftToRight
             };
             view.set_default_direction(direction, cx);
+            view.set_layout(layout, cx);
             view
         });
         // In the update that made the reader: one opened on its last page
@@ -504,6 +582,15 @@ impl Reading {
             ReaderEvent::Expand => cx.emit(ReadingEvent::Focus),
             ReaderEvent::Dock | ReaderEvent::Mini => cx.emit(ReadingEvent::Release),
             ReaderEvent::ProgressChanged { chapter, page } => self.save(chapter, page, cx),
+            ReaderEvent::LayoutChanged => {
+                let Some(layout) = self.view().map(|v| v.read(cx).layout()) else {
+                    return;
+                };
+                Prefs::record(cx, |settings| {
+                    let default = fit_of(settings.reader.fit);
+                    store_layout(layout, default, &mut settings.reader_layout);
+                });
+            }
             ReaderEvent::ChapterFinished { chapter } => {
                 let Some(s) = self.session.as_mut().filter(|s| s.chapter() == chapter) else {
                     return;

@@ -580,6 +580,87 @@ impl Services {
         self.known_titles.insert(key, media.title.clone());
     }
 
+    /// Notes the tracker's cover of `key` as a page showed it, for
+    /// [`Services::work_cover`].
+    pub fn note_cover(&mut self, key: WorkKey, cover: Option<tracker::ImageUrl>) {
+        match cover {
+            Some(url) => {
+                self.known_covers.insert(key, url);
+            }
+            None => {
+                self.known_covers.remove(&key);
+            }
+        }
+    }
+
+    /// The tracker's cover of `key`: from the lists, a work being added,
+    /// or a page read this session.
+    #[must_use]
+    pub fn work_cover(&self, key: WorkKey) -> Option<tracker::ImageUrl> {
+        self.remote
+            .entries
+            .iter()
+            .chain(self.adding.values())
+            .find(|e| e.media.kind == key.kind && e.media.id == key.id)
+            .and_then(|e| e.cover.clone())
+            .or_else(|| self.known_covers.get(&key).cloned())
+    }
+
+    /// Where the cover of a download's work comes from, by the rule every
+    /// cover follows ([`crate::ui::cover::sources`]): the tracker's cover
+    /// of the entry it was picked for (`remote`), then the first page of
+    /// the local work linked to that entry or the one it was placed into
+    /// (`work`). Either may be missing.
+    #[must_use]
+    pub fn download_cover(
+        &self,
+        remote: Option<WorkKey>,
+        work: Option<domain::ids::WorkId>,
+    ) -> (Option<std::path::PathBuf>, Option<tracker::ImageUrl>) {
+        self.download_covers(&[(remote, work)])
+            .pop()
+            .unwrap_or_default()
+    }
+
+    /// [`Services::download_cover`] of each pick, reading the library
+    /// once for all of them: a lookup builds every item of both tabs, too
+    /// costly to run twice per download on every frame of the popover.
+    #[must_use]
+    pub fn download_covers(
+        &self,
+        picks: &[(Option<WorkKey>, Option<domain::ids::WorkId>)],
+    ) -> Vec<(Option<std::path::PathBuf>, Option<tracker::ImageUrl>)> {
+        use crate::nav::{MediaKind, WorkKey as Key};
+        let items: Vec<super::library::Item> = if picks.iter().any(|p| *p != (None, None)) {
+            MediaKind::ALL
+                .into_iter()
+                .flat_map(|tab| super::library::items(self.local(), self.remote(), tab))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // As [`super::library::find`] matches a key.
+        let find = |key: Key| {
+            items
+                .iter()
+                .find(|i| i.key == key || matches!(key, Key::Remote(r) if i.remote == Some(r)))
+        };
+        picks
+            .iter()
+            .map(|&(remote, work)| {
+                let by_entry = remote.and_then(|key| find(Key::Remote(key)));
+                let by_work = work.and_then(|id| find(Key::Local(id)));
+                let url = remote
+                    .and_then(|key| self.work_cover(key))
+                    .or_else(|| by_work.and_then(|i| i.list_cover().cloned()));
+                let file = by_work
+                    .and_then(|i| i.cover.clone())
+                    .or_else(|| by_entry.and_then(|i| i.cover.clone()));
+                (file, url)
+            })
+            .collect()
+    }
+
     /// The title of `key` in the user's language: from the lists, a work
     /// being added, or a page read this session.
     #[must_use]

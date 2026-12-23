@@ -34,6 +34,8 @@ struct Counting {
     folder: Option<PathBuf>,
     calls: Mutex<Vec<String>>,
     reads: std::sync::atomic::AtomicUsize,
+    /// Strays to report with no service behind.
+    strays: std::sync::atomic::AtomicUsize,
 }
 
 impl Counting {
@@ -44,6 +46,7 @@ impl Counting {
             folder: None,
             calls: Mutex::default(),
             reads: std::sync::atomic::AtomicUsize::default(),
+            strays: std::sync::atomic::AtomicUsize::default(),
         })
     }
 
@@ -54,6 +57,7 @@ impl Counting {
             folder,
             calls: Mutex::default(),
             reads: std::sync::atomic::AtomicUsize::default(),
+            strays: std::sync::atomic::AtomicUsize::default(),
         })
     }
 
@@ -81,6 +85,13 @@ impl DownloadControl for Counting {
 
     fn engine_failed(&self) -> bool {
         false
+    }
+
+    fn strays(&self) -> usize {
+        self.service.as_ref().map_or_else(
+            || self.strays.load(std::sync::atomic::Ordering::SeqCst),
+            |s| s.strays().len(),
+        )
     }
 
     fn pause(&self, id: DownloadId) -> Result<(), DownloadError> {
@@ -690,6 +701,22 @@ fn open_folder_opens_the_works_library_folder(cx: &mut TestAppContext) {
     s.click(sel("open-folder", DownloadId::from_raw(1)));
     assert_eq!(s.calls(), [format!("folder {}", DownloadId::from_raw(1))]);
     assert_eq!(s.cx.opened_path(), Some(folder));
+}
+
+#[gpui::test]
+fn torrents_no_download_names_are_said_kept(cx: &mut TestAppContext) {
+    let control = Counting::of_rows(vec![row(1, DownloadState::Downloading)], None);
+    control.strays.store(2, std::sync::atomic::Ordering::SeqCst);
+    let mut s = open(control, 1280.0, cx);
+    assert!(s.drawn("downloads-strays").is_some());
+    s.control
+        .strays
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    s.changed();
+    assert!(
+        s.drawn("downloads-strays").is_none(),
+        "gone once read again"
+    );
 }
 
 #[gpui::test]

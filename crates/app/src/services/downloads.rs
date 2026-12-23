@@ -28,8 +28,11 @@
 //!   short before the engine got it (still `queued` or `metadata`): the
 //!   user asked for it and nothing was downloaded yet, so it is added
 //!   now, as the user asked. A torrent in the engine that no download
-//!   names any more is removed from it, with its engine folder, which
-//!   only ever holds the engine's own copy.
+//!   names is a stray: it is paused and kept, files and all, and the
+//!   Downloads screen says so ([`DownloadService::strays`]). It is never
+//!   deleted on its own: the database losing a download, or reading it
+//!   wrong, must not cost the user its files. A removed download whose
+//!   removal is not finished still names its torrent, and finishes.
 //! - **A missing engine root is a disk that is away**, not downloads to
 //!   start over: the engine, which would create it again, empty, with
 //!   the downloads folder above it, is not started, and the downloads
@@ -84,7 +87,7 @@
 //! UI thread. The engine's numbers arrive on a thread of the service's
 //! own.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
@@ -208,6 +211,10 @@ pub trait DownloadControl: Send + Sync {
     /// failed to start.
     fn engine_failed(&self) -> bool;
 
+    /// As [`DownloadService::strays`]: how many torrents in the engine no
+    /// download names.
+    fn strays(&self) -> usize;
+
     /// As [`DownloadService::pause`].
     ///
     /// # Errors
@@ -265,6 +272,10 @@ impl DownloadControl for DownloadService {
 
     fn engine_failed(&self) -> bool {
         self.engine_error().is_some()
+    }
+
+    fn strays(&self) -> usize {
+        Self::strays(self).len()
     }
 
     fn pause(&self, id: DownloadId) -> Result<(), DownloadError> {
@@ -997,7 +1008,7 @@ struct Inner {
     engine_error: Option<EngineError>,
     /// Whether `rows` holds the stored downloads. Until it does, the
     /// engine must not start: it would take every torrent for a stray
-    /// and delete it ([`DownloadService::align`]).
+    /// and pause it ([`DownloadService::align`]).
     loaded: bool,
     /// Whether the engine last could not start for want of its folder.
     folder_unavailable: bool,
@@ -1008,6 +1019,9 @@ struct Inner {
     last_notify: Option<Instant>,
     /// Done downloads whose engine copy could not be removed yet.
     removals: BTreeMap<InfoHash, DownloadId>,
+    /// Torrents the engine last started with that no download names,
+    /// kept paused ([`DownloadService::strays`]).
+    strays: BTreeSet<InfoHash>,
     /// When those were last tried.
     last_removal: Option<Instant>,
     /// Database writes of byte counts, for the coalescing tests.
@@ -1373,7 +1387,12 @@ impl DownloadService {
     /// download recorded, a missing root means a disk that is not there.
     fn ready_root(&self, inner: &mut Inner, stored: &[Download]) -> Result<(), DownloadError> {
         if !self.engine_root().is_dir() {
-            if stored.iter().all(|d| d.state == DownloadState::Done) {
+            // A removed download waits for the root only to delete its
+            // engine copy: as with none recorded, a new one creates it.
+            if stored
+                .iter()
+                .all(|d| matches!(d.state, DownloadState::Done | DownloadState::Removed))
+            {
                 self.create_engine_root()?;
             } else {
                 return Err(inner.unavailable());
@@ -1570,7 +1589,8 @@ impl DownloadService {
     /// deleted, and its row dropped. With `delete_library_copy`, the
     /// files placement put in the library go too, as far as they are
     /// still as placed ([`LibraryCopy`]). Confirming with the user is the
-    /// UI's.
+    /// UI's. With the engine root away, the row stays recorded as removed
+    /// until the root is back and its engine folder deleted.
     ///
     /// # Errors
     ///
@@ -1614,9 +1634,6 @@ impl DownloadService {
         after: &mut After,
         download: &Download,
     ) -> Result<(), DownloadError> {
-        // Without the engine root there is no engine copy here to delete:
-        // on a disk that is away, it is deleted as a stray once the disk
-        // is back ([`DownloadService::align`]).
         // The library copy first: a file with only its intent recorded is
         // told from the user's by the engine's copy.
         let library_left = download.delete_library_copy
@@ -1626,12 +1643,17 @@ impl DownloadService {
                 .iter()
                 .any(|f| f.status == FileStatus::Placed || f.intent.is_some())
             && !self.library.delete(download);
-        if self.engine_root().is_dir() {
-            let engine = self.ensure_engine(inner, after)?;
-            match engine.remove(download.info_hash, RemoveData::Delete) {
-                Ok(()) | Err(EngineError::NotFound) => {}
-                Err(e) => return Err(e.into()),
-            }
+        // Without the engine root, its engine copy is on a disk that is
+        // away: the row stays, recorded as removed, and the next start
+        // with the disk back deletes it. Purged now, the copy would be a
+        // stray, which is never deleted ([`DownloadService::align`]).
+        if !self.engine_root().is_dir() {
+            return Ok(());
+        }
+        let engine = self.ensure_engine(inner, after)?;
+        match engine.remove(download.info_hash, RemoveData::Delete) {
+            Ok(()) | Err(EngineError::NotFound) => {}
+            Err(e) => return Err(e.into()),
         }
         if library_left {
             return Ok(());
@@ -1757,7 +1779,7 @@ impl DownloadService {
         }
         if !inner.loaded {
             // Never reached: every caller loads first. Starting now would
-            // delete every download's files as strays.
+            // take every download for a stray and pause it.
             return Err(DownloadError::NotFound);
         }
         // The engine creates a missing root, and the folders above it,
@@ -1848,16 +1870,45 @@ impl DownloadService {
                 },
             }
         }
-        for hash in reported.keys() {
-            if inner.id_of(*hash).is_none() {
-                // A torrent nothing names: its folder holds only the
-                // engine's own copy.
-                tracing::warn!("removing a torrent no download names from the engine");
-                if let Err(e) = engine.remove(*hash, RemoveData::Delete) {
-                    tracing::warn!("cannot remove it: {}", engine_log(&e));
-                }
+        // A removed download's torrent is not a stray: its removal is
+        // under way, and finishes it (clean_up). The others are kept,
+        // paused: a download the database lost, or could not read, must
+        // not lose its files with it. If the removed ones cannot be read,
+        // every torrent is kept.
+        let removing: BTreeSet<InfoHash> = match self.store.downloads() {
+            Ok(stored) => stored
+                .into_iter()
+                .filter(|d| d.state == DownloadState::Removed)
+                .map(|d| d.info_hash)
+                .collect(),
+            Err(e) => {
+                tracing::warn!("cannot read the removed downloads: {e}");
+                BTreeSet::new()
             }
+        };
+        inner.strays.clear();
+        for (hash, s) in &reported {
+            if inner.id_of(*hash).is_some() || removing.contains(hash) {
+                continue;
+            }
+            tracing::warn!("keeping, paused, a torrent no download names");
+            if !matches!(
+                s.state,
+                TorrentState::Paused | TorrentState::Failed(_) | TorrentState::Finished(_)
+            ) && let Err(e) = engine.pause(*hash)
+            {
+                tracing::warn!("cannot pause it: {}", engine_log(&e));
+            }
+            inner.strays.insert(*hash);
         }
+    }
+
+    /// The torrents in the engine that no download names, as the engine
+    /// last started: kept with their files and paused, never deleted
+    /// without the user (see the [module documentation](self)).
+    #[must_use]
+    pub fn strays(&self) -> Vec<InfoHash> {
+        self.lock().strays.iter().copied().collect()
     }
 
     /// Hands the engine a download whose start was cut short.
@@ -1867,7 +1918,8 @@ impl DownloadService {
                 .store
                 .download_torrent(id)?
                 .ok_or(EngineError::NotFound)?;
-            let metainfo = Metainfo::from_torrent(&bytes).map_err(EngineError::from)?;
+            // Written by `Metainfo::to_torrent`, which keeps no `piece layers`.
+            let metainfo = Metainfo::from_saved(&bytes).map_err(EngineError::from)?;
             let selected = self
                 .store
                 .download_files(id)?
@@ -2246,6 +2298,13 @@ impl DownloadService {
                     peers: live.map_or(0, |l| l.peers),
                     paused: d.state == DownloadState::Paused,
                     eta: (rate > 0).then(|| Duration::from_secs(left.div_ceil(rate))),
+                    remote: d.target.as_ref().and_then(|t| {
+                        convert::to_remote_id(&t.remote_id).map(|id| tracker::sync::WorkKey {
+                            kind: convert::to_remote_kind(d.kind),
+                            id,
+                        })
+                    }),
+                    work: d.work,
                 }
             })
             .collect()
@@ -2309,6 +2368,8 @@ impl DownloadService {
             .unwrap_or_else(PoisonError::into_inner) = root;
         inner.folder_unavailable = false;
         inner.engine_error = None;
+        // The strays stay in the folder before, which is no longer read.
+        inner.strays.clear();
         Ok(())
     }
 
