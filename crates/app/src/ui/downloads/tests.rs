@@ -1095,6 +1095,43 @@ fn changes_during_a_read_are_read_once_more(cx: &mut TestAppContext) {
     assert_eq!(s.control.reads.load(SeqCst), reads + 2, "one read more");
 }
 
+/// Where the player is in an episode, reported four times a second,
+/// changes nothing the screen shows: those reports read nothing. Another
+/// episode, or the downloads' numbers, read again.
+#[gpui::test]
+fn reports_of_where_the_player_is_read_nothing(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut s = open(Counting::of_rows(many(1), None), 1280.0, cx);
+    let report = |s: &mut Screen<'_>, chapter: i64, at: f64| {
+        let mut snapshot = player::Snapshot::default();
+        snapshot.position = player::ipc::MediaTime::from_secs(at);
+        snapshot.duration = player::ipc::MediaTime::from_secs(1440.0);
+        let now = crate::services::playback::NowPlaying {
+            episode: Some(Episode::Chapter(ChapterId::from_raw(chapter))),
+            snapshot,
+            ..crate::services::playback::NowPlaying::default()
+        };
+        s.services.update(s.cx, |services, cx| {
+            services.apply(
+                crate::services::worker::Event::NowPlaying(Arc::new(now)),
+                cx,
+            );
+        });
+        s.cx.run_until_parked();
+    };
+    let reads = s.control.reads.load(SeqCst);
+    report(&mut s, 1, 0.0);
+    assert_eq!(s.control.reads.load(SeqCst), reads + 1, "an episode starts");
+    for tick in 1..=8 {
+        report(&mut s, 1, f64::from(tick) / 4.0);
+    }
+    assert_eq!(s.control.reads.load(SeqCst), reads + 1, "only further on");
+    report(&mut s, 2, 0.0);
+    assert_eq!(s.control.reads.load(SeqCst), reads + 2, "another episode");
+    s.changed();
+    assert_eq!(s.control.reads.load(SeqCst), reads + 3, "the downloads");
+}
+
 /// The role, label and toggled state of the node of the last
 /// accessibility tree whose element is `id`.
 fn a11y_toggle(s: &mut Screen<'_>, id: &str) -> Vec<(String, Option<String>, Option<String>)> {

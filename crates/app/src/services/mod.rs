@@ -282,6 +282,9 @@ pub struct Services {
     player_state: PlayerState,
     /// What plays, as the player last reported it.
     now_playing: Option<Arc<playback::NowPlaying>>,
+    /// Reports of the player that kept the episode it plays
+    /// ([`Services::same_episode_reports`]).
+    same_episode_reports: u64,
     /// Why the last episode asked for could not be played.
     play_failed: Option<Arc<playback::PlaybackError>>,
     /// What Settings → Player decides for playback, handed to it once it
@@ -409,6 +412,7 @@ impl Services {
             playback: None,
             player_state: PlayerState::NotStarted,
             now_playing: None,
+            same_episode_reports: 0,
             play_failed: None,
             play_settings: playback::PlaySettings::default(),
             mpv_needed: 0,
@@ -621,6 +625,13 @@ impl Services {
                 Changed::Status
             }
             Event::NowPlaying(now) => {
+                if self
+                    .now_playing
+                    .as_ref()
+                    .is_some_and(|before| before.episode == now.episode)
+                {
+                    self.same_episode_reports += 1;
+                }
                 self.now_playing = Some(now);
                 Changed::Status
             }
@@ -1193,6 +1204,15 @@ impl Services {
     #[must_use]
     pub fn now_playing(&self) -> Option<&playback::NowPlaying> {
         self.now_playing.as_deref()
+    }
+
+    /// How many reports of the player kept the episode it plays: where
+    /// it is in it, four times a second while it plays, or its state.
+    /// Each brings a [`Changed::Status`]; a screen that shows nothing of
+    /// those skips the ones that came with this count moving.
+    #[must_use]
+    pub fn same_episode_reports(&self) -> u64 {
+        self.same_episode_reports
     }
 
     /// Why the last episode asked for could not be played, if it could not.
