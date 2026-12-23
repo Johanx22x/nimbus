@@ -193,3 +193,20 @@ and downloading to watch later should go straight to the library.
   both renames refuse to replace (`RENAME_NOREPLACE`). Files added to a
   torrent done seeding (`Engine::select`) reopen it, so Play on another
   episode of a cached batch done seeding fetches it (`play_more`).
+- 2026-12-22, cached episodes by entry (schema V10): a download has one
+  target entry, but a batch may hold several seasons, and Play from
+  another season's page joins the download picked for the first. Matched
+  by episode number alone, a work page showed and played season 1's
+  episode 4 on season 2's row 4, and never showed a stream started from
+  its own page on a download picked for another season. The page cannot
+  map file seasons to entries itself (it does not read the season
+  chain), and a download-level list of entries cannot say which video is
+  whose, so each video records the entry the file selection matched it
+  to on the chain (`download_files.remote_id`,
+  `StartRequest::entries`, `Store::download_set_entries`), the latest
+  start that names it replacing the earlier; a join records its own. A
+  page shows a cached video when that entry is its own, or, for a video
+  with none (recorded before V10, or from a reading across entries), when
+  the download was picked for it, as before. This is the matcher's
+  (entry, episode) key, the one the library's holdings use after mapping
+  a file's season to its entry (`services::anime::holdings`).

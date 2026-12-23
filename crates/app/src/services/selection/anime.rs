@@ -586,6 +586,27 @@ impl AnimeChoice {
         }
         out
     }
+
+    /// The tracker entry each chosen video is regular episodes of, by
+    /// index, as the match read it on the season chain: a video of the
+    /// second season in a batch picked from the first season's page is
+    /// the second season's. The download records it so that each entry's
+    /// page finds its own episodes in the stream cache.
+    #[must_use]
+    pub fn entries(&self) -> BTreeMap<usize, RemoteId> {
+        self.videos
+            .iter()
+            .zip(&self.chosen)
+            .filter(|(_, on)| **on)
+            .filter_map(|(v, _)| match &v.reading {
+                Some(Coverage::Episodes(spans)) => match spans.as_slice() {
+                    [s] => Some((v.file, s.entry)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 /// A companion found in a torrent: its path, name, index, size and role.

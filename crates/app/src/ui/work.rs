@@ -417,17 +417,25 @@ pub fn live_of(
     Some(Live { play, at, received })
 }
 
-/// The downloads picked for the tracker's entry `remote` among
-/// `downloads`, by id: when they change, its cached episodes are read
-/// again.
+/// The downloads among `downloads` that the page of the tracker's entry
+/// `remote` shows episodes of, by id: those picked for it, and those
+/// its cached episodes are in (`cached`), as a batch picked for another
+/// season with this season's episodes in it. When they change, its
+/// cached episodes are read again.
 #[must_use]
 pub fn downloads_of(
     downloads: &[crate::services::activity::Download],
     remote: tracker::sync::WorkKey,
+    cached: &[CachedEpisode],
 ) -> Vec<u64> {
     downloads
         .iter()
-        .filter(|d| d.remote == Some(remote))
+        .filter(|d| {
+            d.remote == Some(remote)
+                || cached
+                    .iter()
+                    .any(|c| u64::try_from(c.download.raw()).ok() == Some(d.id))
+        })
         .map(|d| d.id)
         .collect()
 }
@@ -573,7 +581,7 @@ impl WorkView {
             self.cached_from = None;
             return;
         };
-        let ids = downloads_of(s.downloads(), remote);
+        let ids = downloads_of(s.downloads(), remote, &self.cached);
         if !again && self.cached_from.as_ref() == Some(&ids) {
             return;
         }

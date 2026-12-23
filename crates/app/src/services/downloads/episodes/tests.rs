@@ -336,6 +336,7 @@ fn start_anime(fx: &Fixture, purpose: DownloadPurpose) -> DownloadId {
                 (1, anime(FileRole::Subtitle, Some(0), None)),
                 (2, anime(FileRole::Video, None, Some(range(2, 2)))),
             ]),
+            entries: BTreeMap::new(),
         })
         .unwrap()
 }

@@ -563,6 +563,12 @@ pub struct StartRequest {
     /// role, the video a companion goes with, season and episodes.
     /// Placement names the files from it (ADR 0020); empty for manga.
     pub anime: BTreeMap<usize, AnimeFile>,
+    /// The tracker entry each video is an episode of, by index, as the
+    /// file selection matched it on the season chain
+    /// ([`super::selection::AnimeChoice::entries`]): that entry's page
+    /// shows it from the stream cache. A video not in it is `work`'s.
+    /// Empty for manga.
+    pub entries: BTreeMap<usize, tracker::RemoteId>,
 }
 
 /// The torrent link of a release the user picked, with the id of the
@@ -1465,6 +1471,7 @@ impl DownloadService {
             release_title,
             purpose,
             anime,
+            entries,
         } = request;
         if !metainfo.info_hashes.contains(source.info_hash()) {
             return Err(DownloadError::Mismatch);
@@ -1477,7 +1484,7 @@ impl DownloadService {
         let mut files = new_files(&metainfo, &selected)?;
         let kind = work.map_or(MediaKind::Manga, |w| convert::to_local_kind(w.kind));
         if kind == MediaKind::Manga {
-            if purpose == DownloadPurpose::Cache || !anime.is_empty() {
+            if purpose == DownloadPurpose::Cache || !anime.is_empty() || !entries.is_empty() {
                 // The cache holds episodes only (ADR 0026).
                 return Err(DownloadError::InvalidSelection);
             }
@@ -1528,10 +1535,33 @@ impl DownloadService {
         };
         self.run(after);
         let (id, keep) = result?;
+        self.record_entries(id, new.target.is_some(), &entries);
         if keep {
             self.promote(id)?;
         }
         Ok(id)
+    }
+
+    /// Records the entry each video of `entries` is an episode of, for
+    /// download `id` just started or joined: a start from another
+    /// season's page names its own. Only what the work pages show hangs
+    /// on it, so a failure is logged and the start stands.
+    fn record_entries(
+        &self,
+        id: DownloadId,
+        targeted: bool,
+        entries: &BTreeMap<usize, tracker::RemoteId>,
+    ) {
+        if !targeted || entries.is_empty() {
+            return;
+        }
+        let entries: Vec<(u32, domain::tracker::RemoteId)> = entries
+            .iter()
+            .filter_map(|(&i, &e)| Some((u32::try_from(i).ok()?, convert::to_domain_remote(e))))
+            .collect();
+        if let Err(e) = self.store.download_set_entries(id, &entries) {
+            tracing::warn!("cannot record the entries of the videos of {id}: {e}");
+        }
     }
 
     fn start_locked(

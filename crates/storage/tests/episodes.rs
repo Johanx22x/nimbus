@@ -953,6 +953,55 @@ fn files_added_later_are_recorded_with_what_they_are() {
     assert!(f.store.download_files(manga).unwrap()[0].selected);
 }
 
+/// Each video of a batch of two seasons is recorded as an episode of
+/// its own entry; the latest start that names one wins.
+#[test]
+fn a_video_keeps_the_entry_it_is_an_episode_of() {
+    let f = Fixture::new();
+    let mut new = new_download(9, MediaKind::Anime, DownloadPurpose::Cache);
+    new.target = Some(domain::download::DownloadTarget {
+        tracker: TrackerKey::new("example").unwrap(),
+        remote_id: RemoteId::new("101").unwrap(),
+    });
+    let id = f.store.download_add(&new, batch()).unwrap().id;
+    assert_eq!(f.store.download_entries(id).unwrap(), Vec::new());
+    let (first, second) = (RemoteId::new("101").unwrap(), RemoteId::new("102").unwrap());
+    f.store
+        .download_set_entries(id, &[(0, first.clone()), (2, first.clone())])
+        .unwrap();
+    f.store
+        .download_set_entries(id, &[(2, second.clone())])
+        .unwrap();
+    assert_eq!(
+        f.store.download_entries(id).unwrap(),
+        vec![(0, first.clone()), (2, second.clone())]
+    );
+    // Only a video has one, only a file of the torrent, all or nothing.
+    assert!(matches!(
+        f.store
+            .download_set_entries(id, &[(0, second.clone()), (1, second.clone())]),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        f.store.download_set_entries(id, &[(9, second.clone())]),
+        Err(Error::NotFound { .. })
+    ));
+    assert_eq!(f.store.download_entries(id).unwrap()[0], (0, first.clone()));
+    // A download picked for no entry has none to name.
+    let untargeted = add(&f.store, 10, DownloadPurpose::Cache);
+    assert!(matches!(
+        f.store
+            .download_set_entries(untargeted, &[(0, first.clone())]),
+        Err(Error::Invalid(_))
+    ));
+    // Nor one removed.
+    f.store.download_remove(id, false).unwrap();
+    assert!(matches!(
+        f.store.download_set_entries(id, &[(0, first)]),
+        Err(Error::Invalid(_))
+    ));
+}
+
 #[test]
 fn a_cached_stream_is_never_placed_until_promoted() {
     let f = Fixture::new();

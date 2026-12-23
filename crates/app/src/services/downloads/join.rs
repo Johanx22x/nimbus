@@ -20,7 +20,10 @@
 //!   start says so ([`DownloadError::InLibrary`]).
 //!
 //! Never a second download of the torrent, and never one the user has
-//! dropped or fetched again.
+//! dropped or fetched again. The download keeps the entry it was picked
+//! for, but every start, a join too, records the entry each video it
+//! asks for is an episode of (`StartRequest::entries`): a stream joined
+//! from another season's page shows on that page.
 
 use domain::download::{AnimeFile, DownloadPurpose, DownloadState, NewFile};
 use domain::ids::DownloadId;

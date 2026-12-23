@@ -648,6 +648,20 @@ CREATE UNIQUE INDEX track_prefs_remote ON track_prefs (tracker, remote_id)
     WHERE remote_id IS NOT NULL;
 ";
 
+/// Version 10: the tracker entry each streamed episode is of (ADR 0026).
+///
+/// - `download_files.remote_id` is the entry, on the download's tracker
+///   (`downloads.tracker`), that a video is an episode of, as the file
+///   selection matched it on the season chain: a batch of two seasons
+///   picked from the first season's page has videos of both entries, and
+///   a video added from the second season's page is that season's. Only
+///   on a video; `NULL` for one recorded before this version, which is
+///   taken for the download's own entry, as before.
+const V10: &str = r"
+ALTER TABLE download_files ADD COLUMN remote_id TEXT
+    CHECK (remote_id IS NULL OR (length(remote_id) BETWEEN 1 AND 256 AND role = 'video'));
+";
+
 const LIST: &[M<'static>] = &[
     M::up(V1).foreign_key_check(),
     M::up(V2),
@@ -658,6 +672,7 @@ const LIST: &[M<'static>] = &[
     M::up(V7),
     M::up(V8).foreign_key_check(),
     M::up(V9).foreign_key_check(),
+    M::up(V10),
 ];
 
 /// Every migration, oldest first.
@@ -1779,5 +1794,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_version_9_database_gains_file_entries_and_keeps_its_files() {
+        let mut conn = realistic_v8();
+        Migrations::from_slice(&LIST[..9])
+            .to_latest(&mut conn)
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO download_files (download_id, kind, file_index, rel_path, size, selected,
+                                         status, role, season, episode_from, episode_to)
+                 VALUES (2, 'anime', 2, x'6533', 9, 1, 'pending', 'video', 2, 4000, 4000);",
+        )
+        .unwrap();
+        let files = |conn: &rusqlite::Connection| -> i64 {
+            conn.query_row("SELECT count(*) FROM download_files", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = files(&conn);
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(usize::try_from(version).unwrap(), LATEST);
+        assert_eq!(files(&conn), before, "every file stays");
+        let entry: Option<String> = conn
+            .query_row(
+                "SELECT remote_id FROM download_files WHERE download_id = 2 AND file_index = 2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(entry, None, "taken for the download's own entry");
+    }
+
+    #[test]
+    fn the_version_10_schema_refuses_an_entry_a_file_cannot_have() {
+        let conn = v9_with_episodes();
+        let set = |value: &str, index: u32| {
+            format!(
+                "UPDATE download_files SET remote_id = {value}
+                 WHERE download_id = 2 AND file_index = {index}"
+            )
+        };
+        conn.execute_batch(&set("'201'", 2)).unwrap();
+        refused(&conn, &set("'201'", 3), "role = 'video'");
+        refused(&conn, &set("''", 2), "length(remote_id)");
+        refused(
+            &conn,
+            &set(&format!("'{}'", "1".repeat(257)), 2),
+            "length(remote_id)",
+        );
     }
 }

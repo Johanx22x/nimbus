@@ -92,6 +92,7 @@ fn start_cached(fx: &Fixture, seed: u8) -> (DownloadId, Vec<u8>) {
                 (0, file(FileRole::Video, None)),
                 (1, file(FileRole::Subtitle, Some(0))),
             ]),
+            entries: BTreeMap::new(),
         })
         .unwrap();
     (id, [video.as_slice(), SUBS].concat())

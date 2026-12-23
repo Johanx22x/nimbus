@@ -680,3 +680,34 @@ fn an_episode_numbered_a_half_has_a_row_of_its_own(cx: &mut TestAppContext) {
     assert_eq!(half[0].number, None, "no whole episode to find or name");
     assert_eq!(half[0].watch.play, Some(Play::Chapter(recap)));
 }
+
+/// A page watches the downloads picked for its entry and those its
+/// cached episodes are in, as a batch picked for another season.
+#[test]
+fn a_page_watches_the_downloads_its_cached_episodes_are_in() {
+    let key = |id| RemoteKey {
+        kind: RKind::Anime,
+        id: tracker::RemoteId(id),
+    };
+    let report = |id: u64, remote: u64| activity::Download {
+        id,
+        name: "Kite Season".into(),
+        progress: 0.0,
+        rate: 0,
+        peers: 0,
+        paused: false,
+        eta: None,
+        remote: Some(key(remote)),
+        work: None,
+    };
+    let downloads = [report(1, 1), report(2, 2), report(3, 2)];
+    assert_eq!(downloads_of(&downloads, key(1), &[]), [1]);
+    let cached = CachedEpisode {
+        download: DownloadId::from_raw(3),
+        file: 1,
+        number: 4,
+        playback: None,
+        companions: Vec::new(),
+    };
+    assert_eq!(downloads_of(&downloads, key(1), &[cached]), [1, 3]);
+}
