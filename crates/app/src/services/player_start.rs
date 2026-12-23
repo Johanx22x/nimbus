@@ -20,6 +20,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use gpui::{App, Context};
@@ -230,6 +231,12 @@ impl Services {
     /// starts, or the player made again from changed settings now that
     /// nothing plays.
     pub(super) fn wait_for_player(&mut self) -> bool {
+        // A look on its way is waited for first: one made from settings
+        // since changed is redone as it is taken ([`Services::take_player`]),
+        // and a second look now would run beside it.
+        if matches!(self.player_state, PlayerState::Checking) {
+            return true;
+        }
         if self.player_stale() && self.player_idle() {
             return self.make_player_again();
         }
@@ -256,11 +263,15 @@ impl Services {
         self.player_made.is_some() && self.player_made != self.player_setup
     }
 
-    /// Whether nothing plays or is on its way to the player.
+    /// Whether nothing plays or is on its way to the player: a play
+    /// still reading the library or starting its stream counts, before
+    /// the playback knows of it.
     fn player_idle(&self) -> bool {
-        self.playback
-            .as_ref()
-            .is_none_or(|p| p.playing().is_none() && p.loading().is_none())
+        self.plays_in_flight.load(Ordering::Acquire) == 0
+            && self
+                .playback
+                .as_ref()
+                .is_none_or(|p| p.playing().is_none() && p.loading().is_none())
     }
 
     /// Lets the player go and looks for one from the settings now.
@@ -335,7 +346,7 @@ impl Services {
         let playback = self.playback.clone();
         match waiting {
             WaitingPlay::Play(f) => match playback {
-                Some(playback) => Self::spawn_play(&playback, self.events.clone(), f, cx),
+                Some(playback) => self.spawn_play(&playback, f, cx),
                 None => self.no_player(),
             },
             WaitingPlay::Screen(tell) => {
@@ -348,6 +359,13 @@ impl Services {
     /// Playback found its player: streams come from the download
     /// service, and the player quits with the app.
     fn attach_playback(&mut self, playback: Arc<playback::Playback>, cx: &mut Context<Self>) {
+        // Never two: one left behind would keep its player, and an mpv
+        // nobody quits.
+        if let Some(old) = self.playback.take()
+            && !Arc::ptr_eq(&old, &playback)
+        {
+            old.let_go();
+        }
         if let Some(service) = &self.download_service {
             playback.set_streams(Arc::clone(service) as Arc<dyn playback::Streams>);
         }

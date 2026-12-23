@@ -45,7 +45,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -288,6 +288,9 @@ pub struct Services {
     waiting_play: Option<player_start::WaitingPlay>,
     /// The file the last look for mpv took, found or refused.
     mpv_candidate: Option<PathBuf>,
+    /// Plays handed to playback off the UI thread that have not ended:
+    /// the playback knows of one only once it opened or is loading.
+    plays_in_flight: Arc<AtomicUsize>,
     /// What plays, as the player last reported it.
     now_playing: Option<Arc<playback::NowPlaying>>,
     /// Reports of the player that kept the episode it plays, with no
@@ -390,6 +393,16 @@ pub enum AddBlocked {
 
 impl EventEmitter<Changed> for Services {}
 
+/// Counts a play off the UI thread until it ends: run, dropped unrun,
+/// or unwound by a panic.
+struct InFlightPlay(Arc<AtomicUsize>);
+
+impl Drop for InFlightPlay {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Lets the next connection check run once this one ends: run, dropped
 /// unrun, or unwound by a panic.
 struct ProbeDone(Arc<AtomicBool>);
@@ -439,6 +452,7 @@ impl Services {
             make_player: Arc::new(player_start::make_mpv),
             waiting_play: None,
             mpv_candidate: None,
+            plays_in_flight: Arc::default(),
             now_playing: None,
             same_episode_reports: 0,
             progress_saves: Arc::default(),
@@ -1388,19 +1402,24 @@ impl Services {
             self.no_player();
             return;
         };
-        Self::spawn_play(&playback, self.events.clone(), f, cx);
+        self.spawn_play(&playback, f, cx);
     }
 
-    /// Plays with `f` on `playback`, on a background thread.
+    /// Plays with `f` on `playback`, on a background thread, counted in
+    /// [`Services::plays_in_flight`] until it ends, however it ends.
     fn spawn_play(
+        &self,
         playback: &Arc<playback::Playback>,
-        events: Option<async_channel::Sender<Event>>,
         f: impl FnOnce(&playback::Playback) -> Result<(), playback::PlaybackError> + Send + 'static,
         cx: &App,
     ) {
         let playback = Arc::clone(playback);
+        let events = self.events.clone();
+        self.plays_in_flight.fetch_add(1, Ordering::AcqRel);
+        let in_flight = InFlightPlay(Arc::clone(&self.plays_in_flight));
         cx.background_executor()
             .spawn(async move {
+                let _in_flight = in_flight;
                 if let Err(e) = f(&playback)
                     && reported(&e)
                 {

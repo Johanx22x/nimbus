@@ -5,6 +5,7 @@
 //! on a fake look that hands out scripted players. Fictional names only.
 
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use domain::ids::ChapterId;
@@ -327,4 +328,80 @@ fn new_settings_wait_while_an_episode_plays(cx: &mut TestAppContext) {
     assert_eq!(rig.looks.setups()[1], setup(false));
     assert_eq!(opens(&rig.looks.player(1)), 1, "played on the new player");
     assert_eq!(opens(&first), 2);
+}
+
+/// Settings changed during a look, then Play: the play waits for the
+/// look, which is redone from the new settings; one look at a time, one
+/// player kept, and the play goes to it.
+#[gpui::test]
+fn play_during_a_look_for_old_settings_waits_for_the_new_one(cx: &mut TestAppContext) {
+    let rig = rig(true, cx);
+    let other = PlayerSetup {
+        mpv: Some(std::path::PathBuf::from("/opt/other/bin/mpv")),
+        ..setup(true)
+    };
+    let episode = rig.episode();
+    rig.services.update(cx, |s, cx| {
+        assert!(s.start_playback(setup(true)));
+        assert!(!s.start_playback(other.clone()));
+        s.play_chapter(episode, "Example Anime – 1".into(), cx);
+        assert!(matches!(s.player_state(), PlayerState::Checking));
+        assert_eq!(s.mpv_needed(), 0);
+    });
+    rig.take(true, cx);
+    assert!(matches!(rig.state(cx), PlayerState::Checking), "redone");
+    rig.take(true, cx);
+    assert!(matches!(rig.state(cx), PlayerState::Ready { .. }));
+    assert_eq!(rig.looks.setups(), [setup(true), other], "one at a time");
+    assert_eq!(rig.looks.made(), 2);
+    let (old, new) = (rig.looks.player(0), rig.looks.player(1));
+    assert!(old.events().is_closed(), "the old one let go");
+    assert!(!new.events().is_closed(), "the new one kept");
+    assert_eq!(opens(&old), 0);
+    assert_eq!(opens(&new), 1, "played on the new player");
+}
+
+/// A play handed to playback but not yet opened counts as playing: new
+/// settings then wait instead of letting its player go.
+#[gpui::test]
+fn a_play_on_its_way_keeps_its_player(cx: &mut TestAppContext) {
+    let rig = rig(true, cx);
+    rig.services
+        .update(cx, |s, _| s.start_playback(setup(true)));
+    rig.take(true, cx);
+    let episode = rig.episode();
+    rig.services.update(cx, |s, cx| {
+        s.play_chapter(episode, "Example Anime – 1".into(), cx);
+        // The play has not run yet: the playback knows nothing of it.
+        assert!(s.playback.as_ref().unwrap().playing().is_none());
+        assert!(!s.start_playback(setup(false)), "kept for the play");
+        assert!(matches!(s.player_state(), PlayerState::Ready { .. }));
+    });
+    cx.run_until_parked();
+    let first = rig.looks.player(0);
+    assert!(!first.events().is_closed());
+    assert_eq!(opens(&first), 1, "the play was not lost");
+    assert_eq!(rig.looks.setups().len(), 1);
+    rig.services.read_with(cx, |s, _| {
+        assert_eq!(s.plays_in_flight.load(Ordering::Acquire), 0, "ended");
+    });
+}
+
+/// A play that fails still ends its count.
+#[gpui::test]
+fn a_failed_play_ends_its_count(cx: &mut TestAppContext) {
+    let rig = rig(true, cx);
+    rig.services
+        .update(cx, |s, _| s.start_playback(setup(true)));
+    rig.take(true, cx);
+    rig.services.update(cx, |s, cx| {
+        s.play_chapter(ChapterId::from_raw(999), "Example Anime – 9".into(), cx);
+        assert_eq!(s.plays_in_flight.load(Ordering::Acquire), 1);
+    });
+    rig.take(false, cx);
+    rig.services.update(cx, |s, _| {
+        assert!(s.play_failed().is_some());
+        assert_eq!(s.plays_in_flight.load(Ordering::Acquire), 0);
+        assert!(s.start_playback(setup(false)), "idle again: made again");
+    });
 }
