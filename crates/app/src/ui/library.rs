@@ -751,31 +751,26 @@ impl LibraryView {
         let theme = Theme::get(cx).clone();
         let s = self.services.read(cx);
         let signed_in = matches!(s.status().session, SessionState::SignedIn { .. });
-        let hint = if s.scanning() {
-            Some("library-empty-scanning")
+        // One line: why the list is empty when there is a reason to say.
+        let line = if s.scanning() {
+            "library-empty-scanning"
         } else if self.filter == Filter::OnDisk {
-            Some("library-empty-on-disk")
+            "library-empty-on-disk"
         } else if !signed_in {
-            Some("library-empty-signed-out")
+            "library-empty-signed-out"
         } else {
-            None
+            "library-empty"
         };
         div()
             .debug_selector(|| "library-empty".into())
             .flex_1()
             .min_h(px(160.0))
             .flex()
-            .flex_col()
             .items_center()
             .justify_center()
-            .gap(theme.spacing.xs)
-            .child(
-                div()
-                    .text_size(theme.text.title)
-                    .font_weight(theme.weights.strong)
-                    .child(cx.t("library-empty")),
-            )
-            .when_some(hint, |d, hint| d.child(muted(cx.t(hint), cx)))
+            .text_size(theme.text.title)
+            .font_weight(theme.weights.strong)
+            .child(cx.t(line))
             .into_any_element()
     }
 

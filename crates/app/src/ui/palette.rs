@@ -693,16 +693,6 @@ impl Render for Palette {
             );
         }
         let height = window.viewport_size().height;
-        let kbd = |key: &'static str| {
-            div()
-                .px(px(5.0))
-                .rounded(px(5.0))
-                .border_1()
-                .border_color(c.border_strong)
-                .text_size(theme.text.micro)
-                .line_height(relative(theme.line.base))
-                .child(key)
-        };
         super::focus_trap(div().id("palette"), &self.trap)
             .debug_selector(|| "palette".into())
             .key_context("palette")
@@ -750,26 +740,6 @@ impl Render for Palette {
                         .children(list),
                 ),
             ))
-            .child(
-                div()
-                    .flex_none()
-                    .px(theme.spacing.lg)
-                    .py(theme.spacing.sm)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(theme.spacing.sm)
-                    .border_t_1()
-                    .border_color(c.border)
-                    .text_size(theme.text.small)
-                    .text_color(c.text_muted)
-                    .child(kbd("↑ ↓"))
-                    .child(cx.t("palette-key-move"))
-                    .child(kbd("Enter"))
-                    .child(cx.t("palette-key-open"))
-                    .child(kbd("Esc"))
-                    .child(cx.t("palette-key-close")),
-            )
     }
 }
 
