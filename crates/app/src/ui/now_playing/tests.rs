@@ -1606,6 +1606,7 @@ fn long_tracks_overlap_nothing_at_360(cx: &mut TestAppContext) {
 struct Library {
     services: Entity<Services>,
     _dir: tempfile::TempDir,
+    store: storage::Store,
     work: domain::ids::WorkId,
     /// Episode 2 of the work on disk.
     chapter: domain::ids::ChapterId,
@@ -1615,7 +1616,7 @@ struct Library {
 }
 
 /// A cached download picked for entry 1 on `key`, holding episode 4 as
-/// its file 0, as a stream started outside any release list leaves.
+/// its file 0 with its subtitles, as a stream started outside any release list leaves.
 fn cached_episode_four(
     store: &storage::Store,
     key: &domain::tracker::TrackerKey,
@@ -1655,7 +1656,19 @@ fn cached_episode_four(
             episodes: Some(EpisodeRange::single(EpisodeNumber::whole(4).unwrap())),
         }),
     };
-    store.download_add(&new, vec![video]).unwrap().id
+    // Its subtitles, which are no video of their own.
+    let subtitles = NewFile {
+        index: 1,
+        rel_path: "Example Anime - 04.en.ass".into(),
+        anime: Some(AnimeFile {
+            role: FileRole::Subtitle,
+            companion_of: Some(0),
+            season: None,
+            episodes: None,
+        }),
+        ..video.clone()
+    };
+    store.download_add(&new, vec![video, subtitles]).unwrap().id
 }
 
 /// The shell at `width` over a library database: "Example Anime" on
@@ -1729,6 +1742,13 @@ fn library_shell(width: f32, cx: &mut TestAppContext) -> (Library, &mut VisualTe
         1,
     );
     listed.media.episodes = Some(12);
+    let sequel = tracker::fake::entry(
+        tracker::MediaKind::Anime,
+        2,
+        "Example Anime Second Season",
+        tracker::ListStatus::Planning,
+        0,
+    );
     let local = crate::services::model::load_local(&store, Some(&key)).unwrap();
     services.update(cx, |s, cx| {
         s.apply(
@@ -1740,7 +1760,7 @@ fn library_shell(width: f32, cx: &mut TestAppContext) -> (Library, &mut VisualTe
         );
         s.apply(
             Event::Remote(Arc::new(crate::services::model::RemoteSnapshot {
-                entries: vec![listed],
+                entries: vec![listed, sequel],
                 ..Default::default()
             })),
             cx,
@@ -1755,6 +1775,7 @@ fn library_shell(width: f32, cx: &mut TestAppContext) -> (Library, &mut VisualTe
     let lib = Library {
         services,
         _dir: dir,
+        store,
         work,
         chapter,
         download,
@@ -1862,4 +1883,42 @@ fn library_change_fits_at_360(cx: &mut TestAppContext) {
 #[gpui::test]
 fn library_change_fits_at_2560(cx: &mut TestAppContext) {
     library_change_fits_at(2560.0, cx);
+}
+
+/// While the stream loads, Change knows its episode from the download's
+/// only video: its subtitles are no second one.
+#[gpui::test]
+fn a_loading_stream_offers_change_for_its_only_video(cx: &mut TestAppContext) {
+    let (lib, cx) = library_shell(1440.0, cx);
+    let loading = Event::NowPlaying(Arc::new(NowPlaying {
+        loading: Some(Loading {
+            download: lib.download,
+            title: "Example Anime – 4".into(),
+            status: None,
+            release: None,
+        }),
+        ..NowPlaying::default()
+    }));
+    report(&lib.services, loading, cx);
+    let open = change_opened(cx);
+    assert_eq!(open.episode, domain::episode::EpisodeNumber::whole(4));
+}
+
+/// A video the download recorded as another entry's episode opens that
+/// entry's list.
+#[gpui::test]
+fn change_follows_the_entry_recorded_for_the_video(cx: &mut TestAppContext) {
+    let (lib, cx) = library_shell(1440.0, cx);
+    let sequel = crate::services::convert::to_domain_remote(tracker::RemoteId(2));
+    lib.store
+        .download_set_entries(lib.download, &[(0, sequel)])
+        .unwrap();
+    let streamed = Episode::Streamed {
+        download: lib.download,
+        file: 0,
+    };
+    report(&lib.services, plays(streamed), cx);
+    let open = change_opened(cx);
+    assert_eq!(open.remote.map(|k| k.id), Some(tracker::RemoteId(2)));
+    assert_eq!(open.title, "Example Anime Second Season");
 }
