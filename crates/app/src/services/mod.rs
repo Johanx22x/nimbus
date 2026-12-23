@@ -201,6 +201,9 @@ pub struct PlayerSetup {
     pub hwdec: bool,
     /// "Use my mpv configuration" (`player.own_config`).
     pub own_config: bool,
+    /// Where video plays (`player.video`); `None` when the user has not
+    /// chosen.
+    pub video: Option<crate::settings::player::VideoPlace>,
 }
 
 /// Whether episodes can be played.
@@ -2889,6 +2892,7 @@ mod playback_tests {
                 screenshot_dir: PathBuf::from("/nonexistent"),
                 hwdec: true,
                 own_config: false,
+                video: None,
             });
             assert!(matches!(s.player_state(), PlayerState::NotStarted));
             s.play_chapter(ChapterId::from_raw(1), "Example Anime - 1".into(), cx);

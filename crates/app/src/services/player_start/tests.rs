@@ -261,6 +261,36 @@ fn new_settings_make_the_player_again_when_nothing_plays(cx: &mut TestAppContext
     assert_eq!(rig.looks.setups()[1], other);
 }
 
+/// Choosing where video plays makes the player again, as a new mpv
+/// path does: the new one is made from the new choice.
+#[gpui::test]
+fn where_video_plays_makes_the_player_again(cx: &mut TestAppContext) {
+    let rig = rig(true, cx);
+    rig.services
+        .update(cx, |s, _| s.start_playback(setup(true)));
+    rig.take(true, cx);
+    let first = rig.playback(cx).expect("ready");
+    for place in [
+        crate::settings::player::VideoPlace::Separate,
+        crate::settings::player::VideoPlace::InWindow,
+    ] {
+        let other = PlayerSetup {
+            video: Some(place),
+            ..setup(true)
+        };
+        assert!(
+            rig.services
+                .update(cx, |s, _| s.start_playback(other.clone())),
+            "{place:?}"
+        );
+        rig.take(true, cx);
+        assert_eq!(rig.looks.setups().last(), Some(&other));
+    }
+    let last = rig.playback(cx).expect("ready again");
+    assert!(!Arc::ptr_eq(&first, &last));
+    assert_eq!(rig.looks.setups().len(), 3);
+}
+
 /// Settings changed while a look is on its way: what it made is let go
 /// and the look runs again from them.
 #[gpui::test]

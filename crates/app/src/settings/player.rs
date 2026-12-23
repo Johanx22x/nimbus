@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Settings → Player, saved as `[player]` (M3 plan, "Configuration"):
-//! which mpv, how it runs, the languages, when an episode counts as
+//! which mpv, how it runs, where video plays, the languages, when an episode counts as
 //! watched, and how one-click Play picks a release (ADR 0030).
 //!
 //! As everywhere in the file, a value a hand edit broke, or one a newer
@@ -52,6 +52,18 @@ pub const DEFAULT_AUDIO: [Lang; 1] = [Lang::plain(Language::Japanese)];
 /// The qualities Settings → Player offers, best first.
 pub const QUALITIES: [Resolution; 3] = [Resolution::P2160, Resolution::P1080, Resolution::P720];
 
+/// Where video plays (ADR 0034), saved as `player.video`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VideoPlace {
+    /// Inside Teno's window, drawn by the sandboxed helper; saved as
+    /// `"in-window"`.
+    InWindow,
+    /// mpv in a window of its own (the M3 player); saved as
+    /// `"separate"`.
+    Separate,
+}
+
 /// The player's settings, saved as `[player]`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -74,6 +86,14 @@ pub struct PlayerSettings {
     /// (ADR 0022, Q5).
     #[serde(deserialize_with = "lenient_off")]
     pub own_config: bool,
+    /// Where video plays; `None` until the user chooses, and the in-window
+    /// player is used then whenever it is available. A value this build
+    /// does not know reads as `None`.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_video"
+    )]
+    pub video: Option<VideoPlace>,
     /// Where mpv's screenshot key saves, absolute; `None` (or a relative
     /// path) means `~/Pictures/<product>`.
     #[serde(
@@ -119,6 +139,7 @@ impl Default for PlayerSettings {
             mpv: None,
             hwdec: true,
             own_config: false,
+            video: None,
             screenshots: None,
             subtitle_languages: None,
             audio_languages: None,
@@ -298,6 +319,11 @@ fn known_langs<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<Lang> {
 /// A path; one that is not text reads as none.
 fn lenient_path<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PathBuf>, D::Error> {
     Ok(Lenient::<PathBuf>::deserialize(d)?.0)
+}
+
+/// Where video plays; anything but a known place reads as none chosen.
+fn lenient_video<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<VideoPlace>, D::Error> {
+    Ok(Lenient::<VideoPlace>::deserialize(d)?.0)
 }
 
 /// A seeder count, held to [`MAX_MIN_SEEDERS`]; a negative number or

@@ -39,6 +39,7 @@ fn defaults_follow_the_plan_and_the_ui_language() {
     let text = toml::to_string(&Settings::default()).unwrap();
     assert!(!text.contains("subtitle_languages"), "{text}");
     assert!(!text.contains("mpv ="), "{text}");
+    assert!(!text.contains("video"), "{text}");
 }
 
 #[test]
@@ -50,6 +51,7 @@ fn choices_round_trip_through_the_file() {
         mpv: Some(PathBuf::from("/opt/player/bin/mpv")),
         hwdec: false,
         own_config: true,
+        video: Some(VideoPlace::Separate),
         screenshots: Some(PathBuf::from("/srv/shots")),
         subtitle_languages: Some(vec![CASTELLANO, EN]),
         audio_languages: Some(vec![LATINO, JA]),
@@ -76,6 +78,7 @@ fn choices_round_trip_through_the_file() {
     assert_eq!(saved["watched_at"], toml::Value::from(0.9));
     assert_eq!(saved["quality"], toml::Value::from("2160p"));
     assert_eq!(saved["min_seeders"], toml::Value::from(12));
+    assert_eq!(saved["video"], toml::Value::from("separate"));
     let back = SettingsStore::load(path).get().player.clone();
     assert_eq!(back, chosen);
     assert_eq!(back.mpv_path(), Some(Path::new("/opt/player/bin/mpv")));
@@ -109,7 +112,7 @@ fn broken_and_newer_values_read_as_their_defaults() {
         "[player]\nmpv = 3\nhwdec = \"yes\"\nown_config = 1\nscreenshots = []\n\
          subtitle_languages = \"en\"\naudio_languages = 5\nsubtitles = \"on\"\n\
          watched_at = \"most\"\nauto_next = 0\nquality = \"best\"\n\
-         min_seeders = \"many\"\nalways_choose = \"no\"\n",
+         min_seeders = \"many\"\nalways_choose = \"no\"\nvideo = 3\n",
     );
     assert_eq!(broken, PlayerSettings::default());
 
@@ -170,6 +173,44 @@ fn broken_and_newer_values_read_as_their_defaults() {
     let relative = read("[player]\nmpv = \"bin/mpv\"\nscreenshots = \"shots\"\n");
     assert_eq!(relative.mpv_path(), None);
     assert_ne!(relative.screenshot_folder(), Some(PathBuf::from("shots")));
+}
+
+#[test]
+fn where_video_plays_is_saved_only_once_chosen() {
+    for (place, text) in [
+        (VideoPlace::InWindow, "in-window"),
+        (VideoPlace::Separate, "separate"),
+    ] {
+        let chosen = PlayerSettings {
+            video: Some(place),
+            ..PlayerSettings::default()
+        };
+        let file = toml::to_string(&Settings {
+            player: chosen,
+            ..Settings::default()
+        })
+        .unwrap();
+        assert!(file.contains(&format!("video = \"{text}\"")), "{file}");
+        assert_eq!(read(&file).video, Some(place), "{text}");
+    }
+    // Not chosen: the key is left out, and a file without it reads as
+    // not chosen.
+    let file = toml::to_string(&Settings::default()).unwrap();
+    assert!(!file.contains("video"), "{file}");
+    assert_eq!(read("[player]\nhwdec = false\n").video, None);
+    // A place a newer build wrote, or a broken value, reads as not
+    // chosen and leaves the rest readable.
+    for broken in [
+        "\"sideways\"",
+        "\"In-Window\"",
+        "\"\"",
+        "true",
+        "[\"separate\"]",
+    ] {
+        let read = read(&format!("[player]\nvideo = {broken}\nhwdec = false\n"));
+        assert_eq!(read.video, None, "{broken}");
+        assert!(!read.hwdec, "{broken}: the rest is still read");
+    }
 }
 
 #[test]

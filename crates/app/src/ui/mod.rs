@@ -609,6 +609,19 @@ pub fn segmented(
     cx: &App,
     on_pick: impl Fn(usize, &mut App) + Clone + 'static,
 ) -> Div {
+    segmented_gated(options, selected, |_| true, cx, on_pick)
+}
+
+/// [`segmented`] where only the options `usable` says yes to can be
+/// picked: the others show at half strength, with no hover, no click
+/// and no tab stop.
+pub fn segmented_gated(
+    options: &[(&'static str, SharedString)],
+    selected: usize,
+    usable: impl Fn(usize) -> bool,
+    cx: &App,
+    on_pick: impl Fn(usize, &mut App) + Clone + 'static,
+) -> Div {
     let theme = Theme::get(cx);
     let c = theme.colors;
     div()
@@ -634,7 +647,14 @@ pub fn segmented(
                 .line_height(relative(theme.line.control))
                 .font_weight(theme.weights.semibold)
                 .whitespace_nowrap()
-                .when(on, |d| d.bg(c.border_strong).text_color(c.text))
+                .when(on, |d| d.bg(c.border_strong).text_color(c.text));
+            if !usable(ix) {
+                return el
+                    .when(!on, |d| d.text_color(c.text_muted))
+                    .opacity(0.5)
+                    .child(label.clone());
+            }
+            let el = el
                 .when(!on, move |d| {
                     d.text_color(c.text_muted)
                         .hover(move |s| s.text_color(c.text))

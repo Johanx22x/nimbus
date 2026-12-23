@@ -372,6 +372,7 @@ fn player_setup(cx: &App) -> Option<crate::services::PlayerSetup> {
         screenshot_dir,
         hwdec: player.hwdec,
         own_config: player.own_config,
+        video: player.video,
     })
 }
 
