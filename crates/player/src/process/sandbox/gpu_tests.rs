@@ -198,6 +198,16 @@ fn the_names_are_checked_exactly() {
 }
 
 #[test]
+fn a_long_information_file_is_read_up_to_its_limit() {
+    let tree = Tree::new();
+    let mut text = "x".repeat(60 * 1024);
+    text.push_str("\nDevice Minor: \t 2\n");
+    tree.nvidia_information(&text);
+    let gpu = look_up(&tree, "renderD128").unwrap();
+    assert!(gpu.devices().any(|d| d == tree.dev.join("nvidia2")));
+}
+
+#[test]
 fn a_long_information_file_is_read_only_so_far() {
     let tree = Tree::new();
     let mut text = "x".repeat(70 * 1024);
