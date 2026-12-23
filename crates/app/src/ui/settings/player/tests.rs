@@ -28,11 +28,18 @@ const JA: Lang = Lang::plain(Language::Japanese);
 
 struct Screen<'a> {
     player: Entity<PlayerView>,
+    settings: Entity<SettingsView>,
     dir: tempfile::TempDir,
     cx: &'a mut VisualTestContext,
 }
 
 fn open(cx: &mut TestAppContext, width: f32) -> Screen<'_> {
+    let services = cx.new(|_| Services::detached());
+    open_on(services, cx, width)
+}
+
+/// The page on `services`.
+fn open_on(services: Entity<Services>, cx: &mut TestAppContext, width: f32) -> Screen<'_> {
     let dir = tempfile::tempdir().unwrap();
     let store = SettingsStore::load(dir.path().join("settings.toml"));
     cx.update(|cx| {
@@ -40,7 +47,6 @@ fn open(cx: &mut TestAppContext, width: f32) -> Screen<'_> {
         cx.set_global(I18n::new("en"));
         cx.set_global(Theme::shelf_dark("sans-serif".into()));
     });
-    let services = cx.new(|_| Services::detached());
     let (settings, cx) = cx.add_window_view(move |_, cx| {
         let inbox = cx.new(|_| LinkInbox::default());
         let account = cx.new(|cx| Account::new(services.clone(), &inbox, cx));
@@ -54,7 +60,12 @@ fn open(cx: &mut TestAppContext, width: f32) -> Screen<'_> {
     let player = settings.read_with(cx, |s, _| s.player().clone());
     player.update(cx, |p, _| p.set_volatile(Volatile::none()));
     cx.run_until_parked();
-    Screen { player, dir, cx }
+    Screen {
+        player,
+        settings,
+        dir,
+        cx,
+    }
 }
 
 impl Screen<'_> {
@@ -334,6 +345,53 @@ fn a_chosen_mpv_is_saved_only_when_it_can_start(cx: &mut TestAppContext) {
     assert!(s.drawn("player-mpv-path").is_some());
 }
 
+/// An mpv that cannot be used is looked for again: "Check again" at
+/// once, and the page shown once the last look is a few seconds old.
+#[gpui::test]
+fn an_mpv_that_cannot_be_used_is_looked_for_again(cx: &mut TestAppContext) {
+    use crate::services::fake_player::{Looks, setup, take};
+    let looks = Looks::new(false);
+    let db = tempfile::tempdir().unwrap();
+    let store = storage::Store::open(db.path().join("library.sqlite3")).unwrap();
+    let mut events = None;
+    let services = cx.new(|_| {
+        let mut s = Services::detached();
+        events = Some(s.fake_player_looks(store, &looks));
+        s
+    });
+    let events = events.unwrap();
+    services.update(cx, |s, _| s.start_playback(setup(true)));
+    take(&services, &events, true, cx);
+    let mut s = open_on(services.clone(), cx, 1280.0);
+    assert_eq!(looks.setups().len(), 1, "shown right after a look: none");
+    assert!(matches!(
+        s.player.read_with(s.cx, PlayerView::mpv),
+        MpvState::Refused {
+            problem: FindError::NoVersion,
+            ..
+        }
+    ));
+    assert!(s.drawn("player-mpv-path").is_some(), "where it looked");
+
+    s.click("player-mpv-check-again");
+    assert_eq!(
+        s.player.read_with(s.cx, PlayerView::mpv),
+        MpvState::Checking
+    );
+    take(&services, &events, true, s.cx);
+    assert_eq!(looks.setups().len(), 2);
+    assert!(s.drawn("player-mpv-check-again").is_some(), "still refused");
+
+    // Installed meanwhile: the page shown again finds it.
+    looks.find(true);
+    services.update(s.cx, |s, _| s.age_player_look());
+    s.settings.update(s.cx, |v, cx| v.show(Section::Player, cx));
+    take(&services, &events, true, s.cx);
+    assert_eq!(looks.setups().len(), 3);
+    assert!(s.player.read_with(s.cx, PlayerView::mpv).is_ready());
+    assert!(s.drawn("player-mpv-check-again").is_none(), "ready");
+}
+
 #[gpui::test]
 fn without_a_picker_the_path_is_typed(cx: &mut TestAppContext) {
     let mut s = open(cx, 1280.0);
@@ -446,7 +504,11 @@ fn the_mpv_needed_dialog_says_what_is_missing(cx: &mut TestAppContext) {
     });
     assert!(cx.debug_bounds("mpv-needed-title").is_some());
     assert!(cx.debug_bounds("mpv-needed-tags").is_none(), "no tags");
-    for selector in ["mpv-needed-close", "mpv-needed-settings"] {
+    for selector in [
+        "mpv-needed-close",
+        "mpv-needed-check-again",
+        "mpv-needed-settings",
+    ] {
         let at = cx.debug_bounds(selector).unwrap();
         cx.simulate_click(at.center(), Modifiers::none());
     }
@@ -455,10 +517,21 @@ fn the_mpv_needed_dialog_says_what_is_missing(cx: &mut TestAppContext) {
         *events.lock().unwrap(),
         [
             MpvNeededEvent::Close,
+            MpvNeededEvent::CheckAgain,
             MpvNeededEvent::OpenSettings,
             MpvNeededEvent::Close
         ]
     );
+
+    // While it looks, "Check again" waits.
+    inner.update(cx, |d, cx| d.set_state(MpvState::Checking, cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let at = cx.debug_bounds("mpv-needed-check-again").unwrap();
+    cx.simulate_click(at.center(), Modifiers::none());
+    assert_eq!(events.lock().unwrap().len(), 4, "nothing asked");
 
     let old = MpvState::TooOld {
         path: None,

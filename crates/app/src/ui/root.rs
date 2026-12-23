@@ -760,6 +760,7 @@ impl AppRoot {
                 this.mpv_needed_seen = needed;
                 this.open_mpv_needed(window, cx);
             }
+            this.follow_mpv_needed(window, cx);
             cx.notify();
         })
         .detach();
@@ -1053,6 +1054,13 @@ impl AppRoot {
             &dialog,
             window,
             |this, _, event: &MpvNeededEvent, window, cx| {
+                if *event == MpvNeededEvent::CheckAgain {
+                    this.services.update(cx, |s, cx| {
+                        s.recheck_player(crate::services::Recheck::Asked, cx)
+                    });
+                    this.follow_mpv_needed(window, cx);
+                    return;
+                }
                 this.mpv_needed = None;
                 if *event == MpvNeededEvent::OpenSettings {
                     this.settings
@@ -1066,6 +1074,25 @@ impl AppRoot {
         .detach();
         self.mpv_needed = Some(dialog);
         cx.notify();
+    }
+
+    /// The "mpv needed" dialog follows a new look for mpv: it closes once
+    /// mpv is found, else shows what the look found.
+    fn follow_mpv_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.mpv_needed.clone() else {
+            return;
+        };
+        let state = crate::services::mpv::MpvState::from_player(
+            self.services.read(cx).player_state(),
+            None,
+        );
+        if state.is_ready() {
+            self.mpv_needed = None;
+            window.focus(&self.focus, cx);
+            cx.notify();
+        } else {
+            dialog.update(cx, |d, cx| d.set_state(state, cx));
+        }
     }
 
     /// Opens the dialog of changes made on both sides.
@@ -1367,7 +1394,9 @@ impl AppRoot {
         }
         // The feed editor is a modal of the settings screen: left open on
         // another screen, it would hold Tab where nothing is drawn.
-        if self.history.current() != Route::Settings {
+        if self.history.current() == Route::Settings {
+            self.settings.update(cx, SettingsView::shown);
+        } else {
             let feeds = self.settings.read(cx).feeds().clone();
             feeds.update(cx, FeedsView::close_editor);
         }

@@ -335,26 +335,44 @@ fn start_downloads(services: &gpui::Entity<Services>, cx: &mut App) {
     services.update(cx, |s, cx| s.start_downloads(folders, network, cx));
 }
 
-/// Looks for mpv and readies playback on it. Without a run folder
-/// (`$XDG_RUNTIME_DIR`) mpv's control socket has nowhere private to
-/// live, so nothing plays.
+/// Looks for mpv and readies playback on it, and again from Settings →
+/// Player each time it changes there: what mpv, hardware decoding, its
+/// own configuration and the screenshot folder.
 fn start_playback(services: &gpui::Entity<Services>, cx: &mut App) {
-    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+    let Some(setup) = player_setup(cx) else {
         tracing::warn!("no XDG_RUNTIME_DIR: episodes cannot be played");
         return;
     };
+    services.update(cx, |s, _| s.start_playback(setup));
+    let services = services.clone();
+    cx.observe_global::<Prefs>(move |cx| {
+        if let Some(setup) = player_setup(cx) {
+            services.update(cx, |s, cx| {
+                if s.start_playback(setup) {
+                    cx.notify();
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+/// Where the player runs, as Settings → Player says. Without a run
+/// folder (`$XDG_RUNTIME_DIR`) mpv's control socket has nowhere private
+/// to live, so nothing plays.
+fn player_setup(cx: &App) -> Option<crate::services::PlayerSetup> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
     let player = &Prefs::settings(cx).player;
     let screenshot_dir = player
         .screenshot_folder()
         .unwrap_or_else(|| runtime_dir.clone());
-    let setup = crate::services::PlayerSetup {
+    Some(crate::services::PlayerSetup {
         mpv: player.mpv_path().map(PathBuf::from),
         runtime_dir,
         screenshot_dir,
         hwdec: player.hwdec,
         own_config: player.own_config,
-    };
-    services.update(cx, |s, _| s.start_playback(setup));
+    })
 }
 
 /// Hands playback what Settings → Player decides, now and after each

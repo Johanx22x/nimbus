@@ -27,6 +27,7 @@ pub mod model;
 pub mod mpv;
 pub mod placement;
 pub mod playback;
+mod player_start;
 pub mod repack;
 pub mod scan;
 pub mod schedule;
@@ -60,6 +61,9 @@ use activity::{Activity, Connectivity, Download, Network, SyncActivity};
 use airing::{AiringView, CatalogAiring, ScheduleScope, TimeWindow};
 use catalog::{Catalog, Runner};
 use model::{LocalSnapshot, RemoteSnapshot};
+pub use player_start::Recheck;
+#[cfg(test)]
+pub(crate) use player_start::fake as fake_player;
 use session::{SharedSession, TokenSource};
 use sync::{AddError, Engine, ListAdd, ListEdit, ListError, SyncStatus};
 use worker::{Command, Event};
@@ -149,48 +153,6 @@ impl playback::ProgressSink for Counted {
     }
 }
 
-/// Finds mpv as `setup` says and makes playback ready on it, following
-/// its events into `events`.
-fn ready_player(
-    setup: PlayerSetup,
-    store: Store,
-    sink: Counted,
-    events: &async_channel::Sender<Event>,
-) -> PlayerState {
-    let binary = match player::process::MpvBinary::find(setup.mpv.as_deref()) {
-        Ok(binary) => binary,
-        Err(e) => {
-            tracing::info!("no usable mpv: {e}");
-            return PlayerState::Missing(e);
-        }
-    };
-    let version = binary.version();
-    let options = player::process::LaunchOptions::new(setup.runtime_dir, setup.screenshot_dir)
-        .hardware_decoding(setup.hwdec)
-        .own_config(setup.own_config);
-    let player = match player::MpvPlayer::new(binary, options) {
-        Ok(player) => Arc::new(player) as Arc<dyn player::Player>,
-        Err(e) => {
-            tracing::error!("cannot start the player: {e}");
-            return PlayerState::Failed;
-        }
-    };
-    let playback = Arc::new(playback::Playback::new(
-        player,
-        store,
-        Arc::new(sink),
-        Arc::new(|| domain::time::Timestamp::from_system_time(std::time::SystemTime::now())),
-    ));
-    let report = events.clone();
-    if let Err(e) = playback.follow(move |now| {
-        let _ = report.send_blocking(Event::NowPlaying(Arc::new(now)));
-    }) {
-        tracing::error!("cannot follow the player: {e}");
-        return PlayerState::Failed;
-    }
-    PlayerState::Ready { version, playback }
-}
-
 /// Whether a play that ended in `error` is reported as failed: a
 /// stream another play replaced is not, as that play reports its own.
 fn reported(error: &playback::PlaybackError) -> bool {
@@ -226,7 +188,7 @@ pub struct DownloadFolders {
 }
 
 /// Where the player is looked for and runs ([`Services::start_playback`]).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayerSetup {
     /// The mpv binary the settings name; `None` looks on `PATH`.
     pub mpv: Option<PathBuf>,
@@ -253,6 +215,8 @@ pub enum PlayerState {
     Ready {
         /// Its release.
         version: player::process::Version,
+        /// Its absolute, canonical path.
+        path: PathBuf,
         /// Playback on it.
         playback: Arc<playback::Playback>,
     },
@@ -310,6 +274,20 @@ pub struct Services {
     playback: Option<Arc<playback::Playback>>,
     /// Whether mpv was found ([`Services::start_playback`]).
     player_state: PlayerState,
+    /// What Settings → Player last said about the player.
+    player_setup: Option<PlayerSetup>,
+    /// What the player on hand, or the look on its way, was made from:
+    /// once it differs from [`Services::player_setup`], it is made again.
+    player_made: Option<PlayerSetup>,
+    /// When the last look for mpv ended: looks the user did not ask for
+    /// keep [`player_start::RECHECK_GAP`] apart.
+    player_checked_at: Option<std::time::Instant>,
+    /// Finds mpv and makes the player on it; tests give a fake.
+    make_player: Arc<player_start::MakePlayer>,
+    /// A play asked for while mpv is looked for, played once it is found.
+    waiting_play: Option<player_start::WaitingPlay>,
+    /// The file the last look for mpv took, found or refused.
+    mpv_candidate: Option<PathBuf>,
     /// What plays, as the player last reported it.
     now_playing: Option<Arc<playback::NowPlaying>>,
     /// Reports of the player that kept the episode it plays, with no
@@ -455,6 +433,12 @@ impl Services {
             download_quit: None,
             playback: None,
             player_state: PlayerState::NotStarted,
+            player_setup: None,
+            player_made: None,
+            player_checked_at: None,
+            make_player: Arc::new(player_start::make_mpv),
+            waiting_play: None,
+            mpv_candidate: None,
             now_playing: None,
             same_episode_reports: 0,
             progress_saves: Arc::default(),
@@ -667,10 +651,11 @@ impl Services {
                 Changed::Library
             }
             Event::Player(state) => {
-                if let PlayerState::Ready { playback, .. } = &state {
-                    self.attach_playback(Arc::clone(playback), cx);
-                }
-                self.player_state = state;
+                self.take_player(state, cx);
+                Changed::Status
+            }
+            Event::MpvCandidate(candidate) => {
+                self.mpv_candidate = candidate;
                 Changed::Status
             }
             Event::NowPlaying(now) => {
@@ -1203,59 +1188,6 @@ impl Services {
         self.send(Command::ResolveConflict(Box::new(shown), keep));
     }
 
-    /// Looks for mpv off the UI thread and, when it is there, makes
-    /// playback ready on it: mpv itself starts when an episode is first
-    /// played. Its state arrives as [`Event::Player`], what plays as
-    /// [`Event::NowPlaying`]. Does nothing without a library database,
-    /// or when it already ran.
-    pub fn start_playback(&mut self, setup: PlayerSetup) {
-        if !matches!(self.player_state, PlayerState::NotStarted) {
-            return;
-        }
-        let (Some(store), Some(events)) = (self.store.clone(), self.events.clone()) else {
-            return;
-        };
-        self.player_state = PlayerState::Checking;
-        let sink = playback::SyncSink {
-            store: store.clone(),
-            key: self.tracker_key.clone(),
-            signed: self.signed.clone(),
-            image_hosts: tracker::DEFAULT_IMAGE_HOSTS,
-            sync: self.sync.clone(),
-        };
-        let sink = Counted {
-            sink,
-            saves: Arc::clone(&self.progress_saves),
-        };
-        let spawned = std::thread::Builder::new()
-            .name("player-start".into())
-            .spawn(move || {
-                let state = ready_player(setup, store, sink, &events);
-                let _ = events.send_blocking(Event::Player(state));
-            });
-        if let Err(e) = spawned {
-            tracing::error!("cannot look for the player: {e}");
-            self.player_state = PlayerState::Failed;
-        }
-    }
-
-    /// Playback found its player: streams come from the download
-    /// service, and the player quits with the app.
-    fn attach_playback(&mut self, playback: Arc<playback::Playback>, cx: &mut Context<Self>) {
-        if let Some(service) = &self.download_service {
-            playback.set_streams(Arc::clone(service) as Arc<dyn playback::Streams>);
-        }
-        playback.set_settings(self.play_settings.clone());
-        self.player_quit = Some(cx.on_app_quit({
-            let playback = Arc::clone(&playback);
-            move |_, _| {
-                playback.quit();
-                async {}
-            }
-        }));
-        self.playback = Some(playback);
-    }
-
     /// Takes what Settings → Player decides, for playback now or once it
     /// is ready.
     pub fn set_play_settings(&mut self, settings: playback::PlaySettings) {
@@ -1448,16 +1380,25 @@ impl Services {
     ) {
         self.play_failed = None;
         self.plays += 1;
+        if self.wait_for_player() {
+            self.waiting_play = Some(player_start::WaitingPlay::Play(Box::new(f)));
+            return;
+        }
         let Some(playback) = self.playback.clone() else {
-            self.play_failed = Some(Arc::new(playback::PlaybackError::Player));
-            self.mpv_needed += 1;
-            // Through the worker's queue, so whoever observes hears it.
-            if let Some(events) = &self.events {
-                let _ = events.try_send(Event::MpvNeeded);
-            }
+            self.no_player();
             return;
         };
-        let events = self.events.clone();
+        Self::spawn_play(&playback, self.events.clone(), f, cx);
+    }
+
+    /// Plays with `f` on `playback`, on a background thread.
+    fn spawn_play(
+        playback: &Arc<playback::Playback>,
+        events: Option<async_channel::Sender<Event>>,
+        f: impl FnOnce(&playback::Playback) -> Result<(), playback::PlaybackError> + Send + 'static,
+        cx: &App,
+    ) {
+        let playback = Arc::clone(playback);
         cx.background_executor()
             .spawn(async move {
                 if let Err(e) = f(&playback)
@@ -2961,6 +2902,7 @@ mod playback_tests {
             s.apply(
                 Event::Player(PlayerState::Ready {
                     version: player::process::MIN_VERSION,
+                    path: std::path::PathBuf::from("/opt/player/bin/mpv"),
                     playback: Arc::clone(&playback),
                 }),
                 cx,
@@ -3124,6 +3066,7 @@ mod playback_tests {
             s.apply(
                 Event::Player(PlayerState::Ready {
                     version: player::process::MIN_VERSION,
+                    path: std::path::PathBuf::from("/opt/player/bin/mpv"),
                     playback: Arc::clone(&playback),
                 }),
                 cx,

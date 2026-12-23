@@ -272,6 +272,7 @@ impl Rig<'_> {
             s.apply(
                 Event::Player(PlayerState::Ready {
                     version: player::process::MIN_VERSION,
+                    path: std::path::PathBuf::from("/opt/player/bin/mpv"),
                     playback,
                 }),
                 cx,
@@ -326,6 +327,44 @@ fn an_anime_on_disk_lists_every_episode_with_play_and_find(cx: &mut TestAppConte
     let play = rig.bounds("work-row-play-5").unwrap();
     let row = rig.bounds("work-row-5").unwrap();
     assert!(play.left() < row.left() + px(16.0 + 44.0));
+}
+
+/// Play after a look that found no mpv looks again: mpv found, the
+/// episode plays, with no dialog.
+#[gpui::test]
+fn play_looks_for_mpv_again_and_plays(cx: &mut TestAppContext) {
+    use crate::services::fake_player::{Looks, setup, take};
+    let disk = Disk::new();
+    let (mut rig, _) = kite_on_disk(cx, &disk, (1600.0, 900.0), |_, _| {});
+    let asked = rig.listen();
+    let looks = Looks::new(false);
+    let services = rig.services();
+    let events = services.update(rig.cx, |s, _| {
+        let events = s.fake_player_looks(disk.store.clone(), &looks);
+        s.start_playback(setup(true));
+        events
+    });
+    take(&services, &events, true, rig.cx);
+    services.update(rig.cx, |s, _| s.age_player_look());
+    looks.find(true);
+    rig.click("work-row-play-3");
+    assert_eq!(asked.borrow().mpv, 0, "no dialog while it looks");
+    take(&services, &events, true, rig.cx);
+    assert_eq!(asked.borrow().mpv, 0);
+    assert_eq!(asked.borrow().here, 1, "the play went ahead");
+    // The file is not there: the new player's playback says so, not
+    // a missing mpv.
+    services.read_with(rig.cx, |s, _| {
+        assert!(matches!(s.player_state(), PlayerState::Ready { .. }));
+        assert!(!matches!(
+            s.play_failed(),
+            Some(playback::PlaybackError::Player)
+        ));
+    });
+    assert_eq!(
+        rig.view.read_with(rig.cx, |v, _| v.asked),
+        crate::ui::work::Asked::Played
+    );
 }
 
 #[gpui::test]

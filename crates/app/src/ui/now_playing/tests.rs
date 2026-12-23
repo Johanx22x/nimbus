@@ -87,6 +87,7 @@ fn shell(
         s.apply(
             Event::Player(PlayerState::Ready {
                 version: player::process::MIN_VERSION,
+                path: std::path::PathBuf::from("/opt/player/bin/mpv"),
                 playback,
             }),
             cx,
@@ -709,6 +710,58 @@ fn play_without_mpv_opens_the_mpv_dialog(cx: &mut TestAppContext) {
     assert!(
         cx.debug_bounds("mpv-needed-backdrop").is_none(),
         "Escape closes it"
+    );
+}
+
+/// "Check again" in the "mpv needed" dialog looks for mpv again: still
+/// missing, the dialog stays; found, it closes.
+#[gpui::test]
+fn check_again_in_the_mpv_dialog_closes_it_once_mpv_is_found(cx: &mut TestAppContext) {
+    use crate::services::fake_player::{Looks, setup, take};
+    init(cx);
+    let looks = Looks::new(false);
+    let db = tempfile::tempdir().unwrap();
+    let store = storage::Store::open(db.path().join("library.sqlite3")).unwrap();
+    let mut events = None;
+    let services = cx.new(|_| {
+        let mut s = Services::detached();
+        events = Some(s.fake_player_looks(store, &looks));
+        s
+    });
+    let events = events.unwrap();
+    services.update(cx, |s, _| s.start_playback(setup(true)));
+    take(&services, &events, true, cx);
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    let held = services.clone();
+    let (_root, cx) = cx.add_window_view(|window, cx| AppRoot::new(images, held, window, cx));
+    cx.simulate_resize(gsize(px(1280.0), px(800.0)));
+    cx.run_until_parked();
+    services.update(cx, |s, cx| {
+        s.play_chapter(
+            domain::ids::ChapterId::from_raw(1),
+            "Example Anime – 1".into(),
+            cx,
+        );
+        cx.notify();
+    });
+    take(&services, &events, false, cx);
+    assert!(cx.debug_bounds("mpv-needed-backdrop").is_some());
+
+    click(cx, "mpv-needed-check-again");
+    take(&services, &events, true, cx);
+    assert_eq!(looks.setups().len(), 2);
+    assert!(
+        cx.debug_bounds("mpv-needed-backdrop").is_some(),
+        "still missing"
+    );
+
+    looks.find(true);
+    click(cx, "mpv-needed-check-again");
+    take(&services, &events, true, cx);
+    assert_eq!(looks.setups().len(), 3);
+    assert!(
+        cx.debug_bounds("mpv-needed-backdrop").is_none(),
+        "found: it closes"
     );
 }
 
@@ -1765,6 +1818,7 @@ fn library_shell(width: f32, cx: &mut TestAppContext) -> (Library, &mut VisualTe
         s.apply(
             Event::Player(PlayerState::Ready {
                 version: player::process::MIN_VERSION,
+                path: std::path::PathBuf::from("/opt/player/bin/mpv"),
                 playback,
             }),
             cx,
