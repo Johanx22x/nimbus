@@ -17,6 +17,12 @@ xwayland-satellite {
 
 prefer-no-csd
 
+// One window fills the output, so a test window gets a predictable size.
+layout {
+    gaps 0
+    default-column-width { proportion 1.0; }
+}
+
 animations {
     off
 }
