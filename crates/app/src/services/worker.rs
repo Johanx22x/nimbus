@@ -128,6 +128,8 @@ pub enum Event {
     NowPlaying(Arc<super::playback::NowPlaying>),
     /// An episode could not be played.
     PlayFailed(Arc<super::playback::PlaybackError>),
+    /// Play found no mpv to start.
+    MpvNeeded,
 }
 
 /// When the next pass is due, if one is.

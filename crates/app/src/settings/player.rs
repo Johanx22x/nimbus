@@ -172,6 +172,20 @@ impl PlayerSettings {
             .unwrap_or_else(|| DEFAULT_AUDIO.to_vec())
     }
 
+    /// What playback takes from these settings for a UI in
+    /// `ui_language`: the watched share, the next episode, and the
+    /// languages a work with no saved track choice starts in.
+    #[must_use]
+    pub fn play_settings(&self, ui_language: &str) -> crate::services::playback::PlaySettings {
+        crate::services::playback::PlaySettings {
+            watched_at: self.watched_at,
+            auto_next: self.auto_next,
+            audio: self.audio_languages(),
+            subtitles: self.subtitle_languages(ui_language),
+            subtitles_on: self.subtitles,
+        }
+    }
+
     /// How Play picks a release ([`crate::feeds::find::anime::play::pick_for_play`])
     /// for a UI in `ui_language`.
     #[must_use]

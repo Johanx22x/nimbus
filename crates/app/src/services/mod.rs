@@ -284,6 +284,12 @@ pub struct Services {
     now_playing: Option<Arc<playback::NowPlaying>>,
     /// Why the last episode asked for could not be played.
     play_failed: Option<Arc<playback::PlaybackError>>,
+    /// What Settings → Player decides for playback, handed to it once it
+    /// is ready.
+    play_settings: playback::PlaySettings,
+    /// How many times Play found no mpv to start: the root opens the
+    /// "mpv needed" dialog as it goes up.
+    mpv_needed: u64,
     /// Quits the player when the app quits.
     player_quit: Option<gpui::Subscription>,
     /// Set while a connection check runs, so only one runs at a time.
@@ -404,6 +410,8 @@ impl Services {
             player_state: PlayerState::NotStarted,
             now_playing: None,
             play_failed: None,
+            play_settings: playback::PlaySettings::default(),
+            mpv_needed: 0,
             player_quit: None,
             probing: Arc::default(),
             revalidating: Arc::default(),
@@ -590,7 +598,9 @@ impl Services {
                 }
                 Changed::Status
             }
-            Event::Network => Changed::Status,
+            // MpvNeeded is counted as Play asks; its event only tells
+            // the observers.
+            Event::Network | Event::MpvNeeded => Changed::Status,
             Event::Downloads(downloads) => {
                 self.downloads = downloads;
                 Changed::Status
@@ -1126,6 +1136,7 @@ impl Services {
         if let Some(service) = &self.download_service {
             playback.set_streams(Arc::clone(service) as Arc<dyn playback::Streams>);
         }
+        playback.set_settings(self.play_settings.clone());
         self.player_quit = Some(cx.on_app_quit({
             let playback = Arc::clone(&playback);
             move |_, _| {
@@ -1134,6 +1145,24 @@ impl Services {
             }
         }));
         self.playback = Some(playback);
+    }
+
+    /// Takes what Settings → Player decides, for playback now or once it
+    /// is ready.
+    pub fn set_play_settings(&mut self, settings: playback::PlaySettings) {
+        if settings == self.play_settings {
+            return;
+        }
+        if let Some(playback) = &self.playback {
+            playback.set_settings(settings.clone());
+        }
+        self.play_settings = settings;
+    }
+
+    /// How many times Play found no mpv to start.
+    #[must_use]
+    pub fn mpv_needed(&self) -> u64 {
+        self.mpv_needed
     }
 
     /// Whether episodes can be played.
@@ -1234,6 +1263,11 @@ impl Services {
         self.play_failed = None;
         let Some(playback) = self.playback.clone() else {
             self.play_failed = Some(Arc::new(playback::PlaybackError::Player));
+            self.mpv_needed += 1;
+            // Through the worker's queue, so whoever observes hears it.
+            if let Some(events) = &self.events {
+                let _ = events.try_send(Event::MpvNeeded);
+            }
             return;
         };
         let events = self.events.clone();
@@ -2656,7 +2690,44 @@ mod playback_tests {
                 s.play_failed(),
                 Some(playback::PlaybackError::Player)
             ));
+            assert_eq!(s.mpv_needed(), 1, "the root opens the mpv dialog");
+            s.play_chapter(ChapterId::from_raw(1), "Example Anime - 1".into(), cx);
+            assert_eq!(s.mpv_needed(), 2);
         });
+    }
+
+    /// Settings → Player reach playback: given before it is ready, they
+    /// are handed over as it gets ready; given after, at once.
+    #[gpui::test]
+    fn play_settings_reach_playback(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
+        let playback = Arc::new(playback::Playback::new(
+            Arc::new(player::FakePlayer::new()),
+            store.clone(),
+            Arc::new(playback::StoreSink(store)),
+            Arc::new(|| domain::time::Timestamp::from_millis(1_800_000_000_000)),
+        ));
+        let services = cx.new(|_| Services::detached());
+        let off = playback::PlaySettings {
+            auto_next: false,
+            ..playback::PlaySettings::default()
+        };
+        services.update(cx, |s, cx| {
+            s.set_play_settings(off.clone());
+            s.apply(
+                Event::Player(PlayerState::Ready {
+                    version: player::process::MIN_VERSION,
+                    playback: Arc::clone(&playback),
+                }),
+                cx,
+            );
+        });
+        assert!(!playback.current().auto_next, "handed over when ready");
+        services.update(cx, |s, _| {
+            s.set_play_settings(playback::PlaySettings::default());
+        });
+        assert!(playback.current().auto_next, "at once");
     }
 
     /// The player's reports are kept for the screens: a missing mpv,
@@ -2680,6 +2751,7 @@ mod playback_tests {
                     next_number: None,
                     resumed: false,
                     cached: false,
+                    auto_next: true,
                     snapshot: player::Snapshot::default(),
                     loading: None,
                     stream: None,

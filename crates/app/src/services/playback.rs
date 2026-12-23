@@ -28,12 +28,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use domain::episode::{PlaybackPosition, Watched};
+use domain::episode::{PlaybackPosition, Watched, WatchedThreshold};
 use domain::ids::{ChapterId, DownloadId};
 use domain::library::CompanionRole;
 use domain::media::{SNIFF_LEN, sniff};
 use domain::playback::{EpisodeProgress, TrackChoice, TrackPrefs, TrackPrefsOwner};
 use domain::time::Timestamp;
+use parser::languages::Lang;
 use player::ipc::{MediaTime, TrackId, TrackKind, TrackList, TrackSelection};
 use player::{
     Control, EndReason, ExternalTrack, LoadId, Location, Media, Player, PlayerEvent, Snapshot,
@@ -365,6 +366,81 @@ fn matching(tracks: &TrackList, kind: TrackKind, choice: &TrackChoice) -> Option
         .map(|t| t.id)
 }
 
+/// What Settings → Player decides for playback.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaySettings {
+    /// The share of an episode that counts as watched.
+    pub watched_at: WatchedThreshold,
+    /// The next episode follows the end of one, after a countdown.
+    pub auto_next: bool,
+    /// The audio languages wanted, best first, for a work with no saved
+    /// choice.
+    pub audio: Vec<Lang>,
+    /// The subtitle languages wanted, best first, likewise.
+    pub subtitles: Vec<Lang>,
+    /// Subtitles shown, likewise.
+    pub subtitles_on: bool,
+}
+
+impl Default for PlaySettings {
+    fn default() -> Self {
+        Self {
+            watched_at: WatchedThreshold::DEFAULT,
+            auto_next: true,
+            audio: vec![Lang::plain(parser::release::Language::Japanese)],
+            subtitles: Vec::new(),
+            subtitles_on: true,
+        }
+    }
+}
+
+/// The language of a track: its tag, refined by a variant its title
+/// names ("Latino", "Castellano"); else what its title names.
+fn track_lang(lang: Option<&str>, title: Option<&str>) -> Option<Lang> {
+    let tagged = lang.and_then(parser::languages::from_tag);
+    let titled = title.and_then(|title| {
+        let words = title
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .filter_map(parser::languages::from_tag);
+        let mut first = None;
+        for l in words {
+            if l.variant.is_some() {
+                return Some(l);
+            }
+            first = first.or(Some(l));
+        }
+        first
+    });
+    match (tagged, titled) {
+        (Some(t), Some(n)) if n.language == t.language && n.variant.is_some() => Some(n),
+        (Some(t), _) => Some(t),
+        (None, n) => n,
+    }
+}
+
+/// The track of `kind` in the first language of `wanted` that has one:
+/// the language with the variant asked for first, then the language in
+/// any variant. `None` when no track is in any of them: mpv's choice
+/// stands.
+fn preferred(tracks: &TrackList, kind: TrackKind, wanted: &[Lang]) -> Option<TrackId> {
+    let langs: Vec<(TrackId, Lang)> = tracks
+        .of_kind(kind)
+        .filter_map(|t| track_lang(t.lang.as_deref(), t.title.as_deref()).map(|l| (t.id, l)))
+        .collect();
+    let exact = wanted
+        .iter()
+        .find_map(|w| langs.iter().find(|(_, l)| l == w).map(|(id, _)| *id));
+    exact.or_else(|| {
+        wanted.iter().find_map(|w| {
+            langs
+                .iter()
+                .find(|(_, l)| l.language == w.language)
+                .map(|(id, _)| *id)
+        })
+    })
+}
+
 /// Plays library episodes and keeps their progress.
 pub struct Playback {
     player: Arc<dyn Player>,
@@ -380,6 +456,8 @@ pub struct Playback {
     report: Mutex<Option<Report>>,
     /// The stream on its way, and the flag that cancels its wait.
     loading: Mutex<Option<(Loading, Cancel)>>,
+    /// What Settings → Player decides.
+    settings: Mutex<PlaySettings>,
 }
 
 impl std::fmt::Debug for Playback {
@@ -405,6 +483,8 @@ pub struct NowPlaying {
     /// The episode is a stream kept in the cache: Keep moves it to the
     /// library.
     pub cached: bool,
+    /// The next episode follows the end of this one.
+    pub auto_next: bool,
     /// The player's state.
     pub snapshot: Snapshot,
     /// A stream waiting for its first bytes, before mpv has it.
@@ -450,7 +530,22 @@ impl Playback {
             streams: Mutex::new(None),
             report: Mutex::new(None),
             loading: Mutex::new(None),
+            settings: Mutex::new(PlaySettings::default()),
         }
+    }
+
+    /// Takes what Settings → Player decides, from the next episode on
+    /// (the tracks and threshold of one playing stay).
+    pub fn set_settings(&self, settings: PlaySettings) {
+        *self.settings.lock().unwrap_or_else(PoisonError::into_inner) = settings;
+        self.tell();
+    }
+
+    fn settings(&self) -> PlaySettings {
+        self.settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// What plays now, with the player's state `snapshot`.
@@ -472,6 +567,7 @@ impl Playback {
             next_number: next.and_then(|(_, n)| n),
             resumed,
             cached,
+            auto_next: self.settings().auto_next,
             snapshot,
             loading,
             stream,
@@ -843,6 +939,7 @@ impl Playback {
         };
         // What plays now is saved before it is replaced.
         self.save_now();
+        let media = media.watched_threshold(self.settings().watched_at);
         let load = match self.player.open(media) {
             Ok(load) => load,
             Err(e) => {
@@ -910,44 +1007,73 @@ impl Playback {
     }
 
     /// Applies the saved track choices once the file's tracks are known,
-    /// and keeps a choice the user makes.
+    /// or the languages of Settings → Player when nothing is saved, and
+    /// keeps a choice the user makes.
     fn follow_tracks(&self, p: &mut Playing, tracks: &TrackList, now: Instant) {
-        let Some(owner) = p.owner.clone() else {
-            return;
-        };
         let current = Selected::of(tracks);
         match &p.tracks {
             TrackState::Unknown => {
                 if tracks.tracks.is_empty() {
                     return;
                 }
-                let saved = self
-                    .store
-                    .track_prefs(&owner)
-                    .inspect_err(|e| tracing::warn!("cannot read the track choices: {e}"))
-                    .ok()
-                    .flatten();
-                let Some(saved) = saved else {
-                    p.tracks = TrackState::Known(current);
-                    return;
+                let saved = p.owner.as_ref().and_then(|owner| {
+                    self.store
+                        .track_prefs(owner)
+                        .inspect_err(|e| tracing::warn!("cannot read the track choices: {e}"))
+                        .ok()
+                        .flatten()
+                });
+                let (audio, subtitle, subtitles_on) = if let Some(saved) = &saved {
+                    (
+                        matching(tracks, TrackKind::Audio, &saved.audio),
+                        matching(tracks, TrackKind::Sub, &saved.subtitle),
+                        saved.subtitles_on,
+                    )
+                } else {
+                    // Only what differs from mpv's own pick is asked for.
+                    let settings = self.settings();
+                    let unless_playing = |kind, id: Option<TrackId>| {
+                        id.filter(|id| tracks.selected(kind).is_none_or(|t| t.id != *id))
+                    };
+                    (
+                        unless_playing(
+                            TrackKind::Audio,
+                            preferred(tracks, TrackKind::Audio, &settings.audio),
+                        ),
+                        unless_playing(
+                            TrackKind::Sub,
+                            preferred(tracks, TrackKind::Sub, &settings.subtitles),
+                        ),
+                        settings.subtitles_on,
+                    )
                 };
-                if let Some(id) = matching(tracks, TrackKind::Audio, &saved.audio) {
+                if let Some(id) = audio {
                     self.control(Control::AudioTrack(TrackSelection::Id(id)));
                 }
-                if !saved.subtitles_on {
+                if !subtitles_on {
                     self.control(Control::SubtitleTrack(TrackSelection::Off));
-                } else if let Some(id) = matching(tracks, TrackKind::Sub, &saved.subtitle) {
+                } else if let Some(id) = subtitle {
                     self.control(Control::SubtitleTrack(TrackSelection::Id(id)));
                 }
+                // Ids are per kind: audio 2 and subtitle 2 are two tracks.
+                let choice = |kind: TrackKind, id: TrackId| {
+                    tracks
+                        .of_kind(kind)
+                        .find(|t| t.id == id)
+                        .map(|t| TrackChoice {
+                            language: t.lang.clone(),
+                            name: t.title.clone(),
+                        })
+                };
                 p.tracks = TrackState::Settling {
                     until: now + SETTLE,
                     wanted: Selected {
-                        audio: matching(tracks, TrackKind::Audio, &saved.audio)
-                            .map(|_| saved.audio.clone())
+                        audio: audio
+                            .and_then(|id| choice(TrackKind::Audio, id))
                             .or(current.audio.clone()),
-                        subtitle: if saved.subtitles_on {
-                            matching(tracks, TrackKind::Sub, &saved.subtitle)
-                                .map(|_| saved.subtitle.clone())
+                        subtitle: if subtitles_on {
+                            subtitle
+                                .and_then(|id| choice(TrackKind::Sub, id))
                                 .or(current.subtitle.clone())
                         } else {
                             None
@@ -962,9 +1088,10 @@ impl Playback {
             }
             TrackState::Known(known) => {
                 if current != *known {
-                    if let Err(e) =
-                        self.store
-                            .set_track_prefs(&owner, &current.prefs(), (self.now)())
+                    if let Some(owner) = &p.owner
+                        && let Err(e) =
+                            self.store
+                                .set_track_prefs(owner, &current.prefs(), (self.now)())
                     {
                         tracing::warn!("cannot keep the track choices: {e}");
                     }

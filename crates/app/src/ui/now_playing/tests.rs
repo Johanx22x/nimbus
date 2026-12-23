@@ -132,6 +132,7 @@ fn playing(next: bool) -> Event {
         next_number: None,
         resumed: false,
         cached: false,
+        auto_next: true,
         snapshot,
         loading: None,
         stream: None,
@@ -171,6 +172,7 @@ fn the_bar_shows_while_a_file_plays(cx: &mut TestAppContext) {
         next_number: None,
         resumed: false,
         cached: false,
+        auto_next: true,
         snapshot: Snapshot::default(),
         loading: None,
         stream: None,
@@ -331,6 +333,7 @@ fn a_loading_stream_shows_its_wait(cx: &mut TestAppContext) {
         next_number: None,
         resumed: false,
         cached: false,
+        auto_next: true,
         snapshot: Snapshot::default(),
         loading: Some(Loading {
             download: domain::ids::DownloadId::from_raw(1),
@@ -646,4 +649,53 @@ fn media_times_in_whole_seconds() {
     assert_eq!(secs_of(MediaTime::from_secs(760.9).unwrap()), 760);
     assert_eq!(secs_of(MediaTime::ZERO), 0);
     assert_eq!(secs_of(MediaTime::from_secs(2.0).unwrap()), 2);
+}
+
+/// With the next episode turned off in Settings → Player, the end of an
+/// episode starts no countdown.
+#[gpui::test]
+fn no_countdown_when_the_next_episode_is_off(cx: &mut TestAppContext) {
+    let (services, player, dir, cx) = shell(1440.0, cx);
+    let first = load(&services, &player, &dir, cx);
+    report(
+        &services,
+        with(|n| {
+            n.snapshot.eof = true;
+            n.snapshot.load = Some(first);
+            n.auto_next = false;
+        }),
+        cx,
+    );
+    assert!(cx.debug_bounds("now-playing-next-left").is_none());
+    assert!(cx.debug_bounds("now-playing-play").is_some());
+}
+
+/// Play with no mpv opens the "mpv needed" dialog; "Open player
+/// settings" closes it and goes to Settings.
+#[gpui::test]
+fn play_without_mpv_opens_the_mpv_dialog(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    let held = services.clone();
+    let (_root, cx) = cx.add_window_view(|window, cx| AppRoot::new(images, held, window, cx));
+    cx.simulate_resize(gsize(px(1280.0), px(800.0)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("mpv-needed-backdrop").is_none());
+    services.update(cx, |s, cx| {
+        s.play_chapter(
+            domain::ids::ChapterId::from_raw(1),
+            "Example Anime – 1".into(),
+            cx,
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("mpv-needed-backdrop").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("mpv-needed-backdrop").is_none(),
+        "Escape closes it"
+    );
 }

@@ -272,6 +272,7 @@ pub fn run() -> ExitCode {
         }
         start_downloads(&services, cx);
         start_playback(&services, cx);
+        follow_play_settings(&services, cx);
         cx.set_global(crate::services::mpv::MpvProbe::system());
         let options = window_options(Prefs::settings(cx), cx);
         let opening = cx.open_window(options, |window, cx| {
@@ -354,6 +355,19 @@ fn start_playback(services: &gpui::Entity<Services>, cx: &mut App) {
         own_config: player.own_config,
     };
     services.update(cx, |s, _| s.start_playback(setup));
+}
+
+/// Hands playback what Settings → Player decides, now and after each
+/// change of the settings.
+fn follow_play_settings(services: &gpui::Entity<Services>, cx: &mut App) {
+    let settings = Prefs::play_settings(cx);
+    services.update(cx, |s, _| s.set_play_settings(settings));
+    let services = services.clone();
+    cx.observe_global::<Prefs>(move |cx| {
+        let settings = Prefs::play_settings(cx);
+        services.update(cx, |s, _| s.set_play_settings(settings));
+    })
+    .detach();
 }
 
 /// Sets the theme for the fonts installed on this machine.

@@ -157,7 +157,10 @@ impl NowPlayingBar {
             self.next_done = false;
         }
         let at_end = playing.as_ref().is_some_and(|n| {
-            n.snapshot.eof && n.next.is_some() && matches!(n.episode, Some(Episode::Chapter(_)))
+            n.auto_next
+                && n.snapshot.eof
+                && n.next.is_some()
+                && matches!(n.episode, Some(Episode::Chapter(_)))
         });
         if !at_end {
             // Seeking back from the end ends the countdown, and a later

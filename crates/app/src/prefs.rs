@@ -48,6 +48,14 @@ impl Prefs {
         Self::settings(cx).player.play_prefs(language)
     }
 
+    /// What playback takes from Settings → Player, its subtitle
+    /// languages following the UI language until the user sets them.
+    #[must_use]
+    pub fn play_settings(cx: &App) -> crate::services::playback::PlaySettings {
+        let language = cx.try_global::<I18n>().map_or("en", I18n::language);
+        Self::settings(cx).player.play_settings(language)
+    }
+
     /// The system's reduce-motion preference, as last read.
     #[must_use]
     pub fn system_motion(cx: &App) -> MotionPreference {
