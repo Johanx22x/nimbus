@@ -642,7 +642,7 @@ impl Services {
                 Changed::Status
             }
             Event::NowPlaying(now) => {
-                self.now_playing = Some(now);
+                self.take_now_playing(now);
                 Changed::Status
             }
             Event::PlayFailed(error) => {
@@ -1246,6 +1246,16 @@ impl Services {
         self.play_failed
             .as_ref()
             .map(|e| (e, self.play_asked.as_ref()))
+    }
+
+    /// What plays now, as the playback service reports it. A failed
+    /// Keep was of the episode before: it does not stand over another.
+    fn take_now_playing(&mut self, now: Arc<playback::NowPlaying>) {
+        let before = self.now_playing.as_ref().and_then(|n| n.episode);
+        if now.episode.is_some() && now.episode != before {
+            self.keep_failed = None;
+        }
+        self.now_playing = Some(now);
     }
 
     /// Why the last Keep failed, if it did; each failure its own `Arc`.
@@ -2935,6 +2945,31 @@ mod playback_tests {
                 s.keep_failed().map(|e| &**e),
                 Some(downloads::DownloadError::NotFound)
             ));
+        });
+    }
+
+    /// A Keep that failed is about the episode it was for: once another
+    /// episode plays, it no longer shows over that one.
+    #[gpui::test]
+    fn a_keep_failure_goes_with_its_episode(cx: &mut TestAppContext) {
+        let playing = |chapter| {
+            Event::NowPlaying(Arc::new(playback::NowPlaying {
+                episode: Some(playback::Episode::Chapter(ChapterId::from_raw(chapter))),
+                ..playback::NowPlaying::default()
+            }))
+        };
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| {
+            s.apply(playing(3), cx);
+            s.apply(
+                Event::KeepFailed(Arc::new(downloads::DownloadError::NotFound)),
+                cx,
+            );
+            // More news of the same episode keeps it.
+            s.apply(playing(3), cx);
+            assert!(s.keep_failed().is_some(), "the same episode");
+            s.apply(playing(4), cx);
+            assert!(s.keep_failed().is_none(), "another episode plays");
         });
     }
 
