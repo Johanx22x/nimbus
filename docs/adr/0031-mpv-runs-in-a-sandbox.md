@@ -147,7 +147,8 @@ Each fact was checked on 2026-12-23. The source is given for each.
     dependency on a systemd user session.
   - Gives nothing bubblewrap does not, at the cost of ADR 0022's model.
 - **Landlock alone where the kernel has ABI 9, bubblewrap under Landlock's
-  TCP rules elsewhere, and no playback without either** (chosen).
+  TCP rules and scopes elsewhere, and no playback without either**
+  (chosen).
 
 ## Decision
 
@@ -163,14 +164,37 @@ of these that works:
   - the abstract socket and signal scopes;
   - UDP where the kernel has ABI 10.
 
+  File rights added after ABI 9 are not handled, so they stay allowed:
+  this is reviewed at each bump of the `landlock` crate.
+
   A thread of the launcher's own is restricted (`no_new_privs` set),
-  starts mpv, and then waits for as long as mpv runs.
-- **bubblewrap under Landlock's TCP rules**: the kernel has at least
-  ABI 4, and a `bwrap` at `/usr/bin/bwrap` or `/bin/bwrap` passes mpv's
-  binary checks and starts `true` in the same arrangement.
-  - The thread's domain handles TCP, plus the scopes and UDP where the
-    kernel has them. It handles no file rights, so bubblewrap's mounts
-    are allowed.
+  starts mpv, and **ends**; the launch joins it before it returns, so
+  before mpv gets any media over its socket. A thread of Teno's left in
+  mpv's domain would be in mpv's reach, because Landlock allows within
+  a domain what it forbids across it: mpv could read that thread's
+  `/proc/<pid>/task/<tid>/` (environment, memory maps, the descriptors
+  in `fd/`, memfds and pipes included) and `tgkill` it, which stops or
+  kills all of Teno. The security review found this, and a probe
+  showed it on the first version.
+
+  Nothing follows the thread once it is gone: mpv ends when its socket
+  closes (`--input-ipc-client=fd://0`), as without a sandbox
+  (`real_mpv_quits_when_its_socket_closes` runs in this mode). An mpv
+  that hangs and keeps its socket open outlives a crashed Teno, as it
+  did before.
+- **bubblewrap under Landlock's TCP rules and scopes**: the kernel has
+  at least ABI 6 (Linux 6.12), and a `bwrap` at `/usr/bin/bwrap` or
+  `/bin/bwrap` passes mpv's binary checks and starts `true` in the
+  same arrangement.
+  - The thread's domain handles TCP and the abstract socket and signal
+    scopes, as a hard requirement, and UDP where the kernel has it. mpv
+    shares the host's network namespace, where the abstract sockets
+    are, so a kernel without the scopes (ABI 4 and 5) is refused. The
+    domain handles no file rights, so bubblewrap's mounts are allowed.
+  - This thread stays for as long as mpv runs, because
+    `--die-with-parent` follows it. It shares only the network rules
+    with mpv, and the PID namespace hides it: the same probes find no
+    thread of Teno's there.
   - Namespaces: new user, IPC, PID, UTS and cgroup namespaces, with
     `--disable-userns`, `--cap-drop ALL`, `--new-session` and
     `--die-with-parent`.
@@ -182,7 +206,8 @@ of these that works:
     it.
 - **Neither**: mpv is **not started**.
   - Settings → Player shows **No sandbox** on the mpv row, with a line
-    saying why and what is needed: Linux 7.1, or bubblewrap.
+    saying why and what is needed: Linux 7.1, or bubblewrap (which
+    needs Linux 6.12).
   - Play opens the "mpv is needed" dialog with its own title.
   - We refuse rather than ask. An "ask" would be one more click before
     the risk Q15 accepted, and the people it would help most (Ubuntu
@@ -200,27 +225,58 @@ of these that works:
   - `/proc` and `/sys` (bubblewrap mounts a new `/proc` for its PID
     namespace) and `/var/cache/fontconfig`;
   - the font folders, the fontconfig configuration and cache, the sound
-    server's cookie and the X11 cookie;
+    server's cookie, and the X11 cookie in an X11 session;
   - `~/.config/mpv` and `~/.mpv`, only with "Use my mpv configuration"
     on;
   - the media.
-- **The media**: for each file to play, and each external track, its
-  folder, when that folder is safe to grant whole. Otherwise the file
-  alone. A fonts folder is granted only if it is safe. A folder is safe
-  when it is:
+- **The media, file by file** in both mechanisms (one Landlock rule or
+  one `--ro-bind` each):
+  - each file to play, and each external track;
+  - beside each, when its folder is safe, the regular files in that
+    folder (not below it) with a video, audio or subtitle extension
+    whose real path stays in the folder: the next episode and its
+    subtitles, but no link out of it;
+  - a fonts folder when it is safe: the folder to list (an empty one
+    under bubblewrap) and its font files.
+
+  The first version granted the media's folder whole. Under bubblewrap
+  a read-only bind does not stop `connect`, so every socket in it was
+  reachable: a file in `/tmp` exposed `tmux` and `ssh-agent`. The
+  security review found this.
+
+  A folder is safe when it is:
+  - absolute, normal, and with no hidden part anywhere (`~/.ssh`,
+    `/tmp/.X11-unix`);
+  - not a shared root itself: `/`, `/tmp`, `/var`, `/var/tmp`,
+    `/dev/shm`, `/opt`, `/mnt`, `/media`, `/srv` or `/home` (a folder
+    inside one may be safe);
   - not the home folder or a folder above it;
-  - not inside a hidden folder in the home folder;
   - not in or above the runtime, configuration, data or cache folders;
   - not in the system's folders or `/run`, except `/run/media`.
+
+  The session's folders are compared in the spelling of the
+  environment and in their canonical one, since the media's paths are
+  canonical: a home folder behind a link would otherwise pass every
+  check. Without `HOME`, the home folder comes from the user database
+  (`std::env::home_dir`), as the `directories` crate does.
 - **Devices**: read, write and `ioctl` on `/dev/null`, `zero`, `full`,
   `random`, `urandom`, `/dev/dri` and every `/dev/nvidia*`.
-- **UNIX sockets**: only the Wayland socket (`WAYLAND_DISPLAY`), the X11
-  socket of `DISPLAY`, the PipeWire socket and the PulseAudio socket.
+- **UNIX sockets**: only the Wayland socket (`WAYLAND_DISPLAY`), the
+  PipeWire socket and the PulseAudio socket; the X11 socket of `DISPLAY`
+  and its cookie only when there is no Wayland socket. On Wayland
+  sessions `DISPLAY` points at Xwayland, whose clients mpv could read
+  keys from and type into (XTEST).
 - **Writes**:
   - the run folder, with every right except running programs;
-  - the screenshot folder, to create files only, when it is safe in the
-    same sense. Teno makes the folder before mpv starts, since mpv cannot
-    make it inside the sandbox.
+  - a screenshot folder of Teno's own: the chosen folder when it is
+    named `Teno` (the default, `~/Pictures/Teno`), else a `Teno` folder
+    inside the chosen one. Teno makes it before mpv starts, since mpv
+    cannot make it inside the sandbox, and grants it only when it is
+    safe in the same sense, in both spellings. Landlock gives it
+    create and write; bubblewrap can only bind it read and write. In
+    the user's own folder mpv could have overwritten (Landlock) or
+    read and deleted (bubblewrap) other pictures; in Teno's own only
+    Teno's screenshots are there.
 - **TCP**: `connect` only to the ports of the loopback URLs it is to
   play. No `bind`.
 
@@ -231,15 +287,26 @@ that the running sandbox grants what the media needs (`Granted::covers`).
 
 - If it does not, the process is stopped without a notice and a new one
   is started for that media.
-- Episodes in one folder, and every stream from the one stream server,
-  keep one process. That is ADR 0022's "reused across episodes".
-- Moving between folders, or between a stream and a file, starts a new
-  mpv window.
+- Episodes in one folder that were there when mpv started, and every
+  stream from the one stream server, keep one process. That is ADR
+  0022's "reused across episodes".
+- Moving between folders, an episode that arrived after the start, or
+  moving between a stream and a file, starts a new mpv window.
 
 ### `unsafe`
 
 None. The `landlock` crate holds the system calls, and the thread trick
 avoids `pre_exec`.
+
+### No `PR_SET_DUMPABLE` on Teno
+
+Making Teno non-dumpable would be a second layer against reads of its
+`/proc` files. It is not done: it applies to the whole process, so a
+library would change Teno's own state (no core dumps for Teno, its
+`/proc` files owned by root); and with the restricted thread gone,
+Landlock's own `ptrace` rule already denies those reads, which the
+probes show. It needs no `unsafe` (`rustix::process`), so it can be
+added if a hole appears.
 
 ## Consequences
 
@@ -250,8 +317,10 @@ avoids `pre_exec`.
 - Playback works with nothing to install on Arch and Fedora with
   Linux 7.1 or later (Landlock alone), and on Debian 13 GNOME (through
   bubblewrap, which GNOME already pulls in). Two cases do not play:
-  - Ubuntu 24.04 with its stock AppArmor policy and kernel;
-  - any desktop on a kernel older than 7.1 without bubblewrap.
+  - Ubuntu 24.04 with its stock AppArmor policy and kernel (6.8, below
+    ABI 6 as well);
+  - any desktop on a kernel older than 7.1 without bubblewrap, or older
+    than 6.12.
 - Where Landlock is not enabled at boot, nothing plays.
 - What is still reachable:
   - **The sound server.** PipeWire's socket gives a client the whole
@@ -265,11 +334,18 @@ avoids `pre_exec`.
     still reach mpv.
   - **No seccomp filter**: the kernel's whole system call surface stays
     open to an exploit.
+  - **A way out.** Landlock cannot tell addresses apart, so TCP to the
+    stream's port is allowed on any host, and below ABI 10 UDP is
+    open. A compromised mpv could send out what it can see: the media,
+    the clipboard through Wayland's data-control protocol, the
+    microphone through PipeWire.
+  - **Whole folders of the user's own**: the font folders, the
+    fontconfig configuration and cache, and the mpv configuration. A
+    socket put in one would be reachable under bubblewrap.
 - Under bubblewrap only:
   - bubblewrap's own processes also hold mpv's end of the socket, so an
     mpv that closes its socket but keeps running is not seen to go until
     a reply times out.
-  - Abstract sockets stay reachable on kernels without ABI 6.
 
 ## What would reopen it
 
@@ -292,5 +368,21 @@ avoids `pre_exec`.
 - A stub in mpv's place proves each denial from inside the sandbox, and
   proves that the same probes succeed without it
   (`sandbox/live_tests.rs`).
+- 2026-12-23, after the security review: changed in place before the
+  merge.
+  - The restricted thread now ends in Landlock mode.
+  - Media is granted file by file, with more roots and every hidden
+    folder never safe.
+  - The session folders are compared in both spellings.
+  - X11 only without Wayland.
+  - bubblewrap needs ABI 6.
+  - Screenshots go to Teno's own folder.
+
+  Probes that failed on the first version and pass now:
+  - Landlock: a thread's environment, a memfd and a pipe through its
+    `fd/`, a signal to it, a non-media file beside the episode, and the
+    X11 cookie on Wayland.
+  - bubblewrap: a socket beside the episode, the non-media file, and
+    the X11 cookie.
 - Not checked by hand yet: real sound through PipeWire and PulseAudio,
   the Wayland window, X11, and VA-API on the Intel GPU.
