@@ -1384,6 +1384,15 @@ now-playing-play-now = Reproducir ya
 now-playing-change = Cambiar
 now-playing-finding = Buscando una publicación del episodio { $number }
 now-playing-finding-any = Buscando una publicación
+now-playing-dismiss = Descartar
+now-playing-failed-not-found = Este episodio ya no está en el disco
+now-playing-failed-not-playable = Este archivo no se puede reproducir
+now-playing-failed-player = mpv no pudo reproducir el episodio
+now-playing-failed-store = No se pudo leer la biblioteca
+now-playing-failed-stream = No se pudo transmitir el episodio
+now-playing-failed-slow = El episodio tardó demasiado en empezar
+now-playing-failed-no-space = No hay suficiente espacio libre
+now-playing-keep-failed = No se pudo conservar el episodio
 
 ## Ajustes → Reproductor
 

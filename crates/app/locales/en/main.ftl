@@ -1376,6 +1376,15 @@ now-playing-play-now = Play now
 now-playing-change = Change
 now-playing-finding = Finding a release for Episode { $number }
 now-playing-finding-any = Finding a release
+now-playing-dismiss = Dismiss
+now-playing-failed-not-found = This episode is no longer on disk
+now-playing-failed-not-playable = This file can't be played
+now-playing-failed-player = mpv could not play the episode
+now-playing-failed-store = The library could not be read
+now-playing-failed-stream = The episode could not be streamed
+now-playing-failed-slow = The episode took too long to start
+now-playing-failed-no-space = There is not enough free space
+now-playing-keep-failed = The episode could not be kept
 
 ## Settings → Player
 

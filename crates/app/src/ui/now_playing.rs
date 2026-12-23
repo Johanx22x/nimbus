@@ -20,6 +20,9 @@
 //! seeders"), from the moment it loads; Change opens that episode's
 //! release list again, and the release chosen there replaces it.
 //!
+//! When Play or Keep fails it says why in a word, with Dismiss, and
+//! Change when it was a stream from a release list.
+//!
 //! It shows while mpv has a file loaded, and goes when the file ends.
 
 use domain::episode::EpisodeNumber;
@@ -32,6 +35,7 @@ use gpui::{
 };
 use player::ipc::{MediaTime, SeekPrecision, TrackKind, TrackList, TrackSelection};
 use player::{Control, LoadId, SeekTo, Snapshot};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use torrent::{StreamPhase, StreamStatus, streaming::READY_AHEAD};
 
@@ -43,8 +47,9 @@ use super::{
 use crate::{
     i18n::Translate,
     services::{
-        Services,
-        playback::{Episode, Loading, NowPlaying, Release},
+        PlayerState, Services,
+        downloads::DownloadError,
+        playback::{Episode, Loading, NowPlaying, PlaybackError, Release},
     },
     theme::Theme,
 };
@@ -113,6 +118,10 @@ pub struct NowPlayingBar {
     change: Option<DownloadId>,
     /// One-click Play picking a release, while it does.
     finding: Option<Finding>,
+    /// The last play failure dismissed: the next one shows again.
+    dismissed_play: Option<Arc<PlaybackError>>,
+    /// The last Keep failure dismissed.
+    dismissed_keep: Option<Arc<DownloadError>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -177,6 +186,8 @@ impl NowPlayingBar {
             ticker: None,
             change: None,
             finding: None,
+            dismissed_play: None,
+            dismissed_keep: None,
             _subscriptions: subscriptions,
         }
     }
@@ -454,10 +465,104 @@ impl NowPlayingBar {
             spinner(cx),
             loading.title.clone().into(),
             pick,
-            phase,
+            Some(phase),
             change.into_iter().chain([cancel]).collect(),
             cx,
         )
+    }
+
+    /// What failed and was not dismissed: Play, then Keep. A cancel is
+    /// no failure, and a Play with no player opens its own dialog.
+    fn problem(&self, cx: &App) -> Option<Problem> {
+        let s = self.services.read(cx);
+        let ready = matches!(s.player_state(), PlayerState::Ready { .. });
+        let play = s.play_failure().filter(|(e, _)| {
+            ready
+                && !e.is_cancel()
+                && !self
+                    .dismissed_play
+                    .as_ref()
+                    .is_some_and(|d| Arc::ptr_eq(d, e))
+        });
+        if let Some((error, asked)) = play {
+            return Some(Problem::Play {
+                error: Arc::clone(error),
+                title: asked.and_then(|a| a.title.clone()),
+                stream: asked.and_then(|a| a.stream),
+            });
+        }
+        let keep = s.keep_failed().filter(|e| {
+            !self
+                .dismissed_keep
+                .as_ref()
+                .is_some_and(|d| Arc::ptr_eq(d, e))
+        })?;
+        let title = s
+            .now_playing()
+            .and_then(|n| n.snapshot.title.clone())
+            .filter(|t| !t.trim().is_empty());
+        Some(Problem::Keep {
+            error: Arc::clone(keep),
+            title,
+        })
+    }
+
+    /// What failed, in a word: the episode's title, why, Change for a
+    /// stream from a release list, and Dismiss.
+    fn failed(&self, problem: &Problem, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let (words, title, stream) = match problem {
+            Problem::Play {
+                error,
+                title,
+                stream,
+            } => (play_error_words(error, cx), title.clone(), *stream),
+            Problem::Keep { error, title } => (keep_error_words(error, cx), title.clone(), None),
+        };
+        let change = self.change_button(stream, cx);
+        let dismissed = problem.clone();
+        let dismiss = icon_button(
+            "now-playing-dismiss",
+            Icon::Close,
+            cx.t("now-playing-dismiss"),
+            BUTTON,
+            cx,
+        )
+        .debug_selector(|| "now-playing-dismiss".into())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            match &dismissed {
+                Problem::Play { error, .. } => this.dismissed_play = Some(Arc::clone(error)),
+                Problem::Keep { error, .. } => this.dismissed_keep = Some(Arc::clone(error)),
+            }
+            cx.notify();
+        }))
+        .into_any_element();
+        let error = div()
+            .debug_selector(|| "now-playing-error".into())
+            .text_size(theme.text.small)
+            .text_color(c.error)
+            .truncate()
+            .child(words.clone());
+        let lead = super::icons::icon(Icon::Alert, 22.0, c.error).into_any_element();
+        match title {
+            Some(title) => status_bar(
+                lead,
+                title.into(),
+                None,
+                Some(error),
+                change.into_iter().chain([dismiss]).collect(),
+                cx,
+            ),
+            None => status_bar(
+                lead,
+                words,
+                None,
+                None,
+                change.into_iter().chain([dismiss]).collect(),
+                cx,
+            ),
+        }
     }
 
     /// One-click Play picking a release: the work, "Finding a release
@@ -482,7 +587,7 @@ impl NowPlayingBar {
             spinner(cx),
             finding.title.clone().into(),
             None,
-            phase_row(words, cx),
+            Some(phase_row(words, cx)),
             vec![change, cancel],
             cx,
         )
@@ -770,24 +875,29 @@ impl Render for NowPlayingBar {
         let theme = Theme::get(cx).clone();
         let width = (self.column - theme.spacing.lg * 2.0).min(px(MAX_WIDTH));
         let finding = self.finding.clone();
-        let bar = match (finding, now) {
-            // What one-click Play picks comes next: it shows over all.
-            (Some(finding), _) => Self::finding(&finding, cx),
+        let problem = self.problem(cx);
+        let bar = match (finding, problem, now) {
+            // What one-click Play picks comes next: it shows over all;
+            // then what failed, until dismissed.
+            (Some(finding), _, _) => Self::finding(&finding, cx),
+            (None, Some(problem), _) => self.failed(&problem, cx),
             // A stream on its way shows over what still plays: the
             // release chosen replaces it once it loads.
             (
+                None,
                 None,
                 Some(NowPlaying {
                     loading: Some(loading),
                     ..
                 }),
             ) => self.loading(&loading, cx),
-            (None, Some(now)) if now.episode.is_some() && now.snapshot.loaded => match self.next_at
-            {
-                Some(when) => Self::countdown(&now, when, cx),
-                None if self.asks_keep(&now) => Self::ask_keep(cx),
-                None => self.bar(&now, width, cx),
-            },
+            (None, None, Some(now)) if now.episode.is_some() && now.snapshot.loaded => {
+                match self.next_at {
+                    Some(when) => Self::countdown(&now, when, cx),
+                    None if self.asks_keep(&now) => Self::ask_keep(cx),
+                    None => self.bar(&now, width, cx),
+                }
+            }
             _ => return div().into_any_element(),
         };
         div()
@@ -885,7 +995,7 @@ fn status_bar(
     lead: gpui::AnyElement,
     title: SharedString,
     pick: Option<SharedString>,
-    line: gpui::Div,
+    line: Option<gpui::Div>,
     buttons: Vec<gpui::AnyElement>,
     cx: &App,
 ) -> gpui::Div {
@@ -919,7 +1029,7 @@ fn status_bar(
                         .child(title),
                 )
                 .children(pick.map(|p| pick_row(p, cx)))
-                .child(line),
+                .children(line),
         )
         .child(
             div()
@@ -928,6 +1038,55 @@ fn status_bar(
                 .gap(theme.spacing.sm)
                 .children(buttons),
         )
+}
+
+/// What failed, as the bar shows it.
+#[derive(Debug, Clone)]
+enum Problem {
+    /// Play failed: of the episode titled `title`, from download
+    /// `stream` if it was one.
+    Play {
+        error: Arc<PlaybackError>,
+        title: Option<String>,
+        stream: Option<DownloadId>,
+    },
+    /// Keep failed, of the episode titled `title`.
+    Keep {
+        error: Arc<DownloadError>,
+        title: Option<String>,
+    },
+}
+
+/// Why Play failed, in words: never the error's own text.
+fn play_error_words(error: &PlaybackError, cx: &App) -> SharedString {
+    use torrent::EngineError;
+    cx.t(match error {
+        PlaybackError::NotFound => "now-playing-failed-not-found",
+        PlaybackError::NotPlayable
+        | PlaybackError::Stream(DownloadError::Engine(EngineError::NotPlayable)) => {
+            "now-playing-failed-not-playable"
+        }
+        PlaybackError::Player => "now-playing-failed-player",
+        PlaybackError::Store => "now-playing-failed-store",
+        PlaybackError::Stream(DownloadError::Engine(
+            EngineError::StreamTimeout | EngineError::MetadataTimeout,
+        )) => "now-playing-failed-slow",
+        PlaybackError::Stream(
+            DownloadError::NoSpace { .. } | DownloadError::Engine(EngineError::NoSpace { .. }),
+        ) => "now-playing-failed-no-space",
+        PlaybackError::Stream(_) | PlaybackError::Replaced => "now-playing-failed-stream",
+    })
+}
+
+/// Why Keep failed, in words.
+fn keep_error_words(error: &DownloadError, cx: &App) -> SharedString {
+    cx.t(match error {
+        DownloadError::NoSpace { .. }
+        | DownloadError::Engine(torrent::EngineError::NoSpace { .. }) => {
+            "now-playing-failed-no-space"
+        }
+        _ => "now-playing-keep-failed",
+    })
 }
 
 /// What one-click Play does while it picks: "Finding a release for

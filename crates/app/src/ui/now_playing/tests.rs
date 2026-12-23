@@ -699,6 +699,10 @@ fn play_without_mpv_opens_the_mpv_dialog(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("mpv-needed-backdrop").is_some());
+    assert!(
+        cx.debug_bounds("now-playing").is_none(),
+        "the dialog says it, not the bar"
+    );
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(
@@ -1058,4 +1062,213 @@ fn finding_offers_the_list_and_cancel(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("now-playing").is_none(), "nothing plays");
+}
+
+/// Each failure reads as its own words, never the error's own text.
+#[gpui::test]
+fn each_failure_has_its_words(cx: &mut TestAppContext) {
+    use crate::services::downloads::DownloadError;
+    use torrent::EngineError;
+    init(cx);
+    cx.update(|cx| {
+        let play = |e: PlaybackError| play_error_words(&e, cx).to_string();
+        assert_eq!(
+            play(PlaybackError::NotFound),
+            "This episode is no longer on disk"
+        );
+        assert_eq!(
+            play(PlaybackError::NotPlayable),
+            "This file can't be played"
+        );
+        assert_eq!(
+            play(PlaybackError::Stream(DownloadError::Engine(
+                EngineError::NotPlayable
+            ))),
+            "This file can't be played"
+        );
+        assert_eq!(
+            play(PlaybackError::Player),
+            "mpv could not play the episode"
+        );
+        assert_eq!(play(PlaybackError::Store), "The library could not be read");
+        for slow in [EngineError::StreamTimeout, EngineError::MetadataTimeout] {
+            assert_eq!(
+                play(PlaybackError::Stream(DownloadError::Engine(slow))),
+                "The episode took too long to start"
+            );
+        }
+        let full = || DownloadError::NoSpace {
+            needed: 2,
+            available: 1,
+        };
+        assert_eq!(
+            play(PlaybackError::Stream(full())),
+            "There is not enough free space"
+        );
+        assert_eq!(
+            play(PlaybackError::Stream(DownloadError::Engine(
+                EngineError::NoSpace {
+                    needed: 2,
+                    available: 1
+                }
+            ))),
+            "There is not enough free space"
+        );
+        assert_eq!(
+            play(PlaybackError::Stream(DownloadError::NotFound)),
+            "The episode could not be streamed"
+        );
+        let keep = |e: DownloadError| keep_error_words(&e, cx).to_string();
+        assert_eq!(
+            keep(DownloadError::NotFound),
+            "The episode could not be kept"
+        );
+        assert_eq!(keep(full()), "There is not enough free space");
+        assert_eq!(
+            keep(DownloadError::Engine(EngineError::NoSpace {
+                needed: 2,
+                available: 1
+            })),
+            "There is not enough free space"
+        );
+    });
+}
+
+/// `error`, as the services report it, for what `asked` was.
+fn failed(
+    services: &Entity<Services>,
+    asked: Option<DownloadId>,
+    error: PlaybackError,
+    cx: &mut VisualTestContext,
+) {
+    services.update(cx, |s, cx| {
+        s.set_play_asked(crate::services::PlayAsked {
+            title: Some("Example Anime – 4".into()),
+            stream: asked,
+        });
+        s.apply(Event::PlayFailed(Arc::new(error)), cx);
+    });
+    cx.run_until_parked();
+}
+
+fn timed_out() -> PlaybackError {
+    PlaybackError::Stream(crate::services::downloads::DownloadError::Engine(
+        torrent::EngineError::StreamTimeout,
+    ))
+}
+
+/// A stream that failed says why under its title, with Change and
+/// Dismiss; Dismiss puts away that failure, and the next one shows.
+#[gpui::test]
+fn a_failed_stream_says_why(cx: &mut TestAppContext) {
+    let (services, _player, _dir, cx) = shell(1440.0, cx);
+    let asked = changes(cx);
+    offer_change(7, cx);
+    failed(&services, Some(DownloadId::from_raw(7)), timed_out(), cx);
+    assert!(cx.debug_bounds("now-playing-error").is_some());
+    assert!(cx.debug_bounds("now-playing-title").is_some());
+    assert!(cx.debug_bounds("now-playing-play").is_none());
+    click(cx, "now-playing-dismiss");
+    assert!(cx.debug_bounds("now-playing").is_none(), "nothing plays");
+    failed(&services, Some(DownloadId::from_raw(7)), timed_out(), cx);
+    assert!(cx.debug_bounds("now-playing-error").is_some(), "a new one");
+    // Last: the list it opens covers the window.
+    click(cx, "now-playing-change");
+    assert_eq!(asked.get(), 1);
+}
+
+/// A library episode that failed has no Change; a failure over what
+/// plays gives the bar back once dismissed.
+#[gpui::test]
+fn a_failure_over_what_plays(cx: &mut TestAppContext) {
+    let (services, _player, _dir, cx) = shell(1440.0, cx);
+    offer_change(7, cx);
+    report(&services, playing(true), cx);
+    failed(&services, None, PlaybackError::NotPlayable, cx);
+    assert!(cx.debug_bounds("now-playing-error").is_some());
+    assert!(cx.debug_bounds("now-playing-change").is_none(), "no stream");
+    click(cx, "now-playing-dismiss");
+    assert!(cx.debug_bounds("now-playing-error").is_none());
+    assert!(cx.debug_bounds("now-playing-play").is_some());
+}
+
+/// A cancel, or a play another replaced, is no failure.
+#[gpui::test]
+fn a_cancel_shows_no_failure(cx: &mut TestAppContext) {
+    let (services, _player, _dir, cx) = shell(1440.0, cx);
+    let cancelled = || {
+        PlaybackError::Stream(crate::services::downloads::DownloadError::Engine(
+            torrent::EngineError::Cancelled,
+        ))
+    };
+    failed(&services, Some(DownloadId::from_raw(7)), cancelled(), cx);
+    assert!(cx.debug_bounds("now-playing").is_none());
+    failed(
+        &services,
+        Some(DownloadId::from_raw(7)),
+        PlaybackError::Replaced,
+        cx,
+    );
+    assert!(cx.debug_bounds("now-playing").is_none());
+}
+
+/// Keep that failed says so over the episode playing, named by its
+/// title; Dismiss gives the bar back.
+#[gpui::test]
+fn a_failed_keep_says_so(cx: &mut TestAppContext) {
+    let (services, _player, _dir, cx) = shell(1440.0, cx);
+    report(&services, streamed(None), cx);
+    services.update(cx, |s, cx| {
+        s.apply(
+            Event::KeepFailed(Arc::new(
+                crate::services::downloads::DownloadError::NotFound,
+            )),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("now-playing-error").is_some());
+    assert!(cx.debug_bounds("now-playing-change").is_none());
+    click(cx, "now-playing-dismiss");
+    assert!(cx.debug_bounds("now-playing-error").is_none());
+    assert!(cx.debug_bounds("now-playing-play").is_some());
+}
+
+/// At `width` a failed stream's bar, with Change and Dismiss, fits its
+/// column, centred and capped.
+fn a_failure_fits_at(width: f32, cx: &mut TestAppContext) {
+    let (services, _player, _dir, cx) = shell(width, cx);
+    offer_change(7, cx);
+    failed(&services, Some(DownloadId::from_raw(7)), timed_out(), cx);
+    let bar = bounds(cx, "now-playing");
+    let screen = bounds(cx, "screen");
+    assert!(
+        bar.size.width <= px(MAX_WIDTH) + px(0.5),
+        "{width}: {bar:?}"
+    );
+    assert!(within(bar, screen), "{width}: {bar:?} {screen:?}");
+    let (left, right) = (bar.left() - screen.left(), screen.right() - bar.right());
+    assert!(
+        (left - right).abs() < px(2.0),
+        "{width}: {left:?} {right:?}"
+    );
+    for id in [
+        "now-playing-title",
+        "now-playing-error",
+        "now-playing-change",
+        "now-playing-dismiss",
+    ] {
+        let b = bounds(cx, id);
+        assert!(within(b, bar), "{width}: {id} {b:?} out of {bar:?}");
+    }
+}
+
+#[gpui::test]
+fn a_failure_fits_at_360(cx: &mut TestAppContext) {
+    a_failure_fits_at(360.0, cx);
+}
+
+#[gpui::test]
+fn a_failure_fits_at_2560(cx: &mut TestAppContext) {
+    a_failure_fits_at(2560.0, cx);
 }
