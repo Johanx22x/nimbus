@@ -56,7 +56,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | zbus | MIT | Single instance and link handoff over D-Bus (`org.freedesktop.Application`); reduce-motion preference from the Settings portal | in use (app) |
 | fluent-bundle, unic-langid | Apache-2.0 OR MIT | UI strings (Fluent) and language tags | in use (app) |
 | async-channel | Apache-2.0 OR MIT | Hands D-Bus, socket and worker events to the UI thread; the engine's stats stream; the player's events | in use (app, `torrent`, `player`) |
-| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`); the engine root's, the mpv binary's and the player run folder's owner checks (`getuid`); mpv's core file limit set to 0 (`prlimit`); placing and deleting library files without following links (`openat`, `renameat2`, `FICLONE`, `unlinkat`) and the free space (`statvfs`) | in use (app, `reader`, `torrent`, `player`) |
+| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`); the engine root's, the mpv binary's and the player run folder's owner checks (`getuid`); mpv's core file limit set to 0 (`prlimit`); placing and deleting library files without following links (`openat`, `renameat2`, `FICLONE`, `unlinkat`) and the free space (`statvfs`); the player helper's socketpair and fd passing (`SOCK_SEQPACKET`, `SCM_RIGHTS`) and the received buffers' checks (`fstatfs`, `lseek`) | in use (app, `reader`, `torrent`, `player`, `frame`) |
 | jiff | Unlicense OR MIT | Local days and times on Home: today, the seven days of "This week", airing times in the system time zone (already in the tree through GPUI); feed dates (RFC 2822, RFC 3339) | in use (app, `sources`) |
 | libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
 
@@ -158,7 +158,7 @@ the About section's licence list leaves them out
 
 | Component | Licence | Use | Status |
 |---|---|---|---|
-| proptest | MIT OR Apache-2.0 | Property tests | in use (app, `domain`, `parser`, `player`, `reader`, `sources`, `storage`, `torrent` tests) |
+| proptest | MIT OR Apache-2.0 | Property tests | in use (app, `domain`, `frame`, `parser`, `player`, `reader`, `sources`, `storage`, `torrent` tests) |
 | tempfile | MIT OR Apache-2.0 | Temporary folders and files | in use (app, `fetch`, `player`, `reader`, `storage`, `torrent` tests) |
 | fluent-syntax | Apache-2.0 OR MIT | Reads the Fluent files, to check that every locale has the same message ids | in use (app tests) |
 | libfuzzer-sys | (MIT OR Apache-2.0) AND NCSA | Runs the fuzz targets; bundles LLVM's libFuzzer, which is NCSA | in use (`fuzz/`, its own workspace, never built into the app) |
