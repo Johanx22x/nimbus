@@ -771,3 +771,31 @@ fn one_click_play_waits_for_every_feed(cx: &mut TestAppContext) {
         assert!(v.picking());
     });
 }
+
+/// The selectors drawn under `prefix`, numbered from 0 until one is not.
+fn numbered(p: &mut Panel<'_>, prefix: &str) -> Vec<gpui::Bounds<gpui::Pixels>> {
+    (0..)
+        .map_while(|i| p.cx.debug_bounds(leak(&format!("{prefix}-{i}"))))
+        .collect()
+}
+
+#[gpui::test]
+fn feeds_are_chips_on_one_line(cx: &mut TestAppContext) {
+    globals(cx, "en");
+    let feeds = Feeds::new();
+    anime_feed(&feeds, &[("[Example Subs] Example Anime - 04 [1080p]", 1)]);
+    feeds.add_for("Quiet Feed", PLAIN, &[FeedMedia::Anime]);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut p = open_with(request(SEASON_1), backend(&feeds, None, reads), 740.0, cx);
+    let chips = numbered(&mut p, "find-feed");
+    assert_eq!(chips.len(), 2);
+    assert!(
+        (chips[0].top() - chips[1].top()).abs() < px(1.0),
+        "side by side: {chips:?}"
+    );
+    assert!(chips[1].left() >= chips[0].right());
+    assert!(
+        !p.drawn("find-feed-none-0") && p.drawn("find-feed-none-1"),
+        "the empty one dimmed"
+    );
+}

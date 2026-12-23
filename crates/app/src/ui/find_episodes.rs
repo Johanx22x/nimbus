@@ -5,7 +5,8 @@
 //! Anime searched for the work, and what came back grouped by the
 //! episodes it covers, with what the user has of them. The same centred
 //! dialog as "Find volumes" ([`super::find_volumes`]), whose query row,
-//! feed lines, weak matches toggle and virtual list it shares.
+//! weak matches toggle and virtual list it shares; its feeds are chips
+//! on one wrapping line.
 //!
 //! The query is the work's main title, its other titles one pick away;
 //! beside it an optional episode, which narrows the list to the groups
@@ -47,7 +48,7 @@ use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollStrategy,
     SharedString, StatefulInteractiveElement as _, Styled, Task, UniformListScrollHandle, Window,
-    div, prelude::FluentBuilder as _, px, uniform_list,
+    div, prelude::FluentBuilder as _, px, relative, uniform_list,
 };
 use parser::{
     anime::{BitDepth, Resolution, Source, VideoCodec},
@@ -63,8 +64,8 @@ use super::{
     button,
     entry::dialog::dialog_width,
     feeds::tag,
-    find_volumes::{FEEDS_MAX, MAX_QUERY, PANEL_MAX, ROW_NARROW, ROW_WIDE, age, feed_lines},
-    icons::{Icon, icon_button},
+    find_volumes::{FEEDS_MAX, MAX_QUERY, PANEL_MAX, ROW_NARROW, ROW_WIDE, age, failure_text},
+    icons::{Icon, icon, icon_button},
     input::{FieldEvent, TextField},
     scrollbar,
     select::{Select, SelectEvent},
@@ -73,7 +74,7 @@ use super::{
 use crate::{
     feeds::{
         find::{
-            Picked,
+            FeedRow, FeedState, Picked,
             anime::{
                 self as find, AnimeFound, AnimeResults, AnimeWork, CoverageTag, Covers,
                 EpisodeGroup, Tag, play::PlayPrefs,
@@ -1224,9 +1225,9 @@ impl FindEpisodes {
                 .overflow_y_scroll()
                 .track_scroll(self.feeds_scroll.handle())
                 .flex()
-                .flex_col()
+                .flex_wrap()
                 .gap(theme.spacing.xs)
-                .children(feed_lines(self.results.feeds.as_deref(), cx)),
+                .children(feed_chips(self.results.feeds.as_deref(), cx)),
         );
         let mut out: Vec<AnyElement> = vec![
             scrollbar::scrollbar("find-ep-feeds", self.feeds_scroll.handle(), feeds)
@@ -1475,6 +1476,86 @@ fn tag_chips(tags: &[Tag], selector: &str, cx: &App) -> Vec<gpui::Div> {
                 chip.debug_selector(move || selector)
             } else {
                 chip
+            }
+        })
+        .collect()
+}
+
+/// Each feed of a search as a chip on one wrapping line: its name and
+/// how many items it returned, dimmed when none, or why it failed;
+/// "Searching…" until they are listed.
+fn feed_chips(feeds: Option<&[FeedRow]>, cx: &App) -> Vec<AnyElement> {
+    let theme = Theme::get(cx);
+    let c = theme.colors;
+    let Some(rows) = feeds else {
+        return vec![
+            div()
+                .debug_selector(|| "find-listing".into())
+                .text_size(theme.text.small)
+                .text_color(c.text_muted)
+                .child(cx.t("find-searching"))
+                .into_any_element(),
+        ];
+    };
+    rows.iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let name = SharedString::from(domain::text::single_line(&row.name));
+            let chip = div()
+                .id(("find-ep-feed", i))
+                .debug_selector(move || format!("find-feed-{i}"))
+                .flex()
+                .flex_none()
+                .max_w_full()
+                .min_w_0()
+                .items_center()
+                .gap(theme.spacing.xs)
+                .px(theme.spacing.sm)
+                .py(theme.spacing.xxs)
+                .rounded(theme.radii.sm)
+                .bg(c.surface_raised)
+                .text_size(theme.text.small)
+                .line_height(relative(theme.line.control));
+            let name_el = |color| {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(theme.weights.semibold)
+                    .text_color(color)
+                    .child(name.clone())
+            };
+            match &row.state {
+                FeedState::Searching => chip
+                    .child(name_el(c.text))
+                    .child(div().text_color(c.text_muted).child(cx.t("find-searching")))
+                    .into_any_element(),
+                FeedState::Done(n) => {
+                    let mut a = FluentArgs::new();
+                    a.set("count", *n);
+                    let none = *n == 0;
+                    chip.role(gpui::Role::Label)
+                        .aria_label(format!("{name}: {}", cx.t_args("find-feed-found", &a)))
+                        .child(name_el(if none { c.text_muted } else { c.text }))
+                        .child(
+                            div()
+                                .when(none, |d| {
+                                    d.debug_selector(move || format!("find-feed-none-{i}"))
+                                })
+                                .flex_none()
+                                .font_weight(theme.weights.bold)
+                                .text_color(if none { c.text_muted } else { c.text_sub })
+                                .child(n.to_string()),
+                        )
+                        .into_any_element()
+                }
+                FeedState::Failed(why) => chip
+                    .debug_selector(move || format!("find-feed-error-{i}"))
+                    .bg(c.error_fill)
+                    .text_color(c.error)
+                    .child(icon(Icon::Alert, 14.0, c.error))
+                    .child(name_el(c.error))
+                    .child(div().min_w_0().truncate().child(failure_text(why, cx)))
+                    .into_any_element(),
             }
         })
         .collect()
