@@ -30,8 +30,13 @@ pub const MIN_VERSION: Version = Version::new(0, 42, 0);
 /// The executable's name looked up on `PATH`.
 const NAME: &str = "mpv";
 
-/// How long `mpv --version` may take.
-const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long `mpv --version` may take. It answers in tens of
+/// milliseconds on an idle machine, but much later on one that is busy
+/// (a build, a game loading) or on the first start after an update,
+/// when nothing of it is in the page cache yet: 3 s was seen to run out
+/// on a loaded machine, refusing a good mpv. A hung binary still costs
+/// only this long, off the UI thread.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most output read from `mpv --version`.
 const MAX_VERSION_OUTPUT: u64 = 64 * 1024;
@@ -193,11 +198,7 @@ impl MpvBinary {
         configured: Option<&Path>,
         search_path: Option<&OsStr>,
     ) -> Result<Self, FindError> {
-        let candidate = match configured.filter(|p| !p.as_os_str().is_empty()) {
-            Some(path) if !path.is_absolute() => return Err(FindError::NotAbsolute),
-            Some(path) => path.to_path_buf(),
-            None => search_path.and_then(look_up).ok_or(FindError::NotFound)?,
-        };
+        let candidate = Self::candidate(configured, search_path)?;
         let path = std::fs::canonicalize(&candidate).map_err(|_| FindError::NotFound)?;
         check_binary(&path)?;
         let version = read_version(&path)?;
@@ -205,6 +206,26 @@ impl MpvBinary {
             return Err(FindError::TooOld(version));
         }
         Ok(Self { path, version })
+    }
+
+    /// The file [`MpvBinary::find_in`] would check, without checking it
+    /// or starting it: the configured path, or the first executable
+    /// `mpv` on `search_path`. For showing which mpv a failed check was
+    /// about (the settings' "too old" row).
+    ///
+    /// # Errors
+    ///
+    /// [`FindError::NotAbsolute`] for a relative configured path,
+    /// [`FindError::NotFound`] when `PATH` holds no `mpv`.
+    pub fn candidate(
+        configured: Option<&Path>,
+        search_path: Option<&OsStr>,
+    ) -> Result<PathBuf, FindError> {
+        match configured.filter(|p| !p.as_os_str().is_empty()) {
+            Some(path) if !path.is_absolute() => Err(FindError::NotAbsolute),
+            Some(path) => Ok(path.to_path_buf()),
+            None => search_path.and_then(look_up).ok_or(FindError::NotFound),
+        }
     }
 
     /// The absolute, canonical path.

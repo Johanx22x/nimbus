@@ -141,6 +141,8 @@ pub struct Slider {
     pub on: bool,
     /// Whether the thumbs are tab stops with keys of their own.
     pub keyboard: bool,
+    /// What a screen reader calls a thumb that is a tab stop.
+    pub label: Option<SharedString>,
     /// Its state between frames.
     pub state: SliderState,
     /// Told of every change.
@@ -215,6 +217,7 @@ impl Slider {
             enabled,
             on,
             keyboard,
+            label,
             state,
             on_slide,
         } = self;
@@ -270,6 +273,12 @@ impl Slider {
                 let ring = crate::ui::focus_ring(&theme);
                 thumb
                     .track_focus(&focus)
+                    .role(gpui::Role::Slider)
+                    .when_some(label.clone(), StatefulInteractiveElement::aria_label)
+                    .aria_numeric_value(f64::from(*v))
+                    .aria_min_numeric_value(0.0)
+                    .aria_max_numeric_value(f64::from(max))
+                    .aria_numeric_value_step(1.0)
                     .focus_visible(move |s| s.shadow(ring))
                     .on_key_down(move |e: &KeyDownEvent, window, cx| {
                         if e.keystroke.modifiers.modified() {

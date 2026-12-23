@@ -17,6 +17,10 @@ use crate::store::Store;
 
 const COLUMNS: &str = "work_id, tracker, remote_id, status, score, remote_progress, synced_at";
 
+/// Rows (of `outbox` or `sync_conflicts`) of the account that owns the
+/// state of the tracker `?2` now; before any account, the rows nobody owns.
+const OWNER_NOW: &str = "owner IS (SELECT owner FROM tracker_state WHERE tracker = ?2)";
+
 type RawLink = (
     i64,
     String,
@@ -291,7 +295,10 @@ impl Store {
     /// Creates or replaces the link between `link.work` and `link.tracker`.
     /// A work has at most one link per tracker. Moved to another entry,
     /// the link keeps nothing of the old one: no cover, device base,
-    /// rewatch or held sync conflict, which were all about that entry. A user's earlier
+    /// rewatch, held sync conflict or queued tracker change of the work
+    /// (the owner's on record: another account's are about its own links),
+    /// which were all about that entry; the next sync
+    /// treats the work as linked just now (ADR 0016). A user's earlier
     /// unlink ([`Store::unlink_by_user`]) no longer holds once the work is
     /// linked again.
     ///
@@ -301,17 +308,24 @@ impl Store {
     pub fn set_link(&self, link: TrackerLink) -> Result<()> {
         self.write(move |tx| {
             require_work(tx, link.work)?;
-            // A conflict held for the old entry does not apply to the new.
-            tx.execute(
-                "DELETE FROM sync_conflicts WHERE tracker = ?2 AND work_id = ?1
-                   AND EXISTS (SELECT 1 FROM tracker_links
-                               WHERE work_id = ?1 AND tracker = ?2 AND remote_id != ?3)",
-                params![
-                    link.work.raw(),
-                    link.tracker.as_str(),
-                    link.remote_id.as_str()
-                ],
-            )?;
+            // A conflict held for the old entry does not apply to the new,
+            // and neither do the changes queued for it. Only the owner's
+            // now: the links are its own (a switch resets them), and
+            // another account's are held for it, about its own links.
+            for table in ["sync_conflicts", "outbox"] {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE tracker = ?2 AND work_id = ?1 AND {OWNER_NOW}
+                           AND EXISTS (SELECT 1 FROM tracker_links
+                                       WHERE work_id = ?1 AND tracker = ?2 AND remote_id != ?3)"
+                    ),
+                    params![
+                        link.work.raw(),
+                        link.tracker.as_str(),
+                        link.remote_id.as_str()
+                    ],
+                )?;
+            }
             tx.execute(
                 "INSERT INTO tracker_links
                      (work_id, tracker, remote_id, status, score, remote_progress, synced_at)
@@ -343,6 +357,34 @@ impl Store {
                 params![link.work.raw(), link.tracker.as_str()],
             )?;
             Ok(())
+        })
+    }
+
+    /// Writes what `link` mirrors of its entry (status, score, progress and
+    /// when it synced) only while the work is still linked to that entry
+    /// on that tracker: a link the user moved or removed meanwhile stays
+    /// as the user left it. Returns whether the link was written.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn refresh_link(&self, link: TrackerLink) -> Result<bool> {
+        self.write(move |tx| {
+            let n = tx.execute(
+                "UPDATE tracker_links
+                 SET status = ?4, score = ?5, remote_progress = ?6, synced_at = ?7
+                 WHERE work_id = ?1 AND tracker = ?2 AND remote_id = ?3",
+                params![
+                    link.work.raw(),
+                    link.tracker.as_str(),
+                    link.remote_id.as_str(),
+                    link.status.map(ListStatus::as_str),
+                    link.score.map(Score::points),
+                    link.remote_progress,
+                    link.synced_at.map(Timestamp::as_millis),
+                ],
+            )?;
+            Ok(n > 0)
         })
     }
 
@@ -432,7 +474,9 @@ impl Store {
                 params![work.raw(), tracker.as_str()],
             )?;
             tx.execute(
-                "DELETE FROM sync_conflicts WHERE work_id = ?1 AND tracker = ?2",
+                &format!(
+                    "DELETE FROM sync_conflicts WHERE work_id = ?1 AND tracker = ?2 AND {OWNER_NOW}"
+                ),
                 params![work.raw(), tracker.as_str()],
             )?;
             tx.execute(

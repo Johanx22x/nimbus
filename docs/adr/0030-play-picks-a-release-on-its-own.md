@@ -69,8 +69,8 @@ episode, choosing quality and seeders for the user.
 
 ## Consequences
 
-- A good release can be passed over for the list (a likely match, no
-  language said); that is the price of criterion 2.
+- A good release can be passed over for the list (a likely match, a
+  language the user does not list); that is the price of criterion 2.
 - The group last played for a work is kept per work.
 - The pick is made from release names only; the container check on the
   first bytes still runs before mpv sees anything (ADR 0026).
@@ -79,3 +79,20 @@ episode, choosing quality and seeders for the user.
 
 - Picks the user changes more often than not.
 - Users asking to pick on Download too.
+
+## Implementation notes
+
+- **A name that says no language counts as English subtitles**
+  (2026-12-22). By scene convention English subtitles are rarely
+  tagged, so most English fansubs say no language at all, and the
+  language filter sent them all to the list. A name with no subtitle,
+  audio or role-less language, nor "multi", "dual" or "raw", now
+  satisfies `EN` when the user lists it, and ranks at `EN`'s place in
+  the list: a release that says a language listed earlier still wins,
+  and one that says only other languages stays out. Nothing is read
+  from the feed's own categories; this rule covers feeds of English
+  translations too.
+- **The list says why it opened:** the dialog's badge names the
+  reason one-click Play fell back (no release in the subtitle
+  languages, fewer seeders than set, and so on), and the fallback is
+  logged with that reason only. "Always let me choose" shows no badge.

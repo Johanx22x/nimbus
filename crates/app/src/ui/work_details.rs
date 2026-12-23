@@ -1885,15 +1885,6 @@ fn trailer<V: TrackedHost>(
                         .child(icon(Icon::Play, 20.0, c.text)),
                 ),
         )
-        .child(
-            div()
-                .absolute()
-                .left(px(12.0))
-                .bottom(px(10.0))
-                .text_size(theme.text.small)
-                .text_color(c.text_sub)
-                .child(cx.t("remote-work-opens-browser")),
-        )
         .render()
         .size_full();
     let url = t.url.clone();
@@ -2145,6 +2136,8 @@ pub fn episodes_tab<V: TrackedHost>(
             reveal: Rc::clone(&m.reveal),
             settling: false,
             open: None,
+            play: None,
+            find: None,
         },
         m.tracked.nav(),
         cx,
@@ -2201,6 +2194,7 @@ pub fn list_item(r: &Row, kind: RemoteKind, cx: &App) -> episode_list::Item {
         },
         note: None,
         chapter: None,
+        watch: episode_list::Watch::default(),
     })
 }
 

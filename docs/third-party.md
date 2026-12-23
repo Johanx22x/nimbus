@@ -55,8 +55,8 @@ spike has proposed a change that the maintainer has not decided yet.
 | tracing, tracing-subscriber | MIT | Logs | in use (app) |
 | zbus | MIT | Single instance and link handoff over D-Bus (`org.freedesktop.Application`); reduce-motion preference from the Settings portal | in use (app) |
 | fluent-bundle, unic-langid | Apache-2.0 OR MIT | UI strings (Fluent) and language tags | in use (app) |
-| async-channel | Apache-2.0 OR MIT | Hands D-Bus, socket and worker events to the UI thread; the engine's stats stream | in use (app, `torrent`) |
-| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`); the engine root's and the mpv binary's owner checks (`getuid`); placing and deleting library files without following links (`openat`, `renameat2`, `FICLONE`, `unlinkat`) and the free space (`statvfs`) | in use (app, `reader`, `torrent`, `player`) |
+| async-channel | Apache-2.0 OR MIT | Hands D-Bus, socket and worker events to the UI thread; the engine's stats stream; the player's events | in use (app, `torrent`, `player`) |
+| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`); the engine root's, the mpv binary's and the player run folder's owner checks (`getuid`); mpv's core file limit set to 0 (`prlimit`); placing and deleting library files without following links (`openat`, `renameat2`, `FICLONE`, `unlinkat`) and the free space (`statvfs`) | in use (app, `reader`, `torrent`, `player`) |
 | jiff | Unlicense OR MIT | Local days and times on Home: today, the seven days of "This week", airing times in the system time zone (already in the tree through GPUI); feed dates (RFC 2822, RFC 3339) | in use (app, `sources`) |
 | libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
 
@@ -124,7 +124,7 @@ are in `vendor/hayro-syntax/TENO-PATCH.md`.
 
 | Component | Version | Licence | Use | Status |
 |---|---|---|---|---|
-| Lucide icons (`lucide-static` package) | 1.94.0 | ISC; icons derived from Feather also MIT | Sidebar, activity indicator, work page, entry editor and reader icons | in use (app) |
+| Lucide icons (`lucide-static` package) | 1.94.0 | ISC; icons derived from Feather also MIT | Sidebar, activity indicator, work page, entry editor, reader and Now playing bar icons | in use (app) |
 
 Source: the published package
 <https://registry.npmjs.org/lucide-static/-/lucide-static-1.94.0.tgz>
@@ -136,13 +136,15 @@ from the package's `icons/` folder into `crates/app/assets/icons/`:
 - ISC (`2026 Lucide Icons and Contributors`): `house`, `library-big`,
   `settings`, `refresh-cw`, `pause`, `play`, `wifi-off`, `panel-right`,
   `picture-in-picture-2`, `panel-left-close`, `panel-left-open`, `star`,
-  `sliders-horizontal`, `heart`, `pencil`, `eye-off`, `undo-2`.
+  `sliders-horizontal`, `heart`, `pencil`, `eye-off`, `undo-2`,
+  `skip-back`, `skip-forward`, `captions`, `audio-lines`, `loader-circle`.
 - ISC and MIT (also `2013-present Cole Bemis`, listed in the package's
   licence as derived from Feather): `compass`, `search`, `calendar`, `rss`,
   `download`, `check`, `x`, `chevron-up`, `chevron-down`, `circle-alert`
   (listed there as `alert-circle`), `log-in`, `chevron-left`,
   `chevron-right`, `maximize`, `clock`, `minus`, `info`, `plus`, `trash-2`,
-  `lock`, `smile`, `meh`, `frown`.
+  `lock`, `smile`, `meh`, `frown`, `square`, `ellipsis` (listed there as
+  `more-horizontal`).
 
 `REUSE.toml` records each file's licence; the texts are in
 `LICENSES/ISC.txt` and `LICENSES/MIT.txt`. To add an icon, copy it from the
@@ -156,14 +158,15 @@ the About section's licence list leaves them out
 
 | Component | Licence | Use | Status |
 |---|---|---|---|
-| proptest | MIT OR Apache-2.0 | Property tests | in use (`domain`, `parser`, `player`, `reader`, `sources`, `torrent` tests) |
+| proptest | MIT OR Apache-2.0 | Property tests | in use (app, `domain`, `parser`, `player`, `reader`, `sources`, `storage`, `torrent` tests) |
 | tempfile | MIT OR Apache-2.0 | Temporary folders and files | in use (app, `fetch`, `player`, `reader`, `storage`, `torrent` tests) |
 | fluent-syntax | Apache-2.0 OR MIT | Reads the Fluent files, to check that every locale has the same message ids | in use (app tests) |
 | libfuzzer-sys | (MIT OR Apache-2.0) AND NCSA | Runs the fuzz targets; bundles LLVM's libFuzzer, which is NCSA | in use (`fuzz/`, its own workspace, never built into the app) |
 | arbitrary | MIT OR Apache-2.0 | Pulled in by libfuzzer-sys | in use (`fuzz/`) |
 
 Some libraries in the "Libraries" table are also dev-dependencies of
-other crates: zip and rusqlite in the app's tests. The licences above
+other crates: zip, rusqlite and sha1 (real piece hashes for the torrents
+the stream tests serve) in the app's tests. The licences above
 were read from the `Cargo.toml` of proptest 1.12.0, tempfile 3.27.0,
 fluent-syntax 0.12.0, libfuzzer-sys 0.4.13 and arbitrary 1.5.0 on
 2026-12-18. `cargo deny` checks the main workspace only, so the fuzz
@@ -173,10 +176,10 @@ crate's two are checked by hand here.
 
 | Program | Licence | Use | Status |
 |---|---|---|---|
-| mpv | GPL-2.0-or-later | Video playback, started as a separate process (0.42.0 or later) and driven over JSON IPC on an inherited socket; a runtime dependency, not linked | in use (`player`) |
+| mpv | GPL-2.0-or-later | Video playback (ADR 0022). An external program the user installs: found on `PATH`, or the path chosen in Settings → Player, and never bundled or linked. Started as a separate process (0.42.0 or later) and driven over JSON IPC on an inherited socket, its standard input, so no file-descriptor passing crate is needed. The `player` crate's tests also run it, with no window or sound, when it is installed | in use (`player`) |
 | bsdtar (libarchive) | BSD-2-Clause (a few files under other permissive terms, as the distribution package lists: BSD-4-Clause-UC, Apache-2.0 OR CC0-1.0 OR OpenSSL) | Optional. Reads downloaded RAR (4 and 5), 7z and tar archives in a separate process and writes their entries as a tar stream, from which Teno writes a CBZ itself (ADR 0028). Found only in system folders, never bundled; without it those files stay unreadable. libarchive's RAR reader is its own code, not the official RAR decompressor, whose licence is not GPL-compatible | in use (app, placement) |
 | bubblewrap (`bwrap`) | LGPL-2.1-or-later | Optional. Runs `bsdtar` with no network, no home and only the archive visible, when it is installed and works (ADR 0028) | in use (app, placement) |
-| ffmpeg | LGPL-2.1-or-later or GPL, by build | Generates test media during tests only | planned (M3) |
+| ffmpeg | LGPL-2.1-or-later or GPL, by build | Generates the test media of the `player` crate's tests at test time; never used by the app. Tests that need it are skipped when it is not installed | in use (`player` tests) |
 
 ## Web services
 

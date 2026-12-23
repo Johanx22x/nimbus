@@ -124,10 +124,17 @@ pub enum Event {
     EditRefused(super::entry::EditRefusal),
     /// The player was looked for: ready to play, or why not.
     Player(super::PlayerState),
+    /// The file that look took, found or refused; sent just before its
+    /// [`Event::Player`].
+    MpvCandidate(Option<std::path::PathBuf>),
     /// What plays, after each change of the player's state.
     NowPlaying(Arc<super::playback::NowPlaying>),
     /// An episode could not be played.
     PlayFailed(Arc<super::playback::PlaybackError>),
+    /// Keep could not move the episode playing to the library.
+    KeepFailed(Arc<super::downloads::DownloadError>),
+    /// Play found no mpv to start.
+    MpvNeeded,
 }
 
 /// When the next pass is due, if one is.

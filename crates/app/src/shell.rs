@@ -272,6 +272,8 @@ pub fn run() -> ExitCode {
         }
         start_downloads(&services, cx);
         start_playback(&services, cx);
+        follow_play_settings(&services, cx);
+        cx.set_global(crate::services::mpv::MpvProbe::system());
         let options = window_options(Prefs::settings(cx), cx);
         let opening = cx.open_window(options, |window, cx| {
             window.on_window_should_close(cx, |window, cx| {
@@ -333,24 +335,57 @@ fn start_downloads(services: &gpui::Entity<Services>, cx: &mut App) {
     services.update(cx, |s, cx| s.start_downloads(folders, network, cx));
 }
 
-/// Looks for mpv and readies playback on it. Without a run folder
-/// (`$XDG_RUNTIME_DIR`) mpv's control socket has nowhere private to
-/// live, so nothing plays.
+/// Looks for mpv and readies playback on it, and again from Settings →
+/// Player each time it changes there: what mpv, hardware decoding, its
+/// own configuration and the screenshot folder.
 fn start_playback(services: &gpui::Entity<Services>, cx: &mut App) {
-    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+    let Some(setup) = player_setup(cx) else {
         tracing::warn!("no XDG_RUNTIME_DIR: episodes cannot be played");
         return;
     };
-    let screenshot_dir = directories::UserDirs::new()
-        .and_then(|d| d.picture_dir().map(PathBuf::from))
+    services.update(cx, |s, _| s.start_playback(setup));
+    let services = services.clone();
+    cx.observe_global::<Prefs>(move |cx| {
+        if let Some(setup) = player_setup(cx) {
+            services.update(cx, |s, cx| {
+                if s.start_playback(setup) {
+                    cx.notify();
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+/// Where the player runs, as Settings → Player says. Without a run
+/// folder (`$XDG_RUNTIME_DIR`) mpv's control socket has nowhere private
+/// to live, so nothing plays.
+fn player_setup(cx: &App) -> Option<crate::services::PlayerSetup> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
+    let player = &Prefs::settings(cx).player;
+    let screenshot_dir = player
+        .screenshot_folder()
         .unwrap_or_else(|| runtime_dir.clone());
-    let setup = crate::services::PlayerSetup {
-        // The mpv path setting comes with Settings → Player.
-        mpv: None,
+    Some(crate::services::PlayerSetup {
+        mpv: player.mpv_path().map(PathBuf::from),
         runtime_dir,
         screenshot_dir,
-    };
-    services.update(cx, |s, _| s.start_playback(setup));
+        hwdec: player.hwdec,
+        own_config: player.own_config,
+    })
+}
+
+/// Hands playback what Settings → Player decides, now and after each
+/// change of the settings.
+fn follow_play_settings(services: &gpui::Entity<Services>, cx: &mut App) {
+    let settings = Prefs::play_settings(cx);
+    services.update(cx, |s, _| s.set_play_settings(settings));
+    let services = services.clone();
+    cx.observe_global::<Prefs>(move |cx| {
+        let settings = Prefs::play_settings(cx);
+        services.update(cx, |s, _| s.set_play_settings(settings));
+    })
+    .detach();
 }
 
 /// Sets the theme for the fonts installed on this machine.

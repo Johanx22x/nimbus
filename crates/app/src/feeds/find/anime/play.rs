@@ -19,7 +19,12 @@
 //! 6. it has at least [`PlayPrefs::min_seeders`] seeders;
 //! 7. when the user lists subtitle languages, it says one of them
 //!    (as subtitles, or with no role, which in anime names is nearly
-//!    always the subtitles).
+//!    always the subtitles); a name that says no language at all (no
+//!    subtitle, audio or role-less language, nor "multi", "dual" or
+//!    "raw") counts as English subtitles, since by scene convention
+//!    those are rarely tagged. It ranks at English's place in the list,
+//!    so a release that says a language listed earlier still wins, and
+//!    one that says only other languages stays out.
 //!
 //! Among those that pass, the best by, in order: the earliest subtitle
 //! language of the user's list ([`Lang::satisfies`]: plain `ES` takes any
@@ -238,16 +243,23 @@ fn check(
 }
 
 /// The earliest of `wanted` that a subtitle language of `found`, or one
-/// it gives no role, satisfies.
+/// it gives no role, satisfies. A name that says nothing of languages at
+/// all (no subtitle, audio or role-less language, nor "multi", "dual" or
+/// "raw") counts as English subtitles: the scene seldom tags those.
 fn language(found: &AnimeFound, wanted: &[Lang]) -> Option<usize> {
-    let said: Vec<Lang> = found
-        .tags
-        .iter()
-        .filter_map(|t| match t {
-            Tag::Subtitles(l) | Tag::Language(l) => Some(*l),
-            _ => None,
-        })
-        .collect();
+    let mut said: Vec<Lang> = Vec::new();
+    let mut untagged = true;
+    for t in &found.tags {
+        match t {
+            Tag::Subtitles(l) | Tag::Language(l) => said.push(*l),
+            Tag::Resolution(_) | Tag::Codec(_) | Tag::BitDepth(_) | Tag::Source(_) => continue,
+            Tag::Audio(_) | Tag::DualAudio | Tag::MultiAudio | Tag::MultiSubs | Tag::Raw => {}
+        }
+        untagged = false;
+    }
+    if untagged {
+        said.push(Lang::plain(Language::English));
+    }
     wanted
         .iter()
         .position(|w| said.iter().any(|l| l.satisfies(*w)))

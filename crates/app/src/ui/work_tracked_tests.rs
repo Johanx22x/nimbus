@@ -210,6 +210,18 @@ fn at_the_minimum_window_nothing_runs_past_the_screen(cx: &mut TestAppContext) {
             "{part}: {b:?}"
         );
     }
+    // The tabs sit under the header's actions: scrolled to.
+    let top = rig.bounds("work-top").unwrap();
+    rig.cx.simulate_event(gpui::ScrollEvent {
+        position: top.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-300.0))),
+        ..Default::default()
+    });
+    rig.draw();
+    rig.cx
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    rig.draw();
     rig.click("work-tab-episodes");
     let groups = rig.bounds("work-groups").expect("the list");
     assert!(groups.left() >= left - px(0.5) && groups.right() <= right + px(0.5));
@@ -805,7 +817,7 @@ fn an_offline_page_is_read_again_when_shown_again_not_when_the_lists_change(
 }
 
 #[gpui::test]
-fn an_anime_on_disk_does_not_read_the_airing_schedule(cx: &mut TestAppContext) {
+fn an_anime_on_disk_reads_the_airing_schedule_once(cx: &mut TestAppContext) {
     let fake = fixtures::fake();
     let mut work = crate::services::library::tests::work(6, "Kite Season", 3, 0, Some(1));
     work.work.kind = domain::library::MediaKind::Anime;
@@ -828,8 +840,8 @@ fn an_anime_on_disk_does_not_read_the_airing_schedule(cx: &mut TestAppContext) {
     assert_eq!(fake.count("details"), 1);
     assert_eq!(
         fake.count("episodes"),
-        0,
-        "the episodes on disk are the list"
+        1,
+        "every episode is listed, on disk or not"
     );
 }
 
@@ -1052,7 +1064,18 @@ fn rig_on_disk<'a>(
     lists: RemoteSnapshot,
     open: WorkKey,
 ) -> Rig<'a> {
-    let (w, h) = (1600.0, 900.0);
+    rig_on_disk_at(cx, fake, disk, lists, open, (1600.0, 900.0))
+}
+
+/// [`rig_on_disk`] in a window `w` × `h`.
+fn rig_on_disk_at<'a>(
+    cx: &'a mut TestAppContext,
+    fake: &Arc<CatalogFake>,
+    disk: &Disk,
+    lists: RemoteSnapshot,
+    open: WorkKey,
+    (w, h): (f32, f32),
+) -> Rig<'a> {
     crate::ui::library::tests::init(cx);
     let config = crate::services::Config {
         store: Some(disk.store.clone()),
@@ -1349,3 +1372,7 @@ fn a_frame_that_shows_rows_it_did_not_draw_asks_for_the_next(cx: &mut TestAppCon
     rig.assert_frame_drew_the_rows_in_view(before + 1);
     assert!(rig.chapters_shown().contains(&150));
 }
+
+#[cfg(test)]
+#[path = "work_episodes_tests.rs"]
+mod episodes;

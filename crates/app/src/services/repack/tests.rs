@@ -1099,3 +1099,113 @@ fn above_its_folder_only_a_sticky_folder_may_be_writable_by_others() {
     assert!(Tool::unsandboxed(&program).is_ok());
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 }
+
+#[test]
+fn the_reason_for_no_sandbox_names_bubblewrap() {
+    use super::tool::sandbox_reason;
+    assert_eq!(sandbox_reason(None), "bubblewrap is not installed");
+    assert_eq!(
+        sandbox_reason(Some(ToolError::Missing)),
+        "bubblewrap is not installed"
+    );
+    assert_eq!(
+        sandbox_reason(Some(ToolError::NotExecutable)),
+        "bubblewrap is not an executable file"
+    );
+    assert_eq!(
+        sandbox_reason(Some(ToolError::Unsafe)),
+        "bubblewrap, or a folder it is in, can be changed by other users"
+    );
+    assert_eq!(
+        sandbox_reason(Some(ToolError::SandboxFailed)),
+        "bubblewrap could not run bsdtar"
+    );
+}
+
+#[test]
+fn a_throttled_check_asks_first_then_once_per_interval() {
+    let asked = std::cell::Cell::new(0);
+    let check = throttled(Duration::from_millis(40), || {
+        asked.set(asked.get() + 1);
+        false
+    });
+    // The first entry is asked about at once: a small archive stops too.
+    assert!(!check());
+    assert_eq!(asked.get(), 1);
+    assert!(!check());
+    assert!(!check());
+    assert_eq!(asked.get(), 1, "not again within the interval");
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!check());
+    assert_eq!(asked.get(), 2, "again once the interval passed");
+}
+
+#[test]
+fn a_throttled_check_asks_every_time_with_no_interval() {
+    let asked = std::cell::Cell::new(0);
+    let check = throttled(Duration::ZERO, || {
+        asked.set(asked.get() + 1);
+        false
+    });
+    for _ in 0..5 {
+        assert!(!check());
+    }
+    assert_eq!(asked.get(), 5);
+}
+
+#[test]
+fn a_throttled_check_that_said_yes_keeps_saying_yes() {
+    let asked = std::cell::Cell::new(0);
+    let check = throttled(Duration::from_secs(60), || {
+        asked.set(asked.get() + 1);
+        true
+    });
+    assert!(check());
+    assert!(check());
+    assert_eq!(asked.get(), 1);
+}
+
+#[test]
+fn a_removal_stops_a_repack_at_the_next_entry() {
+    // A cancel that says yes from its third call on (the run's start,
+    // the first entry, then the second): a three-page archive stops
+    // there, not after a 32nd entry it never has.
+    let Some(tool) = bsdtar() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_fixture(
+        dir.path(),
+        "a.cbr",
+        &rar5(&[
+            ("1.png", &page(1)),
+            ("2.png", &page(2)),
+            ("3.png", &page(3)),
+        ]),
+    );
+    let repacker = Repacker::new(tool, Limits::default());
+    let calls = std::cell::Cell::new(0);
+    let cancel = throttled(Duration::ZERO, || {
+        calls.set(calls.get() + 1);
+        calls.get() > 2
+    });
+    assert_eq!(
+        repacker.repack(&path, Vec::new(), &cancel).map(|_| ()),
+        Err(RepackError::Cancelled)
+    );
+    assert_eq!(calls.get(), 3, "stopped at the second entry");
+}
+
+#[test]
+fn no_sandbox_is_said_as_the_system_repacker_runs() {
+    // Whatever this machine has: the answer agrees with the tool found.
+    let system = Repacker::system();
+    assert_eq!(
+        Repacker::unsandboxed(),
+        system.as_ref().is_some_and(|r| !r.tool().is_sandboxed())
+    );
+    if let Some(r) = system {
+        eprintln!(
+            "this machine repacks sandboxed: {}",
+            r.tool().is_sandboxed()
+        );
+    }
+}

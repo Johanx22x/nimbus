@@ -502,3 +502,77 @@ fn downloads_has_an_entry_with_a_badge_for_those_on_their_way(cx: &mut TestAppCo
     cx.run_until_parked();
     assert!(cx.debug_bounds("nav-downloads-badge").is_none());
 }
+
+/// The role, label and selected state of each node of the last
+/// accessibility tree whose element is `id`.
+fn a11y(cx: &mut VisualTestContext, id: &str) -> Vec<(String, Option<String>, Option<bool>)> {
+    let json = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("a tree was built");
+    let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let element = format!("Name({id:?})");
+    tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|n| n["element_id"].as_str() == Some(element.as_str()))
+        .map(|n| {
+            (
+                n["aria"]["role"].as_str().unwrap_or_default().to_owned(),
+                n["aria"]["label"].as_str().map(str::to_owned),
+                n["aria"]["selected"].as_bool(),
+            )
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn the_sidebar_is_named_for_a_screen_reader(cx: &mut TestAppContext) {
+    use crate::i18n::Translate as _;
+    init(cx);
+    let (_root, cx) = root(cx, 1280.0, 800.0);
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let (toggle, search, home, library) = cx.update(|_, cx| {
+        (
+            cx.t("sidebar-collapse"),
+            cx.t("nav-search"),
+            cx.t("nav-home"),
+            cx.t("nav-library"),
+        )
+    });
+    let toggle_node = a11y(cx, "sidebar-toggle");
+    assert_eq!(toggle_node.len(), 1);
+    let expanded = cx.update(|window, _| {
+        let json = window.debug_a11y_tree_json().unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|n| n["element_id"].as_str() == Some("Name(\"sidebar-toggle\")"))
+            .and_then(|n| n["aria"]["expanded"].as_bool())
+    });
+    assert_eq!(expanded, Some(true), "the sidebar is open");
+    assert_eq!(
+        (toggle_node[0].0.as_str(), toggle_node[0].1.as_deref()),
+        ("Button", Some(toggle.as_ref()))
+    );
+    let search_node = a11y(cx, "nav-search");
+    assert_eq!(
+        (search_node[0].0.as_str(), search_node[0].1.as_deref()),
+        ("Button", Some(search.as_ref()))
+    );
+    assert_eq!(
+        a11y(cx, "nav-home"),
+        [("Link".to_owned(), Some(home.to_string()), Some(true))],
+        "the screen shown"
+    );
+    assert_eq!(
+        a11y(cx, "nav-library"),
+        [("Link".to_owned(), Some(library.to_string()), Some(false))]
+    );
+}

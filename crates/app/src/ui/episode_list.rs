@@ -141,6 +141,45 @@ pub struct Row {
     pub note: Option<SharedString>,
     /// The chapter on disk it opens.
     pub chapter: Option<domain::ids::ChapterId>,
+    /// An anime's episode: its Play, Find, resume bar and stream.
+    pub watch: Watch,
+}
+
+/// What Play on an episode's row plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Play {
+    /// The library's file.
+    Chapter(domain::ids::ChapterId),
+    /// File `file` of a download in the stream cache.
+    Cached {
+        /// The cached download.
+        download: domain::ids::DownloadId,
+        /// The video's index in its torrent.
+        file: u32,
+    },
+    /// Episode `n`, not on disk: a release is picked and streamed
+    /// (one-click Play, ADR 0030).
+    Episode(u32),
+}
+
+/// What an anime episode's row has besides its state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Watch {
+    /// What its Play plays; `None` for no Play (not out yet).
+    pub play: Option<Play>,
+    /// It is not on disk: the Find icon at its end opens the release list.
+    pub find: bool,
+    /// It is on disk or cached: the Other releases icon at its end opens
+    /// the release list.
+    pub releases: bool,
+    /// How far a partly watched episode got, in thousandths: the resume
+    /// bar along the row's bottom.
+    pub resume: Option<u16>,
+    /// Where a partly watched episode resumes, in whole seconds: its
+    /// saved position.
+    pub at_secs: Option<u64>,
+    /// It is being streamed now: a live icon in place of Play.
+    pub live: bool,
 }
 
 /// A row of the list, or a heading over the rows after it.
@@ -571,10 +610,69 @@ pub struct List {
     pub settling: bool,
     /// Opens a chapter on disk.
     pub open: Option<OpenChapter>,
+    /// Plays an episode, from its row: an anime's list has the leading
+    /// action column.
+    pub play: Option<PlayRow>,
+    /// Opens the release list for an episode, from its Find icon.
+    pub find: Option<FindRow>,
 }
 
 /// Opens a chapter on disk, from its row.
 pub type OpenChapter = Rc<dyn Fn(domain::ids::ChapterId, &mut App)>;
+
+/// Plays an episode, from its row's Play.
+pub type PlayRow = Rc<dyn Fn(Play, &mut App)>;
+
+/// Opens the release list for episode `n`, from its row's Find.
+pub type FindRow = Rc<dyn Fn(u32, &mut App)>;
+
+/// The width under which the date column goes: a narrow window keeps the
+/// action, the number, the title and the state.
+pub const DATED_FROM: f32 = 560.0;
+
+/// The leading action column of an anime's list.
+const ACTION_W: f32 = 44.0;
+
+/// The column of a row's state chip; under [`DATED_FROM`] it is as wide
+/// as its chip, which keeps the title some room.
+const STATE_W: f32 = 110.0;
+
+/// The widths a list's columns take: narrower under [`DATED_FROM`].
+#[derive(Clone, Copy)]
+struct Grid {
+    /// The padding at each end of a row.
+    pad: f32,
+    /// The number column.
+    number: f32,
+    /// The state column, when it has a fixed width.
+    state: Option<f32>,
+}
+
+impl Grid {
+    /// The columns of a list `width` wide.
+    fn at(width: Pixels) -> Self {
+        if width < px(DATED_FROM) {
+            Self {
+                pad: 12.0,
+                number: 40.0,
+                state: None,
+            }
+        } else {
+            Self {
+                pad: 16.0,
+                number: 64.0,
+                state: Some(STATE_W),
+            }
+        }
+    }
+}
+
+/// The column after the state, of an anime's list: Find, or Other
+/// releases.
+const TOOL_W: f32 = 36.0;
+
+/// A row's icon buttons, a side.
+const ROW_BUTTON: f32 = 32.0;
 
 /// The list's parts: its tools, when its tier has any, and the rows.
 pub struct Parts {
@@ -594,9 +692,15 @@ pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> 
     let (from, to) = rows_near(nav, l, next, len);
     let (from, to) = (from, to.max(from));
     nav.drawn.set((from, to));
-    let dated = items
-        .iter()
-        .any(|i| i.row().is_some_and(|r| r.date.is_some()));
+    let dated = l.width >= px(DATED_FROM)
+        && items
+            .iter()
+            .any(|i| i.row().is_some_and(|r| r.date.is_some()));
+    let actions = Actions {
+        play: l.play.clone(),
+        find: l.find.clone(),
+    };
+    let grid = Grid::at(l.width);
     let marked = tier != Tier::Plain;
     let flash = nav.flash.get();
     let row_els: Vec<AnyElement> = items[from..to]
@@ -606,7 +710,16 @@ pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> 
             let ix = from + k;
             match item {
                 Item::Heading(t) => heading(t.clone(), ix, &theme),
-                Item::Row(r) => row(r, ix, l.kind, flash == Some(ix), dated, l.open.clone(), cx),
+                Item::Row(r) => {
+                    let at = RowAt {
+                        ix,
+                        kind: l.kind,
+                        lit: flash == Some(ix),
+                        dated,
+                        grid,
+                    };
+                    row(r, &at, l.open.clone(), &actions, cx)
+                }
             }
         })
         .collect();
@@ -654,7 +767,7 @@ pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> 
         .max_w_full()
         .flex()
         .flex_col()
-        .child(columns(l.kind, dated, cx))
+        .child(columns(l.kind, dated, grid, &actions, cx))
         .child(body);
     let list = super::focusable(list, &theme).into_any_element();
     let tools = marked.then(|| tools(nav, &items, tier, l.kind, next, cx));
@@ -1033,8 +1146,9 @@ fn tools<V: TrackedHost>(
         .into_any_element()
 }
 
-/// The column titles over the rows.
-fn columns(kind: RemoteKind, dated: bool, cx: &App) -> AnyElement {
+/// The column titles over the rows; with Play, an empty one over the
+/// action column, and with Find, the room of its icon after the state.
+fn columns(kind: RemoteKind, dated: bool, grid: Grid, actions: &Actions, cx: &App) -> AnyElement {
     let theme = Theme::get(cx);
     let c = theme.colors;
     div()
@@ -1042,13 +1156,16 @@ fn columns(kind: RemoteKind, dated: bool, cx: &App) -> AnyElement {
         .flex_none()
         .flex()
         .items_center()
-        .px(px(16.0))
+        .px(px(grid.pad))
         .border_b_1()
         .border_color(c.border)
         .text_size(theme.text.small)
         .font_weight(theme.weights.semibold)
         .text_color(c.text_muted)
-        .child(div().w(px(64.0)).flex_none().child("#"))
+        .when(actions.play.is_some(), |d| {
+            d.child(div().w(px(ACTION_W)).flex_none())
+        })
+        .child(div().w(px(grid.number)).flex_none().child("#"))
         .child(div().flex_1().min_w_0().child(cx.t("work-list-title")))
         .when(dated, |d| {
             d.child(div().w(px(130.0)).flex_none().child(cx.t(match kind {
@@ -1056,7 +1173,10 @@ fn columns(kind: RemoteKind, dated: bool, cx: &App) -> AnyElement {
                 RemoteKind::Manga => "work-list-released",
             })))
         })
-        .child(div().w(px(110.0)).flex_none())
+        .children(grid.state.map(|w| div().w(px(w)).flex_none()))
+        .when(actions.find.is_some(), |d| {
+            d.child(div().w(px(TOOL_W)).flex_none())
+        })
         .into_any_element()
 }
 
@@ -1136,18 +1256,33 @@ fn jump_box<V: TrackedHost>(
         )
 }
 
-/// One row, the `ix`th item; `lit` after a jump to it.
-fn row<V: 'static>(
-    r: &Row,
+/// Where a row is drawn: the `ix`th item, of a list of `kind`; `lit`
+/// after a jump to it; with the date column when `dated`.
+struct RowAt {
     ix: usize,
     kind: RemoteKind,
     lit: bool,
     dated: bool,
+    grid: Grid,
+}
+
+/// What an anime's rows do: Play, and Find or Other releases.
+struct Actions {
+    play: Option<PlayRow>,
+    find: Option<FindRow>,
+}
+
+/// One row.
+fn row<V: 'static>(
+    r: &Row,
+    at: &RowAt,
     open: Option<OpenChapter>,
+    actions: &Actions,
     cx: &Context<V>,
 ) -> AnyElement {
     let theme = Theme::get(cx);
     let c = theme.colors;
+    let ix = at.ix;
     let selector = r.chapter.map_or_else(
         || format!("work-row-{}", r.shown),
         |ch| format!("work-chapter-{}", ch.raw()),
@@ -1156,29 +1291,39 @@ fn row<V: 'static>(
         State::NotAired | State::Done => (c.text_muted, c.text_sub),
         State::Next | State::Open => (c.text, c.text),
     };
-    let chip = chip(r, kind, theme, cx);
-    let fill = if lit {
+    let chip = chip(r, at.kind, theme, cx);
+    let fill = if at.lit {
         Some(with_alpha(c.accent, 0.14))
+    } else if r.watch.live {
+        Some(with_alpha(c.download, 0.08))
     } else if r.state == State::Next {
         Some(with_alpha(c.accent, 0.07))
     } else {
         None
     };
     let opens = open.zip(r.chapter);
+    let action = actions
+        .play
+        .as_ref()
+        .map(|play| action_cell(r, play, theme));
+    let tool = actions.find.clone().map(|find| tool_cell(r, find, cx));
+    let resume = r.watch.resume.map(|t| resume_bar(&r.shown, t, theme));
     div()
         .id(("work-list-row", ix))
         .debug_selector(move || selector.clone())
+        .relative()
         .h(px(ROW_H))
         .flex_none()
         .flex()
         .items_center()
-        .px(px(16.0))
+        .px(px(at.grid.pad))
         .border_b_1()
         .border_color(c.border)
         .when_some(fill, gpui::Styled::bg)
+        .children(action)
         .child(
             div()
-                .w(px(64.0))
+                .w(px(at.grid.number))
                 .flex_none()
                 .text_size(theme.text.caption)
                 .font_weight(theme.weights.bold)
@@ -1194,9 +1339,11 @@ fn row<V: 'static>(
                 .text_color(title)
                 .child(r.title.clone()),
         )
-        .when(dated, |d| {
+        .when(at.dated, |d| {
+            let shown = r.shown.clone();
             d.child(
                 div()
+                    .debug_selector(move || format!("work-row-date-{shown}"))
                     .w(px(130.0))
                     .flex_none()
                     .truncate()
@@ -1205,14 +1352,9 @@ fn row<V: 'static>(
                     .children(r.date.clone()),
             )
         })
-        .child(
-            div()
-                .w(px(110.0))
-                .flex_none()
-                .flex()
-                .justify_end()
-                .children(chip),
-        )
+        .child(state_cell(chip, at.grid))
+        .children(tool)
+        .children(resume)
         .when_some(opens, |d, (open, chapter)| {
             let hover = c.surface_raised;
             d.cursor_pointer()
@@ -1220,6 +1362,115 @@ fn row<V: 'static>(
                 .on_click(move |_, _, cx| open(chapter, cx))
         })
         .into_any_element()
+}
+
+/// A row's state column: its chip.
+fn state_cell(chip: Option<AnyElement>, grid: Grid) -> gpui::Div {
+    div()
+        .when_some(grid.state, |d, w| d.w(px(w)))
+        .flex_none()
+        .flex()
+        .justify_end()
+        .children(chip)
+}
+
+/// The resume bar along the bottom of the row `shown`, `t` thousandths
+/// long.
+fn resume_bar(shown: &SharedString, t: u16, theme: &Theme) -> gpui::Div {
+    let shown = shown.clone();
+    div()
+        .debug_selector(move || format!("work-row-resume-{shown}"))
+        .absolute()
+        .left_0()
+        .bottom_0()
+        .h(px(3.0))
+        .w(gpui::relative(f32::from(t.min(1000)) / 1000.0))
+        .bg(theme.colors.accent)
+}
+
+/// The leading cell of an anime's row: Play, accent on the next row; a
+/// live icon on the row being streamed; nothing on one not out yet.
+fn action_cell(r: &Row, play: &PlayRow, theme: &Theme) -> gpui::Div {
+    let c = theme.colors;
+    let cell = div().w(px(ACTION_W)).flex_none().flex().items_center();
+    if r.watch.live {
+        let shown = r.shown.clone();
+        return cell.child(
+            div()
+                .debug_selector(move || format!("work-row-live-{shown}"))
+                .child(icon(Icon::Download, 16.0, c.download)),
+        );
+    }
+    let Some(target) = r.watch.play else {
+        return cell;
+    };
+    let tint = if r.state == State::Next {
+        c.accent
+    } else {
+        c.text_sub
+    };
+    let (play, shown, hover) = (Rc::clone(play), r.shown.clone(), c.surface_raised);
+    let selector = format!("work-row-play-{shown}");
+    cell.child(
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .size(px(32.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(16.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .child(icon(Icon::Play, 16.0, tint))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                play(target, cx);
+            }),
+    )
+}
+
+/// The last column of an anime's row: Find on an episode out with
+/// neither a file nor a stream, Other releases on one with either; both
+/// open the release list for it.
+fn tool_cell<V: 'static>(r: &Row, find: FindRow, cx: &Context<V>) -> AnyElement {
+    let cell = div().w(px(TOOL_W)).flex_none().flex().justify_end();
+    let what = if r.watch.find {
+        Some(("find", "work-row-find"))
+    } else if r.watch.releases {
+        Some(("releases", "work-row-releases"))
+    } else {
+        None
+    };
+    let Some(((name, label), n)) = what.zip(r.number) else {
+        return cell.into_any_element();
+    };
+    let theme = Theme::get(cx);
+    let c = theme.colors;
+    let selector = format!("work-row-{name}-{}", r.shown);
+    let label = cx.t(label);
+    let hover = c.surface_raised;
+    cell.child(
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .size(px(ROW_BUTTON))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(ROW_BUTTON / 2.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .tooltip(super::activity::tooltip(label))
+            .child(icon(Icon::Search, 16.0, c.text_muted))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                find(n, cx);
+            }),
+    )
+    .into_any_element()
 }
 
 /// The chip of a row's state, or its note.
@@ -1232,6 +1483,9 @@ fn chip<V: 'static>(
     let c = theme.colors;
     let anime = kind == RemoteKind::Anime;
     let (text, fg, bg, outline) = match (r.state, r.note.clone()) {
+        (_, Some(note)) if r.watch.live => {
+            (note, c.download, Some(with_alpha(c.download, 0.12)), false)
+        }
         (State::Next, Some(note)) => (
             note,
             c.accent_hover,

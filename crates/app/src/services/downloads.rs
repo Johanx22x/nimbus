@@ -75,6 +75,11 @@
 //!   that is done. A crash halfway through finishes the same way on
 //!   the next start.
 //!
+//! - **One download per torrent**: a start of an anime torrent that is
+//!   a download already joins it, adding the files it skips, and a
+//!   Download on a cached one keeps it (`join.rs`). Nothing held is
+//!   fetched again, and nothing the user has is dropped.
+//!
 //! - **A new downloads folder takes new downloads only**
 //!   ([`DownloadService::set_engine_root`]): the engine root moves only
 //!   while the engine is stopped and every download is done, so no
@@ -118,11 +123,14 @@ use super::{activity, convert};
 use crate::i18n::I18n;
 
 mod cache;
+mod episodes;
+mod join;
 mod stream;
 #[cfg(test)]
 pub(crate) mod tests;
 
 pub use cache::{DEFAULT_CACHE_CAP, Evicted};
+pub use episodes::{EpisodeFile, Episodes, LibraryEpisode};
 
 /// The shortest time between two writes of one download's byte counts,
 /// and between two updates of the UI that are not a change of state (M2
@@ -184,6 +192,21 @@ pub trait NetworkControl: Send + Sync {
     ///
     /// As [`DownloadService::set_engine_root`].
     fn set_engine_root(&self, root: PathBuf) -> Result<(), DownloadError>;
+
+    /// The anime engine root in use, if anime has a folder.
+    fn anime_engine_root(&self) -> Option<PathBuf>;
+
+    /// Moves the anime engine root for the downloads started from now
+    /// on.
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::set_anime_engine_root`].
+    fn set_anime_engine_root(&self, root: PathBuf) -> Result<(), DownloadError>;
+
+    /// The stream cache's root, if there is one: no library folder may
+    /// hold it or sit in it, or the engine refuses to start.
+    fn cache_root(&self) -> Option<PathBuf>;
 }
 
 impl NetworkControl for DownloadService {
@@ -201,6 +224,18 @@ impl NetworkControl for DownloadService {
 
     fn set_engine_root(&self, root: PathBuf) -> Result<(), DownloadError> {
         Self::set_engine_root(self, root)
+    }
+
+    fn anime_engine_root(&self) -> Option<PathBuf> {
+        Self::anime_engine_root(self)
+    }
+
+    fn set_anime_engine_root(&self, root: PathBuf) -> Result<(), DownloadError> {
+        Self::set_anime_engine_root(self, root)
+    }
+
+    fn cache_root(&self) -> Option<PathBuf> {
+        self.cache_root.clone()
     }
 }
 
@@ -275,6 +310,20 @@ pub trait DownloadControl: Send + Sync {
     ///
     /// As [`DownloadService::library_folder`].
     fn library_folder(&self, id: DownloadId) -> Result<Option<PathBuf>, DownloadError>;
+
+    /// As [`DownloadService::episodes`].
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::episodes`].
+    fn episodes(&self, id: DownloadId) -> Result<Episodes, DownloadError>;
+
+    /// As [`DownloadService::promote`]: Keep.
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::promote`].
+    fn promote(&self, id: DownloadId) -> Result<(), DownloadError>;
 }
 
 impl DownloadControl for DownloadService {
@@ -321,6 +370,14 @@ impl DownloadControl for DownloadService {
     fn library_folder(&self, id: DownloadId) -> Result<Option<PathBuf>, DownloadError> {
         Self::library_folder(self, id)
     }
+
+    fn episodes(&self, id: DownloadId) -> Result<Episodes, DownloadError> {
+        Self::episodes(self, id)
+    }
+
+    fn promote(&self, id: DownloadId) -> Result<(), DownloadError> {
+        Self::promote(self, id)
+    }
 }
 
 /// What the rest of the app does when a download reaches a step.
@@ -338,6 +395,11 @@ pub trait Hooks: Send + Sync {
     /// Called with the service's lock held, before any download can start
     /// in the new root; it must return quickly.
     fn root_moved(&self, _engine_root: &Path) {}
+
+    /// The anime engine root moved to `engine_root`
+    /// ([`DownloadService::set_anime_engine_root`]), so the anime folder
+    /// is now the one it sits in. Called as [`Hooks::root_moved`] is.
+    fn anime_root_moved(&self, _engine_root: &Path) {}
 }
 
 /// Hooks that do nothing, as when there is no placement.
@@ -501,6 +563,12 @@ pub struct StartRequest {
     /// role, the video a companion goes with, season and episodes.
     /// Placement names the files from it (ADR 0020); empty for manga.
     pub anime: BTreeMap<usize, AnimeFile>,
+    /// The tracker entry each video is an episode of, by index, as the
+    /// file selection matched it on the season chain
+    /// ([`super::selection::anime::AnimeChoice::entries`]): that entry's page
+    /// shows it from the stream cache. A video not in it is `work`'s.
+    /// Empty for manga.
+    pub entries: BTreeMap<usize, tracker::RemoteId>,
 }
 
 /// The torrent link of a release the user picked, with the id of the
@@ -694,6 +762,9 @@ pub enum DownloadError {
     },
     /// The torrent is already a download.
     AlreadyAdded(DownloadId),
+    /// The torrent is a download done: its files are in the library
+    /// only, and nothing of it can be streamed or added to.
+    InLibrary(DownloadId),
     /// No such download.
     NotFound,
     /// The metadata is not the torrent of the source.
@@ -729,6 +800,7 @@ impl fmt::Display for DownloadError {
                 "not enough free space: {needed} bytes needed, {available} free"
             ),
             Self::AlreadyAdded(id) => write!(f, "already downloading as {id}"),
+            Self::InLibrary(id) => write!(f, "already in the library as {id}"),
             Self::NotFound => f.write_str("no such download"),
             Self::Mismatch => f.write_str("the metadata is not the source's torrent"),
             Self::InvalidSelection => f.write_str("invalid file selection"),
@@ -787,6 +859,7 @@ impl DownloadError {
                 no_space(*needed, *available)
             }
             Self::AlreadyAdded(_) => "download-error-already-added",
+            Self::InLibrary(_) => "download-error-in-library",
             Self::NotFound => "download-error-not-found",
             Self::FeedGone => "download-error-feed-gone",
             Self::FolderUnavailable => "download-error-folder-unavailable",
@@ -806,6 +879,7 @@ impl DownloadError {
 fn engine_message_id(e: &EngineError) -> &'static str {
     match e {
         EngineError::Metainfo(_) | EngineError::Mismatch(_) => "download-error-bad-torrent",
+        EngineError::PrivateMismatch => "download-error-private-mismatch",
         EngineError::Unsupported(_) | EngineError::NotPlayable => "download-error-unsupported",
         EngineError::NoPeerSource => "download-error-no-peers",
         EngineError::MetadataTimeout => "download-error-metadata-timeout",
@@ -878,6 +952,9 @@ pub struct Live {
     /// Whether the torrent is private (BEP 27), which by default has no
     /// ratio limit ([`SeedLimits::default_for`]).
     pub private: bool,
+    /// It has no ratio limit only because it is private
+    /// ([`torrent::Stats::ratio_waived`]).
+    pub ratio_waived: bool,
 }
 
 impl From<&Stats> for Live {
@@ -891,6 +968,7 @@ impl From<&Stats> for Live {
             seeding_time: s.seeding_time,
             seed_limits: s.seed_limits,
             private: s.private,
+            ratio_waived: s.ratio_waived,
         }
     }
 }
@@ -1166,7 +1244,9 @@ pub struct DownloadService {
     /// Changed only by [`DownloadService::set_engine_root`], under the
     /// lock of `inner`, while nothing uses it.
     engine_root: RwLock<PathBuf>,
-    anime_engine_root: Option<PathBuf>,
+    /// Changed only by [`DownloadService::set_anime_engine_root`], as
+    /// `engine_root` is.
+    anime_engine_root: RwLock<Option<PathBuf>>,
     cache_root: Option<PathBuf>,
     launcher: Arc<dyn Launch>,
     tracker: Option<TrackerKey>,
@@ -1190,7 +1270,7 @@ impl DownloadService {
         Arc::new_cyclic(|me| Self {
             store: setup.store,
             engine_root: RwLock::new(setup.engine_root),
-            anime_engine_root: setup.anime_engine_root,
+            anime_engine_root: RwLock::new(setup.anime_engine_root),
             cache_root: setup.cache_root,
             launcher: setup.launcher,
             tracker: setup.tracker,
@@ -1366,11 +1446,19 @@ impl DownloadService {
     /// a crash between the two finishes it on the next start. When the
     /// engine refuses it, nothing is kept.
     ///
+    /// An anime torrent that is a download already is not started again:
+    /// the start joins that download, adding the files it skips, and a
+    /// Download on a cached one keeps it (see `join.rs`). Its id is
+    /// returned.
+    ///
     /// # Errors
     ///
     /// [`DownloadError::Mismatch`], [`DownloadError::InvalidSelection`],
-    /// [`DownloadError::AlreadyAdded`], [`DownloadError::NoSpace`], or
-    /// what the engine or the database failed with.
+    /// [`DownloadError::AlreadyAdded`] for a manga torrent that is a
+    /// download already, [`DownloadError::InLibrary`] for an anime one
+    /// done, [`DownloadError::NotResumable`] for one failed or on its
+    /// way in, [`DownloadError::NoSpace`], or what the engine or the
+    /// database failed with.
     pub fn start(&self, request: StartRequest) -> Result<DownloadId, DownloadError> {
         let StartRequest {
             source,
@@ -1383,6 +1471,7 @@ impl DownloadService {
             release_title,
             purpose,
             anime,
+            entries,
         } = request;
         if !metainfo.info_hashes.contains(source.info_hash()) {
             return Err(DownloadError::Mismatch);
@@ -1395,7 +1484,7 @@ impl DownloadService {
         let mut files = new_files(&metainfo, &selected)?;
         let kind = work.map_or(MediaKind::Manga, |w| convert::to_local_kind(w.kind));
         if kind == MediaKind::Manga {
-            if purpose == DownloadPurpose::Cache || !anime.is_empty() {
+            if purpose == DownloadPurpose::Cache || !anime.is_empty() || !entries.is_empty() {
                 // The cache holds episodes only (ADR 0026).
                 return Err(DownloadError::InvalidSelection);
             }
@@ -1445,7 +1534,56 @@ impl DownloadService {
             result
         };
         self.run(after);
-        result
+        let (id, keep) = result?;
+        self.record_entries(id, new.target.is_some(), &entries, &anime);
+        if keep {
+            self.promote(id)?;
+        }
+        Ok(id)
+    }
+
+    /// Records the entry each video of `entries` is an episode of, for
+    /// download `id` just started or joined: a start from another
+    /// season's page names its own. A video keeps the episodes its first
+    /// start recorded, so an entry is recorded only for a video stored
+    /// with the episodes this start read it as (`anime`): an entry of
+    /// one reading never goes with the numbers of another. Only what the
+    /// work pages show hangs on it, so a failure is logged and the start
+    /// stands.
+    fn record_entries(
+        &self,
+        id: DownloadId,
+        targeted: bool,
+        entries: &BTreeMap<usize, tracker::RemoteId>,
+        anime: &BTreeMap<usize, AnimeFile>,
+    ) {
+        if !targeted || entries.is_empty() {
+            return;
+        }
+        let stored = match self.store.download_files(id) {
+            Ok(stored) => stored,
+            Err(e) => {
+                tracing::warn!("cannot read the files of {id}: {e}");
+                return;
+            }
+        };
+        let entries: Vec<(u32, domain::tracker::RemoteId)> = entries
+            .iter()
+            .filter(|&(i, _)| {
+                let read = anime.get(i).and_then(|a| a.episodes);
+                stored.iter().any(|f| {
+                    usize::try_from(f.index).ok() == Some(*i)
+                        && f.anime.is_some_and(|a| a.episodes == read)
+                })
+            })
+            .filter_map(|(&i, &e)| Some((u32::try_from(i).ok()?, convert::to_domain_remote(e))))
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        if let Err(e) = self.store.download_set_entries(id, &entries) {
+            tracing::warn!("cannot record the entries of the videos of {id}: {e}");
+        }
     }
 
     fn start_locked(
@@ -1456,10 +1594,14 @@ impl DownloadService {
         files: Vec<NewFile>,
         metainfo: Metainfo,
         selected: Vec<usize>,
-    ) -> Result<DownloadId, DownloadError> {
+    ) -> Result<(DownloadId, bool), DownloadError> {
         let hash = new.info_hash;
         if let Some(id) = inner.id_of(hash) {
-            return Err(DownloadError::AlreadyAdded(id));
+            if new.kind != MediaKind::Anime {
+                return Err(DownloadError::AlreadyAdded(id));
+            }
+            let keep = self.join_locked(inner, after, id, new.purpose, &files)?;
+            return Ok((id, keep));
         }
         let stored = self.store.downloads()?;
         let root = match new.purpose {
@@ -1530,7 +1672,7 @@ impl DownloadService {
         if let Some(download) = self.store.download(id)? {
             inner.rows.insert(id, Tracked::new(download));
         }
-        Ok(id)
+        Ok((id, false))
     }
 
     /// The engine root, created for the first download only, before it
@@ -1745,7 +1887,10 @@ impl DownloadService {
     /// which sync then does not undo by matching titles
     /// ([`storage::Store::unlink_by_user`]). Then the conflict is no longer shown, and the library is read
     /// again when the link changed. A new link starts with no tracker
-    /// state: the next sync mirrors the entry into it.
+    /// state, and what was queued for the old entry is dropped: the next
+    /// sync treats the work as linked just now (ADR 0016), so its reading
+    /// catches up an untouched planned entry by itself and is asked about
+    /// over any other.
     ///
     /// # Errors
     ///
@@ -2643,7 +2788,7 @@ impl DownloadService {
         let manga = self.engine_root();
         Roots {
             manga: manga.is_dir().then_some(manga),
-            anime: self.anime_engine_root.clone().filter(|root| root.is_dir()),
+            anime: self.anime_engine_root().filter(|root| root.is_dir()),
             cache: self.cache_root.clone(),
         }
     }
@@ -2653,7 +2798,7 @@ impl DownloadService {
     fn root_for(&self, download: &Download) -> Option<PathBuf> {
         match root_kind(download) {
             RootKind::Manga => Some(self.engine_root()),
-            RootKind::Anime => self.anime_engine_root.clone(),
+            RootKind::Anime => self.anime_engine_root(),
             RootKind::Cache => self.cache_root.clone(),
         }
     }
@@ -2662,7 +2807,7 @@ impl DownloadService {
     fn library_root_of(&self, kind: MediaKind) -> Option<PathBuf> {
         match RootKind::library(kind) {
             RootKind::Manga => Some(self.engine_root()),
-            RootKind::Anime => self.anime_engine_root.clone(),
+            RootKind::Anime => self.anime_engine_root(),
             RootKind::Cache => None,
         }
     }
@@ -2688,13 +2833,7 @@ impl DownloadService {
     /// [`DownloadError::RootInUse`] otherwise; nothing changes.
     pub fn set_engine_root(&self, root: PathBuf) -> Result<(), DownloadError> {
         let mut inner = self.lock();
-        let in_use = !inner.loaded
-            || inner.engine.is_some()
-            || inner
-                .rows
-                .values()
-                .any(|t| t.state() != DownloadState::Done);
-        if in_use {
+        if Self::roots_in_use(&inner) {
             return Err(DownloadError::RootInUse);
         }
         self.hooks.root_moved(&root);
@@ -2706,6 +2845,50 @@ impl DownloadService {
         inner.engine_error = None;
         // The strays stay in the folder before, which is no longer read.
         inner.strays.clear();
+        Ok(())
+    }
+
+    /// Whether an engine root may not move now: until the downloads
+    /// are loaded, while the engine runs, and while any download is not
+    /// done, so no download ever loses the root it lives in.
+    fn roots_in_use(inner: &Inner) -> bool {
+        !inner.loaded
+            || inner.engine.is_some()
+            || inner
+                .rows
+                .values()
+                .any(|t| t.state() != DownloadState::Done)
+    }
+
+    /// The anime engine root in use, if anime has a folder.
+    #[must_use]
+    pub fn anime_engine_root(&self) -> Option<PathBuf> {
+        self.anime_engine_root
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Moves the anime engine root to `root`, for the downloads started
+    /// from now on, when the anime folder changes: under the same rule
+    /// as [`DownloadService::set_engine_root`].
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::RootInUse`] while a root may not move; nothing
+    /// changes.
+    pub fn set_anime_engine_root(&self, root: PathBuf) -> Result<(), DownloadError> {
+        let mut inner = self.lock();
+        if Self::roots_in_use(&inner) {
+            return Err(DownloadError::RootInUse);
+        }
+        self.hooks.anime_root_moved(&root);
+        *self
+            .anime_engine_root
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(root);
+        inner.folder_unavailable = false;
+        inner.engine_error = None;
         Ok(())
     }
 

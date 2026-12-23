@@ -32,7 +32,8 @@ use super::{
         header::EntryHeader,
         host::{self as entry_host, OpenEntryDialog},
     },
-    episode_list::{self, Item as ListItem, Row as ListRow, State},
+    episode_list::{self, Item as ListItem, Play, Row as ListRow, State},
+    episode_rows::{self, InCache, Live, Note, OnDisk},
     icons::{Icon, icon},
     kind_badge,
     layout::{self, ContentBox, page_row},
@@ -48,11 +49,12 @@ use crate::{
     nav::{MediaKind, Route, WorkKey},
     scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
-        Changed, Services,
+        Changed, PlayerState, Services,
         library::{self, Item},
-        model::{self, ChapterRow},
+        model::{self, CachedEpisode, ChapterRow},
+        playback::{Episode as Playing, PlaybackError},
     },
-    theme::Theme,
+    theme::{Theme, with_alpha},
 };
 
 /// Most episode rows drawn for a work with nothing on disk.
@@ -82,6 +84,57 @@ pub fn chapter_label(r: &ChapterRow, cx: &gpui::App) -> SharedString {
             .map_or_else(SharedString::default, |n| {
                 n.to_string_lossy().into_owned().into()
             }),
+    }
+}
+
+/// "Episode 12", or the file's name: how an episode on disk is named in
+/// its own row.
+pub fn episode_label(r: &ChapterRow, cx: &gpui::App) -> SharedString {
+    match r.chapter.number {
+        Some(n) => {
+            let mut args = FluentArgs::new();
+            args.set("number", n.to_string());
+            cx.t_args("work-episode", &args)
+        }
+        None => chapter_label(r, cx),
+    }
+}
+
+/// What the header's Play names: the episode, and the time it resumes at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeaderPlay {
+    /// The episode's number.
+    pub number: u32,
+    /// Where it resumes, in seconds, when partly watched.
+    pub resume: Option<u64>,
+}
+
+/// The header's Play: the next row's, when it has one and a number.
+#[must_use]
+pub fn header_play(rows: &[ListItem]) -> Option<(Play, HeaderPlay)> {
+    let row = episode_list::next_index(rows).and_then(|ix| rows[ix].row())?;
+    let play = row.watch.play?;
+    let number = row.number?;
+    let resume = row.watch.resume.and(row.watch.at_secs);
+    Some((play, HeaderPlay { number, resume }))
+}
+
+/// A row's note in words.
+fn note_text(note: Note, cx: &gpui::App) -> SharedString {
+    let mut args = FluentArgs::new();
+    match note {
+        Note::Next { secs } => {
+            args.set("time", clock(secs));
+            cx.t_args("work-row-next-at", &args)
+        }
+        Note::Cached => cx.t("work-row-cached"),
+        Note::Streaming { received: None } => cx.t("work-row-streaming"),
+        Note::Streaming {
+            received: Some(pct),
+        } => {
+            args.set("percent", pct);
+            cx.t_args("work-row-streaming-at", &args)
+        }
     }
 }
 
@@ -130,6 +183,7 @@ pub fn chapter_items(
             state,
             note,
             chapter: Some(r.chapter.id),
+            watch: episode_list::Watch::default(),
         })
     };
     if !by_volume || rows.iter().all(|r| r.volume.is_none()) {
@@ -205,6 +259,7 @@ pub fn episode_items(total: u32, watched: u32, cx: &gpui::App) -> Vec<ListItem> 
                 state,
                 note: None,
                 chapter: None,
+                watch: episode_list::Watch::default(),
             })
         })
         .collect()
@@ -221,6 +276,13 @@ pub fn tracker_items(rows: &[details::Row], kind: MediaKind, cx: &gpui::App) -> 
         .map(|r| details::list_item(r, kind, cx))
         .collect()
 }
+
+/// A work's chapters on disk, with where playback of each episode
+/// stopped.
+type ChaptersRead = (
+    Vec<ChapterRow>,
+    BTreeMap<domain::ids::ChapterId, domain::playback::EpisodeProgress>,
+);
 
 /// The page.
 pub struct WorkView {
@@ -260,6 +322,156 @@ pub struct WorkView {
     entry_header: Entity<EntryHeader>,
     /// "Find volumes", which takes focus back when its panel closes.
     find_focus: gpui::FocusHandle,
+    /// Where playback of each episode on disk stopped.
+    playback: BTreeMap<domain::ids::ChapterId, domain::playback::EpisodeProgress>,
+    /// The work's episodes in the stream cache, and the downloads they
+    /// were read from.
+    cached: Vec<CachedEpisode>,
+    cached_from: Option<Vec<u64>>,
+    cache_load: Option<Task<()>>,
+    /// What plays now, as the rows last showed it.
+    live: Option<Live>,
+    /// Whether Play was asked for on this page, and how it went: the list
+    /// says why it failed.
+    asked: Asked,
+}
+
+/// Play asked for on a work page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// Not since the page opened.
+    Not,
+    /// It was, of the player.
+    Played,
+    /// There was no mpv to play with.
+    NoMpv,
+}
+
+/// Play on a work page found no usable mpv: the root shows what to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MpvNeeded;
+
+/// Play on a work page plays a file on disk or a cached stream: a
+/// one-click Play still picking on its own gives way to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayingHere;
+
+/// What "Find episodes" searches for, for an anime with an entry on
+/// the tracker: its titles there, and the entry its releases are placed
+/// on; by hand, for no episode yet, and from no control. A download of
+/// anime goes to a tracker entry, so a work only on disk has none.
+pub(crate) fn find_episodes_request(
+    item: &Item,
+    services: &crate::services::Services,
+) -> Option<super::find_episodes::OpenFindEpisodes> {
+    use crate::services::match_titles::MatchTitles;
+    if item.tab != MediaKind::Anime {
+        return None;
+    }
+    let remote = item.remote?;
+    let titles = item
+        .entry
+        .as_ref()
+        .map(|e| MatchTitles::of(&e.media))
+        .filter(|t| !t.is_empty())
+        .or_else(|| services.match_titles(remote))
+        .filter(|t| !t.is_empty())?;
+    Some(super::find_episodes::OpenFindEpisodes {
+        title: item.title.clone(),
+        titles,
+        local: item.local.as_ref().map(|w| w.work.id),
+        remote: Some(remote),
+        format: None,
+        episodes: item.entry.as_ref().and_then(|e| e.media.episodes),
+        episode: None,
+        unsure: None,
+        auto: None,
+        from: None,
+    })
+}
+
+/// How one-click Play picks a release: what Settings → Player keeps,
+/// its subtitle languages following the UI language until set.
+fn play_prefs(cx: &gpui::App) -> crate::feeds::find::anime::play::PlayPrefs {
+    crate::prefs::Prefs::play_prefs(cx)
+}
+
+/// "12:40", or "1:02:05" past the hour: a saved position, `secs` in.
+#[must_use]
+pub fn clock(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// What the player plays now, as a row shows it: its file or cached
+/// stream, how far it got and, for a stream, how much has arrived.
+#[must_use]
+pub fn live_of(
+    now: Option<&crate::services::playback::NowPlaying>,
+    downloads: &[crate::services::activity::Download],
+) -> Option<Live> {
+    let now = now?;
+    let play = match now.episode? {
+        Playing::Chapter(id) => Play::Chapter(id),
+        Playing::Streamed { download, file } => Play::Cached { download, file },
+    };
+    let at = match (now.snapshot.position, now.snapshot.duration) {
+        (Some(p), Some(d)) if d.as_secs() > 0.0 => {
+            let t = (p.as_secs() / d.as_secs()).clamp(0.0, 1.0) * 1000.0;
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped to 0..=1000 first"
+            )]
+            let t = t as u16;
+            Some(t)
+        }
+        _ => None,
+    };
+    let received = match play {
+        Play::Cached { download, .. } => downloads
+            .iter()
+            .find(|d| i64::try_from(d.id).ok() == Some(download.raw()))
+            .map(|d| {
+                let pct = (d.progress.clamp(0.0, 1.0) * 100.0).floor();
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped to 0..=100 first"
+                )]
+                let pct = pct as u8;
+                pct
+            }),
+        _ => None,
+    };
+    Some(Live { play, at, received })
+}
+
+/// The downloads among `downloads` that the page of the tracker's entry
+/// `remote` shows episodes of, by id: those picked for it, and those
+/// its cached episodes are in (`cached`), as a batch picked for another
+/// season with this season's episodes in it. When they change, its
+/// cached episodes are read again.
+#[must_use]
+pub fn downloads_of(
+    downloads: &[crate::services::activity::Download],
+    remote: tracker::sync::WorkKey,
+    cached: &[CachedEpisode],
+) -> Vec<u64> {
+    downloads
+        .iter()
+        .filter(|d| {
+            d.remote == Some(remote)
+                || cached
+                    .iter()
+                    .any(|c| u64::try_from(c.download.raw()).ok() == Some(d.id))
+        })
+        .map(|d| d.id)
+        .collect()
 }
 
 impl TrackedHost for WorkView {
@@ -294,6 +506,9 @@ impl EventEmitter<OpenEntryDialog> for WorkView {}
 impl EventEmitter<Back> for WorkView {}
 impl EventEmitter<ReadChapter> for WorkView {}
 impl EventEmitter<super::find_volumes::OpenFindVolumes> for WorkView {}
+impl EventEmitter<super::find_episodes::OpenFindEpisodes> for WorkView {}
+impl EventEmitter<MpvNeeded> for WorkView {}
+impl EventEmitter<PlayingHere> for WorkView {}
 
 impl WorkView {
     /// A page with nothing open.
@@ -315,6 +530,12 @@ impl WorkView {
                 this.refresh_item(cx);
                 this.reload(cx);
                 this.sync_tracked(false, cx);
+                this.read_cached(true, cx);
+            }
+            // What plays, the downloads or why Play failed: the rows may
+            // change.
+            if *changed == Changed::Status {
+                this.follow_playback(cx);
             }
             // A sign-in, sign-out or another account may change what the
             // tracker's part may show: read it again under the new session.
@@ -353,7 +574,70 @@ impl WorkView {
             #[cfg(test)]
             inline_reads: false,
             find_focus: cx.focus_handle().tab_stop(true),
+            playback: BTreeMap::new(),
+            cached: Vec::new(),
+            cached_from: None,
+            cache_load: None,
+            live: None,
+            asked: Asked::Not,
         }
+    }
+
+    /// Follows the player: the row of what plays shows how far it got,
+    /// and when another episode plays or playback ends, the positions
+    /// saved and the watched episodes are read again (G6, G8).
+    fn follow_playback(&mut self, cx: &mut Context<Self>) {
+        let s = self.services.read(cx);
+        let live = live_of(s.now_playing(), s.downloads());
+        if live != self.live {
+            let moved = live.map(|l| l.play) != self.live.map(|l| l.play);
+            self.live = live;
+            self.rows = None;
+            if moved {
+                self.reload(cx);
+                self.read_cached(true, cx);
+            }
+        }
+        self.read_cached(false, cx);
+    }
+
+    /// Reads the work's episodes in the stream cache off the UI thread:
+    /// when its cached downloads changed, or `again`.
+    fn read_cached(&mut self, again: bool, cx: &mut Context<Self>) {
+        let remote = self
+            .item
+            .as_ref()
+            .filter(|i| i.tab == MediaKind::Anime)
+            .and_then(|i| i.remote);
+        let s = self.services.read(cx);
+        let (Some(remote), Some(store)) = (remote, s.store().cloned()) else {
+            self.cached.clear();
+            self.cached_from = None;
+            return;
+        };
+        let ids = downloads_of(s.downloads(), remote, &self.cached);
+        if !again && self.cached_from.as_ref() == Some(&ids) {
+            return;
+        }
+        self.cached_from = Some(ids);
+        let id = remote.id;
+        #[cfg(test)]
+        if self.inline_reads {
+            self.cached = model::load_cached(&store, id);
+            self.rows = None;
+            return;
+        }
+        let read = cx
+            .background_executor()
+            .spawn(async move { model::load_cached(&store, id) });
+        self.cache_load = Some(cx.spawn(async move |this, cx| {
+            let cached = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.cached = cached;
+                this.rows = None;
+                cx.notify();
+            });
+        }));
     }
 
     /// The focus handle of "Find volumes", for tests.
@@ -367,6 +651,9 @@ impl WorkView {
         if self.key != Some(key) {
             self.key = Some(key);
             self.chapters.clear();
+            self.playback.clear();
+            self.cached_from = None;
+            self.asked = Asked::Not;
             self.by_volume = true;
             self.scroll.handle().set_offset(gpui::Point::default());
             self.tracked.nav().reset();
@@ -375,6 +662,8 @@ impl WorkView {
         self.refresh_item(cx);
         self.reload(cx);
         self.sync_tracked(true, cx);
+        self.read_cached(false, cx);
+        self.follow_playback(cx);
         cx.notify();
     }
 
@@ -382,9 +671,14 @@ impl WorkView {
     /// as the user does when `navigated`, else as the lists or the library
     /// changed, which never asks again for a page that failed.
     fn sync_tracked(&mut self, navigated: bool, cx: &mut Context<Self>) {
-        // On disk, the Episodes tab is the files: no schedule to read.
+        // On disk, a manga's Chapters tab is the files: no schedule to
+        // read. An anime's lists every episode, on disk or not.
         let on_disk = self.item.as_ref().is_some_and(|i| i.local.is_some());
-        self.tracked.want_episodes(!on_disk);
+        let anime = self
+            .item
+            .as_ref()
+            .is_some_and(|i| i.tab == MediaKind::Anime);
+        self.tracked.want_episodes(!on_disk || anime);
         // A work on disk opens on its own chapters.
         self.tracked.set_first_tab(if on_disk {
             Tab::Episodes
@@ -472,6 +766,7 @@ impl WorkView {
         if local != self.chapters_of {
             self.chapters_of = local;
             self.chapters.clear();
+            self.playback.clear();
             self.rows = None;
             self.load = None;
         }
@@ -480,16 +775,27 @@ impl WorkView {
             return;
         };
         self.loading = true;
+        let anime = self
+            .item
+            .as_ref()
+            .is_some_and(|i| i.tab == MediaKind::Anime);
+        let read_all = move || {
+            let rows = model::load_chapters(&store, id)?;
+            let playback = if anime {
+                model::load_episode_progress(&store, &rows)?
+            } else {
+                BTreeMap::new()
+            };
+            Ok((rows, playback))
+        };
         #[cfg(test)]
         if self.inline_reads {
             self.load = None;
-            let rows = model::load_chapters(&store, id);
+            let rows = read_all();
             self.chapters_read(id, rows, cx);
             return;
         }
-        let read = cx
-            .background_executor()
-            .spawn(async move { model::load_chapters(&store, id) });
+        let read = cx.background_executor().spawn(async move { read_all() });
         self.load = Some(cx.spawn(async move |this, cx| {
             let rows = read.await;
             let _ = this.update(cx, |this, cx| this.chapters_read(id, rows, cx));
@@ -501,7 +807,7 @@ impl WorkView {
     fn chapters_read(
         &mut self,
         id: domain::ids::WorkId,
-        rows: storage::Result<Vec<ChapterRow>>,
+        rows: storage::Result<ChaptersRead>,
         cx: &mut Context<Self>,
     ) {
         if self.local_id() != Some(id) {
@@ -509,8 +815,9 @@ impl WorkView {
         }
         self.loading = false;
         match rows {
-            Ok(rows) => {
+            Ok((rows, playback)) => {
                 self.chapters = rows;
+                self.playback = playback;
                 self.rows = None;
             }
             Err(e) => tracing::warn!("cannot read the chapters: {e}"),
@@ -552,10 +859,11 @@ impl WorkView {
         {
             return Rc::clone(rows);
         }
+        let anime = item.tab == MediaKind::Anime;
         let tracker_rows = self
             .tracked
             .details()
-            .filter(|_| item.local.is_none() && item.remote.is_some())
+            .filter(|_| (item.local.is_none() || anime) && item.remote.is_some())
             .and_then(|d| {
                 let episodes = self.tracked.sections().map(|s| &s.episodes);
                 match (item.tab, episodes) {
@@ -572,7 +880,9 @@ impl WorkView {
                 }
             })
             .filter(|rows| !rows.is_empty());
-        let rows = Rc::new(if item.local.is_some() {
+        let rows = Rc::new(if anime {
+            self.anime_items(item, tracker_rows.as_deref(), cx)
+        } else if item.local.is_some() {
             chapter_items(&self.chapters, item.progress, self.by_volume, cx)
         } else if let Some(rows) = tracker_rows {
             tracker_items(&rows, item.tab, cx)
@@ -585,6 +895,75 @@ impl WorkView {
         self.rows = Some((language, Rc::clone(&rows)));
         self.regrouped += 1;
         rows
+    }
+
+    /// An anime's rows: the tracker's (else 1 to its count) with the
+    /// files on disk, the episodes in the stream cache and what plays
+    /// ([`episode_rows`]).
+    fn anime_items(
+        &self,
+        item: &Item,
+        tracker_rows: Option<&[details::Row]>,
+        cx: &gpui::App,
+    ) -> Vec<ListItem> {
+        let base = match tracker_rows {
+            Some(rows) => tracker_items(rows, item.tab, cx),
+            None => item
+                .total
+                .map_or_default(|t| episode_items(t, item.progress, cx)),
+        };
+        let base = base
+            .into_iter()
+            .filter_map(|i| match i {
+                ListItem::Row(r) => Some(r),
+                ListItem::Heading(_) => None,
+            })
+            .collect();
+        let disk: Vec<OnDisk> = self
+            .chapters
+            .iter()
+            .map(|r| {
+                let played = self.playback.get(&r.chapter.id);
+                // A whole episode only: 5.5, a recap, is not episode 5,
+                // and gets a row of its own.
+                let number = r
+                    .chapter
+                    .number
+                    .map(domain::library::Number::floor)
+                    .filter(|&n| domain::library::Number::whole(n) == r.chapter.number);
+                OnDisk {
+                    chapter: r.chapter.id,
+                    number,
+                    shown: r
+                        .chapter
+                        .number
+                        .map_or_else(SharedString::default, |n| n.to_string().into()),
+                    title: episode_label(r, cx),
+                    watched: r.progress.is_some_and(|p| p.completed)
+                        || played.is_some_and(|p| p.watched.is_some()),
+                    position: played.and_then(|p| p.position),
+                }
+            })
+            .collect();
+        let cache: Vec<InCache> = self
+            .cached
+            .iter()
+            .map(|c| InCache {
+                download: c.download,
+                file: c.file,
+                number: c.number,
+                watched: c.playback.is_some_and(|p| p.watched.is_some()),
+                position: c.playback.and_then(|p| p.position),
+            })
+            .collect();
+        let facts = episode_rows::Facts {
+            base,
+            disk: &disk,
+            cache: &cache,
+            live: self.live,
+            remote: self.find_episodes_request(item, cx).is_some(),
+        };
+        episode_rows::episode_rows(facts, &|note| note_text(note, cx))
     }
 
     fn meta(item: &Item, cx: &gpui::App) -> SharedString {
@@ -685,6 +1064,75 @@ impl WorkView {
             })
     }
 
+    /// The header's "Play episode N" or "Continue episode N", for an
+    /// anime with a next episode to play.
+    fn header_play_button(
+        item: &Item,
+        rows: &[ListItem],
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let theme = Theme::get(cx).clone();
+        (item.tab == MediaKind::Anime)
+            .then(|| header_play(rows))
+            .flatten()
+            .map(|(play, label)| {
+                let mut a = FluentArgs::new();
+                a.set("number", label.number);
+                let text = cx.t_args(
+                    if label.resume.is_some() {
+                        "work-continue-episode"
+                    } else {
+                        "work-play-episode"
+                    },
+                    &a,
+                );
+                action_button(
+                    "work-play",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme.spacing.sm)
+                        .child(icon(Icon::Play, 16.0, theme.colors.on_accent))
+                        .child(text)
+                        .children(label.resume.map(|secs| {
+                            div()
+                                .text_color(with_alpha(theme.colors.on_accent, 0.75))
+                                .child(clock(secs))
+                        })),
+                    ButtonKind::Primary,
+                    cx,
+                )
+                .debug_selector(|| "work-play".into())
+                .on_click(cx.listener(move |this, _, _, cx| this.play(play, cx)))
+            })
+    }
+
+    /// "Find episodes", for an anime with an entry on the tracker; the
+    /// `primary` button when there is no episode left to play.
+    fn find_episodes_button(
+        &self,
+        item: &Item,
+        primary: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let find_kind = if primary {
+            ButtonKind::Primary
+        } else {
+            ButtonKind::Secondary
+        };
+        self.find_episodes_request(item, cx).map(|open| {
+            action_button(
+                "work-find-episodes",
+                cx.t("work-find-episodes"),
+                find_kind,
+                cx,
+            )
+            .debug_selector(|| "work-find-episodes".into())
+            .track_focus(&self.find_focus)
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(open.clone())))
+        })
+    }
+
     /// The header's details; `synopsis` goes under the title.
     fn info(
         &self,
@@ -692,10 +1140,12 @@ impl WorkView {
         header: Header,
         width: Pixels,
         synopsis: Option<AnyElement>,
+        rows: &[ListItem],
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let key = item.key;
+        let play_button = Self::header_play_button(item, rows, cx);
         let can_continue = item.local.is_some() && item.tab == MediaKind::Manga;
         // A work the tracker knows has its entry's controls; one only on
         // disk, its status alone.
@@ -749,6 +1199,8 @@ impl WorkView {
             .track_focus(&self.find_focus)
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(open.clone())))
         });
+        let primary = play_button.is_none() && item.tab == MediaKind::Anime;
+        let find_episodes = self.find_episodes_button(item, primary, cx);
         div()
             .flex()
             .flex_col()
@@ -777,7 +1229,9 @@ impl WorkView {
                     .gap(theme.spacing.md)
                     .mt(theme.spacing.xs)
                     .children(continue_button)
+                    .children(play_button)
                     .children(find_button)
+                    .children(find_episodes)
                     .children(status),
             )
             .children(controls)
@@ -820,6 +1274,20 @@ impl WorkView {
             remote: item.remote,
             from: Some(self.find_focus.clone()),
         })
+    }
+
+    /// What "Find episodes" searches for, for an anime with an entry on
+    /// the tracker: its titles there, and the entry its releases are
+    /// placed on. A download of anime goes to a tracker entry, so a work
+    /// only on disk has none.
+    fn find_episodes_request(
+        &self,
+        item: &Item,
+        cx: &gpui::App,
+    ) -> Option<super::find_episodes::OpenFindEpisodes> {
+        let mut open = find_episodes_request(item, self.services.read(cx))?;
+        open.from = Some(self.find_focus.clone());
+        Some(open)
     }
 
     /// The section's heading row, then its list with the list's tools;
@@ -886,6 +1354,11 @@ impl WorkView {
             ))
         } else {
             let open = Self::chapter_opener(item, cx);
+            let (play, find) = if anime {
+                (Some(Self::row_player(cx)), Some(Self::row_finder(cx)))
+            } else {
+                (None, None)
+            };
             // Brought into view once the header is settled: the tracker's
             // synopsis, still to come, would push the list down after it.
             let settling = matches!(self.tracked.state(), remote_work::PageState::Loading);
@@ -902,13 +1375,168 @@ impl WorkView {
                     reveal: self.tracked.reveal(),
                     settling,
                     open,
+                    play,
+                    find,
                 },
                 self.tracked.nav(),
                 cx,
             );
-            body.children(parts.tools).child(parts.list)
+            body.children(self.play_notice(cx))
+                .children(parts.tools)
+                .child(parts.list)
         };
         [heading, body.into_any_element()]
+    }
+
+    /// Why Play asked for on this page could not play, as a line over
+    /// the list: no mpv, or what failed.
+    fn play_notice(&self, cx: &gpui::App) -> Option<AnyElement> {
+        let key = if self.asked == Asked::NoMpv {
+            "work-mpv-needed"
+        } else {
+            match self
+                .services
+                .read(cx)
+                .play_failed()
+                .filter(|_| self.asked == Asked::Played)?
+            {
+                PlaybackError::NotFound => "work-play-failed-not-found",
+                PlaybackError::NotPlayable => "work-play-failed-not-playable",
+                PlaybackError::Player => "work-play-failed-player",
+                PlaybackError::Store => "work-play-failed-store",
+                PlaybackError::Stream(_) | PlaybackError::Replaced => "work-play-failed-stream",
+            }
+        };
+        let theme = Theme::get(cx);
+        Some(
+            div()
+                .debug_selector(|| "work-play-notice".into())
+                .flex()
+                .items_center()
+                .gap(theme.spacing.sm)
+                .text_size(theme.text.caption)
+                .text_color(theme.colors.error)
+                .child(icon(Icon::Alert, 16.0, theme.colors.error))
+                .child(cx.t(key))
+                .into_any_element(),
+        )
+    }
+
+    /// Plays from a row.
+    fn row_player(cx: &Context<Self>) -> episode_list::PlayRow {
+        let view = cx.weak_entity();
+        Rc::new(move |play, cx| {
+            let _ = view.update(cx, |this, cx| this.play(play, cx));
+        })
+    }
+
+    /// Finds releases from a row.
+    fn row_finder(cx: &Context<Self>) -> episode_list::FindRow {
+        let view = cx.weak_entity();
+        Rc::new(move |n, cx| {
+            let _ = view.update(cx, |this, cx| this.find_episode(n, false, cx));
+        })
+    }
+
+    /// The number of the row that plays `play`, in the rows last built.
+    fn number_of(&self, play: Play) -> Option<u32> {
+        let (_, rows) = self.rows.as_ref()?;
+        rows.iter()
+            .find_map(|i| i.row().filter(|r| r.watch.play == Some(play)))
+            .and_then(|r| r.number)
+    }
+
+    /// What the player names an episode: "Example Anime · Episode 4".
+    fn play_title(&self, play: Play, cx: &gpui::App) -> String {
+        let work = self.item.as_ref().map_or_default(|i| i.title.clone());
+        match self.number_of(play) {
+            Some(n) => {
+                let mut args = FluentArgs::new();
+                args.set("number", n);
+                format!("{work} · {}", cx.t_args("work-episode", &args))
+            }
+            None => work,
+        }
+    }
+
+    /// Play, from a row or the header: the file on disk or the cached
+    /// stream plays; an episode not on disk gets a release picked and
+    /// streamed (one-click Play), or the release list when "Always let me
+    /// choose" is on. With no mpv ready, mpv is looked for again and the
+    /// play goes ahead once it is found; when it is not, it says so.
+    pub fn play(&mut self, play: Play, cx: &mut Context<Self>) {
+        let ready = matches!(
+            self.services.read(cx).player_state(),
+            PlayerState::Ready { .. }
+        );
+        if !ready {
+            let page = cx.weak_entity();
+            let waits = self.services.update(cx, |s, cx| {
+                s.check_player_for_play(
+                    move |found, cx| {
+                        let _ = page.update(cx, |this, cx| {
+                            if found {
+                                this.play(play, cx);
+                            } else {
+                                this.no_mpv(cx);
+                            }
+                        });
+                    },
+                    cx,
+                )
+            });
+            if !waits {
+                self.no_mpv(cx);
+            }
+            return;
+        }
+        self.asked = Asked::Played;
+        let title = self.play_title(play, cx);
+        if !matches!(play, Play::Episode(_)) {
+            cx.emit(PlayingHere);
+        }
+        match play {
+            Play::Chapter(chapter) => {
+                self.services
+                    .update(cx, |s, cx| s.play_chapter(chapter, title, cx));
+            }
+            Play::Cached { download, file } => {
+                let companions = self
+                    .cached
+                    .iter()
+                    .find(|c| c.download == download && c.file == file)
+                    .map_or_default(|c| c.companions.clone());
+                let file = usize::try_from(file).unwrap_or(usize::MAX);
+                self.services.update(cx, |s, cx| {
+                    s.play_stream(download, file, companions, title, None, cx);
+                });
+            }
+            Play::Episode(n) => self.find_episode(n, true, cx),
+        }
+        cx.notify();
+    }
+
+    /// Play found no mpv to start: the dialog says what to do.
+    fn no_mpv(&mut self, cx: &mut Context<Self>) {
+        self.asked = Asked::NoMpv;
+        cx.emit(MpvNeeded);
+        cx.notify();
+    }
+
+    /// Opens "Find episodes" narrowed to episode `n`; to `play` it, as
+    /// one-click Play, which picks on its own unless the user always
+    /// chooses.
+    fn find_episode(&mut self, n: u32, play: bool, cx: &mut Context<Self>) {
+        let Some(item) = self.item.clone() else {
+            return;
+        };
+        let Some(mut open) = self.find_episodes_request(&item, cx) else {
+            return;
+        };
+        open.episode = domain::episode::EpisodeNumber::whole(n);
+        let prefs = play_prefs(cx);
+        open.auto = (play && !prefs.always_choose).then_some(prefs);
+        cx.emit(open);
     }
 
     /// "N of M watched" (or read) beside the heading, when there are rows.
@@ -1079,7 +1707,7 @@ impl WorkView {
             cb.width
         };
         self.frames += 1;
-        let rows = if list_shown {
+        let rows = if list_shown || item.tab == MediaKind::Anime {
             self.list_rows(&item, cx)
         } else {
             Rc::new(Vec::new())
@@ -1099,7 +1727,14 @@ impl WorkView {
                 let width = details::synopsis_width(cb.width, header);
                 details::synopsis(text, width, &self.tracked, window, cx)
             });
-        let info = self.info(&item, header, header.info_width(cb.width), synopsis, cx);
+        let info = self.info(
+            &item,
+            header,
+            header.info_width(cb.width),
+            synopsis,
+            &rows,
+            cx,
+        );
         let page = page
             .child(work_header::banner_band(banner_art, back, cb, cx))
             .child(page_row(cb, work_header::top(header, cover_art, info, cx)));
@@ -1197,7 +1832,7 @@ impl WorkView {
 
     /// Whether the tracker's rows for the list are still on their way.
     fn tracker_rows_pending(&self, item: &Item) -> bool {
-        item.local.is_none()
+        (item.local.is_none() || self.chapters.is_empty())
             && item.tab == MediaKind::Anime
             && self.tabbed()
             && self

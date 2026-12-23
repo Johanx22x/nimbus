@@ -24,8 +24,10 @@ pub mod last_lists;
 pub mod library;
 pub mod match_titles;
 pub mod model;
+pub mod mpv;
 pub mod placement;
 pub mod playback;
+mod player_start;
 pub mod repack;
 pub mod scan;
 pub mod schedule;
@@ -43,7 +45,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -59,6 +61,9 @@ use activity::{Activity, Connectivity, Download, Network, SyncActivity};
 use airing::{AiringView, CatalogAiring, ScheduleScope, TimeWindow};
 use catalog::{Catalog, Runner};
 use model::{LocalSnapshot, RemoteSnapshot};
+pub use player_start::Recheck;
+#[cfg(test)]
+pub(crate) use player_start::fake as fake_player;
 use session::{SharedSession, TokenSource};
 use sync::{AddError, Engine, ListAdd, ListEdit, ListError, SyncStatus};
 use worker::{Command, Event};
@@ -133,44 +138,34 @@ fn write_progress(
     })
 }
 
-/// Finds mpv as `setup` says and makes playback ready on it, following
-/// its events into `events`.
-fn ready_player(
-    setup: PlayerSetup,
-    store: Store,
+/// The playback's sink, counting each save in
+/// [`Services::progress_saves`]: a report of the player after one may
+/// change what the screens show of the episode.
+struct Counted {
     sink: playback::SyncSink,
-    events: &async_channel::Sender<Event>,
-) -> PlayerState {
-    let binary = match player::process::MpvBinary::find(setup.mpv.as_deref()) {
-        Ok(binary) => binary,
-        Err(e) => {
-            tracing::info!("no usable mpv: {e}");
-            return PlayerState::Missing(e);
-        }
-    };
-    let version = binary.version();
-    let options = player::process::LaunchOptions::new(setup.runtime_dir, setup.screenshot_dir);
-    let player = match player::MpvPlayer::new(binary, options) {
-        Ok(player) => Arc::new(player) as Arc<dyn player::Player>,
-        Err(e) => {
-            tracing::error!("cannot start the player: {e}");
-            return PlayerState::Failed;
-        }
-    };
-    let playback = Arc::new(playback::Playback::new(
-        player,
-        store,
-        Arc::new(sink),
-        Arc::new(|| domain::time::Timestamp::from_system_time(std::time::SystemTime::now())),
-    ));
-    let report = events.clone();
-    if let Err(e) = playback.follow(move |now| {
-        let _ = report.send_blocking(Event::NowPlaying(Arc::new(now)));
-    }) {
-        tracing::error!("cannot follow the player: {e}");
-        return PlayerState::Failed;
+    saves: Arc<AtomicU64>,
+}
+
+impl playback::ProgressSink for Counted {
+    fn record(&self, episode: playback::Episode, progress: domain::playback::EpisodeProgress) {
+        self.sink.record(episode, progress);
+        self.saves.fetch_add(1, Ordering::Relaxed);
     }
-    PlayerState::Ready { version, playback }
+}
+
+/// Whether a play that ended in `error` is reported as failed: a
+/// stream another play replaced is not, as that play reports its own.
+fn reported(error: &playback::PlaybackError) -> bool {
+    !matches!(error, playback::PlaybackError::Replaced)
+}
+
+/// An episode asked to play, as a failure to play it is shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayAsked {
+    /// What it was to be titled, when the one asking knew.
+    pub title: Option<String>,
+    /// The download, for a stream.
+    pub stream: Option<domain::ids::DownloadId>,
 }
 
 /// Where the download engine keeps its torrents
@@ -193,7 +188,7 @@ pub struct DownloadFolders {
 }
 
 /// Where the player is looked for and runs ([`Services::start_playback`]).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayerSetup {
     /// The mpv binary the settings name; `None` looks on `PATH`.
     pub mpv: Option<PathBuf>,
@@ -201,6 +196,11 @@ pub struct PlayerSetup {
     pub runtime_dir: PathBuf,
     /// Screenshots taken with mpv's keys go here.
     pub screenshot_dir: PathBuf,
+    /// Hardware decoding where mpv knows it to be safe
+    /// (`player.hwdec`).
+    pub hwdec: bool,
+    /// "Use my mpv configuration" (`player.own_config`).
+    pub own_config: bool,
 }
 
 /// Whether episodes can be played.
@@ -215,6 +215,8 @@ pub enum PlayerState {
     Ready {
         /// Its release.
         version: player::process::Version,
+        /// Its absolute, canonical path.
+        path: PathBuf,
         /// Playback on it.
         playback: Arc<playback::Playback>,
     },
@@ -272,10 +274,50 @@ pub struct Services {
     playback: Option<Arc<playback::Playback>>,
     /// Whether mpv was found ([`Services::start_playback`]).
     player_state: PlayerState,
+    /// What Settings → Player last said about the player.
+    player_setup: Option<PlayerSetup>,
+    /// What the player on hand, or the look on its way, was made from:
+    /// once it differs from [`Services::player_setup`], it is made again.
+    player_made: Option<PlayerSetup>,
+    /// When the last look for mpv ended: looks the user did not ask for
+    /// keep [`player_start::RECHECK_GAP`] apart.
+    player_checked_at: Option<std::time::Instant>,
+    /// Finds mpv and makes the player on it; tests give a fake.
+    make_player: Arc<player_start::MakePlayer>,
+    /// A play asked for while mpv is looked for, played once it is found.
+    waiting_play: Option<player_start::WaitingPlay>,
+    /// The file the last look for mpv took, found or refused.
+    mpv_candidate: Option<PathBuf>,
+    /// Plays handed to playback off the UI thread that have not ended:
+    /// the playback knows of one only once it opened or is loading.
+    plays_in_flight: Arc<AtomicUsize>,
     /// What plays, as the player last reported it.
     now_playing: Option<Arc<playback::NowPlaying>>,
+    /// Reports of the player that kept the episode it plays, with no
+    /// save before them ([`Services::same_episode_reports`]).
+    same_episode_reports: u64,
+    /// Progress the player's episodes saved so far, counted by the
+    /// playback's sink as it writes; a report after one
+    /// is never a same-episode report, since what the screens show of
+    /// the episode moved.
+    progress_saves: Arc<AtomicU64>,
+    /// [`Services::progress_saves`] as the last report found it.
+    saves_seen: u64,
     /// Why the last episode asked for could not be played.
     play_failed: Option<Arc<playback::PlaybackError>>,
+    /// The last episode asked for: the bar names it if it fails.
+    play_asked: Option<PlayAsked>,
+    /// How many plays were asked for: a play still on its way gives way
+    /// to a later one.
+    plays: u64,
+    /// Why the last Keep failed.
+    keep_failed: Option<Arc<downloads::DownloadError>>,
+    /// What Settings → Player decides for playback, handed to it once it
+    /// is ready.
+    play_settings: playback::PlaySettings,
+    /// How many times Play found no mpv to start: the root opens the
+    /// "mpv needed" dialog as it goes up.
+    mpv_needed: u64,
     /// Quits the player when the app quits.
     player_quit: Option<gpui::Subscription>,
     /// Set while a connection check runs, so only one runs at a time.
@@ -351,6 +393,16 @@ pub enum AddBlocked {
 
 impl EventEmitter<Changed> for Services {}
 
+/// Counts a play off the UI thread until it ends: run, dropped unrun,
+/// or unwound by a panic.
+struct InFlightPlay(Arc<AtomicUsize>);
+
+impl Drop for InFlightPlay {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Lets the next connection check run once this one ends: run, dropped
 /// unrun, or unwound by a panic.
 struct ProbeDone(Arc<AtomicBool>);
@@ -394,8 +446,23 @@ impl Services {
             download_quit: None,
             playback: None,
             player_state: PlayerState::NotStarted,
+            player_setup: None,
+            player_made: None,
+            player_checked_at: None,
+            make_player: Arc::new(player_start::make_mpv),
+            waiting_play: None,
+            mpv_candidate: None,
+            plays_in_flight: Arc::default(),
             now_playing: None,
+            same_episode_reports: 0,
+            progress_saves: Arc::default(),
+            saves_seen: 0,
             play_failed: None,
+            play_asked: None,
+            plays: 0,
+            keep_failed: None,
+            play_settings: playback::PlaySettings::default(),
+            mpv_needed: 0,
             player_quit: None,
             probing: Arc::default(),
             revalidating: Arc::default(),
@@ -582,7 +649,9 @@ impl Services {
                 }
                 Changed::Status
             }
-            Event::Network => Changed::Status,
+            // MpvNeeded is counted as Play asks; its event only tells
+            // the observers.
+            Event::Network | Event::MpvNeeded => Changed::Status,
             Event::Downloads(downloads) => {
                 self.downloads = downloads;
                 Changed::Status
@@ -596,18 +665,24 @@ impl Services {
                 Changed::Library
             }
             Event::Player(state) => {
-                if let PlayerState::Ready { playback, .. } = &state {
-                    self.attach_playback(Arc::clone(playback), cx);
-                }
-                self.player_state = state;
+                self.take_player(state, cx);
+                Changed::Status
+            }
+            Event::MpvCandidate(candidate) => {
+                self.mpv_candidate = candidate;
                 Changed::Status
             }
             Event::NowPlaying(now) => {
-                self.now_playing = Some(now);
+                self.count_report(&now);
+                self.take_now_playing(now);
                 Changed::Status
             }
             Event::PlayFailed(error) => {
                 self.play_failed = Some(error);
+                Changed::Status
+            }
+            Event::KeepFailed(error) => {
+                self.keep_failed = Some(error);
                 Changed::Status
             }
             Event::AddRefused(refused) => {
@@ -625,6 +700,23 @@ impl Services {
             cx.emit(Changed::Library);
         }
         cx.notify();
+    }
+
+    /// Counts `now` among [`Services::same_episode_reports`] when it
+    /// keeps the episode that plays and no save came before it. The
+    /// playback writes before it reports, so a save is counted by the
+    /// time its report arrives.
+    fn count_report(&mut self, now: &playback::NowPlaying) {
+        let count = self.progress_saves.load(Ordering::Relaxed);
+        let saved = std::mem::replace(&mut self.saves_seen, count) != count;
+        if !saved
+            && self
+                .now_playing
+                .as_ref()
+                .is_some_and(|before| before.episode == now.episode)
+        {
+            self.same_episode_reports += 1;
+        }
     }
 
     /// Brings the lists' title language in line with the session's, and
@@ -1014,6 +1106,36 @@ impl Services {
         self.catalog = Some(catalog);
     }
 
+    /// Plays through `playback`, as if the player had started.
+    #[cfg(test)]
+    pub(crate) fn set_playback(&mut self, playback: Arc<playback::Playback>) {
+        self.playback = Some(playback);
+    }
+
+    /// Why the last episode did not play, as if the player said so.
+    #[cfg(test)]
+    pub(crate) fn set_play_failed(&mut self, error: playback::PlaybackError) {
+        self.play_failed = Some(Arc::new(error));
+    }
+
+    /// Streams and keeps through `service`, as if it had started.
+    #[cfg(test)]
+    pub(crate) fn set_download_service(&mut self, service: Arc<downloads::DownloadService>) {
+        self.download_service = Some(service);
+    }
+
+    /// `asked` was the last episode asked to play.
+    #[cfg(test)]
+    pub(crate) fn set_play_asked(&mut self, asked: PlayAsked) {
+        self.play_asked = Some(asked);
+    }
+
+    /// What plays, as if the player said so.
+    #[cfg(test)]
+    pub(crate) fn set_now_playing(&mut self, now: Option<playback::NowPlaying>) {
+        self.now_playing = now.map(Arc::new);
+    }
+
     /// The episodes of `scope` airing in `window`, earliest first.
     ///
     /// Answers at once from memory and never waits on the network, so a
@@ -1080,52 +1202,22 @@ impl Services {
         self.send(Command::ResolveConflict(Box::new(shown), keep));
     }
 
-    /// Looks for mpv off the UI thread and, when it is there, makes
-    /// playback ready on it: mpv itself starts when an episode is first
-    /// played. Its state arrives as [`Event::Player`], what plays as
-    /// [`Event::NowPlaying`]. Does nothing without a library database,
-    /// or when it already ran.
-    pub fn start_playback(&mut self, setup: PlayerSetup) {
-        if !matches!(self.player_state, PlayerState::NotStarted) {
+    /// Takes what Settings → Player decides, for playback now or once it
+    /// is ready.
+    pub fn set_play_settings(&mut self, settings: playback::PlaySettings) {
+        if settings == self.play_settings {
             return;
         }
-        let (Some(store), Some(events)) = (self.store.clone(), self.events.clone()) else {
-            return;
-        };
-        self.player_state = PlayerState::Checking;
-        let sink = playback::SyncSink {
-            store: store.clone(),
-            key: self.tracker_key.clone(),
-            signed: self.signed.clone(),
-            image_hosts: tracker::DEFAULT_IMAGE_HOSTS,
-            sync: self.sync.clone(),
-        };
-        let spawned = std::thread::Builder::new()
-            .name("player-start".into())
-            .spawn(move || {
-                let state = ready_player(setup, store, sink, &events);
-                let _ = events.send_blocking(Event::Player(state));
-            });
-        if let Err(e) = spawned {
-            tracing::error!("cannot look for the player: {e}");
-            self.player_state = PlayerState::Failed;
+        if let Some(playback) = &self.playback {
+            playback.set_settings(settings.clone());
         }
+        self.play_settings = settings;
     }
 
-    /// Playback found its player: streams come from the download
-    /// service, and the player quits with the app.
-    fn attach_playback(&mut self, playback: Arc<playback::Playback>, cx: &mut Context<Self>) {
-        if let Some(service) = &self.download_service {
-            playback.set_streams(Arc::clone(service) as Arc<dyn playback::Streams>);
-        }
-        self.player_quit = Some(cx.on_app_quit({
-            let playback = Arc::clone(&playback);
-            move |_, _| {
-                playback.quit();
-                async {}
-            }
-        }));
-        self.playback = Some(playback);
+    /// How many times Play found no mpv to start.
+    #[must_use]
+    pub fn mpv_needed(&self) -> u64 {
+        self.mpv_needed
     }
 
     /// Whether episodes can be played.
@@ -1140,34 +1232,152 @@ impl Services {
         self.now_playing.as_deref()
     }
 
+    /// How many reports of the player kept the episode it plays and came
+    /// after no save of its progress: where it is in it, four times a
+    /// second while it plays, or its state. Each brings a
+    /// [`Changed::Status`]; a screen that shows nothing of those, only
+    /// the progress saved (every few seconds, on a pause, a seek, the
+    /// end), skips the ones that came with this count moving.
+    #[must_use]
+    pub fn same_episode_reports(&self) -> u64 {
+        self.same_episode_reports
+    }
+
+    /// Counts a save of the player's progress, as its sink does.
+    #[cfg(test)]
+    pub(crate) fn count_progress_save(&self) {
+        self.progress_saves.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Why the last episode asked for could not be played, if it could not.
     #[must_use]
     pub fn play_failed(&self) -> Option<&playback::PlaybackError> {
         self.play_failed.as_deref()
     }
 
+    /// [`Services::play_failed`] as reported, with what was asked for:
+    /// each failure is its own `Arc`, so one dismissed can be told from
+    /// the next.
+    #[must_use]
+    pub fn play_failure(&self) -> Option<(&Arc<playback::PlaybackError>, Option<&PlayAsked>)> {
+        self.play_failed
+            .as_ref()
+            .map(|e| (e, self.play_asked.as_ref()))
+    }
+
+    /// What plays now, as the playback service reports it. A failed
+    /// Keep was of the episode before: it does not stand over another.
+    fn take_now_playing(&mut self, now: Arc<playback::NowPlaying>) {
+        let before = self.now_playing.as_ref().and_then(|n| n.episode);
+        if now.episode.is_some() && now.episode != before {
+            self.keep_failed = None;
+        }
+        self.now_playing = Some(now);
+    }
+
+    /// How many plays were asked for so far: one asked for since a
+    /// stream started replaces it, which fails unreported.
+    #[must_use]
+    pub fn plays(&self) -> u64 {
+        self.plays
+    }
+
+    /// Why the last Keep failed, if it did; each failure its own `Arc`.
+    #[must_use]
+    pub fn keep_failed(&self) -> Option<&Arc<downloads::DownloadError>> {
+        self.keep_failed.as_ref()
+    }
+
     /// Plays `chapter`, an episode of the library, shown as `title`, on a
     /// background thread. A failure arrives as [`Event::PlayFailed`].
     pub fn play_chapter(&mut self, chapter: ChapterId, title: String, cx: &App) {
+        self.play_asked = Some(PlayAsked {
+            title: Some(title.clone()),
+            stream: None,
+        });
         self.play(cx, move |p| p.play_chapter(chapter, &title).map(drop));
     }
 
     /// Streams video `file` of `download` with `companions`, shown as
     /// `title`, on a background thread: it may wait up to
-    /// [`playback::FIRST_BYTES_TIMEOUT`] for the first bytes. A failure
-    /// arrives as [`Event::PlayFailed`].
+    /// [`playback::FIRST_BYTES_TIMEOUT`] for the first bytes. `release`
+    /// is the release picked, for the bar's pick line. A failure arrives
+    /// as [`Event::PlayFailed`].
     pub fn play_stream(
         &mut self,
         download: domain::ids::DownloadId,
         file: usize,
         companions: Vec<playback::StreamedCompanion>,
         title: String,
+        release: Option<playback::Release>,
         cx: &App,
     ) {
-        self.play(cx, move |p| {
-            p.play_stream(download, file, &companions, &title, &torrent::Cancel::new())
-                .map(drop)
+        self.play_asked = Some(PlayAsked {
+            title: Some(title.clone()),
+            stream: Some(download),
         });
+        self.play(cx, move |p| {
+            p.play_stream(
+                download,
+                file,
+                &companions,
+                &title,
+                release,
+                &torrent::Cancel::new(),
+            )
+            .map(drop)
+        });
+    }
+
+    /// Plays the episode of the library after the one playing, on a
+    /// background thread.
+    pub fn play_next(&mut self, cx: &App) {
+        self.play_asked = Some(PlayAsked {
+            title: None,
+            stream: None,
+        });
+        self.play(cx, |p| p.play_next().map(drop));
+    }
+
+    /// Moves the cached episode playing to the library, on a background
+    /// thread: Keep.
+    pub fn keep_playing(&self, cx: &App) {
+        let (Some(playback), Some(downloads)) =
+            (self.playback.clone(), self.download_service().cloned())
+        else {
+            return;
+        };
+        let Some(playback::Episode::Streamed { download, .. }) = playback.playing() else {
+            return;
+        };
+        let events = self.events.clone();
+        cx.background_executor()
+            .spawn(async move {
+                match downloads.promote(download) {
+                    Ok(()) => playback.kept(download),
+                    Err(e) => {
+                        tracing::warn!("cannot keep {download}: {e}");
+                        if let Some(events) = events {
+                            let _ = events.send_blocking(Event::KeepFailed(Arc::new(e)));
+                        }
+                    }
+                }
+            })
+            .detach();
+    }
+
+    /// Sends `control` to the player.
+    pub fn player_control(&self, control: player::Control) {
+        if let Some(playback) = &self.playback {
+            playback.send(control);
+        }
+    }
+
+    /// Gives up a stream still on its way to the player.
+    pub fn cancel_loading(&self) {
+        if let Some(playback) = &self.playback {
+            playback.cancel_loading();
+        }
     }
 
     /// Stops what plays.
@@ -1183,14 +1393,36 @@ impl Services {
         f: impl FnOnce(&playback::Playback) -> Result<(), playback::PlaybackError> + Send + 'static,
     ) {
         self.play_failed = None;
+        self.plays += 1;
+        if self.wait_for_player() {
+            self.waiting_play = Some(player_start::WaitingPlay::Play(Box::new(f)));
+            return;
+        }
         let Some(playback) = self.playback.clone() else {
-            self.play_failed = Some(Arc::new(playback::PlaybackError::Player));
+            self.no_player();
             return;
         };
+        self.spawn_play(&playback, f, cx);
+    }
+
+    /// Plays with `f` on `playback`, on a background thread, counted in
+    /// [`Services::plays_in_flight`] until it ends, however it ends.
+    fn spawn_play(
+        &self,
+        playback: &Arc<playback::Playback>,
+        f: impl FnOnce(&playback::Playback) -> Result<(), playback::PlaybackError> + Send + 'static,
+        cx: &App,
+    ) {
+        let playback = Arc::clone(playback);
         let events = self.events.clone();
+        self.plays_in_flight.fetch_add(1, Ordering::AcqRel);
+        let in_flight = InFlightPlay(Arc::clone(&self.plays_in_flight));
         cx.background_executor()
             .spawn(async move {
-                if let Err(e) = f(&playback) {
+                let _in_flight = in_flight;
+                if let Err(e) = f(&playback)
+                    && reported(&e)
+                {
                     tracing::warn!("cannot play the episode: {e}");
                     if let Some(events) = events {
                         let _ = events.send_blocking(Event::PlayFailed(Arc::new(e)));
@@ -1377,6 +1609,13 @@ impl Services {
             .entries
             .iter()
             .find(|e| e.media.kind == key.kind && e.media.id == key.id)
+    }
+
+    /// The tracker's progress of every anime on the lists of the account
+    /// signed in now, by entry: what "Find episodes" counts as watched.
+    #[must_use]
+    pub fn anime_progress(&self) -> Vec<(tracker::RemoteId, u32)> {
+        anime_progress(&self.remote, self.account())
     }
 
     /// Whether the add action may be offered for `media`, and for whose
@@ -1600,6 +1839,24 @@ impl Services {
     }
 }
 
+/// The progress of every anime on `lists`, by entry, when they are the
+/// lists of `account`; none for lists kept from another account or read
+/// signed out.
+fn anime_progress(
+    lists: &RemoteSnapshot,
+    account: Option<UserId>,
+) -> Vec<(tracker::RemoteId, u32)> {
+    if lists.owner.is_none() || lists.owner != account {
+        return Vec::new();
+    }
+    lists
+        .entries
+        .iter()
+        .filter(|e| e.media.kind == tracker::MediaKind::Anime)
+        .map(|e| (e.media.id, e.progress.count))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1613,6 +1870,35 @@ mod tests {
         session::{Fixed, SessionState},
         sync::tests as fixtures,
     };
+
+    #[test]
+    fn anime_progress_is_the_signed_in_accounts_only() {
+        use tracker::{ListStatus, MediaKind as RKind, fake};
+        let lists = RemoteSnapshot {
+            entries: vec![
+                fake::entry(RKind::Anime, 1, "Example Anime", ListStatus::Current, 4),
+                fake::entry(RKind::Manga, 2, "Example Manga", ListStatus::Current, 9),
+                fake::entry(RKind::Anime, 3, "Example Anime 2", ListStatus::Planning, 0),
+            ],
+            owner: Some(UserId(7)),
+            ..RemoteSnapshot::default()
+        };
+        assert_eq!(
+            anime_progress(&lists, Some(UserId(7))),
+            [(tracker::RemoteId(1), 4), (tracker::RemoteId(3), 0)]
+        );
+        assert_eq!(
+            anime_progress(&lists, Some(UserId(8))),
+            Vec::new(),
+            "another account's"
+        );
+        assert_eq!(anime_progress(&lists, None), Vec::new(), "signed out");
+        let unowned = RemoteSnapshot {
+            owner: None,
+            ..lists
+        };
+        assert_eq!(anime_progress(&unowned, None), Vec::new());
+    }
 
     #[gpui::test]
     fn an_account_gone_takes_its_kept_answers_with_it(cx: &mut TestAppContext) {
@@ -2318,6 +2604,89 @@ mod tests {
         assert_eq!(work.link_cover, read);
     }
 
+    /// A page's cover is kept only with the links of works of its own
+    /// kind: an anime entry sharing its number with the manga entry a
+    /// work is linked to is another entry, and its cover is not the
+    /// manga's.
+    #[gpui::test]
+    fn a_page_cover_never_goes_to_a_work_of_the_other_kind(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        fixtures::engine(&f, true).cycle(std::time::SystemTime::now());
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        cx.run_until_parked();
+        let host = tracker::fake::IMAGE_HOST;
+        let read = tracker::ImageUrl::parse(&format!("https://{host}/page/a10.jpg"), &[host]);
+        // "Lantern Atlas" is linked to the manga entry 10.
+        let anime = WorkKey {
+            kind: tracker::MediaKind::Anime,
+            id: tracker::RemoteId(10),
+        };
+        services.update(cx, |s, cx| s.note_cover(anime, read.clone(), cx));
+        cx.run_until_parked();
+        let tracker_key = services.read_with(cx, |s, _| s.tracker_key().cloned().unwrap());
+        assert_eq!(f.store.link_covers(&tracker_key).unwrap(), []);
+    }
+
+    /// The lists' cover of an entry wins over the one its page picks:
+    /// a visit does not write over it, so the next pass finds nothing to
+    /// change, and the kept cover does not go back and forth.
+    #[gpui::test]
+    fn a_page_cover_never_replaces_the_lists_cover(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        let host = tracker::fake::IMAGE_HOST;
+        let url = |path: &str| tracker::ImageUrl::parse(&format!("https://{host}/{path}"), &[host]);
+        let mut lantern = tracker::fake::entry(
+            tracker::MediaKind::Manga,
+            10,
+            "Lantern Atlas",
+            tracker::ListStatus::Current,
+            1,
+        );
+        lantern.cover = url("list/10.jpg");
+        f.fake.put_entry(lantern);
+        let mut engine = fixtures::engine(&f, true);
+        engine.cycle(std::time::SystemTime::now());
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        cx.run_until_parked();
+        let key = WorkKey {
+            kind: tracker::MediaKind::Manga,
+            id: tracker::RemoteId(10),
+        };
+        services.update(cx, |s, cx| s.note_cover(key, url("page/10.jpg"), cx));
+        cx.run_until_parked();
+        let tracker_key = services.read_with(cx, |s, _| s.tracker_key().cloned().unwrap());
+        let kept = || {
+            f.store
+                .link_covers(&tracker_key)
+                .unwrap()
+                .into_iter()
+                .map(|(_, u)| u)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(), [format!("https://{host}/list/10.jpg")]);
+        assert!(
+            !engine.cycle(std::time::SystemTime::now()).links_changed,
+            "nothing for the pass to write back"
+        );
+        assert_eq!(kept(), [format!("https://{host}/list/10.jpg")]);
+    }
+
     #[gpui::test]
     fn the_title_language_follows_the_session_not_the_list_read(cx: &mut TestAppContext) {
         use tracker::TitleLanguage::{Native, Romaji};
@@ -2515,6 +2884,8 @@ mod playback_tests {
                 mpv: None,
                 runtime_dir: PathBuf::from("/nonexistent"),
                 screenshot_dir: PathBuf::from("/nonexistent"),
+                hwdec: true,
+                own_config: false,
             });
             assert!(matches!(s.player_state(), PlayerState::NotStarted));
             s.play_chapter(ChapterId::from_raw(1), "Example Anime - 1".into(), cx);
@@ -2522,7 +2893,45 @@ mod playback_tests {
                 s.play_failed(),
                 Some(playback::PlaybackError::Player)
             ));
+            assert_eq!(s.mpv_needed(), 1, "the root opens the mpv dialog");
+            s.play_chapter(ChapterId::from_raw(1), "Example Anime - 1".into(), cx);
+            assert_eq!(s.mpv_needed(), 2);
         });
+    }
+
+    /// Settings → Player reach playback: given before it is ready, they
+    /// are handed over as it gets ready; given after, at once.
+    #[gpui::test]
+    fn play_settings_reach_playback(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
+        let playback = Arc::new(playback::Playback::new(
+            Arc::new(player::FakePlayer::new()),
+            store.clone(),
+            Arc::new(playback::StoreSink(store)),
+            Arc::new(|| domain::time::Timestamp::from_millis(1_800_000_000_000)),
+        ));
+        let services = cx.new(|_| Services::detached());
+        let off = playback::PlaySettings {
+            auto_next: false,
+            ..playback::PlaySettings::default()
+        };
+        services.update(cx, |s, cx| {
+            s.set_play_settings(off.clone());
+            s.apply(
+                Event::Player(PlayerState::Ready {
+                    version: player::process::MIN_VERSION,
+                    path: std::path::PathBuf::from("/opt/player/bin/mpv"),
+                    playback: Arc::clone(&playback),
+                }),
+                cx,
+            );
+        });
+        assert!(!playback.current().auto_next, "handed over when ready");
+        services.update(cx, |s, _| {
+            s.set_play_settings(playback::PlaySettings::default());
+        });
+        assert!(playback.current().auto_next, "at once");
     }
 
     /// The player's reports are kept for the screens: a missing mpv,
@@ -2542,7 +2951,16 @@ mod playback_tests {
             s.apply(
                 Event::NowPlaying(Arc::new(playback::NowPlaying {
                     episode: Some(playback::Episode::Chapter(ChapterId::from_raw(3))),
+                    next: None,
+                    next_number: None,
+                    resumed: false,
+                    cached: false,
+                    auto_next: true,
+                    keeps: crate::settings::PlayKeeps::Cache,
                     snapshot: player::Snapshot::default(),
+                    loading: None,
+                    stream: None,
+                    release: None,
                 })),
                 cx,
             );
@@ -2558,6 +2976,95 @@ mod playback_tests {
                 s.play_failed(),
                 Some(playback::PlaybackError::NotPlayable)
             ));
+            assert!(s.keep_failed().is_none());
+            s.apply(
+                Event::KeepFailed(Arc::new(downloads::DownloadError::NotFound)),
+                cx,
+            );
+            assert!(matches!(
+                s.keep_failed().map(|e| &**e),
+                Some(downloads::DownloadError::NotFound)
+            ));
+        });
+    }
+
+    /// A Keep that failed is about the episode it was for: once another
+    /// episode plays, it no longer shows over that one.
+    #[gpui::test]
+    fn a_keep_failure_goes_with_its_episode(cx: &mut TestAppContext) {
+        let playing = |chapter| {
+            Event::NowPlaying(Arc::new(playback::NowPlaying {
+                episode: Some(playback::Episode::Chapter(ChapterId::from_raw(chapter))),
+                ..playback::NowPlaying::default()
+            }))
+        };
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| {
+            s.apply(playing(3), cx);
+            s.apply(
+                Event::KeepFailed(Arc::new(downloads::DownloadError::NotFound)),
+                cx,
+            );
+            // More news of the same episode keeps it.
+            s.apply(playing(3), cx);
+            assert!(s.keep_failed().is_some(), "the same episode");
+            s.apply(playing(4), cx);
+            assert!(s.keep_failed().is_none(), "another episode plays");
+        });
+    }
+
+    /// A stream another play replaced is not reported as failed; every
+    /// other failure is, a cancel too (screens waiting on it stop).
+    #[test]
+    fn only_a_replaced_stream_goes_unreported() {
+        assert!(!reported(&playback::PlaybackError::Replaced));
+        assert!(reported(&playback::PlaybackError::NotPlayable));
+        assert!(reported(&playback::PlaybackError::Stream(
+            downloads::DownloadError::Engine(torrent::EngineError::Cancelled)
+        )));
+    }
+
+    /// A failure to play says what was asked for: the title, and the
+    /// download of a stream; the next play asks anew.
+    #[gpui::test]
+    fn a_failure_says_what_was_asked(cx: &mut TestAppContext) {
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| {
+            let download = domain::ids::DownloadId::from_raw(7);
+            s.play_stream(
+                download,
+                0,
+                Vec::new(),
+                "Example Anime – 4".into(),
+                None,
+                cx,
+            );
+            let (_, asked) = s.play_failure().expect("no player");
+            assert_eq!(
+                asked,
+                Some(&PlayAsked {
+                    title: Some("Example Anime – 4".into()),
+                    stream: Some(download),
+                })
+            );
+            let first = Arc::clone(s.play_failure().unwrap().0);
+            s.play_chapter(ChapterId::from_raw(1), "Example Anime – 1".into(), cx);
+            let (again, asked) = s.play_failure().unwrap();
+            assert!(!Arc::ptr_eq(&first, again), "a failure of its own");
+            assert_eq!(asked.and_then(|a| a.stream), None);
+            assert_eq!(
+                asked.and_then(|a| a.title.as_deref()),
+                Some("Example Anime – 1")
+            );
+            s.play_next(cx);
+            let (_, asked) = s.play_failure().unwrap();
+            assert_eq!(
+                asked,
+                Some(&PlayAsked {
+                    title: None,
+                    stream: None,
+                })
+            );
         });
     }
 
@@ -2578,6 +3085,7 @@ mod playback_tests {
             s.apply(
                 Event::Player(PlayerState::Ready {
                     version: player::process::MIN_VERSION,
+                    path: std::path::PathBuf::from("/opt/player/bin/mpv"),
                     playback: Arc::clone(&playback),
                 }),
                 cx,

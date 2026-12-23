@@ -96,6 +96,7 @@ pub struct LaunchOptions {
     runtime_dir: PathBuf,
     screenshot_dir: PathBuf,
     own_config: bool,
+    hwdec: bool,
     output: Output,
     log_file: bool,
     environment: Vec<(OsString, OsString)>,
@@ -107,6 +108,7 @@ impl std::fmt::Debug for LaunchOptions {
         // pass the allowlist, so neither is shown.
         f.debug_struct("LaunchOptions")
             .field("own_config", &self.own_config)
+            .field("hwdec", &self.hwdec)
             .field("output", &self.output)
             .field("log_file", &self.log_file)
             .finish_non_exhaustive()
@@ -124,6 +126,7 @@ impl LaunchOptions {
             runtime_dir: runtime_dir.into(),
             screenshot_dir: screenshot_dir.into(),
             own_config: false,
+            hwdec: true,
             output: Output::Window,
             log_file: false,
             environment: std::env::vars_os().collect(),
@@ -137,6 +140,15 @@ impl LaunchOptions {
     #[must_use]
     pub fn own_config(mut self, on: bool) -> Self {
         self.own_config = on;
+        self
+    }
+
+    /// Decodes on the graphics card where mpv knows it to be safe
+    /// (`--hwdec=auto-safe`), or, off, in software (`--hwdec=no`). On
+    /// by default.
+    #[must_use]
+    pub fn hardware_decoding(mut self, on: bool) -> Self {
+        self.hwdec = on;
         self
     }
 
@@ -336,6 +348,7 @@ impl MpvProcess {
             run_dir: &run_dir,
             screenshot_dir,
             own_config: options.own_config,
+            hwdec: options.hwdec,
             output: options.output,
             log_file: options.log_file,
         };

@@ -159,6 +159,7 @@ struct Recorder {
     complete: Mutex<Vec<DownloadId>>,
     lists: Mutex<Vec<Vec<activity::Download>>>,
     moved: Mutex<Vec<PathBuf>>,
+    anime_moved: Mutex<Vec<PathBuf>>,
     /// Calls of the service's `links_changed`.
     links: AtomicUsize,
 }
@@ -170,6 +171,13 @@ impl Hooks for Recorder {
 
     fn root_moved(&self, engine_root: &Path) {
         self.moved.lock().unwrap().push(engine_root.to_path_buf());
+    }
+
+    fn anime_root_moved(&self, engine_root: &Path) {
+        self.anime_moved
+            .lock()
+            .unwrap()
+            .push(engine_root.to_path_buf());
     }
 }
 
@@ -201,7 +209,7 @@ impl Fixture {
         Self::build(dir, store, library, None)
     }
 
-    fn build(
+    pub(crate) fn build(
         dir: tempfile::TempDir,
         store: Store,
         library: Arc<dyn LibraryCopy>,
@@ -327,6 +335,7 @@ impl Fixture {
                 release_title: "Example Manga v01-02".into(),
                 purpose: DownloadPurpose::Download,
                 anime: BTreeMap::new(),
+                entries: BTreeMap::new(),
             })
             .unwrap()
     }
@@ -803,6 +812,7 @@ fn no_space_refuses_the_start_in_our_own_words_and_keeps_nothing() {
             release_title: "Example Manga v01".into(),
             purpose: DownloadPurpose::Download,
             anime: BTreeMap::new(),
+            entries: BTreeMap::new(),
         })
         .unwrap_err();
     assert!(
@@ -842,6 +852,7 @@ fn a_source_and_metadata_that_disagree_are_refused() {
             release_title: "Example Manga".into(),
             purpose: DownloadPurpose::Download,
             anime: BTreeMap::new(),
+            entries: BTreeMap::new(),
         })
         .unwrap_err();
     assert!(matches!(err, DownloadError::Mismatch), "{err:?}");
@@ -860,6 +871,7 @@ fn a_source_and_metadata_that_disagree_are_refused() {
                 release_title: "Example Manga".into(),
                 purpose: DownloadPurpose::Download,
                 anime: BTreeMap::new(),
+                entries: BTreeMap::new(),
             })
             .unwrap_err();
         assert!(matches!(err, DownloadError::InvalidSelection), "{err:?}");
@@ -885,6 +897,7 @@ fn the_same_torrent_twice_is_one_download() {
             release_title: "Example Manga".into(),
             purpose: DownloadPurpose::Download,
             anime: BTreeMap::new(),
+            entries: BTreeMap::new(),
         })
         .unwrap_err();
     assert!(matches!(err, DownloadError::AlreadyAdded(found) if found == id));
@@ -968,6 +981,7 @@ fn a_magnet_download_keeps_its_link_and_its_metadata() {
             release_title: "Example Manga v02".into(),
             purpose: DownloadPurpose::Download,
             anime: BTreeMap::new(),
+            entries: BTreeMap::new(),
         })
         .unwrap();
     let d = fx.stored(id);
@@ -1545,6 +1559,7 @@ fn request(seed: u8) -> StartRequest {
         release_title: "Example Manga".into(),
         purpose: DownloadPurpose::Download,
         anime: BTreeMap::new(),
+        entries: BTreeMap::new(),
     }
 }
 
@@ -2112,6 +2127,7 @@ fn a_download_goes_from_the_engine_into_the_library_and_out_again() {
             release_title: "Example Manga v01".into(),
             purpose: DownloadPurpose::Download,
             anime: BTreeMap::new(),
+            entries: BTreeMap::new(),
         })
         .unwrap();
     let folder = fx.root().join(fx.hash(id).to_string());
@@ -2208,6 +2224,7 @@ fn a_magnet_link_runs_the_engine_only_while_its_metadata_is_awaited() {
             release_title: "Example Manga v02".into(),
             purpose: DownloadPurpose::Download,
             anime: BTreeMap::new(),
+            entries: BTreeMap::new(),
         })
         .unwrap();
     let files = fx.store.download_files(id).unwrap();
@@ -2327,6 +2344,7 @@ fn the_engines_own_words_never_reach_the_user() {
         EngineError::MetadataTimeout,
         EngineError::Cancelled,
         EngineError::Mismatch("metainfo"),
+        EngineError::PrivateMismatch,
         EngineError::AlreadyAdded,
         EngineError::NotFound,
         EngineError::InvalidSelection,
@@ -2385,6 +2403,11 @@ fn the_engines_own_words_never_reach_the_user() {
     let timeout = DownloadError::Engine(EngineError::MetadataTimeout).message(&en);
     let no_peers = DownloadError::Engine(EngineError::NoPeerSource).message(&en);
     assert_ne!(timeout, no_peers);
+    // A private flag read wrongly is not a damaged torrent.
+    assert_ne!(
+        DownloadError::Engine(EngineError::PrivateMismatch).message(&en),
+        DownloadError::Engine(EngineError::Mismatch("file list")).message(&en)
+    );
     assert!(
         DownloadError::Engine(EngineError::NoSpace {
             needed: 2 << 30,

@@ -101,7 +101,8 @@ impl Select {
         self
     }
 
-    /// Draws the trigger `height` tall instead of the control height.
+    /// Draws the trigger `height` tall instead of the control height, or
+    /// the chip height when [`Select::compact`].
     #[must_use]
     pub fn height(mut self, height: Pixels) -> Self {
         self.height = Some(height);
@@ -140,9 +141,9 @@ impl Select {
         cx.notify();
     }
 
-    /// The options, for tests.
-    #[cfg(test)]
-    pub(crate) fn options(&self) -> &[SharedString] {
+    /// The options.
+    #[must_use]
+    pub fn options(&self) -> &[SharedString] {
         &self.options
     }
 
@@ -332,6 +333,7 @@ impl Render for Select {
         let c = theme.colors;
         let (label, chosen, dot) = self.shown();
         let height = self.height.unwrap_or(theme.layout.control);
+        let chip_h = self.height.unwrap_or(theme.layout.chip);
         let ring = super::focus_ring(&theme);
         let view = cx.entity();
         let selector = self.id.to_string();
@@ -346,6 +348,11 @@ impl Render for Select {
                     .id(ElementId::Name(self.id.clone()))
                     .debug_selector(move || selector.clone())
                     .track_focus(&self.focus)
+                    // Named by its placeholder, which says what it picks.
+                    .role(gpui::Role::ComboBox)
+                    .aria_label(self.placeholder.clone())
+                    .aria_value(label.clone())
+                    .aria_expanded(open)
                     .key_context("Select")
                     .on_key_down(cx.listener(|this, e, _, cx| this.key_down(e, cx)))
                     .on_mouse_down(
@@ -375,7 +382,7 @@ impl Render for Select {
                             .hover(move |s| s.border_color(c.border_strong))
                     })
                     .when(compact, |d| {
-                        d.h(theme.layout.chip)
+                        d.h(chip_h)
                             .px(theme.spacing.sm)
                             .gap(theme.spacing.xs)
                             .rounded(theme.radii.chip)
