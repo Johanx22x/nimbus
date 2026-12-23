@@ -52,12 +52,13 @@ trait is private.
    the features Teno builds (`async-stream`, `byteorder`, `hex`, `home`,
    `serde_derive`, `socket2`, `uuid`). No dependency changed.
 7. **Left out of, or changed in, the copy** (the first vendoring commit):
-   the registry's `Cargo.lock` and `.cargo-ok`; `webui/` (the web UI,
-   behind the `webui` and `http-api` features, which stay off); and
-   `resources/` (upstream's own test torrents, binary files our content
-   check cannot read). Two lines of `src/session.rs` that named a real
-   site, a doc comment and a test string, now hold an `example.test`
-   URL of the same length (ADR 0004). The crate's own tests are not run
+   the registry's `Cargo.lock`, `.cargo-ok`, `.cargo_vcs_info.json` and
+   `.gitignore`; `webui/` (the web UI, behind the `webui` and `http-api`
+   features, which stay off); and `resources/` (upstream's own test
+   torrents, binary files our content check cannot read). Two lines of
+   `src/session.rs` that named a real site, a doc comment and a test
+   string, now hold an `example.test` URL (ADR 0004); the test string
+   keeps its length, the doc comment lost its final full stop. The crate's own tests are not run
    from here (the folder is excluded from the workspace), and some need
    `resources/`. Run upstream's tests from the registry copy when
    upgrading.
