@@ -1271,7 +1271,7 @@ impl WorkView {
             format: None,
             episodes: item.entry.as_ref().and_then(|e| e.media.episodes),
             episode: None,
-            unsure: false,
+            unsure: None,
             auto: None,
             from: Some(self.find_focus.clone()),
         })

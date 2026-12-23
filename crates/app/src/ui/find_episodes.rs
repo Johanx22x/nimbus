@@ -27,6 +27,28 @@
 //! Every feed call and every read runs off the UI thread; closing the
 //! dialog stops the search, as in "Find volumes".
 
+/// The message key, and the badge's test selector, for why one-click
+/// Play opened the list; none for "Always let me choose", which asked
+/// for it.
+fn why_key(why: NeedsChoice) -> Option<&'static str> {
+    Some(match why {
+        NeedsChoice::AlwaysChoose => return None,
+        NeedsChoice::NoRelease => "find-ep-why-no-release",
+        NeedsChoice::WeakTitle => "find-ep-why-weak-title",
+        NeedsChoice::NotExact => "find-ep-why-not-exact",
+        NeedsChoice::NotRegular => "find-ep-why-not-regular",
+        NeedsChoice::NotPlayable => "find-ep-why-not-playable",
+        NeedsChoice::FewSeeders => "find-ep-why-few-seeders",
+        NeedsChoice::NoLanguage => "find-ep-why-no-language",
+    })
+}
+
+/// The badge's words for why one-click Play opened the list, if any.
+#[must_use]
+pub fn why_text(why: NeedsChoice, cx: &App) -> Option<SharedString> {
+    why_key(why).map(|key| cx.t(key))
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -76,7 +98,8 @@ use crate::{
             Picked,
             anime::{
                 self as find, AnimeFound, AnimeResults, AnimeWork, CoverageTag, Covers,
-                EpisodeGroup, Tag, play::PlayPrefs,
+                EpisodeGroup, Tag,
+                play::{NeedsChoice, PlayPrefs},
             },
         },
         service::FeedsService,
@@ -125,12 +148,12 @@ pub struct OpenFindEpisodes {
     pub episodes: Option<u32>,
     /// The episode wanted, to fill the episode field.
     pub episode: Option<EpisodeNumber>,
-    /// Play found no release to pick on its own: the title says "No sure
-    /// match".
-    pub unsure: bool,
+    /// Play found no release to pick on its own, and why: the title's
+    /// badge says it ([`why_text`]).
+    pub unsure: Option<NeedsChoice>,
     /// One-click Play (ADR 0030): once the search ends, the release
     /// [`crate::feeds::find::anime::play::pick_for_play`] picks by these preferences is played without
-    /// showing the dialog; when none passes, the dialog shows, unsure.
+    /// showing the dialog; when none passes, the dialog shows, saying why.
     pub auto: Option<PlayPrefs>,
     /// The control that asked, to take focus back when the dialog closes.
     pub from: Option<FocusHandle>,
@@ -480,7 +503,7 @@ impl FindEpisodes {
     }
 
     /// One-click Play, once the search has ended: plays the release
-    /// picked, else shows the dialog with "No sure match".
+    /// picked, else shows the dialog saying why none was.
     fn settle_auto(&mut self, cx: &mut Context<Self>) {
         if self.results.running() {
             return;
@@ -492,17 +515,28 @@ impl FindEpisodes {
             find::play::pick_for_play(&self.results, &self.on, episode, &prefs, None)
         });
         let pick = match choice {
-            Some(find::play::PlayChoice::Pick(p)) => self.pick_of(p.index),
-            _ => None,
+            Some(find::play::PlayChoice::Pick(p)) => {
+                self.pick_of(p.index).ok_or(NeedsChoice::NoRelease)
+            }
+            Some(find::play::PlayChoice::NeedsChoice(why)) => Err(why),
+            None => Err(NeedsChoice::NoRelease),
         };
-        if let Some(pick) = pick {
-            cx.emit(FindEpisodesEvent::Play(Box::new(EpisodePick {
+        match pick {
+            Ok(pick) => cx.emit(FindEpisodesEvent::Play(Box::new(EpisodePick {
                 auto: true,
                 ..pick
-            })));
-        } else {
-            self.request.unsure = true;
-            cx.emit(FindEpisodesEvent::Choose);
+            }))),
+            Err(why) => {
+                // The reason and counts only: names and titles are the
+                // feeds' and the user's.
+                tracing::info!(
+                    reason = ?why,
+                    releases = self.results.found.len(),
+                    "one-click play found no sure release; showing the list"
+                );
+                self.request.unsure = Some(why);
+                cx.emit(FindEpisodesEvent::Choose);
+            }
         }
     }
 
@@ -784,13 +818,17 @@ impl FindEpisodes {
 
     fn header(&self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = Theme::get(cx).clone();
-        let unsure = self.request.unsure.then(|| {
-            div().debug_selector(|| "find-ep-unsure".into()).child(tag(
-                cx.t("find-ep-unsure"),
-                theme.colors.accent,
-                cx,
-            ))
-        });
+        let unsure =
+            self.request.unsure.and_then(|why| {
+                let key = why_key(why)?;
+                Some(div().debug_selector(|| "find-ep-unsure".into()).child(
+                    div().debug_selector(|| key.into()).child(tag(
+                        cx.t(key),
+                        theme.colors.accent,
+                        cx,
+                    )),
+                ))
+            });
         div()
             .flex_none()
             .px(px(SIDE))

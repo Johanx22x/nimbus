@@ -658,7 +658,7 @@ impl RemoteWorkView {
                     format: d.card.format,
                     episodes: d.card.media.episodes,
                     episode: None,
-                    unsure: false,
+                    unsure: None,
                     auto: None,
                     from: Some(focus.clone()),
                 };

@@ -790,7 +790,7 @@ fn example_list() -> crate::ui::find_episodes::OpenFindEpisodes {
         format: None,
         episodes: Some(12),
         episode: domain::episode::EpisodeNumber::whole(4),
-        unsure: false,
+        unsure: None,
         auto: None,
         from: None,
     }

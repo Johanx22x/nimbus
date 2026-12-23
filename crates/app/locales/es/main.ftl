@@ -1145,7 +1145,13 @@ find-lang-korean = KO
 
 work-find-episodes = Buscar episodios
 find-ep-title = Buscar episodios
-find-ep-unsure = Sin coincidencia segura
+find-ep-why-no-release = Ninguna publicación para este episodio
+find-ep-why-weak-title = Título sin coincidencia segura
+find-ep-why-not-exact = Episodio sin coincidencia segura
+find-ep-why-not-regular = No son episodios normales
+find-ep-why-not-playable = No se puede reproducir
+find-ep-why-few-seeders = Menos semillas de las que pusiste
+find-ep-why-no-language = Ninguna publicación en tus idiomas de subtítulos
 find-ep-episode-placeholder = Episodio
 find-ep-episode = Episodio { $number }
 play-untitled = Vídeo

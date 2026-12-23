@@ -85,7 +85,7 @@ fn request(target: RemoteId) -> OpenFindEpisodes {
         format: Some(MediaFormat::Tv),
         episodes: None,
         episode: None,
-        unsure: false,
+        unsure: None,
         auto: None,
         from: None,
     }
@@ -313,7 +313,7 @@ fn the_episode_field_narrows_the_list_without_searching_again(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn an_episode_asked_for_fills_the_field_and_says_no_sure_match(cx: &mut TestAppContext) {
+fn an_episode_asked_for_fills_the_field_and_says_why(cx: &mut TestAppContext) {
     globals(cx, "en");
     let feeds = Feeds::new();
     anime_feed(
@@ -325,10 +325,11 @@ fn an_episode_asked_for_fills_the_field_and_says_no_sure_match(cx: &mut TestAppC
     );
     let mut r = request(SEASON_1);
     r.episode = EpisodeNumber::whole(7);
-    r.unsure = true;
+    r.unsure = Some(NeedsChoice::NotExact);
     let reads = Arc::new(AtomicUsize::new(0));
     let mut p = open_with(r, backend(&feeds, None, reads), 1280.0, cx);
     assert!(p.drawn("find-ep-unsure"));
+    assert!(p.drawn("find-ep-why-not-exact"));
     let typed = p
         .view
         .read_with(p.cx, |v, cx| v.episode_field().read(cx).text().to_owned());
@@ -721,7 +722,7 @@ fn one_click_play_plays_the_pick_without_showing_the_list(cx: &mut TestAppContex
     );
     assert_eq!(pick.episode, EpisodeNumber::whole(4));
     assert!(!p.view.read_with(p.cx, |v, _| v.picking()));
-    assert!(!p.view.read_with(p.cx, |v, _| v.request().unsure));
+    assert!(p.view.read_with(p.cx, |v, _| v.request().unsure.is_none()));
 }
 
 #[gpui::test]
@@ -737,11 +738,16 @@ fn one_click_play_with_nothing_sure_shows_the_list_unsure(cx: &mut TestAppContex
     let mut p = open_with(auto_request(), backend(&feeds, None, reads), 1280.0, cx);
     assert_eq!(p.events(), vec![FindEpisodesEvent::Choose]);
     assert!(!p.view.read_with(p.cx, |v, _| v.picking()));
-    assert!(p.view.read_with(p.cx, |v, _| v.request().unsure));
+    assert_eq!(
+        p.view.read_with(p.cx, |v, _| v.request().unsure),
+        Some(NeedsChoice::FewSeeders)
+    );
     p.cx.update(|window, cx| {
         let _ = window.draw(cx);
     });
-    assert!(p.drawn("find-ep-unsure"), "No sure match");
+    assert!(p.drawn("find-ep-unsure"));
+    assert!(p.drawn("find-ep-why-few-seeders"), "says why");
+    assert!(!p.drawn("find-ep-why-no-language"));
     // Searching again does not pick again.
     p.view.update(p.cx, FindEpisodes::search);
     p.settle();
@@ -770,4 +776,61 @@ fn one_click_play_waits_for_every_feed(cx: &mut TestAppContext) {
         v.settle_auto(cx);
         assert!(v.picking());
     });
+}
+
+#[gpui::test]
+fn one_click_play_says_no_release_is_in_the_subtitle_languages(cx: &mut TestAppContext) {
+    globals(cx, "en");
+    let feeds = Feeds::new();
+    anime_feed(
+        &feeds,
+        &[("[Example Subs] Example Anime - 04 [1080p][Sub FR]", 40)],
+    );
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut p = open_with(auto_request(), backend(&feeds, None, reads), 1280.0, cx);
+    assert_eq!(p.events(), vec![FindEpisodesEvent::Choose]);
+    p.cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(p.drawn("find-ep-why-no-language"));
+    assert!(!p.drawn("find-ep-why-few-seeders"));
+}
+
+#[gpui::test]
+fn every_reason_has_short_words_in_english_and_spanish(cx: &mut TestAppContext) {
+    let reasons = [
+        NeedsChoice::NoRelease,
+        NeedsChoice::WeakTitle,
+        NeedsChoice::NotExact,
+        NeedsChoice::NotRegular,
+        NeedsChoice::NotPlayable,
+        NeedsChoice::FewSeeders,
+        NeedsChoice::NoLanguage,
+    ];
+    for language in ["en", "es"] {
+        globals(cx, language);
+        let words: Vec<String> = cx.update(|cx| {
+            reasons
+                .iter()
+                .map(|r| why_text(*r, cx).expect("a badge").to_string())
+                .collect()
+        });
+        let unique: HashSet<&String> = words.iter().collect();
+        assert_eq!(unique.len(), reasons.len(), "{language}: {words:?}");
+        for w in &words {
+            assert!(!w.starts_with("find-ep-"), "{language}: {w} is translated");
+            assert!(w.chars().count() <= 48, "{language}: {w} is short");
+        }
+        let few = cx.update(|cx| why_text(NeedsChoice::FewSeeders, cx).unwrap());
+        let expected = if language == "en" {
+            "Fewer seeders than you set"
+        } else {
+            "Menos semillas de las que pusiste"
+        };
+        assert_eq!(few, expected);
+    }
+    assert!(
+        cx.update(|cx| why_text(NeedsChoice::AlwaysChoose, cx))
+            .is_none()
+    );
 }
