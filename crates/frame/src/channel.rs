@@ -495,6 +495,15 @@ mod tests {
     }
 
     #[test]
+    fn fdinfo_is_read_for_the_fd_asked() {
+        let fd = rustix::fs::memfd_create("frame-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let ino = fstat(&fd).unwrap().st_ino;
+        let text = read_fdinfo(fd.as_raw_fd()).expect("fdinfo");
+        assert!(text.contains("pos:\t0\n"), "{text}");
+        assert!(text.contains(&format!("ino:\t{ino}\n")), "{text}");
+    }
+
+    #[test]
     fn the_exporter_is_read_from_fdinfo() {
         // As read from a GBM buffer on the NVIDIA render node, 2026-12-23.
         let nvidia = "pos:\t0\nflags:\t02000002\nmnt_id:\t16\nino:\t42485\nsize:\t262144\ncount:\t3\nexp_name:\tdrm\n";

@@ -257,10 +257,17 @@ fn frame_ready() -> impl Strategy<Value = FrameReady> {
         modifier(),
         prop_oneof![8 => Just(1u32), 2 => 1u32..=4],
         prop::array::uniform4((edge_u32(), edge_u32())),
-        (any::<u64>(), any::<u64>()),
+        (any::<u64>(), any::<u64>(), any::<u64>()),
     )
         .prop_map(
-            |((slot, width, height), fourcc, modifier, n_planes, pl, (pts_ns, duration_ns))| {
+            |(
+                (slot, width, height),
+                fourcc,
+                modifier,
+                n_planes,
+                pl,
+                (pts_ns, duration_ns, sequence),
+            )| {
                 let mut planes = [Plane::default(); MAX_PLANES];
                 for (i, (offset, stride)) in pl.into_iter().enumerate().take(n_planes as usize) {
                     planes[i] = Plane { offset, stride };
@@ -274,6 +281,7 @@ fn frame_ready() -> impl Strategy<Value = FrameReady> {
                     planes,
                     pts_ns,
                     duration_ns,
+                    sequence,
                 }
             },
         )
@@ -302,7 +310,8 @@ fn to_helper() -> impl Strategy<Value = ToHelper> {
             }
         }),
         list,
-        any::<u32>().prop_map(|slot| ToHelper::FrameReleased { slot }),
+        (any::<u32>(), any::<u64>())
+            .prop_map(|(slot, sequence)| ToHelper::FrameReleased { slot, sequence }),
         Just(ToHelper::Shutdown),
     ]
 }
@@ -435,6 +444,7 @@ fn one_plane(width: u32, height: u32, modifier: u64, stride: u32) -> FrameReady 
         planes,
         pts_ns: 0,
         duration_ns: 0,
+        sequence: 0,
     }
 }
 
@@ -667,26 +677,31 @@ fn every_listed_pair_is_accepted_with_a_fitting_buffer() {
 
 #[derive(Clone, Debug)]
 enum Op {
-    Frame { slot: u32, ino: u64 },
-    Release { slot: u32 },
+    Frame { slot: u32, ino: u64, replay: bool },
+    Release { slot: u32, stale: bool },
     SetSize,
     PoolReset { right: bool },
 }
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        6 => (0u32..5, 0u64..4).prop_map(|(slot, ino)| Op::Frame { slot, ino }),
-        3 => (0u32..5).prop_map(|slot| Op::Release { slot }),
+        6 => (0u32..5, 0u64..4, prop::bool::weighted(0.1))
+            .prop_map(|(slot, ino, replay)| Op::Frame { slot, ino, replay }),
+        3 => (0u32..5, prop::bool::weighted(0.2))
+            .prop_map(|(slot, stale)| Op::Release { slot, stale }),
         1 => Just(Op::SetSize),
         1 => prop::bool::weighted(0.9).prop_map(|right| Op::PoolReset { right }),
     ]
 }
 
 /// Whatever the helper does, the session never holds more slots than
-/// the pool, never accepts a frame for a held slot, and keeps each
-/// slot's buffer from one pool reset to the next. It counts what it
+/// the pool, never accepts a frame for a held slot or one whose
+/// sequence is not above the slot's last, frees a slot only for the
+/// frame it holds, and keeps each slot's buffer from one pool reset to
+/// the next. It counts what it
 /// accepted, so it cannot pass on a session that refuses everything.
 #[test]
+#[allow(clippy::too_many_lines)] // One model of the session, read best whole.
 fn the_session_keeps_its_invariants() {
     use std::collections::HashMap;
     use std::time::Instant;
@@ -713,12 +728,15 @@ fn the_session_keeps_its_invariants() {
                 other => return Err(TestCaseError::fail(format!("{other:?}"))),
             };
             // Our own model: held slots and pins of the current pool.
-            let mut held: HashMap<u32, bool> = HashMap::new();
+            // Slot -> sequence of the frame held; slot -> last accepted.
+            let mut held: HashMap<u32, u64> = HashMap::new();
+            let mut last: HashMap<u32, u64> = HashMap::new();
             let mut pins: HashMap<u32, u64> = HashMap::new();
+            let mut sequence = 1u64;
             let now = Instant::now();
             for op in ops {
                 match op {
-                    Op::Frame { slot, ino } => {
+                    Op::Frame { slot, ino, replay } => {
                         let facts = FdFacts::for_tests(
                             DMA_BUF_MAGIC,
                             Some(4096),
@@ -728,6 +746,8 @@ fn the_session_keeps_its_invariants() {
                         let fds = vec![ReceivedFd::for_tests((), facts)];
                         let mut f = one_plane(32, 32, MOD_LINEAR, 128);
                         f.slot = slot;
+                        sequence += 1;
+                        f.sequence = if replay { 1 } else { sequence };
                         match s.frame(&f, fds, false, &fb, now) {
                             Err(SessionError::FrameBeforePoolReset) => {
                                 prop_assert!(s.request().is_none());
@@ -736,22 +756,34 @@ fn the_session_keeps_its_invariants() {
                             Err(e) => return Err(TestCaseError::fail(format!("{e:?}"))),
                             Ok(Ok(v)) => {
                                 prop_assert!(slot < pool);
-                                prop_assert!(!held.get(&slot).copied().unwrap_or(false));
+                                prop_assert!(!held.contains_key(&slot));
+                                prop_assert!(last.get(&slot).is_none_or(|&l| f.sequence > l));
                                 prop_assert!(pins.get(&slot).is_none_or(|&p| p == ino));
                                 prop_assert!(s.is_current(&v));
-                                held.insert(slot, true);
+                                held.insert(slot, f.sequence);
+                                last.insert(slot, f.sequence);
                                 pins.insert(slot, ino);
                                 *accepted.borrow_mut() += 1;
                             }
                             Ok(Err(_)) => {}
                         }
                     }
-                    Op::Release { slot } => {
+                    Op::Release { slot, stale } => {
                         let Some(req) = s.request() else { continue };
-                        let was_held = held.get(&slot).copied().unwrap_or(false);
-                        let r = s.release(req.serial, slot);
-                        prop_assert_eq!(r.is_ok(), was_held);
-                        held.insert(slot, false);
+                        let Some(&h) = held.get(&slot) else {
+                            // Nothing held: a release frees nothing.
+                            let r = s.release(req.serial, slot, sequence + 1);
+                            prop_assert_eq!(r, Err(SessionError::NotHeld(slot)));
+                            continue;
+                        };
+                        if stale {
+                            // An older sequence, as a late duplicate.
+                            prop_assert_eq!(s.release(req.serial, slot, h - 1), Ok(None));
+                            continue;
+                        }
+                        let r = s.release(req.serial, slot, h);
+                        prop_assert_eq!(r, Ok(Some(ToHelper::FrameReleased { slot, sequence: h })));
+                        held.remove(&slot);
                     }
                     Op::SetSize => {
                         if let Some(ToHelper::SetSize { serial, .. }) = s.set_size(size) {
@@ -768,6 +800,7 @@ fn the_session_keeps_its_invariants() {
                         prop_assert_eq!(r.is_ok(), right);
                         if let Ok(next) = r {
                             held.clear();
+                            last.clear();
                             pins.clear();
                             pending = match next {
                                 Some(ToHelper::SetSize { serial, .. }) => Some(serial),
@@ -777,7 +810,7 @@ fn the_session_keeps_its_invariants() {
                     }
                 }
                 prop_assert!(s.in_flight() <= pool as usize);
-                prop_assert_eq!(s.in_flight(), held.values().filter(|&&h| h).count());
+                prop_assert_eq!(s.in_flight(), held.len());
             }
             Ok(())
         })

@@ -29,10 +29,10 @@ NODE = "/dev/dri/renderD128"
 
 
 def frame_ready():
-    # The 96-byte FrameReady of crates/frame/src/wire.rs: slot 0, 256x256
+    # The 104-byte FrameReady of crates/frame/src/wire.rs: slot 0, 256x256
     # AB24 LINEAR, one plane of stride 1024.
     body = struct.pack("<IIIIQII", 0, 256, 256, int.from_bytes(b"AB24", "little"), 0, 1, 0)
-    body += struct.pack("<II", 0, 1024) + bytes(24) + struct.pack("<QQ", 0, 0)
+    body += struct.pack("<II", 0, 1024) + bytes(24) + struct.pack("<QQQ", 0, 0, 1)
     header = b"TNFP" + struct.pack("<HHII", 1, 0x0102, 16 + len(body), 0)
     return header + body
 

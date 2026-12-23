@@ -26,14 +26,14 @@
 //!   0x0002 SetSize        32   16 serial, 20 width, 24 height, 28 reserved (u32 each)
 //!   0x0003 Formats      2080   16 main_device u64, 24 count u32, 28 reserved u32,
 //!                              32 entries[128] { fourcc u32, reserved u32, modifier u64 }
-//!   0x0004 FrameReleased  24   16 slot u32, 20 reserved u32
+//!   0x0004 FrameReleased  32   16 slot u32, 20 reserved u32, 24 sequence u64
 //!   0x0005 Shutdown       16   (header only)
 //! helper -> Teno
 //!   0x0101 Hello          24   16 version u16, 18 reserved u16, 20 pool_slots u32
-//!   0x0102 FrameReady     96   16 slot, 20 width, 24 height, 28 fourcc (u32 each),
+//!   0x0102 FrameReady    104   16 slot, 20 width, 24 height, 28 fourcc (u32 each),
 //!                              32 modifier u64, 40 n_planes u32, 44 reserved u32,
 //!                              48 planes[4] { offset u32, stride u32 },
-//!                              80 pts_ns u64, 88 duration_ns u64
+//!                              80 pts_ns u64, 88 duration_ns u64, 96 sequence u64
 //!   0x0103 PoolReset      24   16 serial u32, 20 reserved u32
 //!   0x0104 Error          24   16 code u32, 20 detail u32
 //! ```
@@ -74,9 +74,9 @@ const HELLO_LEN: usize = 24;
 const SET_SIZE_LEN: usize = 32;
 const FORMAT_ENTRY_LEN: usize = 16;
 const FORMATS_LEN: usize = 32 + MAX_FORMATS * FORMAT_ENTRY_LEN;
-const FRAME_RELEASED_LEN: usize = 24;
+const FRAME_RELEASED_LEN: usize = 32;
 const SHUTDOWN_LEN: usize = HEADER_LEN;
-const FRAME_READY_LEN: usize = 96;
+const FRAME_READY_LEN: usize = 104;
 const POOL_RESET_LEN: usize = 24;
 const ERROR_LEN: usize = 24;
 
@@ -193,6 +193,10 @@ pub enum ToHelper {
     FrameReleased {
         /// The pool slot.
         slot: u32,
+        /// The sequence of the frame released, echoed from its
+        /// [`FrameReady::sequence`]: a release for an older frame of the
+        /// slot is stale and frees nothing.
+        sequence: u64,
     },
     /// Stop: release everything and exit.
     Shutdown,
@@ -254,6 +258,10 @@ pub struct FrameReady {
     /// How long the frame should stay on screen, in nanoseconds; 0 if
     /// unknown. For pacing (S5e); untrusted, so only ever a hint.
     pub duration_ns: u64,
+    /// The frame's number in its pool, increasing from frame to frame
+    /// (so also for each slot); Teno echoes it in
+    /// [`ToHelper::FrameReleased`]. Starts again with each pool.
+    pub sequence: u64,
 }
 
 /// A message the helper sends to Teno.
@@ -491,10 +499,11 @@ impl ToHelper {
                 w.zeros((MAX_FORMATS - list.pairs.len()) * FORMAT_ENTRY_LEN);
                 w.finish()
             }
-            ToHelper::FrameReleased { slot } => {
+            ToHelper::FrameReleased { slot, sequence } => {
                 let mut w = Writer::new(kind::FRAME_RELEASED, FRAME_RELEASED_LEN);
                 w.u32(*slot);
                 w.zeros(4);
+                w.u64(*sequence);
                 w.finish()
             }
             ToHelper::Shutdown => Writer::new(kind::SHUTDOWN, SHUTDOWN_LEN).finish(),
@@ -558,7 +567,10 @@ impl ToHelper {
             kind::FRAME_RELEASED => {
                 let slot = r.u32();
                 r.zeros(4)?;
-                ToHelper::FrameReleased { slot }
+                ToHelper::FrameReleased {
+                    slot,
+                    sequence: r.u64(),
+                }
             }
             _ => ToHelper::Shutdown,
         })
@@ -598,6 +610,7 @@ impl ToTeno {
                 w.zeros((MAX_PLANES - used) * 8);
                 w.u64(f.pts_ns);
                 w.u64(f.duration_ns);
+                w.u64(f.sequence);
                 w.finish()
             }
             ToTeno::PoolReset { serial } => {
@@ -674,6 +687,7 @@ impl ToTeno {
                     planes,
                     pts_ns: r.u64(),
                     duration_ns: r.u64(),
+                    sequence: r.u64(),
                 })
             }
             kind::POOL_RESET => {
@@ -725,6 +739,7 @@ mod tests {
             planes,
             pts_ns: 0x1122_3344_5566_7788,
             duration_ns: 41_708_333,
+            sequence: 0x0102_0304_0506_0708,
         }
     }
 
@@ -749,7 +764,10 @@ mod tests {
             },
             ToHelper::Formats(FormatList::new(0xe280, Vec::new()).unwrap()),
             ToHelper::Formats(FormatList::new(0xe280, pairs).unwrap()),
-            ToHelper::FrameReleased { slot: 3 },
+            ToHelper::FrameReleased {
+                slot: 3,
+                sequence: 11,
+            },
             ToHelper::Shutdown,
         ]
     }
@@ -771,13 +789,13 @@ mod tests {
 
     #[test]
     fn every_message_round_trips_at_its_size() {
-        let sizes = [24, 32, 2080, 2080, 24, 16];
+        let sizes = [24, 32, 2080, 2080, 32, 16];
         for (m, size) in all_to_helper().into_iter().zip(sizes) {
             let b = m.encode();
             assert_eq!(b.len(), size, "{m:?}");
             assert_eq!(ToHelper::parse(&b), Ok(m));
         }
-        let sizes = [24, 96, 24, 24];
+        let sizes = [24, 104, 24, 24];
         for (m, size) in all_to_teno().into_iter().zip(sizes) {
             let b = m.encode();
             assert_eq!(b.len(), size, "{m:?}");
@@ -800,7 +818,7 @@ mod tests {
         let b = ToTeno::FrameReady(frame()).encode();
         let mut want = Vec::new();
         want.extend_from_slice(b"TNFP");
-        want.extend_from_slice(&[1, 0, 0x02, 0x01, 96, 0, 0, 0, 0, 0, 0, 0]);
+        want.extend_from_slice(&[1, 0, 0x02, 0x01, 104, 0, 0, 0, 0, 0, 0, 0]);
         want.extend_from_slice(&2u32.to_le_bytes());
         want.extend_from_slice(&3840u32.to_le_bytes());
         want.extend_from_slice(&2160u32.to_le_bytes());
@@ -813,6 +831,7 @@ mod tests {
         want.extend_from_slice(&[0; 24]);
         want.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
         want.extend_from_slice(&41_708_333u64.to_le_bytes());
+        want.extend_from_slice(&[8, 7, 6, 5, 4, 3, 2, 1]);
         assert_eq!(b, want);
     }
 
@@ -859,10 +878,16 @@ mod tests {
             ]
         );
         assert!(b[48..].iter().all(|&x| x == 0));
-        let rel = ToHelper::FrameReleased { slot: 3 }.encode();
+        let rel = ToHelper::FrameReleased {
+            slot: 3,
+            sequence: 0x0102,
+        }
+        .encode();
         assert_eq!(
             &rel[6..],
-            [4, 0, 24, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]
+            [
+                4, 0, 32, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0
+            ]
         );
         assert_eq!(
             &ToHelper::Shutdown.encode()[6..],
@@ -990,7 +1015,7 @@ mod tests {
         b[11] = 1;
         assert_eq!(
             ToTeno::parse(&b),
-            Err(ParseError::BadLengthField(0x0100_0060))
+            Err(ParseError::BadLengthField(0x0100_0068))
         );
     }
 
@@ -1001,16 +1026,16 @@ mod tests {
         assert_eq!(
             ToTeno::parse(&b),
             Err(ParseError::WrongSize {
-                expected: 96,
-                got: 97
+                expected: 104,
+                got: 105
             })
         );
-        b.truncate(95);
+        b.truncate(103);
         assert_eq!(
             ToTeno::parse(&b),
             Err(ParseError::WrongSize {
-                expected: 96,
-                got: 95
+                expected: 104,
+                got: 103
             })
         );
         let mut b = ToHelper::Shutdown.encode();
@@ -1063,7 +1088,11 @@ mod tests {
                 (28..32).chain(36..40).chain(48..FORMATS_LEN).collect(),
             ),
             (
-                ToHelper::FrameReleased { slot: 0 }.encode(),
+                ToHelper::FrameReleased {
+                    slot: 0,
+                    sequence: 0,
+                }
+                .encode(),
                 (20..24).collect(),
             ),
             (ToTeno::PoolReset { serial: 0 }.encode(), (20..24).collect()),

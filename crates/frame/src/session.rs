@@ -18,6 +18,9 @@
 //! - swap the buffer behind a slot: the first frame of a slot after a
 //!   pool reset pins the slot to its dmabuf's identity, and another
 //!   buffer is refused until the next reset;
+//! - replay a frame: each frame's sequence must be above the slot's
+//!   previous one in the pool, and a release frees a slot only for the
+//!   sequence of the frame it holds, so a late duplicate frees nothing;
 //! - flood Teno with frames it must refuse: more than
 //!   [`MAX_REJECTS`] rejects within [`REJECT_WINDOW`] end the session.
 //!
@@ -70,7 +73,10 @@ impl std::error::Error for SessionError {}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Slot {
-    held: bool,
+    /// The sequence of the frame the compositor holds, if it holds one.
+    held: Option<u64>,
+    /// The sequence of the slot's latest accepted frame in this pool.
+    last: Option<u64>,
     pinned: Option<FileId>,
 }
 
@@ -166,9 +172,8 @@ impl Session {
     /// Checks a frame against the session and [`validate`]. An accepted
     /// frame's slot is held until [`Session::release`].
     ///
-    /// The inner `Err` is a frame to drop: Teno answers it with
-    /// [`ToHelper::FrameReleased`] for its slot, unless the reject is
-    /// [`Reject::SlotHeld`] (the compositor still holds that slot).
+    /// The inner `Err` is a frame to drop; [`Session::answer`] says
+    /// what to tell the helper.
     ///
     /// # Errors
     ///
@@ -198,10 +203,14 @@ impl Session {
         feedback: &Feedback,
         request: &Request,
     ) -> Result<ValidatedFrame<F>, Reject> {
-        if let Some(slot) = self.slot(frame.slot)
-            && slot.held
-        {
-            return Err(Reject::SlotHeld(frame.slot));
+        // Slots past the pool are never held: validate refuses them.
+        if let Some(slot) = self.slots.get(frame.slot as usize) {
+            if slot.held.is_some() {
+                return Err(Reject::SlotHeld(frame.slot));
+            }
+            if slot.last.is_some_and(|last| frame.sequence <= last) {
+                return Err(Reject::SequenceNotIncreasing(frame.slot));
+            }
         }
         let v = validate(frame, fds, control_truncated, feedback, request)?;
         // validate checked the slot against the pool and gave one plane.
@@ -211,15 +220,25 @@ impl Session {
             Some(pinned) if pinned != id => return Err(Reject::BufferChanged(v.slot())),
             _ => slot.pinned = Some(id),
         }
-        slot.held = true;
+        slot.held = Some(v.sequence());
+        slot.last = Some(v.sequence());
         Ok(v)
     }
 
-    fn slot(&self, slot: u32) -> Option<&Slot> {
-        if slot < self.pool_slots {
-            self.slots.get(slot as usize)
-        } else {
-            None
+    /// What to tell the helper about a rejected frame: release its slot,
+    /// echoing its sequence, so the helper can draw there again. Nothing
+    /// when the compositor still holds the slot ([`Reject::SlotHeld`]),
+    /// or the frame was not the slot's newest
+    /// ([`Reject::SequenceNotIncreasing`]): a release then would free the
+    /// frame on screen.
+    #[must_use]
+    pub fn answer(reject: Reject, frame: &FrameReady) -> Option<ToHelper> {
+        match reject {
+            Reject::SlotHeld(_) | Reject::SequenceNotIncreasing(_) => None,
+            _ => Some(ToHelper::FrameReleased {
+                slot: frame.slot,
+                sequence: frame.sequence,
+            }),
         }
     }
 
@@ -233,24 +252,33 @@ impl Session {
         Ok(())
     }
 
-    /// The compositor released the buffer of `frame`'s slot, or its
-    /// import failed: the slot is free. Returns the message telling the
-    /// helper, or `None` for a frame of an earlier pool, whose buffers
-    /// the helper already dropped at the pool reset.
+    /// The compositor released the buffer of a frame, or its import
+    /// failed: `serial`, `slot` and `sequence` are the frame's
+    /// ([`ValidatedFrame::serial`], `slot`, `sequence`). Frees the slot
+    /// and returns the message telling the helper, echoing the sequence.
+    /// Returns `None`, freeing nothing, for a stale release: a frame of
+    /// an earlier pool (whose buffers the helper dropped at the reset),
+    /// or an older frame of the slot than the one it holds.
     ///
     /// # Errors
     ///
-    /// [`SessionError::NotHeld`] for a current slot that was not held: a
-    /// bug in Teno's importer.
-    pub fn release(&mut self, serial: u32, slot: u32) -> Result<Option<ToHelper>, SessionError> {
+    /// [`SessionError::NotHeld`] for a frame the session never accepted:
+    /// a bug in Teno's importer.
+    pub fn release(
+        &mut self,
+        serial: u32,
+        slot: u32,
+        sequence: u64,
+    ) -> Result<Option<ToHelper>, SessionError> {
         if self.current.is_none_or(|(s, _)| s != serial) {
             return Ok(None);
         }
         match self.slots.get_mut(slot as usize) {
-            Some(s) if s.held => {
-                s.held = false;
-                Ok(Some(ToHelper::FrameReleased { slot }))
+            Some(s) if s.held == Some(sequence) => {
+                s.held = None;
+                Ok(Some(ToHelper::FrameReleased { slot, sequence }))
             }
+            Some(s) if s.last.is_some_and(|last| sequence <= last) => Ok(None),
             _ => Err(SessionError::NotHeld(slot)),
         }
     }
@@ -258,7 +286,7 @@ impl Session {
     /// Slots the compositor holds now: at most the pool size.
     #[must_use]
     pub fn in_flight(&self) -> usize {
-        self.slots.iter().filter(|s| s.held).count()
+        self.slots.iter().filter(|s| s.held.is_some()).count()
     }
 
     /// Whether a frame belongs to the current size. A frame validated
@@ -310,7 +338,25 @@ mod tests {
             planes,
             pts_ns: 0,
             duration_ns: 0,
+            sequence: next_sequence(),
         }
+    }
+
+    /// Increasing for every frame a test makes, as the helper's are.
+    fn next_sequence() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Releases the frame a slot holds, by its own sequence; a slot that
+    /// holds none is released with a sequence it never had.
+    fn rel(s: &mut Session, serial: u32, slot: u32) -> Result<Option<ToHelper>, SessionError> {
+        let sequence = s
+            .slots
+            .get(slot as usize)
+            .and_then(|x| x.held)
+            .unwrap_or(u64::MAX);
+        s.release(serial, slot, sequence)
     }
 
     /// One 4 KiB dmabuf with inode `ino`.
@@ -370,14 +416,18 @@ mod tests {
         assert_eq!(send(&mut s, 0, 1, now), Ok(0));
         assert_eq!(send(&mut s, 0, 1, now), Err(Reject::SlotHeld(0)));
         let serial = s.request().unwrap().serial;
+        let held = s.slots[0].held.unwrap();
         assert_eq!(
-            s.release(serial, 0),
-            Ok(Some(ToHelper::FrameReleased { slot: 0 }))
+            s.release(serial, 0, held),
+            Ok(Some(ToHelper::FrameReleased {
+                slot: 0,
+                sequence: held
+            }))
         );
         assert_eq!(send(&mut s, 0, 1, now), Ok(0));
         // Releasing a slot that is not held is Teno's bug.
-        assert_eq!(s.release(serial, 1), Err(SessionError::NotHeld(1)));
-        assert_eq!(s.release(serial, 7), Err(SessionError::NotHeld(7)));
+        assert_eq!(rel(&mut s, serial, 1), Err(SessionError::NotHeld(1)));
+        assert_eq!(rel(&mut s, serial, 7), Err(SessionError::NotHeld(7)));
     }
 
     #[test]
@@ -405,11 +455,11 @@ mod tests {
         let now = Instant::now();
         let serial = s.request().unwrap().serial;
         assert_eq!(send(&mut s, 0, 1, now), Ok(0));
-        s.release(serial, 0).unwrap();
+        rel(&mut s, serial, 0).unwrap();
         // Another buffer behind slot 0, or slot 0's buffer behind slot 1.
         assert_eq!(send(&mut s, 0, 2, now), Err(Reject::BufferChanged(0)));
         assert_eq!(send(&mut s, 1, 5, now), Ok(1));
-        s.release(serial, 1).unwrap();
+        rel(&mut s, serial, 1).unwrap();
         assert_eq!(send(&mut s, 1, 6, now), Err(Reject::BufferChanged(1)));
         // A refused buffer does not hold the slot.
         assert_eq!(send(&mut s, 0, 1, now), Ok(0));
@@ -513,7 +563,7 @@ mod tests {
         s.pool_reset(serial).unwrap();
         assert!(!s.is_current(&v));
         // Its release is no message: the helper dropped those buffers.
-        assert_eq!(s.release(old, 0), Ok(None));
+        assert_eq!(s.release(old, 0, v.sequence()), Ok(None));
         assert_eq!(s.in_flight(), 0);
     }
 
@@ -540,8 +590,72 @@ mod tests {
         for _ in 0..3 * MAX_REJECTS {
             assert_eq!(send(&mut s, 0, 1, t0), Ok(0));
             let serial = s.request().unwrap().serial;
-            s.release(serial, 0).unwrap();
+            rel(&mut s, serial, 0).unwrap();
         }
+    }
+
+    #[test]
+    fn sequences_increase_per_slot_and_stale_releases_free_nothing() {
+        let mut s = ready(2);
+        let now = Instant::now();
+        let serial = s.request().unwrap().serial;
+        let at = |slot, sequence| {
+            let mut f = frame(slot);
+            f.sequence = sequence;
+            f
+        };
+        let go = |s: &mut Session, f: &FrameReady| {
+            s.frame(f, buffer(1), false, &feedback(), now)
+                .unwrap()
+                .map(|v| v.sequence())
+        };
+        assert_eq!(go(&mut s, &at(0, 10)), Ok(10));
+        assert!(s.release(serial, 0, 10).unwrap().is_some());
+        // The same sequence again, or an older one: a replay.
+        assert_eq!(
+            go(&mut s, &at(0, 10)),
+            Err(Reject::SequenceNotIncreasing(0))
+        );
+        assert_eq!(go(&mut s, &at(0, 9)), Err(Reject::SequenceNotIncreasing(0)));
+        // Another slot has its own sequence: lower is fine there.
+        let mut s2 = ready(2);
+        assert_eq!(go(&mut s2, &at(0, 10)), Ok(10));
+        assert_eq!(go(&mut s, &at(0, 11)), Ok(11));
+        // A late duplicate release of frame 10 frees nothing: the slot
+        // still holds frame 11.
+        assert_eq!(s.release(serial, 0, 10), Ok(None));
+        assert_eq!(s.in_flight(), 1);
+        assert_eq!(go(&mut s, &at(0, 12)), Err(Reject::SlotHeld(0)));
+        assert_eq!(
+            s.release(serial, 0, 11),
+            Ok(Some(ToHelper::FrameReleased {
+                slot: 0,
+                sequence: 11
+            }))
+        );
+        // A second release of 11 is stale too, and a sequence the slot
+        // never had is Teno's bug.
+        assert_eq!(s.release(serial, 0, 11), Ok(None));
+        assert_eq!(s.release(serial, 0, 12), Err(SessionError::NotHeld(0)));
+        // A new pool starts the sequences again.
+        let Some(ToHelper::SetSize { serial, .. }) = s.set_size(SIZE) else {
+            panic!()
+        };
+        s.pool_reset(serial).unwrap();
+        assert_eq!(go(&mut s, &at(0, 1)), Ok(1));
+    }
+
+    #[test]
+    fn rejected_frames_are_answered_unless_the_slot_is_busy() {
+        let f = frame(2);
+        let release = Some(ToHelper::FrameReleased {
+            slot: 2,
+            sequence: f.sequence,
+        });
+        assert_eq!(Session::answer(Reject::NotDmabuf { plane: 0 }, &f), release);
+        assert_eq!(Session::answer(Reject::BufferChanged(2), &f), release);
+        assert_eq!(Session::answer(Reject::SlotHeld(2), &f), None);
+        assert_eq!(Session::answer(Reject::SequenceNotIncreasing(2), &f), None);
     }
 
     #[test]

@@ -447,6 +447,9 @@ pub enum Reject {
     },
     /// The compositor still holds this slot's buffer ([`crate::Session`]).
     SlotHeld(u32),
+    /// The sequence is not above the slot's previous frame's in this
+    /// pool ([`crate::Session`]).
+    SequenceNotIncreasing(u32),
     /// Not the buffer this slot was pinned to at its first frame since
     /// the pool reset ([`crate::Session`]).
     BufferChanged(u32),
@@ -544,9 +547,17 @@ pub struct ValidatedFrame<F> {
     planes: Vec<ValidPlane<F>>,
     pts_ns: u64,
     duration_ns: u64,
+    sequence: u64,
 }
 
 impl<F> ValidatedFrame<F> {
+    /// The frame's sequence in its pool ([`FrameReady::sequence`]),
+    /// to echo in [`crate::ToHelper::FrameReleased`].
+    #[must_use]
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
     /// The size serial the frame was validated under: a frame whose
     /// serial is no longer the session's is stale and must be dropped
     /// ([`crate::Session::is_current`]).
@@ -716,6 +727,7 @@ pub fn validate<F>(
         planes,
         pts_ns: frame.pts_ns,
         duration_ns: frame.duration_ns,
+        sequence: frame.sequence,
     })
 }
 
@@ -832,6 +844,7 @@ mod tests {
             planes,
             pts_ns: 7,
             duration_ns: 41_708_333,
+            sequence: 5,
         }
     }
 
@@ -859,7 +872,7 @@ mod tests {
         let v = check(&f, NV_4K_BYTES).expect("S5a's 4K buffer");
         assert_eq!((v.slot(), v.width(), v.height()), (3, 3840, 2160));
         assert_eq!((v.fourcc(), v.modifier()), (AB24, NV));
-        assert_eq!(v.serial(), 9);
+        assert_eq!((v.serial(), v.sequence()), (9, 5));
         assert_eq!(v.duration(), Some(Duration::from_nanos(41_708_333)));
         assert_eq!(v.planes().len(), 1);
         assert_eq!(v.planes()[0].id(), ID);

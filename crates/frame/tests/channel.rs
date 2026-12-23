@@ -80,6 +80,7 @@ fn frame() -> FrameReady {
         planes,
         pts_ns: 1,
         duration_ns: 2,
+        sequence: 3,
     }
 }
 
@@ -116,7 +117,10 @@ fn every_message_crosses_both_ways() {
             size: size(),
         },
         ToHelper::Formats(frame::FormatList::from_feedback(&feedback())),
-        ToHelper::FrameReleased { slot: 1 },
+        ToHelper::FrameReleased {
+            slot: 1,
+            sequence: 3,
+        },
         ToHelper::Shutdown,
     ] {
         teno.send(&m).unwrap();
@@ -224,7 +228,10 @@ fn a_helper_that_never_reads_ends_the_session_and_never_blocks_teno() {
     let sender = std::thread::spawn(move || {
         let mut sent = 0u32;
         let r = loop {
-            match teno.send(&ToHelper::FrameReleased { slot: 0 }) {
+            match teno.send(&ToHelper::FrameReleased {
+                slot: 0,
+                sequence: 1,
+            }) {
                 Ok(()) => sent += 1,
                 Err(e) => break e,
             }
