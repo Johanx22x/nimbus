@@ -117,3 +117,44 @@ starting the process and choosing the channel are not built yet.
   provisional fallback), or mpv not quitting when its fd closes.
 - The M4 audit's review of the sandbox risk.
 - An mpv release that drops or renames an option in the flag set.
+
+## Implementation notes
+
+- 2026-12-22, mpv process (M3 PR 11, `crates/player/src/process/`): the
+  IPC channel is settled without the fallback. One end of a socketpair
+  is mpv's standard input, passed as `--input-ipc-client=fd://0`, not
+  `fd://3`: standard input is the one descriptor the standard library
+  hands a child without `unsafe` code, so `player` keeps `unsafe`
+  forbidden and needs no fd-passing crate. mpv quits when the socket
+  closes. No socket path exists, so the run folder holds the
+  empty configuration folder, the watch-later files, the watch history
+  and the optional log only.
+- The flag set grew past the list above, each flag read back after
+  start (`flags.rs`): `--scripts-clr` (a `script=` line in the user's
+  own `mpv.conf` loads despite `--load-scripts=no`); `--load-console`
+  in place of the deprecated `--load-osd-console`; `--load-select`,
+  `--load-context-menu` and `--load-commands` off (Lua scripts; the
+  select menu reached the sound server even with no audio output);
+  `--load-unsafe-playlists=no`, `--use-filedir-conf=no`,
+  `--resume-playback=no`, `--save-watch-history=no` with
+  `--watch-history-path` in the run folder; `--stream-record`,
+  `--dump-stats` and `--log-file` empty unless a log is asked for;
+  `--terminal=no` and `--input-terminal=no`;
+  `--demuxer-lavf-o=format_whitelist=[mov,matroska,ass,srt,webvtt]`,
+  so probing can never pick a format that opens ports; and
+  `--reset-on-next-file=aid,sid,sub-delay,sub-visibility`, so track ids
+  and a subtitle delay fitted to one file do not carry to the next.
+  Every load also pins the demuxer to the sniffed container.
+- The binary checks are stricter than "writable by group or others":
+  the binary and its folder must be owned by root or this user, no
+  folder above may be another user's or writable by others without the
+  sticky bit, and set-user-ID or set-group-ID binaries are refused. The
+  oldest mpv started is 0.42.0 (`MIN_VERSION`), the release the flag set
+  was checked against.
+- The core file limit of mpv is set to 0 right after the spawn, so a
+  crash dump cannot keep a stream URL and its token.
+- Accepted risk, revisited at the M3 and M4 audits: descriptors that
+  Teno inherited, or that a C library opened without close-on-exec,
+  reach mpv; closing them in the child needs `unsafe` code.
+- Not built yet: sweeping run folders a crashed Teno left behind, at
+  start under the single-instance lock.
