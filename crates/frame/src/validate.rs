@@ -531,7 +531,9 @@ pub fn validate<F>(
         if p.offset % 4 != 0 {
             return Err(Reject::OffsetAlignment { plane: i });
         }
-        // No u64 overflow: both factors are below 2^32.
+        // No u64 overflow: both factors are below 2^32. (`>=` would
+        // mean the same: offset and stride are multiples of 4 here, so
+        // the sum is never the odd u32::MAX.)
         if offset + stride * h > u64::from(u32::MAX) {
             return Err(Reject::U32Overflow { plane: i });
         }
@@ -751,6 +753,20 @@ mod tests {
 
     #[test]
     fn plane_count_for_format() {
+        // Four planes, each with its fd: a count the format refuses, not
+        // a broken message.
+        let mut f = nv_4k();
+        f.n_planes = 4;
+        let fds: Vec<_> = (0..4).flat_map(|_| dmabuf(NV_4K_BYTES)).collect();
+        let r = validate(&f, fds, false, &feedback(), &request(SIZE_4K));
+        assert_eq!(
+            r,
+            Err(Reject::PlaneCountForFormat {
+                format: AB24,
+                planes: 4
+            })
+        );
+
         let mut f = nv_4k();
         f.n_planes = 2;
         f.planes[1] = f.planes[0];
@@ -783,6 +799,9 @@ mod tests {
             0x0300_0000_00e0_8214,
             0x0300_0000_10e0_8014,
             0x0380_0000_00e0_8014,
+            // NVIDIA's low bits under another vendor, or none.
+            0x0200_0000_00e0_8014,
+            0x0000_0000_00e0_8014,
         ] {
             let mut f = nv_4k();
             f.modifier = m;

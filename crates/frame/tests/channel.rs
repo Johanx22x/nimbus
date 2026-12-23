@@ -5,6 +5,7 @@
 //! dmabufs: no GPU and no compositor involved.
 
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::time::Duration;
 
 use frame::channel::{self, ChannelError, HelperEnd, TenoEnd, fd_facts};
 use frame::validate::{AB24, DMA_BUF_MAGIC, MOD_LINEAR};
@@ -19,8 +20,23 @@ use rustix::io::{FdFlags, fcntl_getfd};
 /// tmpfs's `f_type`, where memfds live.
 const TMPFS_MAGIC: u64 = 0x0102_1994;
 
-fn ends() -> (TenoEnd, HelperEnd) {
+/// A pair whose receives give up after a few seconds, so that a message
+/// that never comes fails the test instead of hanging it.
+fn pair() -> (channel::Channel, channel::Channel) {
     let (a, b) = channel::pair().expect("socketpair");
+    for end in [&a, &b] {
+        rustix::net::sockopt::set_socket_timeout(
+            end,
+            rustix::net::sockopt::Timeout::Recv,
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+    }
+    (a, b)
+}
+
+fn ends() -> (TenoEnd, HelperEnd) {
+    let (a, b) = pair();
     (TenoEnd::new(a), HelperEnd::new(b))
 }
 
@@ -214,7 +230,7 @@ fn more_fds_than_any_message_carries_end_the_session() {
     // ...and a hostile helper that sends it anyway is cut off: five fds
     // may still fit the control buffer's alignment slack, and then the
     // count is wrong for the message...
-    let (a, b) = channel::pair().unwrap();
+    let (a, b) = pair();
     let teno2 = TenoEnd::new(a);
     b.send_raw(&ToTeno::FrameReady(f).encode(), &borrowed)
         .unwrap();
@@ -241,7 +257,7 @@ fn more_fds_than_any_message_carries_end_the_session() {
 
 #[test]
 fn a_message_longer_than_any_ends_the_session() {
-    let (a, b) = channel::pair().unwrap();
+    let (a, b) = pair();
     let teno = TenoEnd::new(a);
     b.send_raw(&vec![0u8; MAX_MESSAGE_LEN + 2], &[]).unwrap();
     assert_eq!(
@@ -262,7 +278,7 @@ fn a_message_longer_than_any_ends_the_session() {
 
 #[test]
 fn fds_on_a_message_without_fds_end_the_session() {
-    let (a, b) = channel::pair().unwrap();
+    let (a, b) = pair();
     let teno = TenoEnd::new(a);
     let stray = memfd(1);
     b.send_raw(&ToTeno::PoolReset { serial: 1 }.encode(), &[stray.as_fd()])
@@ -285,7 +301,7 @@ fn fds_on_a_message_without_fds_end_the_session() {
         }
     );
     // And the helper takes no fds from Teno.
-    let (c, d) = channel::pair().unwrap();
+    let (c, d) = pair();
     let helper = HelperEnd::new(d);
     c.send_raw(&ToHelper::Shutdown.encode(), &[stray.as_fd()])
         .unwrap();
@@ -308,7 +324,7 @@ fn fds_on_a_message_without_fds_end_the_session() {
 
 #[test]
 fn garbage_and_a_reflected_message_do_not_parse() {
-    let (a, b) = channel::pair().unwrap();
+    let (a, b) = pair();
     let teno = TenoEnd::new(a);
     b.send_raw(b"hello", &[]).unwrap();
     assert_eq!(
@@ -320,6 +336,29 @@ fn garbage_and_a_reflected_message_do_not_parse() {
         teno.recv().unwrap_err(),
         ChannelError::Parse(ParseError::UnknownKind(5))
     );
+}
+
+#[test]
+fn errors_say_what_went_wrong() {
+    let e = ChannelError::UnexpectedFds {
+        expected: 1,
+        got: 3,
+    }
+    .to_string();
+    assert!(e.contains('1') && e.contains('3'), "{e}");
+    let e = ChannelError::Parse(ParseError::BadMagic).to_string();
+    assert!(e.contains("BadMagic"), "{e}");
+    for e in [
+        ChannelError::Closed,
+        ChannelError::Truncated {
+            data: true,
+            control: false,
+        },
+        ChannelError::ShortSend(3),
+        ChannelError::Io(rustix::io::Errno::PIPE),
+    ] {
+        assert_ne!(e.to_string(), "");
+    }
 }
 
 #[test]

@@ -1186,6 +1186,14 @@ mod tests {
     }
 
     #[test]
+    fn errors_say_what_went_wrong() {
+        let e = ParseError::UnknownKind(0x0105).to_string();
+        assert!(e.contains("UnknownKind(261)"), "{e}");
+        let e = TooManyFormats(200).to_string();
+        assert!(e.contains("200") && e.contains("128"), "{e}");
+    }
+
+    #[test]
     fn fd_counts() {
         assert_eq!(ToTeno::FrameReady(frame()).fd_count(), 1);
         for m in all_to_teno()

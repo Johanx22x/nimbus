@@ -368,6 +368,7 @@ enum Mutation {
     Slot(u32),
     Size(Option<u64>),
     Grow(u32),
+    Magic(u64),
 }
 
 fn mutation() -> impl Strategy<Value = Mutation> {
@@ -381,6 +382,7 @@ fn mutation() -> impl Strategy<Value = Mutation> {
         (0u32..6).prop_map(Mutation::Slot),
         prop::option::of(any::<u64>()).prop_map(Mutation::Size),
         (0u32..300_000).prop_map(Mutation::Grow),
+        prop::sample::select(vec![0x0102_1994u64, 0, DMA_BUF_MAGIC + 1]).prop_map(Mutation::Magic),
     ]
 }
 
@@ -422,6 +424,7 @@ fn near_valid() -> impl Strategy<Value = Input> {
                 pool_slots: 4,
             };
             let mut sz = Some(size);
+            let mut fs_magic = DMA_BUF_MAGIC;
             for mu in muts {
                 match mu {
                     Mutation::Width(v) => f.size.width = v,
@@ -436,6 +439,7 @@ fn near_valid() -> impl Strategy<Value = Input> {
                         size += u64::from(v);
                         sz = Some(size);
                     }
+                    Mutation::Magic(v) => fs_magic = v,
                 }
             }
             // Sometimes the request follows the frame, so that frames
@@ -448,10 +452,7 @@ fn near_valid() -> impl Strategy<Value = Input> {
             } else {
                 request
             };
-            let fd = FdFacts {
-                fs_magic: DMA_BUF_MAGIC,
-                size: sz,
-            };
+            let fd = FdFacts { fs_magic, size: sz };
             (f, vec![fd], false, real_feedback(), request)
         })
 }
