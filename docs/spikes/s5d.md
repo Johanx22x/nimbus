@@ -6,17 +6,19 @@ SPDX-License-Identifier: GPL-3.0-or-later
 # Spike S5d: validating the helper's dmabufs before they reach the compositor
 
 - **Status:** validator and wire format done and fuzzed; the live
-  matrix is **partial** and the spike **took the compositor down**:
-  about 25 s after one probe run, niri aborted inside Mesa's Intel
-  driver and the owner's session was lost (see "Incident"). Every case
-  measured before that point behaved as predicted: nothing the
-  validator accepts was fatal, with `create` or with `create_immed`.
-  The remaining cases (r4 to r11, x1, x2) were **not** run and will
-  not be run on a live session.
+  matrix is **complete**. The first half ran on the owner's niri and
+  was followed by that niri aborting inside Mesa's Intel driver (see
+  "Incident"). The rest (r4 to r11, x1, x2) and a re-run of every
+  case ran on a disposable headless niri
+  (`docs/spikes/headless-compositor.md`), one fresh compositor per
+  request, NVIDIA buffers only. Nothing the validator accepts was
+  fatal, with `create` or `create_immed`, and no case crashed the
+  compositor.
 - **Date:** 2026-12-23
 - **Code:** `spikes/s5d-dmabuf-validate` (library: `src/wire.rs`,
   `src/validate.rs`, no I/O and no `unsafe`; property tests:
-  `tests/fuzz.rs`; live probe: `src/bin/probe/`)
+  `tests/fuzz.rs`; live probe: `src/bin/probe/`; headless run:
+  `headless-matrix.sh`)
 - **Plan:** `teno-notes/m4-player-isolation.md`, option 2b. Builds on
   S5a (`docs/spikes/s5a.md`, branch `m4/s5a-headless`) for the real
   buffer layouts.
@@ -154,7 +156,7 @@ four checks were removed from the validator one at a time (padded
 bound, u32 bound, feedback pair, stride vs width); each time the
 property failed within 20 000 cases.
 
-## The live matrix (niri 26.04, NVIDIA 620.85.02, kernel 7.3.8)
+## The live matrix (the owner's niri 26.04, NVIDIA 620.85.02, kernel 7.3.8)
 
 Each case is its own Wayland connection, with no surface or window:
 bind `zwp_linux_dmabuf_v1` v5, `create_params`, `add`, then `create`
@@ -211,14 +213,48 @@ memfd.
 the compositor sent it. "ok (no event)" is a successful
 `create_immed`.
 
-Not run (the compositor was gone, see below): r4 Intel X-tiled
-modifier on the NVIDIA buffer, r5 `MOD_INVALID`, r6 stride 0, r7
-stride 64, r8 width 100 000, r9 non-zero offset on block-linear, r10
-unaligned stride, r11 a memfd, x1/x2 protocol flags. Reading smithay,
-all of them pass its checks and go to the renderer, so `failed` with
-`create` and `invalid_wl_buffer` with `create_immed` is the expected
-outcome **(guess, not measured)**; the validator rejects all of them,
-and x1/x2 cannot be expressed in the message.
+### The rest, on a disposable compositor
+
+After the incident the remaining cases ran on the headless harness
+(`spikes/headless-compositor/run.sh`): the same niri 26.04 binary and
+smithay revision, winit backend nested in a headless labwc, in a
+sandbox with only the NVIDIA render node. Its default feedback is the
+owner's niri's: main device `0xe280`, one tranche, 672 pairs, the same
+`AB24` modifiers. Intel buffers were not allocated (a12, a13 not
+re-run); udmabuf and memfd cases ran, the compositor importing them on
+NVIDIA. `headless-matrix.sh` gives **every request of every case its
+own compositor**, waits 5 s, then checks that niri is alive and
+answers on its IPC socket. Run on 2026-12-23:
+
+| id | case | validator | create | create_immed |
+|---|---|---|---|---|
+| r4 | Intel X-tiled modifier on the NVIDIA buffer | reject `NotAdvertised` | failed | **FATAL** invalid_wl_buffer |
+| r5 | `DRM_FORMAT_MOD_INVALID` | reject `ModifierNotAllowed` | created | ok (no event) |
+| r6 | stride 0 | reject `StrideTooSmall` | failed | **FATAL** invalid_wl_buffer |
+| r7 | stride 64 for width 3840 | reject `StrideTooSmall` | created | ok (no event) |
+| r8 | width 100 000, stride 15360, h 1 | reject `Dimensions` | failed | **FATAL** invalid_wl_buffer |
+| r9 | block-linear, offset 15360*128, h 1920 | reject `OffsetNotAllowed` | created | ok (no event) |
+| r10 | block-linear, stride 15364 (not 64-aligned), h 2000 | reject `StrideAlignment` | created | ok (no event) |
+| r11 | memfd (not a dmabuf), LINEAR 4K | reject `NotDmabuf` | failed | **FATAL** invalid_wl_buffer |
+| x1 | flags `y_invert` | not expressible | created | ok (no event) |
+| x2 | flags 0xff00 (unknown bits) | not expressible | created | ok (no event) |
+
+The compositor survived all 86 runs. Every other case (s1–s7, f1, f2,
+d1–d3, b1–b4, a1–a11, a14–a16, r1–r3) gave **the same answer as on the
+owner's niri**, on both requests. A second run with all 43 cases in
+**one** compositor, in the original order, then 30 s of waiting (the
+incident's abort came 24 s after the probe), gave the same 86 answers,
+and niri was still alive and answering.
+
+The earlier guess ("all of them `failed` with `create`") was half
+wrong: r4, r6, r8 and r11 fail in the driver (`EGLImageCreationFailed`
+in niri's log), but r5, r7, r9 and r10 are **created**. The NVIDIA
+driver accepts `MOD_INVALID` (it picks a layout itself), a stride far
+smaller than a row, an offset on a block-linear buffer and an
+unaligned block-linear stride, as long as the result stays inside the
+allocation. These are the a5–a9 kind: in bounds, wrongly described,
+garbage on screen. The validator rejects all four anyway, because the
+spec and other drivers do not promise to accept them.
 
 ### Findings
 
@@ -255,6 +291,19 @@ and x1/x2 cannot be expressed in the message.
    compositor behaviour must not be inferred from reading code alone.
 7. Exporters seen in `fdinfo`: NVIDIA GBM buffers say `drm`, Intel
    `i915`, udmabuf `udmabuf`.
+8. **The validator's accepted set was never fatal on the disposable
+   compositor either** (a1–a11, a14–a16, each request in its own
+   instance and all in one), and nothing in the matrix crashed it.
+   That does not clear the incident (below): the Intel path it
+   happened on is deliberately absent there.
+9. **smithay posts `invalid_dimensions` and carries on**: for width or
+   height 0 (d1, d2), `create_dmabuf` sends the fatal error but does
+   not return, so the buffer still goes to the renderer (one
+   `error importing dmabuf` each in niri's log). The client is dead
+   either way; the point is that "smithay rejects it" does not mean
+   "the driver never sees it". The validator rejects both.
+10. smithay ignores the protocol flags: `y_invert` and unknown bits
+    (x1, x2) are both created. Teno sends 0.
 
 ## Incident: the probe run took the compositor down
 
@@ -299,10 +348,10 @@ What it means for Teno:
 - Rate-limit and cap: a fixed pool (4 slots), a new buffer only on
   pool (re)creation or resize, and never more than one outstanding
   `create` per slot.
-- The probe now refuses to run without `--may-crash-compositor`. Any
-  further live testing of import edge cases belongs in a disposable
-  session (a nested compositor or a second seat/VT), never the
-  owner's.
+- The probe now refuses to run without `--may-crash-compositor`, and
+  allocates Intel buffers only with an explicit `--intel`. Further live
+  testing runs on the disposable compositor of
+  `docs/spikes/headless-compositor.md`, never the owner's session.
 
 ## What remains a risk
 
@@ -330,6 +379,9 @@ What it means for Teno:
 - **Feedback changes**: the pair list can change (output moved to
   another GPU, hotplug). Buffers validated against old feedback may
   stop importing; with `create` that is `failed`, not fatal.
+- **Cross-device imports** (a buffer from one GPU imported on another,
+  as a12/a13 did) are not covered by the headless harness, which only
+  has the NVIDIA GPU, and were not re-run.
 - Measured only on niri/smithay. GNOME, KDE and Hyprland implement the
   same protocol with their own checks; the validator follows the
   spec's stricter reading wherever smithay is looser, but none of
@@ -368,7 +420,10 @@ What it means for Teno:
 ```sh
 cd spikes/s5d-dmabuf-validate
 PROPTEST_CASES=2000000 cargo test --release --test fuzz -- --nocapture
-# Live probe: NOT on a session anyone is using (see "Incident").
+# Live probe: only on the disposable compositor, never on a session
+# anyone is using (see "Incident").
 cargo build --release --bin probe
-target/release/probe --may-crash-compositor > matrix.md
+./headless-matrix.sh > matrix.md        # one compositor per request
+../headless-compositor/run.sh --udmabuf --settle 30 \
+    target/release/probe --may-crash-compositor   # all in one
 ```
