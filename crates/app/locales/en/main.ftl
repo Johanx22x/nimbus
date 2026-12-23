@@ -1169,6 +1169,7 @@ find-ep-title = Find episodes
 find-ep-unsure = No sure match
 find-ep-episode-placeholder = Episode
 find-ep-episode = Episode { $number }
+play-untitled = Video
 find-ep-episodes = Episodes { $from }–{ $to }
 find-ep-season = Season { $season }
 find-ep-season-episode = Season { $season } · Episode { $number }

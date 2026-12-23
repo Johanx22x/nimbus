@@ -1276,14 +1276,19 @@ mod anime {
         assert_eq!(played[0].role, domain::library::CompanionRole::Subtitle);
         assert_eq!(played[0].language.as_deref(), Some("en"));
         assert_eq!(played[0].label, None);
-        // With no work title the release names it; with no episode, the
-        // work alone.
+        // Never the release's name (ADR 0022): with no work title the
+        // episode alone, a blank one as none; with no episode, the work
+        // alone.
         let mut plain = (**started).clone();
         plain.work_title = None;
-        assert_eq!(d.cx.update(|_, cx| plain.title(cx)), plain.release_title);
+        assert_eq!(d.cx.update(|_, cx| plain.title(cx)), "Episode 4");
+        plain.work_title = Some("  ".into());
+        assert_eq!(d.cx.update(|_, cx| plain.title(cx)), "Episode 4");
         plain.work_title = Some("Example Anime".into());
         plain.files.episode = None;
         assert_eq!(d.cx.update(|_, cx| plain.title(cx)), "Example Anime");
+        plain.work_title = None;
+        assert_eq!(d.cx.update(|_, cx| plain.title(cx)), "Video");
         assert_eq!(
             started
                 .files

@@ -147,7 +147,9 @@ pub struct PlayStarted {
 
 impl PlayStarted {
     /// What the player shows it as: the work and the episode
-    /// ("Example Anime · Episode 4"), else the release's title.
+    /// ("Example Anime · Episode 4"), else either alone. Never the
+    /// release's or the torrent's name (ADR 0022): with neither, a
+    /// plain "Video".
     #[must_use]
     pub fn title(&self, cx: &App) -> String {
         let episode = self.files.episode.map(|n| {
@@ -155,10 +157,16 @@ impl PlayStarted {
             a.set("number", n.to_string());
             cx.t_args("find-ep-episode", &a).to_string()
         });
-        match (&self.work_title, episode) {
+        let work = self
+            .work_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|w| !w.is_empty());
+        match (work, episode) {
             (Some(work), Some(episode)) => format!("{work} · {episode}"),
-            (Some(work), None) => work.clone(),
-            (None, _) => self.release_title.clone(),
+            (Some(work), None) => work.to_owned(),
+            (None, Some(episode)) => episode,
+            (None, None) => cx.t("play-untitled").to_string(),
         }
     }
 
