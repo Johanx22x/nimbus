@@ -663,7 +663,11 @@ fn followed_the_bar_hears_what_plays_until_the_player_closes() {
     playback.play_chapter(one, "Example Anime - 1").unwrap();
     fx.player.advance(Duration::from_secs(2));
     let wait = Duration::from_secs(5);
-    let playing = rx.recv_timeout(wait).unwrap();
+    // A state from before the load is reported may come first: wait for
+    // the one that names the episode.
+    let playing = std::iter::from_fn(|| rx.recv_timeout(wait).ok())
+        .find(|n| n.episode.is_some())
+        .expect("the episode reported");
     assert_eq!(playing.episode, Some(Episode::Chapter(one)));
     assert_eq!(playing.next, Some(fx.episodes()[1]));
     playback.stop();
