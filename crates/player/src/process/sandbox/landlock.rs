@@ -87,7 +87,7 @@ pub(crate) fn restrict_thread(rules: &Rules, domain: Domain) -> io::Result<()> {
     let created = ruleset(domain).and_then(Ruleset::create).map_err(other)?;
     let mut created = created.set_compatibility(CompatLevel::HardRequirement);
     if domain == Domain::Full {
-        for rule in rules.paths.iter().filter(|rule| rule.applies()) {
+        for rule in &rules.paths {
             let Some(fd) = open(&rule.path) else {
                 continue;
             };

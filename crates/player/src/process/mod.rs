@@ -626,7 +626,8 @@ impl Sandboxed<'_> {
                 own_config: options.own_config,
                 gpu_devices: &gpu,
             },
-        });
+        })
+        .applicable();
         let domain = match self.mechanism {
             Mechanism::Bubblewrap(_) => {
                 command.args(sandbox::bwrap_args(&rules, self.run_dir));
