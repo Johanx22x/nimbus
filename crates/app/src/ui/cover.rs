@@ -417,6 +417,19 @@ fn banner_with<V: 'static>(
 /// wash: enough to keep it a backdrop, not a picture.
 const BACKDROP_SHADE: f32 = 0.6;
 
+/// The sharp tile's share of the band's height.
+const TILE_HEIGHT: f32 = 0.8;
+
+/// The sharp cover tile in a band of `slot`: a 2:3 tile [`TILE_HEIGHT`]
+/// of the height, narrowed (still 2:3) when the band is too narrow for
+/// it. GPUI does not size an image from its aspect ratio, so the width
+/// is set from the height.
+#[must_use]
+fn tile_size(slot: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
+    let height = (slot.height * TILE_HEIGHT).min(slot.width * TILE_HEIGHT * 1.5);
+    gpui::size(height * (2.0 / 3.0), height)
+}
+
 /// A cover standing in for a banner: `wash`, the cover decoded tiny and
 /// so blurred when stretched over the band, darkened with the window
 /// background, and, given a `tile` source, the sharp cover from it as a
@@ -443,20 +456,27 @@ fn backdrop<V: 'static>(
         .child(div().absolute().inset_0().child(wash))
         .child(round(div().absolute().inset_0(), radius).bg(shade))
         .when_some(tile, |d, image| {
+            let corner = theme.radii.md;
             d.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        img(ImageSource::Render(image))
-                            .h(gpui::relative(0.8))
-                            .aspect_ratio(2.0 / 3.0)
-                            .rounded(theme.radii.md)
-                            .object_fit(ObjectFit::Cover),
-                    ),
+                crate::ui::layout::measured(move |slot, _, _| {
+                    let tile = tile_size(slot);
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            img(ImageSource::Render(image))
+                                .debug_selector(|| "backdrop-tile".into())
+                                .flex_none()
+                                .w(tile.width)
+                                .h(tile.height)
+                                .rounded(corner)
+                                .object_fit(ObjectFit::Cover),
+                        )
+                })
+                .absolute()
+                .inset_0(),
             )
         })
         .into_any_element()
@@ -1436,6 +1456,86 @@ mod tests {
             washed.read_with(cx, |c, _| c.used_bytes()),
             40 * 60 * 4,
             "only the wash"
+        );
+    }
+
+    #[test]
+    fn the_tile_is_two_by_three_and_fits_the_band() {
+        use gpui::size;
+        let tall = super::tile_size(size(px(320.0), px(180.0)));
+        assert_eq!((tall.width, tall.height), (px(96.0), px(144.0)));
+        // A band narrower than the tile would be: narrowed, still 2:3.
+        let narrow = super::tile_size(size(px(60.0), px(180.0)));
+        assert!((narrow.height / narrow.width - 1.5).abs() < 1e-4);
+        assert!(narrow.width <= px(60.0) * 0.8 + px(0.01), "{narrow:?}");
+    }
+
+    /// A band `320 x 180` whose banner is a cover standing in.
+    struct Band {
+        images: Entity<ImageCache>,
+        url: ImageUrl,
+    }
+
+    impl gpui::Render for Band {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let art = banner(
+                "Kite Season",
+                None,
+                &[Art::Remote(&self.url)],
+                &self.images,
+                px(0.0),
+                cx,
+            )
+            .art;
+            gpui::div()
+                .debug_selector(|| "band".into())
+                .absolute()
+                .top(px(10.0))
+                .left(px(20.0))
+                .w(px(320.0))
+                .h(px(180.0))
+                .child(art)
+        }
+    }
+
+    #[gpui::test]
+    fn the_backdrop_tile_is_a_centred_two_by_three_cover(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        crate::ui::library::tests::init(cx);
+        let png = crate::images::decode::tests::png(460, 690);
+        cx.update(|cx| cx.set_global(Covers::with(Arc::new(Fixed(Ok(png))))));
+        let images = cx.new(|_| ImageCache::new(64 * 1024 * 1024));
+        let url =
+            ImageUrl::parse("https://img.example.test/c/3.png", &["img.example.test"]).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| Band { images, url });
+        cx.simulate_resize(gpui::size(px(400.0), px(300.0)));
+        // The wash, then the sharp cover, load over a few frames.
+        for _ in 0..4 {
+            cx.run_until_parked();
+            view.update(cx, |_, cx| cx.notify());
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        let band = cx.debug_bounds("band").expect("the band is drawn");
+        let tile = cx.debug_bounds("backdrop-tile").expect("the tile is drawn");
+        let ratio = tile.size.height / tile.size.width;
+        assert!((ratio - 1.5).abs() < 0.01, "2:3, not card-wide: {tile:?}");
+        assert!(
+            (tile.size.height - band.size.height * 0.8).abs() < px(0.5),
+            "{tile:?} in {band:?}"
+        );
+        assert!(
+            (tile.center().x - band.center().x).abs() < px(0.5),
+            "centred across"
+        );
+        assert!(
+            (tile.center().y - band.center().y).abs() < px(0.5),
+            "centred down"
         );
     }
 

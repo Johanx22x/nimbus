@@ -20,7 +20,7 @@ use super::{
     icons::{Icon, icon},
     layout::{self, ContentBox, page_row},
     login::LoginView,
-    segmented, state_panel,
+    segmented,
 };
 use crate::{
     i18n::Translate,
@@ -42,7 +42,7 @@ pub enum Section {
     Library,
     /// Reader defaults.
     Reader,
-    /// The player; nothing to set yet.
+    /// The player: mpv, how Play picks, tracks and watching.
     Player,
     /// Feeds, from M2.
     Feeds,
@@ -90,8 +90,22 @@ pub struct SettingsView {
     folders: Entity<FoldersView>,
     feeds: Entity<FeedsView>,
     network: Entity<NetworkView>,
+    player: Entity<PlayerView>,
     scroll: SmoothScrollHandle,
+    /// Whether RAR, 7z and tar archives are repacked without a sandbox
+    /// (ADR 0028); blocks, so asked off the UI thread once Library is
+    /// first shown.
+    unsandboxed_check: fn() -> bool,
+    /// What [`Self::unsandboxed_check`] said; `None` until it answers.
+    unsandboxed: Option<bool>,
+    unsandboxed_task: Option<gpui::Task<()>>,
 }
+
+/// The real check, outside tests: they must not run the system's tools.
+#[cfg(not(test))]
+const UNSANDBOXED: fn() -> bool = crate::services::repack::Repacker::unsandboxed;
+#[cfg(test)]
+const UNSANDBOXED: fn() -> bool = || false;
 
 impl SettingsView {
     /// The screen, showing the shared account panel, folder editor and
@@ -107,6 +121,7 @@ impl SettingsView {
         // The feed editor opens over the whole screen.
         cx.observe(&feeds, |_, _, cx| cx.notify()).detach();
         let network = cx.new(|cx| NetworkView::new(services.clone(), cx));
+        let player = cx.new(|cx| PlayerView::new(services.clone(), cx));
         Self {
             section: Section::default(),
             services,
@@ -114,8 +129,58 @@ impl SettingsView {
             folders,
             feeds,
             network,
+            player,
             scroll: SmoothScrollHandle::new(),
+            unsandboxed_check: UNSANDBOXED,
+            unsandboxed: None,
+            unsandboxed_task: None,
         }
+    }
+
+    /// Replaces the sandbox check, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_unsandboxed_check(&mut self, check: fn() -> bool) {
+        self.unsandboxed_check = check;
+    }
+
+    /// Asks once, off the UI thread, whether archives are repacked
+    /// without a sandbox.
+    fn check_sandbox(&mut self, cx: &mut Context<Self>) {
+        if self.unsandboxed.is_some() || self.unsandboxed_task.is_some() {
+            return;
+        }
+        let check = self.unsandboxed_check;
+        let answer = cx.background_spawn(async move { check() });
+        self.unsandboxed_task = Some(cx.spawn(async move |this, cx| {
+            let unsandboxed = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.unsandboxed = Some(unsandboxed);
+                this.unsandboxed_task = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Settings → Library: the folders, and one line when archives are
+    /// repacked without a sandbox.
+    fn library(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.check_sandbox(cx);
+        let theme = Theme::get(cx).clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.md)
+            .child(Self::title(cx.t("settings-library"), cx))
+            .child(self.folders.clone())
+            .when(self.unsandboxed == Some(true), |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "settings-repack-unsandboxed".into())
+                        .text_color(theme.colors.text_muted)
+                        .child(cx.t("settings-repack-unsandboxed")),
+                )
+            })
+            .into_any_element()
     }
 
     /// The feeds list.
@@ -128,6 +193,12 @@ impl SettingsView {
     #[must_use]
     pub fn network(&self) -> &Entity<NetworkView> {
         &self.network
+    }
+
+    /// Settings → Player.
+    #[must_use]
+    pub fn player(&self) -> &Entity<PlayerView> {
+        &self.player
     }
 
     /// The section on screen.
@@ -223,7 +294,6 @@ impl SettingsView {
                 div()
                     .debug_selector(|| "settings-pending".into())
                     .child(cx.t_args("settings-pending", &pending)),
-                Some(cx.t("settings-pending-hint")),
                 None,
                 cx,
             )
@@ -237,7 +307,6 @@ impl SettingsView {
                     div()
                         .debug_selector(|| "settings-refused".into())
                         .child(cx.t_args("settings-refused", &args)),
-                    Some(cx.t("settings-refused-hint")),
                     None,
                     cx,
                 )
@@ -257,7 +326,6 @@ impl SettingsView {
                         .text_color(c.error)
                         .child(icon(Icon::Alert, 16.0, c.error))
                         .child(cx.t_args("settings-last-error", &args)),
-                    None,
                     None,
                     cx,
                 )
@@ -305,7 +373,6 @@ impl SettingsView {
             div()
                 .debug_selector(|| "settings-cache-size".into())
                 .child(cx.t_args("settings-cache-size", &args)),
-            Some(cx.t("settings-cache-hint")),
             None,
             cx,
         )
@@ -376,18 +443,12 @@ impl SettingsView {
             .flex_col()
             .gap(theme.spacing.md)
             .child(Self::title(cx.t("settings-reader"), cx))
-            .child(hint(cx.t("reader-settings-note"), cx))
             .child(panel(
                 vec![
-                    row(div().child(cx.t("reader-mode")), None, Some(mode), cx).into_any_element(),
-                    row(
-                        div().child(cx.t("reader-direction")),
-                        None,
-                        Some(direction),
-                        cx,
-                    )
-                    .into_any_element(),
-                    row(div().child(cx.t("reader-fit")), None, Some(fit), cx).into_any_element(),
+                    row(div().child(cx.t("reader-mode")), Some(mode), cx).into_any_element(),
+                    row(div().child(cx.t("reader-direction")), Some(direction), cx)
+                        .into_any_element(),
+                    row(div().child(cx.t("reader-fit")), Some(fit), cx).into_any_element(),
                 ],
                 cx,
             ))
@@ -422,13 +483,8 @@ impl SettingsView {
             .child(Self::title(cx.t("settings-appearance"), cx))
             .child(panel(
                 vec![
-                    row(
-                        div().child(cx.t("settings-language")),
-                        Some(cx.t("settings-language-hint")),
-                        Some(control),
-                        cx,
-                    )
-                    .into_any_element(),
+                    row(div().child(cx.t("settings-language")), Some(control), cx)
+                        .into_any_element(),
                 ],
                 cx,
             ))
@@ -513,7 +569,6 @@ impl SettingsView {
                     .child(hint(no_sources, cx)),
             )
             .child(Self::subtitle(cx.t("about-third-party"), cx))
-            .child(hint(cx.t("about-third-party-note"), cx))
             .child(
                 div()
                     .debug_selector(|| "about-licences".into())
@@ -526,25 +581,6 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// A section with nothing to set yet: the prototype's "arrives later"
-    /// panel.
-    fn later(title: &str, note: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let theme = Theme::get(cx).clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap(theme.spacing.md)
-            .child(Self::title(cx.t(title), cx))
-            .child(state_panel(
-                "settings-later",
-                None,
-                cx.t("settings-later-title"),
-                Some(cx.t(note)),
-                cx,
-            ))
-            .into_any_element()
-    }
-
     /// The screen in an area `area` wide: the section list and the
     /// section, centred in the content box, the section at most
     /// [`SECTION_MAX`] wide.
@@ -554,15 +590,15 @@ impl SettingsView {
         let beside = cb.width >= NAV_WIDTH + NAV_GAP + SECTION_MIN;
         let body = match self.section {
             Section::Tracker => self.tracker(cx),
-            Section::Library => div()
+            Section::Library => self.library(cx),
+            Section::Reader => Self::reader(cx),
+            Section::Player => div()
                 .flex()
                 .flex_col()
                 .gap(theme.spacing.md)
-                .child(Self::title(cx.t("settings-library"), cx))
-                .child(self.folders.clone())
+                .child(Self::title(cx.t("settings-player"), cx))
+                .child(self.player.clone())
                 .into_any_element(),
-            Section::Reader => Self::reader(cx),
-            Section::Player => Self::later("settings-player", "settings-player-note", cx),
             Section::Feeds => div()
                 .flex()
                 .flex_col()
@@ -677,15 +713,10 @@ fn panel(rows: Vec<gpui::AnyElement>, cx: &gpui::App) -> impl IntoElement {
         }))
 }
 
-/// One setting: its label (weight 550) and an optional hint on the left,
-/// its control on the right; the control goes under the label when the
-/// row is too narrow for both.
-fn row(
-    label: gpui::Div,
-    hint_text: Option<SharedString>,
-    control: Option<gpui::Div>,
-    cx: &gpui::App,
-) -> gpui::Div {
+/// One setting: its label (weight 550) on the left, its control on the
+/// right; the control goes under the label when the row is too narrow
+/// for both.
+fn row(label: gpui::Div, control: Option<gpui::Div>, cx: &gpui::App) -> gpui::Div {
     let theme = Theme::get(cx);
     div()
         .min_h(px(66.0))
@@ -698,19 +729,12 @@ fn row(
         .gap_x(theme.spacing.lg)
         .gap_y(theme.spacing.sm)
         .child(
-            div()
+            label
                 .flex_1()
                 .min_w(px(200.0))
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    label
-                        .text_size(theme.text.body)
-                        .font_weight(FontWeight(550.0))
-                        .text_color(theme.colors.text),
-                )
-                .when_some(hint_text, |d, h| d.child(hint(h, cx))),
+                .text_size(theme.text.body)
+                .font_weight(FontWeight(550.0))
+                .text_color(theme.colors.text),
         )
         .children(control)
 }
@@ -749,7 +773,9 @@ impl Render for SettingsView {
 }
 
 pub mod network;
+pub mod player;
 #[cfg(test)]
 mod tests;
 
 use network::NetworkView;
+use player::PlayerView;

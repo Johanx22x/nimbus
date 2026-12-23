@@ -754,12 +754,9 @@ impl Placement {
         let source = job.engine.join(&f.rel_path);
         let dir_rel = Path::new(job.work_name);
         let part = part_name(id, f.index);
-        let checks = std::cell::Cell::new(0u32);
-        // Asked between entries: removing the download stops the run.
-        let cancel = || {
-            checks.set(checks.get().wrapping_add(1));
-            checks.get().is_multiple_of(32) && self.gone(id).unwrap_or(false)
-        };
+        // Asked on every entry, the store at most every tenth of a
+        // second: removing the download stops the run.
+        let cancel = repack::throttled(repack::CANCEL_INTERVAL, || self.gone(id).unwrap_or(false));
         for n in 1..=names::MAX_SUFFIX {
             let name = names::attempt(stem, n, "cbz");
             if exists_at(job.work, &name) {
@@ -1193,6 +1190,20 @@ impl Hooks for Placement {
         let mut folders = self.folders.write().unwrap_or_else(PoisonError::into_inner);
         folders.downloads = downloads;
         folders.engine_root = engine_root.to_path_buf();
+    }
+
+    /// New anime placements go to the folder the anime engine root now
+    /// sits in, as [`Hooks::root_moved`].
+    fn anime_root_moved(&self, engine_root: &Path) {
+        let _busy = self.lock();
+        let downloads = engine_root
+            .parent()
+            .map_or_else(|| engine_root.to_path_buf(), Path::to_path_buf);
+        let mut folders = self.folders.write().unwrap_or_else(PoisonError::into_inner);
+        folders.anime = Some(AnimeFolders {
+            downloads,
+            engine_root: engine_root.to_path_buf(),
+        });
     }
 }
 

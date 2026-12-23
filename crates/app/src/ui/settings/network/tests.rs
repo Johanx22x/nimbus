@@ -37,6 +37,8 @@ struct FakeControl {
     engine: FakeEngine,
     calls: Mutex<Vec<NetworkSettings>>,
     root: Mutex<PathBuf>,
+    anime_root: Mutex<Option<PathBuf>>,
+    cache_root: Option<PathBuf>,
     in_use: Mutex<bool>,
     /// The engine refuses every change.
     refuse: Mutex<bool>,
@@ -66,6 +68,22 @@ impl NetworkControl for FakeControl {
         *self.root.lock().unwrap() = root;
         Ok(())
     }
+
+    fn anime_engine_root(&self) -> Option<PathBuf> {
+        self.anime_root.lock().unwrap().clone()
+    }
+
+    fn set_anime_engine_root(&self, root: PathBuf) -> Result<(), DownloadError> {
+        if *self.in_use.lock().unwrap() {
+            return Err(DownloadError::RootInUse);
+        }
+        *self.anime_root.lock().unwrap() = Some(root);
+        Ok(())
+    }
+
+    fn cache_root(&self) -> Option<PathBuf> {
+        self.cache_root.clone()
+    }
 }
 
 /// The window's root, as the app's: it holds focus when no control
@@ -91,7 +109,15 @@ struct Screen<'a> {
 }
 
 fn open(cx: &mut TestAppContext) -> Screen<'_> {
+    open_saved(cx, None)
+}
+
+/// The section over a `settings.toml` that holds `saved`, if given.
+fn open_saved<'a>(cx: &'a mut TestAppContext, saved: Option<&str>) -> Screen<'a> {
     let dir = tempfile::tempdir().unwrap();
+    if let Some(saved) = saved {
+        std::fs::write(dir.path().join("settings.toml"), saved).unwrap();
+    }
     let store = SettingsStore::load(dir.path().join("settings.toml"));
     cx.update(|cx| {
         cx.set_global(Prefs::new(store));
@@ -103,6 +129,8 @@ fn open(cx: &mut TestAppContext) -> Screen<'_> {
         engine: FakeEngine::new(),
         calls: Mutex::new(Vec::new()),
         root: Mutex::new(dir.path().join("Manga").join(".engine")),
+        anime_root: Mutex::new(Some(dir.path().join("Anime").join(".engine"))),
+        cache_root: Some(dir.path().join("cache").join("stream")),
         in_use: Mutex::new(false),
         refuse: Mutex::new(false),
     });
@@ -202,6 +230,15 @@ impl Screen<'_> {
 
     fn error(&mut self, which: Number) -> Option<&'static str> {
         self.network.read_with(self.cx, |n, _| n.error(which))
+    }
+
+    /// The text of the line under the ports, marks of direction left out.
+    fn ports_line(&mut self) -> Option<String> {
+        let prefs = self.prefs();
+        self.network.read_with(self.cx, |n, cx| {
+            n.ports_line(&prefs, cx)
+                .map(|(_, text, _)| text.replace(['\u{2068}', '\u{2069}'], ""))
+        })
     }
 }
 
@@ -374,6 +411,8 @@ fn a_number_still_waiting_is_kept_when_the_section_goes(cx: &mut TestAppContext)
         engine: FakeEngine::new(),
         calls: Mutex::new(Vec::new()),
         root: Mutex::new(dir.path().join(".engine")),
+        anime_root: Mutex::new(None),
+        cache_root: None,
         in_use: Mutex::new(false),
         refuse: Mutex::new(false),
     });
@@ -504,6 +543,10 @@ fn wrong_numbers_are_said_under_their_field_and_not_applied(cx: &mut TestAppCont
     s.type_in(Number::PortFrom, "70000", Duration::ZERO);
     assert_eq!(s.error(Number::PortFrom), Some("network-error-port"));
     assert!(s.drawn("network-port-from-error").is_some());
+    // A typo over a good saved range: the saved one stays in use, so
+    // the line names no other ports.
+    let line = s.ports_line().expect("a line under the ports");
+    assert!(!line.contains("6881"), "{line}");
     s.type_in(Number::PortFrom, "80", Duration::ZERO);
     assert_eq!(
         s.error(Number::PortFrom),
@@ -524,6 +567,7 @@ fn wrong_numbers_are_said_under_their_field_and_not_applied(cx: &mut TestAppCont
             from: 9000,
             to: 9010
         }
+        .into()
     );
 }
 
@@ -559,16 +603,22 @@ fn a_new_folder_takes_new_downloads_and_waits_for_old_ones(cx: &mut TestAppConte
     });
     s.cx.run_until_parked();
     assert_eq!(
-        s.network.read_with(s.cx, |n, _| n.folder_error()),
+        s.network
+            .read_with(s.cx, |n, _| n.folder_error(Folder::Manga)),
         Some(FolderProblem::InUse)
     );
     assert!(s.drawn("network-folder-error").is_some());
     assert_eq!(s.saved().library.downloads_folder, None, "unchanged");
 
     *s.control.in_use.lock().unwrap() = false;
-    s.network.update(s.cx, |n, cx| n.use_folder(&books, cx));
+    s.network
+        .update(s.cx, |n, cx| n.use_folder(Folder::Manga, &books, cx));
     s.cx.run_until_parked();
-    assert_eq!(s.network.read_with(s.cx, |n, _| n.folder_error()), None);
+    assert_eq!(
+        s.network
+            .read_with(s.cx, |n, _| n.folder_error(Folder::Manga)),
+        None
+    );
     assert_eq!(s.saved().library.downloads_folder, Some(books.clone()));
     assert_eq!(s.control.engine_root(), books.join(".engine"));
     assert_eq!(s.calls(), 0, "a folder is not a network change");
@@ -583,10 +633,12 @@ fn a_new_folder_takes_new_downloads_and_waits_for_old_ones(cx: &mut TestAppConte
         (PathBuf::from("relative"), FolderProblem::NotAbsolute),
         (s.dir.path().join("missing"), FolderProblem::NotAFolder),
     ] {
-        s.network.update(s.cx, |n, cx| n.use_folder(&path, cx));
+        s.network
+            .update(s.cx, |n, cx| n.use_folder(Folder::Manga, &path, cx));
         s.cx.run_until_parked();
         assert_eq!(
-            s.network.read_with(s.cx, |n, _| n.folder_error()),
+            s.network
+                .read_with(s.cx, |n, _| n.folder_error(Folder::Manga)),
             Some(problem),
             "{path:?}"
         );
@@ -597,14 +649,169 @@ fn a_new_folder_takes_new_downloads_and_waits_for_old_ones(cx: &mut TestAppConte
     let gone = Volatile::from_mountinfo("", vec![books.clone()]);
     s.network.update(s.cx, |n, cx| {
         n.set_volatile(gone);
-        n.use_folder(&books, cx);
+        n.use_folder(Folder::Manga, &books, cx);
     });
     s.cx.run_until_parked();
     assert_eq!(
-        s.network.read_with(s.cx, |n, _| n.folder_error()),
+        s.network
+            .read_with(s.cx, |n, _| n.folder_error(Folder::Manga)),
         Some(FolderProblem::Volatile)
     );
     assert!(s.drawn("network-folder-error").is_some());
+}
+
+/// The anime folder row, under the manga one: it moves the anime root
+/// only, under the same rules, and never onto or into the manga folder.
+#[gpui::test]
+fn the_anime_folder_has_its_own_row(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    assert!(s.drawn("network-folder-path").is_some());
+    assert!(s.drawn("network-anime-folder-path").is_some());
+    let manga = s.drawn("network-folder-path").unwrap();
+    let anime = s.drawn("network-anime-folder-path").unwrap();
+    assert!(anime.top() > manga.top(), "anime goes under manga");
+    let shows = s.dir.path().join("Shows");
+    std::fs::create_dir(&shows).unwrap();
+    let shows = shows.canonicalize().unwrap();
+
+    s.click("network-anime-folder-change");
+    assert!(s.cx.did_prompt_for_paths());
+    let chosen = shows.clone();
+    s.cx.simulate_path_prompt_response(move |o| {
+        assert!(o.directories && !o.files && !o.multiple);
+        Some(vec![chosen])
+    });
+    s.cx.run_until_parked();
+    assert_eq!(
+        s.network
+            .read_with(s.cx, |n, _| n.folder_error(Folder::Anime)),
+        None
+    );
+    assert_eq!(
+        s.saved().library.anime_downloads_folder,
+        Some(shows.clone())
+    );
+    assert_eq!(s.control.anime_engine_root(), Some(shows.join(".engine")));
+    assert_eq!(s.saved().library.downloads_folder, None, "manga unchanged");
+    assert_eq!(
+        s.control.engine_root(),
+        s.dir.path().join("Manga").join(".engine")
+    );
+
+    // While downloads use it, it stays.
+    let later = s.dir.path().join("Later");
+    std::fs::create_dir(&later).unwrap();
+    *s.control.in_use.lock().unwrap() = true;
+    s.network
+        .update(s.cx, |n, cx| n.use_folder(Folder::Anime, &later, cx));
+    s.cx.run_until_parked();
+    assert_eq!(
+        s.network
+            .read_with(s.cx, |n, _| n.folder_error(Folder::Anime)),
+        Some(FolderProblem::InUse)
+    );
+    assert!(s.drawn("network-anime-folder-error").is_some());
+    assert!(s.drawn("network-folder-error").is_none(), "only its row");
+    assert_eq!(
+        s.saved().library.anime_downloads_folder,
+        Some(shows.clone())
+    );
+    *s.control.in_use.lock().unwrap() = false;
+
+    // The two folders never hold one another, either way round.
+    let books = s.dir.path().join("Books");
+    std::fs::create_dir_all(books.join("Shows")).unwrap();
+    let books = books.canonicalize().unwrap();
+    s.network
+        .update(s.cx, |n, cx| n.use_folder(Folder::Manga, &books, cx));
+    s.cx.run_until_parked();
+    assert_eq!(s.saved().library.downloads_folder, Some(books.clone()));
+    for (path, problem) in [
+        (books.clone(), FolderProblem::OverlapsManga),
+        (books.join("Shows"), FolderProblem::OverlapsManga),
+        (
+            s.dir.path().canonicalize().unwrap(),
+            FolderProblem::OverlapsManga,
+        ),
+    ] {
+        s.network
+            .update(s.cx, |n, cx| n.use_folder(Folder::Anime, &path, cx));
+        s.cx.run_until_parked();
+        assert_eq!(
+            s.network
+                .read_with(s.cx, |n, _| n.folder_error(Folder::Anime)),
+            Some(problem),
+            "{path:?}"
+        );
+    }
+    s.network
+        .update(s.cx, |n, cx| n.use_folder(Folder::Manga, &shows, cx));
+    s.cx.run_until_parked();
+    assert_eq!(
+        s.network
+            .read_with(s.cx, |n, _| n.folder_error(Folder::Manga)),
+        Some(FolderProblem::OverlapsAnime)
+    );
+    assert_eq!(s.saved().library.anime_downloads_folder, Some(shows));
+    assert_eq!(s.saved().library.downloads_folder, Some(books));
+}
+
+/// The engine refuses to start on a library folder that holds the
+/// stream cache or sits in it (`torrent`'s root check), and then no
+/// download runs at all: neither folder may be one.
+#[gpui::test]
+fn no_folder_holds_the_stream_cache_or_sits_in_it(cx: &mut TestAppContext) {
+    let s = open(cx);
+    let cache = s.dir.path().join("cache");
+    std::fs::create_dir(&cache).unwrap();
+    let cache = cache.canonicalize().unwrap();
+    let inside = cache.join("stream").join("inside");
+    for which in Folder::ALL {
+        // The cache root need not exist yet to be held.
+        let _ = std::fs::remove_dir_all(cache.join("stream"));
+        let held = cache.clone();
+        s.network
+            .update(s.cx, |n, cx| n.use_folder(which, &held, cx));
+        s.cx.run_until_parked();
+        assert_eq!(
+            s.network.read_with(s.cx, |n, _| n.folder_error(which)),
+            Some(FolderProblem::OverlapsCache),
+            "{which:?} holding the cache"
+        );
+        std::fs::create_dir_all(&inside).unwrap();
+        for path in [cache.join("stream"), inside.clone()] {
+            s.network
+                .update(s.cx, |n, cx| n.use_folder(which, &path, cx));
+            s.cx.run_until_parked();
+            assert_eq!(
+                s.network.read_with(s.cx, |n, _| n.folder_error(which)),
+                Some(FolderProblem::OverlapsCache),
+                "{which:?} {path:?}"
+            );
+        }
+    }
+    assert_eq!(s.saved().library.downloads_folder, None);
+    assert_eq!(s.saved().library.anime_downloads_folder, None);
+    assert_eq!(
+        s.control.anime_engine_root(),
+        Some(s.dir.path().join("Anime").join(".engine")),
+        "the engine root did not move"
+    );
+    assert_eq!(
+        s.control.engine_root(),
+        s.dir.path().join("Manga").join(".engine")
+    );
+    // A folder beside the cache is fine.
+    let beside = s.dir.path().join("Shows");
+    std::fs::create_dir(&beside).unwrap();
+    s.network
+        .update(s.cx, |n, cx| n.use_folder(Folder::Anime, &beside, cx));
+    s.cx.run_until_parked();
+    assert_eq!(
+        s.network
+            .read_with(s.cx, |n, _| n.folder_error(Folder::Anime)),
+        None
+    );
 }
 
 #[gpui::test]
@@ -614,12 +821,12 @@ fn without_a_picker_a_path_can_be_typed(cx: &mut TestAppContext) {
     std::fs::create_dir(&books).unwrap();
     assert!(s.drawn("network-folder-typed").is_none());
     s.network.update(s.cx, |n, cx| {
-        n.folder_error = Some(FolderProblem::NoPicker);
-        n.typing = true;
-        cx.notify();
+        n.no_picker(Folder::Manga, cx);
     });
     assert!(s.drawn("network-folder-typed").is_some());
-    let field = s.network.read_with(s.cx, |n, _| n.path_field().clone());
+    let field = s
+        .network
+        .read_with(s.cx, |n, _| n.path_field(Folder::Manga).clone());
     let typed = books.display().to_string();
     field.update(s.cx, |f, cx| f.insert(&typed, cx));
     s.click("network-folder-use");
@@ -869,6 +1076,7 @@ fn numbers_read_as_typed() {
                 from: 7000,
                 to: 7000
             }
+            .into()
         )
     );
     let errors = read_numbers(
@@ -901,7 +1109,7 @@ fn numbers_read_as_typed() {
     // A range not in use blocks nothing.
     let quiet =
         read_numbers(&texts("", "", "x", "0"), NetworkPrefs::default()).expect("not listening");
-    assert_eq!(quiet.ports, PortRange::DEFAULT);
+    assert_eq!(quiet.ports, PortRange::DEFAULT.into());
     assert_eq!(parse_port("65536"), Err("network-error-port"));
     assert_eq!(parse_port(""), Err("network-error-port"));
 }
@@ -1107,4 +1315,83 @@ fn the_focus_ring_shows_whole_around_switches_and_buttons(cx: &mut TestAppContex
             "the ring was on {selector}: Space flipped it"
         );
     }
+}
+
+#[gpui::test]
+fn a_broken_saved_range_shows_as_saved_with_its_error(cx: &mut TestAppContext) {
+    let mut s = open_saved(
+        cx,
+        Some("[network]\nlisten = true\nports = { from = 70000, to = 6889 }\n"),
+    );
+    s.tab(Tab::Connection);
+    // The saved value, not the default range the engine uses meanwhile.
+    assert_eq!(s.text(Number::PortFrom), "70000");
+    assert_eq!(s.text(Number::PortTo), "6889");
+    assert_eq!(s.error(Number::PortFrom), Some("network-error-port"));
+    assert!(s.drawn("network-port-from-error").is_some());
+    // The engine listens on the default range meanwhile, and says so.
+    let line = s.ports_line().expect("a line under the ports");
+    assert!(line.contains("6881–6889"), "{line}");
+    // Another switch is saved; the range is kept as it was.
+    s.click("network-dht:false");
+    let saved = s.saved().network;
+    assert!(saved.dht);
+    assert_eq!(
+        saved.ports,
+        crate::settings::SavedPorts::Unreadable {
+            from: Some(70_000),
+            to: Some(6889)
+        }
+    );
+    assert_eq!(s.error(Number::PortFrom), Some("network-error-port"));
+    // A range typed in its place is the one saved.
+    s.type_in(Number::PortFrom, "6881", Duration::ZERO);
+    assert_eq!(s.error(Number::PortFrom), None);
+    s.settle();
+    assert_eq!(s.ports_line(), None);
+    assert_eq!(
+        s.saved().network.ports,
+        PortRange {
+            from: 6881,
+            to: 6889
+        }
+        .into()
+    );
+}
+
+#[gpui::test]
+fn a_saved_range_in_the_wrong_order_shows_with_its_error(cx: &mut TestAppContext) {
+    let mut s = open_saved(
+        cx,
+        Some("[network]\nlisten = true\nports = { from = 9000, to = 10 }\n"),
+    );
+    s.tab(Tab::Connection);
+    assert_eq!(s.text(Number::PortFrom), "9000");
+    assert_eq!(s.text(Number::PortTo), "10");
+    assert_eq!(s.error(Number::PortTo), Some("network-error-port"));
+    assert_eq!(s.calls(), 0, "opening applies nothing");
+}
+
+#[gpui::test]
+fn a_broken_saved_range_says_nothing_while_not_listening(cx: &mut TestAppContext) {
+    let mut s = open_saved(
+        cx,
+        Some("[network]\nports = { from = -1, to = \"high\" }\n"),
+    );
+    assert!(Number::ALL.iter().all(|w| s.error(*w).is_none()));
+    s.tab(Tab::Connection);
+    s.click("network-listen:false");
+    // Shown once it is used: as saved, an end that is not a number empty.
+    assert_eq!(s.text(Number::PortFrom), "-1");
+    assert_eq!(s.text(Number::PortTo), "");
+    assert_eq!(s.error(Number::PortFrom), Some("network-error-port"));
+    assert_eq!(s.error(Number::PortTo), Some("network-error-port"));
+    assert!(s.saved().network.listen);
+    assert_eq!(
+        s.saved().network.ports,
+        crate::settings::SavedPorts::Unreadable {
+            from: Some(-1),
+            to: None
+        }
+    );
 }

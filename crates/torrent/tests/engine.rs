@@ -936,14 +936,30 @@ fn private_torrents_have_no_ratio_limit_by_default(kind: Kind) {
     let p = stats(hashes[2]);
     assert!(p.private);
     assert_eq!(p.seed_limits, own, "its own limits win");
+    assert!(!p.ratio_waived);
     let q = stats(hashes[1]);
     assert!(!q.private);
     assert_eq!(q.seed_limits, SeedLimits::DEFAULT);
+    assert!(!q.ratio_waived);
     engine.set_seeding(hashes[2], None).expect("default");
     let p = wait_for(&*engine, hashes[2], SHORT, "private default", |s| {
         s.seed_limits.ratio.is_none()
     });
     assert_eq!(p.seed_limits.time, SeedLimits::DEFAULT.time);
+    assert!(p.ratio_waived, "the private default took the ratio away");
+    // Its own limits with no ratio are not the private default's doing.
+    let no_ratio = SeedLimits {
+        ratio: None,
+        time: Some(HOUR),
+    };
+    engine
+        .set_seeding(hashes[2], Some(no_ratio))
+        .expect("own limits");
+    let p = wait_for(&*engine, hashes[2], SHORT, "own limits", |s| {
+        s.seed_limits == no_ratio
+    });
+    assert!(!p.ratio_waived);
+    engine.set_seeding(hashes[2], None).expect("default again");
 
     // A default of no seeding is not overridden.
     engine
@@ -1621,6 +1637,58 @@ contract!(
     private_torrents_have_no_ratio_limit_by_default,
     a_leftover_goes_only_from_the_root_named,
 );
+
+/// Snapshots published from several threads at once reach a reader in
+/// the order they were taken: the upload count, which only grows, never
+/// goes back. A reader given an older snapshot last would apply a stale
+/// state, as a download service failing a complete download for a
+/// "downloading" taken before it completed.
+#[test]
+fn fake_snapshots_from_many_threads_never_go_back() {
+    let fake = FakeEngine::new();
+    let meta = inspect(&fake, &fixture(49).torrent);
+    let hash = fake.add(request(meta, &[0], false)).expect("add");
+    let rx = fake.subscribe();
+    let total = 4 * 2000;
+    std::thread::scope(|s| {
+        let reader = s.spawn(|| {
+            let mut last = 0;
+            let mut seen = 0_usize;
+            // Until the newest count arrives.
+            while last < total {
+                let Ok(stats) = rx.recv_blocking() else { break };
+                let Some(now) = stats.iter().find(|s| s.info_hash == hash) else {
+                    continue;
+                };
+                assert!(
+                    now.uploaded_bytes >= last,
+                    "an older snapshot came last: {} after {last}",
+                    now.uploaded_bytes
+                );
+                last = now.uploaded_bytes;
+                seen += 1;
+            }
+            (last, seen)
+        });
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                s.spawn(|| {
+                    for _ in 0..2000 {
+                        fake.add_uploaded(hash, 1).expect("upload");
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().expect("writer");
+        }
+        // One more snapshot, the newest, so the reader always ends.
+        fake.set_rates(hash, 0, 0).expect("rates");
+        let (last, seen) = reader.join().expect("reader");
+        assert!(seen > 0, "nothing was read");
+        assert_eq!(last, total, "the last snapshot is the newest");
+    });
+}
 
 /// A private torrent seeds past the default ratio and stops at the
 /// default time instead.

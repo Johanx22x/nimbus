@@ -32,7 +32,7 @@ use std::io::{Cursor, Read};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -110,6 +110,8 @@ struct Shared {
     /// The pages the reader wants, and a count of how often it said so.
     wanted: Mutex<Range<usize>>,
     wanted_generation: AtomicU64,
+    /// By page: rendered from vector content when last read.
+    rendered: Vec<AtomicBool>,
 }
 
 impl PdfSource {
@@ -201,6 +203,7 @@ impl PdfSource {
                 pool: Arc::clone(&POOL),
                 wanted: Mutex::new(0..usize::MAX),
                 wanted_generation: AtomicU64::new(0),
+                rendered: (0..count).map(|_| AtomicBool::new(false)).collect(),
             }),
             pages,
         })
@@ -239,7 +242,9 @@ impl PdfSource {
     fn read(&self, index: usize, target: TargetSize) -> Result<Vec<u8>, ReaderError> {
         check_index(index, self.pages.len())?;
         let asked = self.shared.wanted_generation.load(Ordering::SeqCst);
-        match self.shared.extract(index)? {
+        let extracted = self.shared.extract(index)?;
+        self.shared.rendered[index].store(extracted.is_none(), Ordering::SeqCst);
+        match extracted {
             Some(Extracted::Jpeg(bytes)) => Ok(bytes),
             Some(Extracted::Pixels {
                 width,
@@ -452,6 +457,13 @@ impl PageSource for PdfSource {
         self.read(index, target)
     }
 
+    fn renders_page(&self, index: usize) -> bool {
+        self.shared
+            .rendered
+            .get(index)
+            .is_some_and(|r| r.load(Ordering::SeqCst))
+    }
+
     fn want(&self, pages: Range<usize>) {
         *self
             .shared
@@ -508,27 +520,34 @@ mod tests {
     #[test]
     fn books_share_the_process_render_slots() {
         let pool = Arc::new(Pool::new(1));
-        let limits = BookLimits {
+        // Only the wait for a slot is timed short: the renders that must
+        // succeed get the default limit, so a loaded machine cannot fail
+        // them.
+        let short = BookLimits {
             pdf: PdfLimits {
                 render_timeout_ms: 300,
                 ..PdfLimits::default()
             },
             ..BookLimits::default()
         };
-        let book = |pool: &Arc<Pool>| {
+        let book = |pool: &Arc<Pool>, limits: BookLimits| {
             PdfSource::from_bytes(tiny(), limits)
                 .unwrap()
                 .with_pool(Arc::clone(pool))
         };
-        let (first, second) = (book(&pool), book(&pool));
+        let first = book(&pool, BookLimits::default());
+        let waiting = book(&pool, short);
         // Another book's render holds the only slot: this one waits, and
-        // fails when its time is up.
+        // fails when its time is up, having started no render.
         set_pool(&pool, 1);
         assert!(matches!(
-            second.read_page(0),
+            waiting.read_page(0),
             Err(ReaderError::RenderTimeout { .. })
         ));
+        assert_eq!(waiting.shared.running.load(Ordering::SeqCst), 0);
+        assert_eq!(*pool.running.lock().unwrap(), 1, "the other's slot only");
         set_pool(&pool, 0);
+        let second = book(&pool, BookLimits::default());
         assert!(first.read_page(0).is_ok());
         assert!(second.read_page(0).is_ok());
         assert_eq!(*pool.running.lock().unwrap(), 0);

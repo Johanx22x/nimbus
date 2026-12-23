@@ -359,6 +359,10 @@ pub struct Stats {
     /// Whether it is private (BEP 27): peers come from its trackers only,
     /// and by default it has no ratio limit.
     pub private: bool,
+    /// It has no ratio limit only because it is private: it follows the
+    /// engine's default, whose ratio limit a private torrent does without
+    /// ([`SeedLimits::waives_ratio`]). Never set for its own limits.
+    pub ratio_waived: bool,
 }
 
 impl Stats {
@@ -572,6 +576,10 @@ pub enum EngineError {
     Cancelled,
     /// What the engine fetched or parsed is not the torrent asked for.
     Mismatch(&'static str),
+    /// The engine read the torrent's private flag (BEP 27) otherwise
+    /// than it is, so it could not be trusted to keep a private torrent
+    /// off DHT and peer exchange: the torrent was not added.
+    PrivateMismatch,
     /// The torrent is already in the engine.
     AlreadyAdded,
     /// No such torrent in the engine.
@@ -635,6 +643,9 @@ impl fmt::Display for EngineError {
             Self::MetadataTimeout => f.write_str("the torrent's metadata did not arrive in time"),
             Self::Cancelled => f.write_str("cancelled"),
             Self::Mismatch(what) => write!(f, "the engine's {what} does not match the torrent"),
+            Self::PrivateMismatch => {
+                f.write_str("the engine read the torrent's private flag otherwise than it is")
+            }
             Self::AlreadyAdded => f.write_str("the torrent is already downloading"),
             Self::NotFound => f.write_str("no such download"),
             Self::InvalidSelection => f.write_str("invalid file selection"),

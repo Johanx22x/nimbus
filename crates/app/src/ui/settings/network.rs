@@ -17,10 +17,15 @@
 //! - a change the engine refuses is said once, under the tabs, and
 //!   undone: the saved choices and the fields go back to those in force.
 //!
-//! A new downloads folder takes the downloads started after it; the
-//! service refuses the move while any download still lives in the old
-//! one ([`crate::services::downloads::DownloadService::set_engine_root`]),
-//! so an existing download never loses its folder.
+//! A new manga or anime folder (`library.downloads_folder`,
+//! `library.anime_downloads_folder`) takes the downloads started after
+//! it; the service refuses the move while any download still lives in
+//! an engine root
+//! ([`crate::services::downloads::DownloadService::set_engine_root`],
+//! [`crate::services::downloads::DownloadService::set_anime_engine_root`]),
+//! so an existing download never loses its folder. The two folders never
+//! hold one another nor the stream cache, and a new anime folder is
+//! scanned with the library.
 
 #[cfg(test)]
 mod tests;
@@ -29,6 +34,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use fluent_bundle::FluentArgs;
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement, PathPromptOptions, Render, SharedString, Styled, Subscription, Task, Window,
@@ -144,8 +150,17 @@ impl Number {
             Self::Upload => cap(prefs.upload_kib),
             Self::Ratio => prefs.seed_ratio.map_or_else(String::new, ratio_text),
             Self::Hours => limit(prefs.seed_hours),
-            Self::PortFrom => prefs.ports.from.to_string(),
-            Self::PortTo => prefs.ports.to.to_string(),
+            // As saved, even when broken: it shows with its error.
+            Self::PortFrom => prefs
+                .ports
+                .ends()
+                .0
+                .map_or_else(String::new, |p| p.to_string()),
+            Self::PortTo => prefs
+                .ports
+                .ends()
+                .1
+                .map_or_else(String::new, |p| p.to_string()),
         }
     }
 }
@@ -282,7 +297,7 @@ pub fn read_numbers(
         let from = parse_port(text(Number::PortFrom));
         let to = parse_port(text(Number::PortTo));
         match (from, to) {
-            (Ok(from), Ok(to)) if from <= to => out.ports = PortRange { from, to },
+            (Ok(from), Ok(to)) if from <= to => out.ports = PortRange { from, to }.into(),
             (Ok(_), Ok(_)) => errors[Number::PortTo.index()] = Some("network-error-port-order"),
             (from, to) => {
                 errors[Number::PortFrom.index()] = from.err();
@@ -297,7 +312,79 @@ pub fn read_numbers(
     }
 }
 
-/// Why a folder cannot be the downloads folder.
+/// A managed folder downloads go to (ADR 0020).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Folder {
+    /// Manga, `library.downloads_folder` (`~/Manga`).
+    Manga,
+    /// Anime, `library.anime_downloads_folder` (`~/Anime`).
+    Anime,
+}
+
+/// The element ids and test selectors of a folder row.
+#[derive(Clone, Copy)]
+struct FolderIds {
+    label: &'static str,
+    path: &'static str,
+    change: &'static str,
+    typed: &'static str,
+    use_typed: &'static str,
+    error: &'static str,
+}
+
+impl Folder {
+    /// Both, in the order the rows show.
+    pub const ALL: [Self; 2] = [Self::Manga, Self::Anime];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Manga => 0,
+            Self::Anime => 1,
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Manga => Self::Anime,
+            Self::Anime => Self::Manga,
+        }
+    }
+
+    fn ids(self) -> FolderIds {
+        match self {
+            Self::Manga => FolderIds {
+                label: "network-folder",
+                path: "network-folder-path",
+                change: "network-folder-change",
+                typed: "network-folder-typed",
+                use_typed: "network-folder-use",
+                error: "network-folder-error",
+            },
+            Self::Anime => FolderIds {
+                label: "network-anime-folder",
+                path: "network-anime-folder-path",
+                change: "network-anime-folder-change",
+                typed: "network-anime-folder-typed",
+                use_typed: "network-anime-folder-use",
+                error: "network-anime-folder-error",
+            },
+        }
+    }
+}
+
+/// A folder row's state.
+struct FolderRow {
+    /// The typed path, shown once the picker turned out to be missing.
+    field: Entity<TextField>,
+    /// Why the last change failed.
+    error: Option<FolderProblem>,
+    /// The picker turned out to be missing: the path is typed instead.
+    typing: bool,
+    picking: Option<Task<()>>,
+    moving: Option<Task<()>>,
+}
+
+/// Why a folder cannot be a downloads folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FolderProblem {
     /// Not an absolute path.
@@ -317,6 +404,12 @@ pub enum FolderProblem {
     NotWritable,
     /// Downloads still live in the current folder.
     InUse,
+    /// It holds the anime folder, or is inside it.
+    OverlapsAnime,
+    /// It holds the manga folder, or is inside it.
+    OverlapsManga,
+    /// It holds the stream cache, or is inside it.
+    OverlapsCache,
     /// The system has no folder picker; type the path instead.
     NoPicker,
     /// The engine could not take it.
@@ -324,7 +417,8 @@ pub enum FolderProblem {
 }
 
 impl FolderProblem {
-    fn id(self) -> &'static str {
+    /// The message id that says it.
+    pub(crate) fn id(self) -> &'static str {
         match self {
             Self::NotAbsolute => "folders-error-not-absolute",
             Self::NotAFolder => "folders-error-not-a-folder",
@@ -334,6 +428,9 @@ impl FolderProblem {
             Self::Volatile => "network-folder-error-volatile",
             Self::NotWritable => "network-folder-error-not-writable",
             Self::InUse => "network-folder-error-in-use",
+            Self::OverlapsAnime => "network-folder-error-overlaps-anime",
+            Self::OverlapsManga => "network-folder-error-overlaps-manga",
+            Self::OverlapsCache => "network-folder-error-overlaps-cache",
             Self::NoPicker => "folders-error-no-picker",
             Self::Failed => "network-folder-error-failed",
         }
@@ -528,6 +625,27 @@ pub fn check_folder(
     Ok(path)
 }
 
+/// `path` with the links of its longest existing part resolved, as the
+/// engine resolves a root before comparing it: a folder not made yet
+/// compares by where it will be.
+fn resolve_existing(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(mut found) = existing.canonicalize() {
+            found.extend(rest.iter().rev());
+            return found;
+        }
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 /// The section.
 pub struct NetworkView {
     services: Entity<Services>,
@@ -536,11 +654,8 @@ pub struct NetworkView {
     tab: Tab,
     fields: [Entity<TextField>; 6],
     errors: [Option<&'static str>; 6],
-    /// The typed path, shown once the picker turned out to be missing.
-    path_field: Entity<TextField>,
-    folder_error: Option<FolderProblem>,
-    /// The picker turned out to be missing: the path is typed instead.
-    typing: bool,
+    /// The manga and the anime folder rows, by [`Folder::index`].
+    folders: [FolderRow; 2],
     /// Applying failed: the engine did not take the settings.
     apply_error: bool,
     /// The choices the engine last took: a change it refuses goes back
@@ -551,8 +666,6 @@ pub struct NetworkView {
     /// after it, with the settings as they are then.
     applying: Option<Task<()>>,
     apply_again: bool,
-    picking: Option<Task<()>>,
-    moving: Option<Task<()>>,
     /// Set by tests: where files do not last, instead of this system's.
     volatile: Option<Volatile>,
     /// A number field losing focus applies what was typed in it.
@@ -586,34 +699,44 @@ impl NetworkView {
         });
         // A number typed just before the section goes is not lost.
         cx.on_release(Self::commit_now).detach();
-        let path_field =
-            cx.new(|cx| TextField::new(cx.t("folders-path-placeholder"), MAX_PATH_CHARS, cx));
-        cx.subscribe(&path_field, |this, _, event, cx| match event {
-            FieldEvent::Submit => this.use_typed_folder(cx),
-            FieldEvent::Changed => {
-                if this.folder_error.take().is_some() {
-                    cx.notify();
+        let folders = Folder::ALL.map(|which| {
+            let field =
+                cx.new(|cx| TextField::new(cx.t("folders-path-placeholder"), MAX_PATH_CHARS, cx));
+            cx.subscribe(&field, move |this, _, event, cx| match event {
+                FieldEvent::Submit => this.use_typed_folder(which, cx),
+                FieldEvent::Changed => {
+                    if this.row_mut(which).error.take().is_some() {
+                        cx.notify();
+                    }
                 }
+                FieldEvent::Cancel => {}
+            })
+            .detach();
+            FolderRow {
+                field,
+                error: None,
+                typing: false,
+                picking: None,
+                moving: None,
             }
-            FieldEvent::Cancel => {}
-        })
-        .detach();
+        });
+        // A broken saved range shows with its error from the start, and
+        // stays saved as it is until a range is typed.
+        let errors = read_numbers(&Number::ALL.map(|w| w.text(&prefs)), prefs)
+            .err()
+            .unwrap_or([None; 6]);
         Self {
             services,
             control: None,
             tab: Tab::default(),
             fields,
-            errors: [None; 6],
-            path_field,
-            folder_error: None,
-            typing: false,
+            errors,
+            folders,
             apply_error: false,
             applied: prefs,
             debounce: None,
             applying: None,
             apply_again: false,
-            picking: None,
-            moving: None,
             volatile: None,
             blur_watch: Vec::new(),
             #[cfg(test)]
@@ -647,10 +770,14 @@ impl NetworkView {
         &self.fields[which.index()]
     }
 
-    /// The typed-path field.
+    /// The typed-path field of `which` folder.
     #[must_use]
-    pub fn path_field(&self) -> &Entity<TextField> {
-        &self.path_field
+    pub fn path_field(&self, which: Folder) -> &Entity<TextField> {
+        &self.folders[which.index()].field
+    }
+
+    fn row_mut(&mut self, which: Folder) -> &mut FolderRow {
+        &mut self.folders[which.index()]
     }
 
     /// What is wrong with `which`, if anything.
@@ -659,10 +786,45 @@ impl NetworkView {
         self.errors[which.index()]
     }
 
-    /// Why the last folder change failed.
+    /// The error under the ports, if either is wrong: while the saved
+    /// range is one the engine cannot use, it listens on
+    /// [`PortRange::DEFAULT`], and the line says so, so a firewall rule
+    /// can follow.
+    pub fn ports_line(
+        &self,
+        prefs: &NetworkPrefs,
+        cx: &gpui::App,
+    ) -> Option<(&'static str, SharedString, bool)> {
+        let fallback = prefs.ports.usable().is_none().then(|| {
+            let mut args = FluentArgs::new();
+            args.set("from", PortRange::DEFAULT.from.to_string());
+            args.set("to", PortRange::DEFAULT.to.to_string());
+            cx.t_args("network-ports-default-in-use", &args)
+        });
+        [Number::PortFrom, Number::PortTo]
+            .into_iter()
+            .find_map(|w| {
+                self.error(w).map(|id| {
+                    let text = match &fallback {
+                        Some(more) => format!("{} {more}", cx.t(id)).into(),
+                        None => cx.t(id),
+                    };
+                    (w.error_selector(), text, true)
+                })
+            })
+    }
+
+    /// Why the last change of `which` folder failed.
     #[must_use]
-    pub fn folder_error(&self) -> Option<FolderProblem> {
-        self.folder_error
+    pub fn folder_error(&self, which: Folder) -> Option<FolderProblem> {
+        self.folders[which.index()].error
+    }
+
+    /// Whether the path of `which` folder is typed, the picker having
+    /// turned out to be missing.
+    #[must_use]
+    pub fn typing(&self, which: Folder) -> bool {
+        self.folders[which.index()].typing
     }
 
     /// The tab on screen.
@@ -830,7 +992,10 @@ impl NetworkView {
                 f.insert(&which.text(&applied), cx);
             });
         }
-        self.errors = [None; 6];
+        // A broken range taken back still says what is wrong with it.
+        self.errors = read_numbers(&Number::ALL.map(|w| w.text(&applied)), applied)
+            .err()
+            .unwrap_or([None; 6]);
         cx.notify();
     }
 
@@ -875,106 +1040,168 @@ impl NetworkView {
         shown
     }
 
-    /// Opens the system folder picker for a new downloads folder.
-    pub fn pick_folder(&mut self, cx: &mut Context<Self>) {
+    /// Opens the system folder picker for a new `which` folder.
+    pub fn pick_folder(&mut self, which: Folder, cx: &mut Context<Self>) {
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some(cx.t("network-folder-picker-accept")),
         });
-        self.picking = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let answer = chosen.await;
             let _ = this.update(cx, |this, cx| {
-                this.picking = None;
+                this.row_mut(which).picking = None;
                 match answer {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.into_iter().next() {
-                            this.use_folder(&path, cx);
+                            this.use_folder(which, &path, cx);
                         }
                     }
                     Ok(Ok(None)) => {}
                     Ok(Err(e)) => {
                         tracing::info!("no folder picker: {e:#}");
-                        this.folder_error = Some(FolderProblem::NoPicker);
-                        this.typing = true;
-                        cx.notify();
+                        this.no_picker(which, cx);
                     }
-                    Err(_) => {
-                        this.folder_error = Some(FolderProblem::NoPicker);
-                        this.typing = true;
-                        cx.notify();
-                    }
+                    Err(_) => this.no_picker(which, cx),
                 }
             });
-        }));
+        });
+        self.row_mut(which).picking = Some(task);
     }
 
-    fn use_typed_folder(&mut self, cx: &mut Context<Self>) {
-        let typed = self.path_field.read(cx).text().to_owned();
+    /// The system has no folder picker: the path is typed instead.
+    fn no_picker(&mut self, which: Folder, cx: &mut Context<Self>) {
+        let row = self.row_mut(which);
+        row.error = Some(FolderProblem::NoPicker);
+        row.typing = true;
+        cx.notify();
+    }
+
+    fn use_typed_folder(&mut self, which: Folder, cx: &mut Context<Self>) {
+        let typed = self.path_field(which).read(cx).text().to_owned();
         if typed.trim().is_empty() {
             return;
         }
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let path = crate::ui::folders::expand_typed(&typed, home.as_deref());
-        self.use_folder(&path, cx);
+        self.use_folder(which, &path, cx);
     }
 
-    /// Makes `path` the downloads folder for the downloads started from
-    /// now on, if it can be one and nothing lives in the current one.
-    pub fn use_folder(&mut self, path: &Path, cx: &mut Context<Self>) {
+    /// The folder of `which` in force, and the engine root in it.
+    fn current(&self, which: Folder, cx: &gpui::App) -> (Option<PathBuf>, Option<PathBuf>) {
         let control = self.control(cx);
         let library = &Prefs::settings(cx).library;
-        let current_root = control
-            .as_ref()
-            .map(|c| c.engine_root())
-            .or_else(|| library.engine_root());
+        match which {
+            Folder::Manga => (
+                library.downloads_folder(),
+                control
+                    .as_ref()
+                    .map(|c| c.engine_root())
+                    .or_else(|| library.engine_root()),
+            ),
+            Folder::Anime => (
+                library.anime_downloads_folder(),
+                control
+                    .as_ref()
+                    .and_then(|c| c.anime_engine_root())
+                    .or_else(|| library.anime_engine_root()),
+            ),
+        }
+    }
+
+    /// Makes `path` the `which` folder for the downloads started from
+    /// now on, if it can be one, it neither holds nor sits in the other
+    /// folder, and nothing lives in the current one.
+    pub fn use_folder(&mut self, which: Folder, path: &Path, cx: &mut Context<Self>) {
+        let control = self.control(cx);
+        let (current, current_root) = self.current(which, cx);
+        let (other, _) = self.current(which.other(), cx);
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let volatile = self.volatile.clone().unwrap_or_else(Volatile::system);
-        let folder = match check_folder(path, current_root.as_deref(), home.as_deref(), &volatile) {
+        let cache = control
+            .as_ref()
+            .map_or_else(crate::settings::stream_cache_root, |c| c.cache_root())
+            .map(|c| resolve_existing(&c));
+        let checked = check_folder(path, current_root.as_deref(), home.as_deref(), &volatile)
+            .and_then(|folder| {
+                let other = other.map(|o| o.canonicalize().unwrap_or(o));
+                let overlaps = |o: &Path| folder.starts_with(o) || o.starts_with(&folder);
+                if other.as_deref().is_some_and(overlaps) {
+                    Err(match which {
+                        Folder::Manga => FolderProblem::OverlapsAnime,
+                        Folder::Anime => FolderProblem::OverlapsManga,
+                    })
+                } else if cache.as_deref().is_some_and(overlaps) {
+                    // The engine would refuse every root (`torrent`'s
+                    // root check), and no download would run.
+                    Err(FolderProblem::OverlapsCache)
+                } else {
+                    Ok(folder)
+                }
+            });
+        let folder = match checked {
             Ok(folder) => folder,
             Err(e) => {
-                self.folder_error = Some(e);
+                self.row_mut(which).error = Some(e);
                 cx.notify();
                 return;
             }
         };
-        if library.downloads_folder().as_deref() == Some(folder.as_path()) {
-            self.folder_error = None;
+        if current.as_deref() == Some(folder.as_path()) {
+            self.row_mut(which).error = None;
             cx.notify();
             return;
         }
         let Some(control) = control else {
-            self.save_folder(folder, cx);
+            self.save_folder(which, folder, cx);
             return;
         };
         let root = folder.join(".engine");
-        let answer = cx.background_spawn(async move { control.set_engine_root(root) });
-        self.moving = Some(cx.spawn(async move |this, cx| {
+        let answer = cx.background_spawn(async move {
+            match which {
+                Folder::Manga => control.set_engine_root(root),
+                Folder::Anime => control.set_anime_engine_root(root),
+            }
+        });
+        let task = cx.spawn(async move |this, cx| {
             let result = answer.await;
             let _ = this.update(cx, |this, cx| {
-                this.moving = None;
+                this.row_mut(which).moving = None;
                 match result {
-                    Ok(()) => this.save_folder(folder, cx),
+                    Ok(()) => this.save_folder(which, folder, cx),
                     Err(DownloadError::RootInUse) => {
-                        this.folder_error = Some(FolderProblem::InUse);
+                        this.row_mut(which).error = Some(FolderProblem::InUse);
                         cx.notify();
                     }
                     Err(e) => {
-                        tracing::warn!("cannot move the downloads folder: {}", log_text(&e));
-                        this.folder_error = Some(FolderProblem::Failed);
+                        tracing::warn!("cannot move the {which:?} folder: {}", log_text(&e));
+                        this.row_mut(which).error = Some(FolderProblem::Failed);
                         cx.notify();
                     }
                 }
             });
-        }));
+        });
+        self.row_mut(which).moving = Some(task);
     }
 
-    fn save_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        Prefs::update(cx, |s| s.library.downloads_folder = Some(folder));
-        self.folder_error = None;
-        self.typing = false;
-        self.path_field.update(cx, TextField::clear);
+    /// Saves `folder` as the `which` folder; a new anime folder is
+    /// scanned with the library from now on.
+    fn save_folder(&mut self, which: Folder, folder: PathBuf, cx: &mut Context<Self>) {
+        match which {
+            Folder::Manga => Prefs::update(cx, |s| s.library.downloads_folder = Some(folder)),
+            Folder::Anime => {
+                Prefs::update(cx, |s| {
+                    s.library.anime_downloads_folder = Some(folder.clone());
+                });
+                self.services.update(cx, |s, _| s.scan_anime_folder(folder));
+            }
+        }
+        let row = self.row_mut(which);
+        row.error = None;
+        row.typing = false;
+        let field = row.field.clone();
+        field.update(cx, TextField::clear);
         cx.notify();
     }
 
@@ -1008,7 +1235,7 @@ impl NetworkView {
         let control = self.number(which, unit, cx);
         let error = self.error(which).map(|id| cx.t(id));
         with_line(
-            row(div().child(cx.t(label)), None, Some(control), cx),
+            row(div().child(cx.t(label)), Some(control), cx),
             error.map(|e| (which.error_selector(), e, true)),
             cx,
         )
@@ -1039,16 +1266,16 @@ impl NetworkView {
             .into_any_element()
     }
 
-    /// The downloads folder: its path, Change…, and the typed path
-    /// once the picker turned out to be missing.
-    fn folder_row(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// A managed folder: its path, Change…, and the typed path once
+    /// the picker turned out to be missing.
+    fn folder_row(&self, which: Folder, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::get(cx).clone();
-        let folder = Prefs::settings(cx)
-            .library
-            .downloads_folder()
-            .map_or_else(SharedString::default, |p| {
-                SharedString::from(p.display().to_string())
-            });
+        let (folder, _) = self.current(which, cx);
+        let folder = folder.map_or_else(SharedString::default, |p| {
+            SharedString::from(p.display().to_string())
+        });
+        let state = &self.folders[which.index()];
+        let ids = which.ids();
         let pick = cx.entity().downgrade();
         let change = div()
             .flex()
@@ -1057,7 +1284,7 @@ impl NetworkView {
             .gap(theme.spacing.md)
             .child(
                 div()
-                    .debug_selector(|| "network-folder-path".into())
+                    .debug_selector(move || ids.path.to_owned())
                     .min_w_0()
                     .text_size(theme.text.caption)
                     .text_color(theme.colors.text_sub)
@@ -1065,18 +1292,18 @@ impl NetworkView {
             )
             .child(
                 div()
-                    .debug_selector(|| "network-folder-change".into())
+                    .debug_selector(move || ids.change.to_owned())
                     .child(button(
-                        "network-folder-change",
+                        ids.change,
                         cx.t("network-folder-change"),
                         false,
                         cx,
                         move |_, _, cx| {
-                            let _ = pick.update(cx, NetworkView::pick_folder);
+                            let _ = pick.update(cx, |n, cx| n.pick_folder(which, cx));
                         },
                     )),
             );
-        let typed = self.typing.then(|| {
+        let typed = state.typing.then(|| {
             let use_it = cx.entity().downgrade();
             div()
                 .px(px(18.0))
@@ -1085,28 +1312,27 @@ impl NetworkView {
                 .gap(theme.spacing.sm)
                 .child(
                     div()
-                        .debug_selector(|| "network-folder-typed".into())
+                        .debug_selector(move || ids.typed.to_owned())
                         .flex_1()
-                        .child(self.path_field.clone()),
+                        .child(state.field.clone()),
                 )
                 .child(
                     div()
-                        .debug_selector(|| "network-folder-use".into())
+                        .debug_selector(move || ids.use_typed.to_owned())
                         .child(button(
-                            "network-folder-use",
+                            ids.use_typed,
                             cx.t("network-folder-use"),
                             false,
                             cx,
                             move |_, _, cx| {
-                                let _ = use_it.update(cx, NetworkView::use_typed_folder);
+                                let _ = use_it.update(cx, |n, cx| n.use_typed_folder(which, cx));
                             },
                         )),
                 )
         });
         let folder_row = with_line(
-            row(div().child(cx.t("network-folder")), None, Some(change), cx),
-            self.folder_error
-                .map(|e| ("network-folder-error", cx.t(e.id()), true)),
+            row(div().child(cx.t(ids.label)), Some(change), cx),
+            state.error.map(|e| (ids.error, cx.t(e.id()), true)),
             cx,
         );
         div()
@@ -1118,9 +1344,9 @@ impl NetworkView {
     }
 
     fn general(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
-        let folder_row = self.folder_row(cx);
+        let folders = Folder::ALL.map(|which| self.folder_row(which, cx)).into();
         vec![
-            block("network-where", cx.t("network-where"), vec![folder_row], cx),
+            block("network-where", cx.t("network-where"), folders, cx),
             block(
                 "network-seeding",
                 cx.t("network-seeding"),
@@ -1180,11 +1406,9 @@ impl NetworkView {
                         .child(SharedString::from("–")),
                 )
                 .child(self.number(Number::PortTo, None, cx));
-            let error = [Number::PortFrom, Number::PortTo]
-                .into_iter()
-                .find_map(|w| self.error(w).map(|id| (w.error_selector(), cx.t(id), true)));
+            let error = self.ports_line(&prefs, cx);
             listening.push(with_line(
-                row(div().child(cx.t("network-ports")), None, Some(ports), cx),
+                row(div().child(cx.t("network-ports")), Some(ports), cx),
                 error,
                 cx,
             ));
@@ -1250,7 +1474,7 @@ fn log_text(e: &DownloadError) -> &'static str {
 }
 
 /// `el` with a line under it: an error, or a warning when not `error`.
-fn with_line(
+pub(super) fn with_line(
     el: impl IntoElement,
     line: Option<(&'static str, SharedString, bool)>,
     cx: &gpui::App,
@@ -1281,7 +1505,7 @@ fn with_line(
 }
 
 /// A titled panel of rows.
-fn block(
+pub(super) fn block(
     selector: &'static str,
     title: SharedString,
     rows: Vec<gpui::AnyElement>,

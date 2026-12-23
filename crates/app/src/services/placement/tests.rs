@@ -1242,6 +1242,21 @@ fn a_placed_file_replaced_by_a_link_is_never_followed_nor_deleted() {
     );
 }
 
+/// A moved anime root (Settings → Network, the anime folder) takes the
+/// next anime placements, and leaves the manga folder alone.
+#[test]
+fn a_moved_anime_root_takes_the_next_anime_placements() {
+    let fx = Fx::new();
+    let manga = fx.placement.roots(domain::library::MediaKind::Manga);
+    let shows = fx.dir.path().join("Shows");
+    fx.placement.anime_root_moved(&shows.join(".engine"));
+    assert_eq!(
+        fx.placement.roots(domain::library::MediaKind::Anime),
+        Some((shows.clone(), shows.join(".engine")))
+    );
+    assert_eq!(fx.placement.roots(domain::library::MediaKind::Manga), manga);
+}
+
 /// After the service moves the engine root (Settings → Network), new
 /// downloads are placed in the folder it sits in, and the downloads
 /// placed before stay read against theirs.
