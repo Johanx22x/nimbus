@@ -261,3 +261,22 @@ fn thousandths_are_clamped_and_none_at_the_start() {
     assert_eq!(thousandths(at(10, 10).unwrap()), Some(1000));
     assert_eq!(thousandths(at(1, 3).unwrap()), Some(333));
 }
+
+#[test]
+fn a_watched_file_no_row_has_does_not_take_the_next_row_away() {
+    // Episode 0 (a prologue) and a file past the count, both watched:
+    // the next of the entry's own episodes is still the one after 2.
+    let d = [
+        disk(30, Some(0), true, None),
+        disk(31, Some(13), true, None),
+    ];
+    let rows = build(facts(base(12, 2, None), &d, &[]));
+    assert_eq!(rows[2].state, State::Next, "{:?}", states(&rows));
+    // With no rows of the entry's, the files alone still lead on.
+    let d = [
+        disk(30, Some(0), true, None),
+        disk(31, Some(1), false, None),
+    ];
+    let rows = build(facts(Vec::new(), &d, &[]));
+    assert_eq!(states(&rows), [State::Done, State::Next]);
+}

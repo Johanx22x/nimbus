@@ -11,7 +11,8 @@
 //! - **Watched** when the tracker counts it, or its file or its cached
 //!   stream was watched here. The next row is the first one out after
 //!   the last watched; with none watched, the first partly watched one,
-//!   else the one the tracker marks.
+//!   else the one the tracker marks. Only the entry's own rows count
+//!   for it, when it has any: not the files after them.
 //! - **Play** plays its file on disk, else its cached stream, else, for
 //!   a work with an entry on the tracker, picks a release for it
 //!   (one-click Play, ADR 0030). A row not out yet has none.
@@ -125,6 +126,7 @@ pub fn episode_rows(facts: Facts<'_>, say: &dyn Fn(Note) -> SharedString) -> Vec
         live,
         remote,
     } = facts;
+    let listed = base.len();
     let rows = attach(base, disk);
     let base_next = rows.iter().position(|(r, _)| r.state == State::Next);
     let mut out: Vec<Row> = Vec::with_capacity(rows.len());
@@ -191,7 +193,7 @@ pub fn episode_rows(facts: Facts<'_>, say: &dyn Fn(Note) -> SharedString) -> Vec
         };
         out.push(row);
     }
-    mark_next(&mut out, base_next);
+    mark_next(&mut out, listed, base_next);
     // The next row's note carries its saved time.
     for row in &mut out {
         if row.state == State::Next
@@ -247,7 +249,13 @@ fn attach(base: Vec<Row>, disk: &[OnDisk]) -> Vec<(Row, Option<&OnDisk>)> {
 
 /// Marks the next row: the first out after the last watched; with none
 /// watched, the first partly watched, else the tracker's, at `base_next`.
-fn mark_next(rows: &mut [Row], base_next: Option<usize>) {
+/// Of the first `listed` rows, the entry's own, when there are any: a
+/// watched file no row has (an episode 0, one past the count) comes
+/// after them, and would leave none next.
+fn mark_next(rows: &mut [Row], listed: usize, base_next: Option<usize>) {
+    let all = rows.len();
+    let own = if listed == 0 { all } else { listed.min(all) };
+    let rows = &mut rows[..own];
     let next = match rows.iter().rposition(|r| r.state == State::Done) {
         Some(last) => rows
             .iter()
