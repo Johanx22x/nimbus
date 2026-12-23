@@ -454,6 +454,41 @@ mod tests {
         assert!(text.len() as u64 <= MAX_RECORD_BYTES, "{}", text.len());
     }
 
+    /// An empty file first and a padding file (BEP 47) between the two
+    /// real ones: neither is on disk, and neither is named.
+    #[test]
+    fn empty_and_padding_files_are_not_named() {
+        let s = setup();
+        let pad = PIECE - 5000;
+        let pieces = (5000 + pad + 3 * PIECE).div_ceil(PIECE);
+        let mut bytes = format!(
+            "d4:infod5:filesl\
+             d6:lengthi0e4:pathl14:Example 00.txtee\
+             d6:lengthi5000e4:pathl14:Example 01.assee\
+             d4:attr1:p6:lengthi{pad}e4:pathl4:.pad5:{pad}ee\
+             d6:lengthi{}e4:pathl14:Example 01.mkveee\
+             4:name7:Example12:piece lengthi{PIECE}e6:pieces{}:",
+            3 * PIECE,
+            pieces * 20
+        )
+        .into_bytes();
+        bytes.extend(vec![7u8; pieces * 20]);
+        bytes.extend_from_slice(b"ee");
+        let meta = Metainfo::from_torrent(&bytes).expect("valid");
+        assert!(meta.files[2].pad);
+        let text = record(&meta, &ALL, &s.folder, &KEEP_GOING).expect("record");
+        let files: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("file "))
+            .map(|l| l.split(' ').next().expect("index"))
+            .collect();
+        assert_eq!(files, ["1", "3"]);
+        assert_eq!(
+            trusted(text.as_bytes(), &meta, &s.folder),
+            Some(ALL.to_vec())
+        );
+    }
+
     #[test]
     fn nothing_to_record() {
         let s = setup();
@@ -621,6 +656,22 @@ mod tests {
             l.push("x".repeat(usize::try_from(MAX_RECORD_BYTES).expect("fits")));
         });
         assert_eq!(trusted(&big, &s.meta, &s.folder), None);
+        // Otherwise whole: its first length written with leading zeros,
+        // so the record is exactly at the cap, then one byte over.
+        let padded = |total: u64| {
+            let base = forged(&text, |l| {
+                l[4] = l[4].replacen("file 0 ", "file 0 0", 1);
+            });
+            let zeros = usize::try_from(total).expect("fits") - base.len() + 1;
+            forged(&text, |l| {
+                l[4] = l[4].replacen("file 0 ", &format!("file 0 {}", "0".repeat(zeros)), 1);
+            })
+        };
+        let at_cap = padded(MAX_RECORD_BYTES);
+        assert_eq!(at_cap.len() as u64, MAX_RECORD_BYTES);
+        assert_eq!(trusted(&at_cap, &s.meta, &s.folder), Some(ALL.to_vec()));
+        let over = padded(MAX_RECORD_BYTES + 1);
+        assert_eq!(trusted(&over, &s.meta, &s.folder), None);
     }
 
     #[test]
