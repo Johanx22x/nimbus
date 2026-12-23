@@ -1495,3 +1495,107 @@ fn the_arrows_seek(cx: &mut TestAppContext) {
         player.calls()
     );
 }
+
+/// A cached stream with Change, Keep and two track menus whose tracks
+/// carry long titles: at `width` none of the bar's controls overlaps
+/// another, and the title keeps some room.
+fn long_tracks_overlap_nothing_at(width: f32, cx: &mut TestAppContext) {
+    let (services, _player, _dir, cx) = shell(width, cx);
+    offer_change(7, cx);
+    let Event::NowPlaying(now) = streamed(Some(example_release())) else {
+        unreachable!()
+    };
+    let mut now = (*now).clone();
+    now.cached = true;
+    now.snapshot.title = Some("Example Anime With A Rather Long Title 3rd Season – 4".into());
+    let track = |id: u16, kind, lang: &str, title: &str, selected| Track {
+        id: TrackId::new(id).unwrap(),
+        kind,
+        lang: Some(lang.into()),
+        title: Some(title.into()),
+        default: false,
+        forced: false,
+        external: false,
+        selected,
+    };
+    now.snapshot.tracks = TrackList {
+        tracks: vec![
+            track(
+                1,
+                TrackKind::Audio,
+                "ja-JP",
+                "Japanese 2.0 Stereo Original",
+                true,
+            ),
+            track(
+                2,
+                TrackKind::Audio,
+                "en-US",
+                "English 5.1 Surround Dub",
+                false,
+            ),
+            track(
+                1,
+                TrackKind::Sub,
+                "en-US",
+                "English (Full Subtitle) [Example Subs]",
+                true,
+            ),
+            track(
+                2,
+                TrackKind::Sub,
+                "en-US",
+                "English (Signs and Songs) [Example Subs]",
+                false,
+            ),
+        ],
+        truncated: false,
+    };
+    report(&services, Event::NowPlaying(Arc::new(now)), cx);
+    let ids = [
+        "now-playing-title",
+        "now-playing-play",
+        "now-playing-change",
+        "now-playing-keep",
+        "now-playing-audio",
+        "now-playing-subtitles",
+        "now-playing-small",
+        "now-playing-stop",
+    ];
+    let drawn: Vec<_> = ids.iter().map(|id| (*id, bounds(cx, id))).collect();
+    let bar = bounds(cx, "now-playing");
+    for (i, (a, ab)) in drawn.iter().enumerate() {
+        assert!(within(*ab, bar), "{width}: {a} {ab:?} out of {bar:?}");
+        for (b, bb) in &drawn[i + 1..] {
+            assert!(
+                !ab.intersects(bb),
+                "{width}: {a} {ab:?} overlaps {b} {bb:?}"
+            );
+        }
+    }
+    let title = bounds(cx, "now-playing-title");
+    assert!(
+        title.size.width >= px(150.0),
+        "{width}: the title has {title:?}"
+    );
+}
+
+#[gpui::test]
+fn long_tracks_overlap_nothing_at_1000(cx: &mut TestAppContext) {
+    long_tracks_overlap_nothing_at(1000.0, cx);
+}
+
+#[gpui::test]
+fn long_tracks_overlap_nothing_at_1440(cx: &mut TestAppContext) {
+    long_tracks_overlap_nothing_at(1440.0, cx);
+}
+
+#[gpui::test]
+fn long_tracks_overlap_nothing_at_2560(cx: &mut TestAppContext) {
+    long_tracks_overlap_nothing_at(2560.0, cx);
+}
+
+#[gpui::test]
+fn long_tracks_overlap_nothing_at_360(cx: &mut TestAppContext) {
+    long_tracks_overlap_nothing_at(360.0, cx);
+}
