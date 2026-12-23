@@ -658,6 +658,90 @@ impl Store {
         })
     }
 
+    /// The tracker entry each video of a download is an episode of, by
+    /// index, where one is recorded ([`Store::download_set_entries`]).
+    /// A video with none is the download's own entry's
+    /// ([`Download::target`]).
+    ///
+    /// # Errors
+    ///
+    /// Database errors, or [`Error::Invalid`] for a stored id out of range.
+    pub fn download_entries(&self, id: DownloadId) -> Result<Vec<(u32, RemoteId)>> {
+        self.read(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT file_index, remote_id FROM download_files
+                 WHERE download_id = ?1 AND remote_id IS NOT NULL ORDER BY file_index",
+            )?;
+            let rows = stmt
+                .query_map([id.raw()], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter()
+                .map(|(index, remote)| {
+                    Ok((
+                        to_u32(index, "file index")?,
+                        RemoteId::new(&remote).map_err(|e| Error::Invalid(e.to_string()))?,
+                    ))
+                })
+                .collect()
+        })
+    }
+
+    /// Records the tracker entry, on the download's tracker, each video of
+    /// `entries` is an episode of, as the file selection matched it on the
+    /// season chain, replacing what was recorded: the work page of that
+    /// entry shows the video. All or nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the download was removed, was picked for no
+    /// tracker entry, or a file is not a video; [`Error::NotFound`] if
+    /// the download or a file does not exist.
+    pub fn download_set_entries(&self, id: DownloadId, entries: &[(u32, RemoteId)]) -> Result<()> {
+        let entries = entries.to_vec();
+        self.write(move |tx| {
+            live_state(tx, id)?;
+            let targeted: bool = tx.query_row(
+                "SELECT tracker IS NOT NULL FROM downloads WHERE id = ?1",
+                [id.raw()],
+                |r| r.get(0),
+            )?;
+            if !targeted {
+                return Err(Error::Invalid(format!("{id} was picked for no entry")));
+            }
+            for (index, remote) in entries {
+                let role: Option<Option<String>> = tx
+                    .query_row(
+                        "SELECT role FROM download_files WHERE download_id = ?1 AND file_index = ?2",
+                        params![id.raw(), index],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match role {
+                    None => {
+                        return Err(Error::NotFound {
+                            what: "download file",
+                            id: i64::from(index),
+                        });
+                    }
+                    Some(role) if role.as_deref() != Some(FileRole::Video.as_str()) => {
+                        return Err(Error::Invalid(format!(
+                            "file {index} of {id} is not a video"
+                        )));
+                    }
+                    Some(_) => {}
+                }
+                tx.execute(
+                    "UPDATE download_files SET remote_id = ?3
+                     WHERE download_id = ?1 AND file_index = ?2",
+                    params![id.raw(), index, remote.as_str()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// Promotes a cached download to a download (ADR 0026, "Keep"): its
     /// files may then be placed, with their playback, and it is no longer
     /// the cache's. Returns whether it was cached; a download stays as it

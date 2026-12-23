@@ -9,8 +9,10 @@
 //!   the stored download and, while the engine runs, its numbers. They
 //!   are read off the UI thread when the services say something changed
 //!   ([`Changed::Status`], at most once a second for the downloads'
-//!   numbers), and the screen draws again only when what it shows
-//!   changed: no timer, no redraw per frame.
+//!   numbers; for where the player is in the episode it plays, which it
+//!   reports four times a second, only once that was saved, as the rows
+//!   show it), and the screen draws again
+//!   only when what it shows changed: no timer, no redraw per frame.
 //! - **Filters**: all, active, seeding, done, and the ones that need the
 //!   user (failed, waiting, a link left as it was), with their counts.
 //!   The list is virtual: only the rows in view are drawn.
@@ -987,6 +989,9 @@ pub struct DownloadsView {
     running: HashMap<DownloadId, Task<()>>,
     /// Reads started so far.
     reads: u64,
+    /// The services' count of reports that kept the episode playing, as
+    /// last seen ([`Services::same_episode_reports`]).
+    reports_seen: u64,
     /// Downloads whose action was answered, with the reads started by
     /// then: their rows are stale until a later read is in, so their
     /// buttons wait for it.
@@ -1017,8 +1022,18 @@ impl EventEmitter<Navigate> for DownloadsView {}
 impl DownloadsView {
     /// The screen over the services' downloads.
     pub fn new(services: Entity<Services>, cx: &mut Context<Self>) -> Self {
-        cx.subscribe(&services, |this, _, changed: &Changed, cx| {
-            if *changed == Changed::Status {
+        // Reports before the screen was opened are not its to skip.
+        let reports_seen = services.read(cx).same_episode_reports();
+        cx.subscribe(&services, |this, services, changed: &Changed, cx| {
+            if *changed != Changed::Status {
+                return;
+            }
+            // Where the player is in the same episode shows here only as
+            // saved, and comes four times a second while it plays: only a
+            // start waiting for its episode reads again for it.
+            let reports = services.read(cx).same_episode_reports();
+            let moved = std::mem::replace(&mut this.reports_seen, reports) != reports;
+            if !moved || this.starting.is_some() {
                 this.reload(cx);
             }
         })
@@ -1040,6 +1055,7 @@ impl DownloadsView {
             error: None,
             running: HashMap::new(),
             reads: 0,
+            reports_seen,
             settling: HashMap::new(),
             list,
             smooth,

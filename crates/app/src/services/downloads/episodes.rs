@@ -17,6 +17,7 @@
 //! - **Next**: Play starts the first episode not watched, or the first
 //!   one when every episode was watched.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use domain::download::{AnimeFile, DownloadFile, FileRole, FileStatus};
@@ -79,6 +80,10 @@ impl Episodes {
     /// chapters of its work in the library folder it was placed into.
     #[must_use]
     pub fn of(files: &[DownloadFile], library: &[LibraryEpisode]) -> Self {
+        // One pass over each list: a torrent may hold thousands of files.
+        let mut companions = companions(files);
+        let library: HashMap<&Path, &LibraryEpisode> =
+            library.iter().map(|l| (l.path.as_path(), l)).collect();
         let mut out: Vec<EpisodeFile> = files
             .iter()
             .filter(|f| f.selected && role(f) == Some(FileRole::Video))
@@ -92,12 +97,14 @@ impl Episodes {
                 let chapter = (v.status == FileStatus::Placed)
                     .then_some(v.placed.as_ref())
                     .flatten()
-                    .and_then(|p| library.iter().find(|l| l.path == p.path));
+                    .and_then(|p| library.get(p.path.as_path()).copied());
                 EpisodeFile {
                     file: v.index,
                     episodes: anime.episodes,
                     season: anime.season,
-                    companions: companions(v, files),
+                    companions: companions
+                        .remove(&v.index)
+                        .map_or_else(Vec::new, |of| of.into_iter().map(|c| c.of(v)).collect()),
                     progress: chapter.map_or_else(|| v.playback, |c| c.progress),
                     chapter: chapter.map(|c| c.chapter),
                 }
@@ -152,33 +159,47 @@ fn role(file: &DownloadFile) -> Option<FileRole> {
     file.anime.map(|a| a.role)
 }
 
-/// The subtitles and audio stored as going with `video`, selected, in
-/// torrent order.
-fn companions(video: &DownloadFile, files: &[DownloadFile]) -> Vec<StreamedCompanion> {
-    let video_name = file_name(&video.rel_path);
-    files
-        .iter()
-        .filter(|f| f.selected)
-        .filter_map(|f| {
-            let anime = f.anime?;
-            let role = match anime.role {
-                FileRole::Subtitle => CompanionRole::Subtitle,
-                FileRole::Audio => CompanionRole::Audio,
-                _ => return None,
-            };
-            if anime.companion_of != Some(video.index) {
-                return None;
-            }
-            let (language, label) =
-                video::language_and_label(suffix(&video_name, &file_name(&f.rel_path)));
-            Some(StreamedCompanion {
-                file: usize::try_from(f.index).ok()?,
-                role,
-                language,
-                label,
-            })
-        })
-        .collect()
+/// A subtitle or audio file stored as going with a video.
+struct Beside<'a> {
+    file: &'a DownloadFile,
+    role: CompanionRole,
+}
+
+impl Beside<'_> {
+    /// It as it plays with `video`, its language and label read from
+    /// its name beside the video's.
+    fn of(&self, video: &DownloadFile) -> StreamedCompanion {
+        let (language, label) = video::language_and_label(suffix(
+            &file_name(&video.rel_path),
+            &file_name(&self.file.rel_path),
+        ));
+        StreamedCompanion {
+            file: usize::try_from(self.file.index).unwrap_or(usize::MAX),
+            role: self.role,
+            language,
+            label,
+        }
+    }
+}
+
+/// The subtitles and audio selected, by the video they are stored as
+/// going with, each in torrent order.
+fn companions(files: &[DownloadFile]) -> HashMap<u32, Vec<Beside<'_>>> {
+    let mut out: HashMap<u32, Vec<Beside<'_>>> = HashMap::new();
+    for f in files.iter().filter(|f| f.selected) {
+        let Some(anime) = f.anime else {
+            continue;
+        };
+        let role = match anime.role {
+            FileRole::Subtitle => CompanionRole::Subtitle,
+            FileRole::Audio => CompanionRole::Audio,
+            _ => continue,
+        };
+        if let Some(video) = anime.companion_of {
+            out.entry(video).or_default().push(Beside { file: f, role });
+        }
+    }
+    out
 }
 
 /// The last part of a path, as text.

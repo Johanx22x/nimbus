@@ -214,6 +214,9 @@ pub struct AnimeChoice {
     fonts: Option<Fonts>,
     unplayable: Vec<Unplayable>,
     chosen: Vec<bool>,
+    /// Whether the page's chain places season numbers: only then does
+    /// a reading's entry tell one season's episodes from another's.
+    chain_known: bool,
 }
 
 /// What the files are matched for.
@@ -364,6 +367,8 @@ impl AnimeChoice {
             fonts: (!fonts.files.is_empty()).then_some(fonts),
             unplayable,
             chosen,
+            chain_known: !context.episodes.chain.cut_before
+                && !context.episodes.chain.seasons.is_empty(),
         }
     }
 
@@ -585,6 +590,33 @@ impl AnimeChoice {
             }
         }
         out
+    }
+
+    /// The tracker entry each chosen video is regular episodes of, by
+    /// index, as the match read it on the season chain: a video of the
+    /// second season in a batch picked from the first season's page is
+    /// the second season's. The download records it so that each entry's
+    /// page finds its own episodes in the stream cache. Empty with no
+    /// chain known from its start: every video then reads as the page's
+    /// own entry, whatever season it names, and naming that would file
+    /// another season's episodes under it.
+    #[must_use]
+    pub fn entries(&self) -> BTreeMap<usize, RemoteId> {
+        if !self.chain_known {
+            return BTreeMap::new();
+        }
+        self.videos
+            .iter()
+            .zip(&self.chosen)
+            .filter(|(_, on)| **on)
+            .filter_map(|(v, _)| match &v.reading {
+                Some(Coverage::Episodes(spans)) => match spans.as_slice() {
+                    [s] => Some((v.file, s.entry)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
     }
 }
 

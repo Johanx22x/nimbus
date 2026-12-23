@@ -695,24 +695,29 @@ impl FileSelection {
         ) else {
             return;
         };
-        let (selected, anime, purpose, stream) = match (&self.anime, &self.choice, &self.open.anime)
-        {
-            (Some(a), _, Some(open)) => {
-                let play = open.mode == Mode::Play;
-                (
-                    a.files(),
-                    a.records(),
-                    if play {
-                        DownloadPurpose::Cache
-                    } else {
-                        DownloadPurpose::Download
-                    },
-                    a.stream_files(open.episodes.target.id).filter(|_| play),
-                )
-            }
-            (None, Some(c), _) => (c.files(), BTreeMap::new(), DownloadPurpose::Download, None),
-            _ => return,
-        };
+        let (selected, (anime, entries), purpose, stream) =
+            match (&self.anime, &self.choice, &self.open.anime) {
+                (Some(a), _, Some(open)) => {
+                    let play = open.mode == Mode::Play;
+                    (
+                        a.files(),
+                        (a.records(), a.entries()),
+                        if play {
+                            DownloadPurpose::Cache
+                        } else {
+                            DownloadPurpose::Download
+                        },
+                        a.stream_files(open.episodes.target.id).filter(|_| play),
+                    )
+                }
+                (None, Some(c), _) => (
+                    c.files(),
+                    (BTreeMap::new(), BTreeMap::new()),
+                    DownloadPurpose::Download,
+                    None,
+                ),
+                _ => return,
+            };
         let request = StartRequest {
             source,
             metainfo,
@@ -724,6 +729,7 @@ impl FileSelection {
             release_title: self.open.picked.release.item.title.clone(),
             purpose,
             anime,
+            entries,
         };
         let work_title = self.open.title.clone();
         let release_title = request.release_title.clone();

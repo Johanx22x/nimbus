@@ -134,12 +134,27 @@ fn write_progress(
     })
 }
 
+/// The playback's sink, counting each save in
+/// [`Services::progress_saves`]: a report of the player after one may
+/// change what the screens show of the episode.
+struct Counted {
+    sink: playback::SyncSink,
+    saves: Arc<AtomicU64>,
+}
+
+impl playback::ProgressSink for Counted {
+    fn record(&self, episode: playback::Episode, progress: domain::playback::EpisodeProgress) {
+        self.sink.record(episode, progress);
+        self.saves.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Finds mpv as `setup` says and makes playback ready on it, following
 /// its events into `events`.
 fn ready_player(
     setup: PlayerSetup,
     store: Store,
-    sink: playback::SyncSink,
+    sink: Counted,
     events: &async_channel::Sender<Event>,
 ) -> PlayerState {
     let binary = match player::process::MpvBinary::find(setup.mpv.as_deref()) {
@@ -282,6 +297,16 @@ pub struct Services {
     player_state: PlayerState,
     /// What plays, as the player last reported it.
     now_playing: Option<Arc<playback::NowPlaying>>,
+    /// Reports of the player that kept the episode it plays, with no
+    /// save before them ([`Services::same_episode_reports`]).
+    same_episode_reports: u64,
+    /// Progress the player's episodes saved so far, counted by the
+    /// playback's sink as it writes; a report after one
+    /// is never a same-episode report, since what the screens show of
+    /// the episode moved.
+    progress_saves: Arc<AtomicU64>,
+    /// [`Services::progress_saves`] as the last report found it.
+    saves_seen: u64,
     /// Why the last episode asked for could not be played.
     play_failed: Option<Arc<playback::PlaybackError>>,
     /// What Settings → Player decides for playback, handed to it once it
@@ -409,6 +434,9 @@ impl Services {
             playback: None,
             player_state: PlayerState::NotStarted,
             now_playing: None,
+            same_episode_reports: 0,
+            progress_saves: Arc::default(),
+            saves_seen: 0,
             play_failed: None,
             play_settings: playback::PlaySettings::default(),
             mpv_needed: 0,
@@ -621,6 +649,7 @@ impl Services {
                 Changed::Status
             }
             Event::NowPlaying(now) => {
+                self.count_report(&now);
                 self.now_playing = Some(now);
                 Changed::Status
             }
@@ -643,6 +672,23 @@ impl Services {
             cx.emit(Changed::Library);
         }
         cx.notify();
+    }
+
+    /// Counts `now` among [`Services::same_episode_reports`] when it
+    /// keeps the episode that plays and no save came before it. The
+    /// playback writes before it reports, so a save is counted by the
+    /// time its report arrives.
+    fn count_report(&mut self, now: &playback::NowPlaying) {
+        let count = self.progress_saves.load(Ordering::Relaxed);
+        let saved = std::mem::replace(&mut self.saves_seen, count) != count;
+        if !saved
+            && self
+                .now_playing
+                .as_ref()
+                .is_some_and(|before| before.episode == now.episode)
+        {
+            self.same_episode_reports += 1;
+        }
     }
 
     /// Brings the lists' title language in line with the session's, and
@@ -1136,6 +1182,10 @@ impl Services {
             image_hosts: tracker::DEFAULT_IMAGE_HOSTS,
             sync: self.sync.clone(),
         };
+        let sink = Counted {
+            sink,
+            saves: Arc::clone(&self.progress_saves),
+        };
         let spawned = std::thread::Builder::new()
             .name("player-start".into())
             .spawn(move || {
@@ -1193,6 +1243,23 @@ impl Services {
     #[must_use]
     pub fn now_playing(&self) -> Option<&playback::NowPlaying> {
         self.now_playing.as_deref()
+    }
+
+    /// How many reports of the player kept the episode it plays and came
+    /// after no save of its progress: where it is in it, four times a
+    /// second while it plays, or its state. Each brings a
+    /// [`Changed::Status`]; a screen that shows nothing of those, only
+    /// the progress saved (every few seconds, on a pause, a seek, the
+    /// end), skips the ones that came with this count moving.
+    #[must_use]
+    pub fn same_episode_reports(&self) -> u64 {
+        self.same_episode_reports
+    }
+
+    /// Counts a save of the player's progress, as its sink does.
+    #[cfg(test)]
+    pub(crate) fn count_progress_save(&self) {
+        self.progress_saves.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Why the last episode asked for could not be played, if it could not.

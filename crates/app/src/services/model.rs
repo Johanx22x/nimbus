@@ -172,9 +172,14 @@ pub struct CachedEpisode {
 }
 
 /// The episodes kept in the stream cache for the tracker's entry
-/// `remote`: each video selected of its cached downloads whose name
-/// gives one whole episode, with where its playback stopped. A download
-/// that cannot be read is left out.
+/// `remote`: each video selected of the cached downloads whose name
+/// gives one whole episode of that entry, with where its playback
+/// stopped. A video is an episode of the entry the file selection
+/// matched it to on the season chain ([`storage::Store::download_entries`]),
+/// else of the entry its download was picked for: a batch of two
+/// seasons shows each season's episodes on its own page only, and
+/// episode 4 of one is never episode 4 of the other. A download that
+/// cannot be read is left out.
 #[must_use]
 pub fn load_cached(store: &Store, remote: tracker::RemoteId) -> Vec<CachedEpisode> {
     use domain::download::{DownloadPurpose, FileRole};
@@ -184,8 +189,7 @@ pub fn load_cached(store: &Store, remote: tracker::RemoteId) -> Vec<CachedEpisod
         Ok(all) => all
             .into_iter()
             .filter(|d| d.purpose == DownloadPurpose::Cache)
-            .filter(|d| d.target.as_ref().is_some_and(|t| t.remote_id == id))
-            .map(|d| d.id)
+            .filter_map(|d| Some((d.id, d.target?.remote_id == id)))
             .collect::<Vec<_>>(),
         Err(e) => {
             tracing::warn!("cannot read the downloads: {e}");
@@ -193,7 +197,18 @@ pub fn load_cached(store: &Store, remote: tracker::RemoteId) -> Vec<CachedEpisod
         }
     };
     let mut out = Vec::new();
-    for download in downloads {
+    for (download, picked_for) in downloads {
+        let entries: std::collections::HashMap<u32, domain::tracker::RemoteId> =
+            match store.download_entries(download) {
+                Ok(entries) => entries.into_iter().collect(),
+                Err(e) => {
+                    tracing::warn!("cannot read the entries of {download}: {e}");
+                    continue;
+                }
+            };
+        if !picked_for && !entries.values().any(|e| *e == id) {
+            continue;
+        }
         let files = match store.download_files(download) {
             Ok(files) => files,
             Err(e) => {
@@ -201,10 +216,38 @@ pub fn load_cached(store: &Store, remote: tracker::RemoteId) -> Vec<CachedEpisod
                 continue;
             }
         };
+        // Each video's companions, in one pass over the files.
+        let mut companions: std::collections::HashMap<
+            u32,
+            Vec<crate::services::playback::StreamedCompanion>,
+        > = std::collections::HashMap::new();
+        for c in files.iter().filter(|c| c.selected) {
+            let Some(a) = c.anime else {
+                continue;
+            };
+            let role = match a.role {
+                FileRole::Subtitle => CompanionRole::Subtitle,
+                FileRole::Audio => CompanionRole::Audio,
+                _ => continue,
+            };
+            if let Some(video) = a.companion_of {
+                companions.entry(video).or_default().push(
+                    crate::services::playback::StreamedCompanion {
+                        file: usize::try_from(c.index).unwrap_or(usize::MAX),
+                        role,
+                        language: None,
+                        label: None,
+                    },
+                );
+            }
+        }
         for f in files.iter().filter(|f| f.selected) {
             let Some(anime) = f.anime.filter(|a| a.role == FileRole::Video) else {
                 continue;
             };
+            if !entries.get(&f.index).map_or(picked_for, |e| *e == id) {
+                continue;
+            }
             let Some(range) = anime.episodes.filter(|r| r.is_single()) else {
                 continue;
             };
@@ -212,32 +255,12 @@ pub fn load_cached(store: &Store, remote: tracker::RemoteId) -> Vec<CachedEpisod
             if domain::library::Number::whole(n.floor()) != Some(n) {
                 continue;
             }
-            let companions = files
-                .iter()
-                .filter(|c| c.selected)
-                .filter_map(|c| {
-                    let a = c.anime?;
-                    let role = match a.role {
-                        FileRole::Subtitle => CompanionRole::Subtitle,
-                        FileRole::Audio => CompanionRole::Audio,
-                        _ => return None,
-                    };
-                    (a.companion_of == Some(f.index)).then(|| {
-                        crate::services::playback::StreamedCompanion {
-                            file: usize::try_from(c.index).unwrap_or(usize::MAX),
-                            role,
-                            language: None,
-                            label: None,
-                        }
-                    })
-                })
-                .collect();
             out.push(CachedEpisode {
                 download,
                 file: f.index,
                 number: n.floor(),
                 playback: f.playback,
-                companions,
+                companions: companions.remove(&f.index).unwrap_or_default(),
             });
         }
     }
