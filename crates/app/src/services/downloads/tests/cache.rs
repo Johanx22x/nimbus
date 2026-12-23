@@ -1571,3 +1571,50 @@ fn a_cached_episode_takes_its_own_companions() {
     assert_eq!(by_file, [(0, vec![1]), (2, vec![])]);
     assert!(cached.iter().all(|c| c.download == id));
 }
+
+/// A video keeps the episodes its first start recorded; an entry a later
+/// start names for them is recorded only when that start read the same
+/// episodes, so the page of that entry never lists a number of another
+/// reading (an absolute 16 as season 2's episode 16).
+#[test]
+fn an_entry_is_recorded_only_with_the_episodes_it_was_read_with() {
+    use crate::services::model::load_cached;
+    let fx = Fixture::with_cache(ROOMY);
+    // Season 1's page with no chain known: "16" read as absolute, and
+    // no entry named for it.
+    let mut first = two_seasons(1, 501, 501);
+    first.entries.clear();
+    if let Some(a) = first.anime.get_mut(&1) {
+        a.season = None;
+        a.episodes =
+            domain::episode::EpisodeNumber::whole(16).map(domain::episode::EpisodeRange::single);
+    }
+    let id = fx.service.start(first).unwrap();
+    // Season 2's page on its chain reads it as its episode 1.
+    assert_eq!(fx.service.start(two_seasons(1, 502, 502)).unwrap(), id);
+    assert_eq!(
+        load_cached(&fx.store, RemoteId(502)),
+        Vec::new(),
+        "never season 2's episode 16"
+    );
+    let own = load_cached(&fx.store, RemoteId(501));
+    assert_eq!(
+        own.iter().map(|c| (c.file, c.number)).collect::<Vec<_>>(),
+        [(1, 16)]
+    );
+    // Read the same way, the entry is recorded.
+    let fx = Fixture::with_cache(ROOMY);
+    let mut first = two_seasons(1, 501, 502);
+    first.entries.clear();
+    let id = fx.service.start(first).unwrap();
+    assert_eq!(fx.service.start(two_seasons(1, 502, 502)).unwrap(), id);
+    let joined = load_cached(&fx.store, RemoteId(502));
+    assert_eq!(
+        joined
+            .iter()
+            .map(|c| (c.file, c.number))
+            .collect::<Vec<_>>(),
+        [(1, 1)]
+    );
+    assert_eq!(load_cached(&fx.store, RemoteId(501)), Vec::new());
+}

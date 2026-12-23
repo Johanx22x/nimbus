@@ -1535,7 +1535,7 @@ impl DownloadService {
         };
         self.run(after);
         let (id, keep) = result?;
-        self.record_entries(id, new.target.is_some(), &entries);
+        self.record_entries(id, new.target.is_some(), &entries, &anime);
         if keep {
             self.promote(id)?;
         }
@@ -1544,21 +1544,43 @@ impl DownloadService {
 
     /// Records the entry each video of `entries` is an episode of, for
     /// download `id` just started or joined: a start from another
-    /// season's page names its own. Only what the work pages show hangs
-    /// on it, so a failure is logged and the start stands.
+    /// season's page names its own. A video keeps the episodes its first
+    /// start recorded, so an entry is recorded only for a video stored
+    /// with the episodes this start read it as (`anime`): an entry of
+    /// one reading never goes with the numbers of another. Only what the
+    /// work pages show hangs on it, so a failure is logged and the start
+    /// stands.
     fn record_entries(
         &self,
         id: DownloadId,
         targeted: bool,
         entries: &BTreeMap<usize, tracker::RemoteId>,
+        anime: &BTreeMap<usize, AnimeFile>,
     ) {
         if !targeted || entries.is_empty() {
             return;
         }
+        let stored = match self.store.download_files(id) {
+            Ok(stored) => stored,
+            Err(e) => {
+                tracing::warn!("cannot read the files of {id}: {e}");
+                return;
+            }
+        };
         let entries: Vec<(u32, domain::tracker::RemoteId)> = entries
             .iter()
+            .filter(|&(i, _)| {
+                let read = anime.get(i).and_then(|a| a.episodes);
+                stored.iter().any(|f| {
+                    usize::try_from(f.index).ok() == Some(*i)
+                        && f.anime.is_some_and(|a| a.episodes == read)
+                })
+            })
             .filter_map(|(&i, &e)| Some((u32::try_from(i).ok()?, convert::to_domain_remote(e))))
             .collect();
+        if entries.is_empty() {
+            return;
+        }
         if let Err(e) = self.store.download_set_entries(id, &entries) {
             tracing::warn!("cannot record the entries of the videos of {id}: {e}");
         }
