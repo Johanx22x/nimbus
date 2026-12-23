@@ -71,7 +71,7 @@ pub(crate) fn args(rules: &Rules, workdir: &Path) -> Vec<OsString> {
         args.push(flag.into());
         args.extend(paths.iter().map(|p| p.as_os_str().to_owned()));
     };
-    for rule in rules.paths.iter().filter(|rule| rule.applies()) {
+    for rule in &rules.paths {
         let path = rule.path.as_path();
         match rule.grant {
             Grant::Kernel if path == Path::new("/proc") => {}

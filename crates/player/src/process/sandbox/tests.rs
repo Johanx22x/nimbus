@@ -1112,9 +1112,14 @@ fn a_socket_grant_that_names_a_folder_is_left_out() {
     // Other grants are not checked here.
     assert!(rule(dir.path(), Grant::Read).applies());
     let rules = Rules {
-        paths: vec![rule(dir.path(), Grant::Socket)],
+        paths: vec![
+            rule(dir.path(), Grant::Socket),
+            rule(&socket, Grant::Socket),
+        ],
         ..Rules::default()
-    };
+    }
+    .applicable();
+    assert_eq!(rules.paths, vec![rule(&socket, Grant::Socket)]);
     let args = super::bwrap_args(&rules, Path::new("/"));
     assert!(
         !args.iter().any(|a| a.as_os_str() == dir.path().as_os_str()),

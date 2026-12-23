@@ -70,6 +70,17 @@ pub(crate) struct Rules {
     pub(crate) ports: BTreeSet<u16>,
 }
 
+impl Rules {
+    /// The rules as they are applied at launch: socket grants that do
+    /// not name a socket on this machine are left out ([`Rule::applies`]).
+    /// Kept apart from [`rules`], which only reads the environment.
+    #[must_use]
+    pub(crate) fn applicable(mut self) -> Self {
+        self.paths.retain(Rule::applies);
+        self
+    }
+}
+
 /// The system's folders of programs, libraries and their data. Merged
 /// `/usr` distributions have links at the top level, which resolve to
 /// `/usr`.
