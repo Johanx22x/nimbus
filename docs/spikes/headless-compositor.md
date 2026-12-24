@@ -156,6 +156,12 @@ missing frame. labwc passes too.
   `WLR_HEADLESS_OUTPUTS`.
 - Neither should ever need the owner's session.
 
+Added for S5b: `niri.kdl` sets `gaps 0` and a default column width of
+the whole output, so a test window gets a predictable size, and
+`run.sh` sets `VK_DRIVER_FILES` to the NVIDIA ICD, so a Vulkan client
+in the sandbox can only find the NVIDIA GPU (S5b's hostile-fence test
+uses Vulkan to make a fence).
+
 ## Self-test
 
 `selftest.sh`, run on 2026-12-23: `hc-check` passes on both

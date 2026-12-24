@@ -143,6 +143,7 @@ bwrap \
     --setenv XDG_CACHE_HOME "$out/home/.cache" \
     --setenv XDG_STATE_HOME "$out/home/.state" \
     --setenv __EGL_VENDOR_LIBRARY_FILENAMES /usr/share/glvnd/egl_vendor.d/10_nvidia.json \
+    --setenv VK_DRIVER_FILES /usr/share/vulkan/icd.d/nvidia_icd.json \
     --setenv HC_OUT "$out" \
     --setenv HC_OWNER_RT "$owner_rt" \
     --setenv HC_SETTLE "$settle" \
