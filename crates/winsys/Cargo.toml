@@ -3,7 +3,7 @@
 
 [package]
 name = "winsys"
-description = "The Win32 calls the player needs on Windows: a job object, a private duplex pipe, file owners and access lists (ADR 0039)."
+description = "The Win32 calls Nimbus needs on Windows: a job object, private pipes for the player and the single instance, file owners and access lists (ADR 0039)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
