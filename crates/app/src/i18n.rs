@@ -352,6 +352,10 @@ mod tests {
                 !messages.contains(product::NAME),
                 "{code}: write {{ -app-name }} instead of the product name"
             );
+            assert!(
+                !messages.contains(product::FORMER_NAME),
+                "{code}: pass the former name as an argument"
+            );
         }
         let text = I18n::new("es").message("window-title", None);
         assert!(text.contains(product::NAME), "{text}");

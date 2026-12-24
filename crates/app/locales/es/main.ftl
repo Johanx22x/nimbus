@@ -1473,3 +1473,5 @@ mpv-needed-close = Cerrar
 mpv-needed-settings = Abrir ajustes del reproductor
 now-playing-keep-ask = ¿Guardar este episodio en tu biblioteca?
 now-playing-keep-no = No
+migrate-former-running = { $former } sigue abierto. Cierra { $former } y vuelve a abrir { -app-name }.
+migrate-failed = { -app-name } no pudo mover tus datos de { $former }: { $error }. No se ha borrado nada. Vuelve a abrir { -app-name } para intentarlo de nuevo.

@@ -304,7 +304,9 @@ impl FeedKeys {
         let Some(b) = &self.backend else {
             return Ok(());
         };
-        let r = b.delete(&item).map_err(KeyError::Unavailable);
+        // Under the former app id too, while the keyring may hold it.
+        let r =
+            tracker::secret::delete_with_former(b.as_ref(), &item).map_err(KeyError::Unavailable);
         if r.is_ok() && self.memory.is_empty() {
             self.status = StoreStatus::Persistent;
         }

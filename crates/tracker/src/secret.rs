@@ -17,6 +17,7 @@
 //! shared: the app keeps its feed API keys through it too (ADR 0018), so
 //! there is one Secret Service adapter and one mapping of its errors.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use zeroize::Zeroizing;
@@ -75,10 +76,10 @@ impl std::error::Error for StoreError {}
 
 /// One item's identity in the secret store: the label the keyring app
 /// shows, and the attributes that find it again.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemKey {
     label: String,
-    attributes: Vec<(&'static str, String)>,
+    attributes: Vec<(Cow<'static, str>, String)>,
 }
 
 impl ItemKey {
@@ -87,7 +88,24 @@ impl ItemKey {
     /// apps never match.
     #[must_use]
     pub fn new(label: String, attributes: Vec<(&'static str, String)>) -> Self {
-        Self { label, attributes }
+        Self {
+            label,
+            attributes: attributes
+                .into_iter()
+                .map(|(k, v)| (Cow::Borrowed(k), v))
+                .collect(),
+        }
+    }
+
+    /// An item as the store reported it: attribute names it chose.
+    fn found(label: String, attributes: Vec<(String, String)>) -> Self {
+        Self {
+            label,
+            attributes: attributes
+                .into_iter()
+                .map(|(k, v)| (Cow::Owned(k), v))
+                .collect(),
+        }
     }
 
     /// The label shown in the keyring app.
@@ -97,13 +115,34 @@ impl ItemKey {
     }
 
     fn session(tracker_id: &str) -> Self {
-        Self {
-            label: format!("{} tracker session ({tracker_id})", domain::product::NAME),
-            attributes: vec![
-                ("application", domain::product::APP_ID.to_owned()),
+        Self::session_of(domain::product::APP_ID, domain::product::NAME, tracker_id)
+    }
+
+    fn session_of(app_id: &str, name: &str, tracker_id: &str) -> Self {
+        Self::new(
+            format!("{name} tracker session ({tracker_id})"),
+            vec![
+                ("application", app_id.to_owned()),
                 ("tracker", tracker_id.to_owned()),
             ],
+        )
+    }
+
+    /// The same item as written under the former app id, while the
+    /// keyring may still hold it (ADR 0036). `None` once the ids are the
+    /// same.
+    #[must_use]
+    pub fn former(&self) -> Option<Self> {
+        if domain::product::FORMER_APP_ID == domain::product::APP_ID {
+            return None;
         }
+        let mut old = self.clone();
+        for (k, v) in &mut old.attributes {
+            if k == APPLICATION && v == domain::product::APP_ID {
+                domain::product::FORMER_APP_ID.clone_into(v);
+            }
+        }
+        (old != *self).then_some(old)
     }
 
     /// The attributes, as the secret store takes them.
@@ -111,8 +150,28 @@ impl ItemKey {
     pub fn attrs(&self) -> Vec<(&str, &str)> {
         self.attributes
             .iter()
-            .map(|(k, v)| (*k, v.as_str()))
+            .map(|(k, v)| (k.as_ref(), v.as_str()))
             .collect()
+    }
+}
+
+/// The attribute every item of the app carries, holding its app id.
+const APPLICATION: &str = "application";
+
+/// An item [`Backend::find`] returned: its key and its secret.
+pub struct Found {
+    /// The item's label and every attribute it has.
+    pub key: ItemKey,
+    /// The secret, as stored.
+    pub secret: Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for Found {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never the secret.
+        f.debug_struct("Found")
+            .field("key", &self.key)
+            .finish_non_exhaustive()
     }
 }
 
@@ -139,6 +198,82 @@ pub trait Backend: Send {
     ///
     /// [`Unavailable`] when the store cannot be used.
     fn delete(&self, key: &ItemKey) -> Result<(), Unavailable>;
+    /// Every item whose attributes include all of `attributes`, with its
+    /// label, all its attributes and its secret.
+    ///
+    /// # Errors
+    ///
+    /// [`Unavailable`] when the store cannot be used.
+    fn find(&self, attributes: &[(&str, &str)]) -> Result<Vec<Found>, Unavailable>;
+    /// Stores raw bytes as the item `key`, replacing one with the same
+    /// attributes: [`Backend::save`] for a secret that may not be UTF-8.
+    ///
+    /// # Errors
+    ///
+    /// [`Unavailable`] when the store cannot be used.
+    fn save_raw(&self, key: &ItemKey, secret: &[u8]) -> Result<(), Unavailable>;
+}
+
+/// What [`migrate_app_id`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Migrated {
+    /// Items now under the new app id, their old copies deleted.
+    pub moved: usize,
+    /// Items written under the new id whose old copy is kept: the read
+    /// back did not match, or the delete failed. The next run retries.
+    pub kept: usize,
+}
+
+/// Moves every item of the app id `from` to the app id `to` (ADR 0036):
+/// the same secret and attributes, `application` changed, and a label
+/// that started with `from_name` starting with `to_name` instead. Each
+/// item is written, read back by its new attributes and compared, and
+/// only then is the old one deleted, so a failure at any point leaves
+/// the secret in the keyring at least once. Running it again is safe.
+///
+/// Finds the items before it asks to unlock, so a keyring with nothing
+/// to move never shows a prompt.
+///
+/// # Errors
+///
+/// [`Unavailable`] when the store cannot be used: nothing more was
+/// deleted, and a later run carries on.
+pub fn migrate_app_id(
+    backend: &dyn Backend,
+    from: (&str, &str),
+    to: (&str, &str),
+) -> Result<Migrated, Unavailable> {
+    let ((from_id, from_name), (to_id, to_name)) = (from, to);
+    let mut done = Migrated::default();
+    if from_id == to_id {
+        return Ok(done);
+    }
+    for item in backend.find(&[(APPLICATION, from_id)])? {
+        let label = item
+            .key
+            .label
+            .strip_prefix(from_name)
+            .map_or_else(|| item.key.label.clone(), |rest| format!("{to_name}{rest}"));
+        let attributes = item
+            .key
+            .attributes
+            .iter()
+            .map(|(k, v)| {
+                let v = if k == APPLICATION { to_id } else { v.as_str() };
+                (k.clone().into_owned(), v.to_owned())
+            })
+            .collect();
+        let new = ItemKey::found(label, attributes);
+        backend.save_raw(&new, &item.secret)?;
+        let back = backend.load(&new)?;
+        if back.as_deref().map(Vec::as_slice) != Some(item.secret.as_slice()) {
+            done.kept += 1;
+            continue;
+        }
+        backend.delete(&item.key)?;
+        done.moved += 1;
+    }
+    Ok(done)
 }
 
 /// Connects to the Secret Service (or the Secret portal in a sandbox).
@@ -306,7 +441,7 @@ impl SessionStore {
         self.memory = None;
         match &self.backend {
             Some(b) => {
-                let r = b.delete(&self.key).map_err(StoreError::Unavailable);
+                let r = delete_with_former(b.as_ref(), &self.key).map_err(StoreError::Unavailable);
                 if r.is_ok() {
                     // The store answered: it is usable again.
                     self.status = StoreStatus::Persistent;
@@ -317,7 +452,8 @@ impl SessionStore {
                 // The store may have come back, holding a token from an
                 // earlier run.
                 Ok(b) => {
-                    let r = b.delete(&self.key).map_err(StoreError::Unavailable);
+                    let r =
+                        delete_with_former(b.as_ref(), &self.key).map_err(StoreError::Unavailable);
                     if r.is_ok() {
                         self.backend = Some(b);
                         self.status = StoreStatus::Persistent;
@@ -328,6 +464,21 @@ impl SessionStore {
                 Err(why) => Err(StoreError::Unavailable(why)),
             },
         }
+    }
+}
+
+/// Deletes `key`, and its copy under the former app id if the keyring
+/// may still hold one: signing out never leaves a token behind under
+/// either name (ADR 0006, criterion 1; ADR 0036).
+///
+/// # Errors
+///
+/// [`Unavailable`] when the store cannot be used.
+pub fn delete_with_former(backend: &dyn Backend, key: &ItemKey) -> Result<(), Unavailable> {
+    backend.delete(key)?;
+    match key.former() {
+        Some(old) => backend.delete(&old),
+        None => Ok(()),
     }
 }
 
@@ -379,6 +530,56 @@ impl Backend for Oo7 {
             self.keyring.delete(&key.attrs()).await.map_err(classify)
         })
     }
+
+    fn find(&self, attributes: &[(&str, &str)]) -> Result<Vec<Found>, Unavailable> {
+        futures_lite::future::block_on(async {
+            let attributes = attributes.to_vec();
+            // Searching needs no unlock: a keyring with nothing to find
+            // shows no prompt.
+            if self
+                .keyring
+                .search_items(&attributes)
+                .await
+                .map_err(classify)?
+                .is_empty()
+            {
+                return Ok(Vec::new());
+            }
+            self.keyring.unlock().await.map_err(classify)?;
+            let mut found = Vec::new();
+            for item in self
+                .keyring
+                .search_items(&attributes)
+                .await
+                .map_err(classify)?
+            {
+                let mut attrs: Vec<(String, String)> = item
+                    .attributes()
+                    .await
+                    .map_err(classify)?
+                    .into_iter()
+                    .collect();
+                attrs.sort();
+                let label = item.label().await.map_err(classify)?;
+                let secret = item.secret().await.map_err(classify)?;
+                found.push(Found {
+                    key: ItemKey::found(label, attrs),
+                    secret: Zeroizing::new(secret.as_bytes().to_vec()),
+                });
+            }
+            Ok(found)
+        })
+    }
+
+    fn save_raw(&self, key: &ItemKey, secret: &[u8]) -> Result<(), Unavailable> {
+        futures_lite::future::block_on(async {
+            self.keyring.unlock().await.map_err(classify)?;
+            self.keyring
+                .create_item(&key.label, &key.attrs(), secret, true)
+                .await
+                .map_err(classify)
+        })
+    }
 }
 
 /// Maps oo7's errors to what the UI can act on. D-Bus errors carry no
@@ -412,7 +613,7 @@ pub mod fake {
 
     use zeroize::Zeroizing;
 
-    use super::{Backend, ItemKey, Unavailable};
+    use super::{Backend, Found, ItemKey, Unavailable};
 
     /// Attributes as owned pairs.
     pub type Attributes = Vec<(String, String)>;
@@ -426,10 +627,27 @@ pub mod fake {
         items: Arc<Mutex<Vec<Item>>>,
         /// `Some` makes every call fail with that reason.
         pub down: Arc<Mutex<Option<Unavailable>>>,
+        /// `Some` makes every call fail with that reason once this many
+        /// more calls have worked.
+        pub down_after: Arc<Mutex<Option<(usize, Unavailable)>>>,
+        /// When set, [`Backend::load`] returns these bytes instead of
+        /// what is stored: a store that reads back wrong.
+        pub garble_loads: Arc<Mutex<Option<Vec<u8>>>>,
     }
 
     impl Fake {
         fn check(&self) -> Result<(), Unavailable> {
+            {
+                let mut after = self
+                    .down_after
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                match after.as_mut() {
+                    Some((0, why)) => return Err(why.clone()),
+                    Some((n, _)) => *n -= 1,
+                    None => {}
+                }
+            }
             self.down
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -474,6 +692,18 @@ pub mod fake {
             self.items().iter().map(|i| i.0.clone()).collect()
         }
 
+        /// Stores an item with these attributes and label, as another
+        /// program might.
+        pub fn insert(&self, label: &str, attributes: &[(&str, &str)], secret: &[u8]) {
+            let a: Attributes = attributes
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            let mut items = self.items();
+            items.retain(|i| i.0 != a);
+            items.push((a, label.to_owned(), secret.to_vec()));
+        }
+
         /// Stores raw bytes, as another program might.
         pub fn save_bytes(&self, key: &ItemKey, secret: &[u8]) {
             let a = Self::attrs(key);
@@ -493,17 +723,45 @@ pub mod fake {
         fn load(&self, key: &ItemKey) -> Result<Option<Zeroizing<Vec<u8>>>, Unavailable> {
             self.check()?;
             let a = Self::attrs(key);
+            let garble = self
+                .garble_loads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
             Ok(self
                 .items()
                 .iter()
                 .find(|i| i.0 == a)
-                .map(|i| Zeroizing::new(i.2.clone())))
+                .map(|i| Zeroizing::new(garble.unwrap_or_else(|| i.2.clone()))))
         }
 
         fn delete(&self, key: &ItemKey) -> Result<(), Unavailable> {
             self.check()?;
             let a = Self::attrs(key);
             self.items().retain(|i| i.0 != a);
+            Ok(())
+        }
+
+        fn find(&self, attributes: &[(&str, &str)]) -> Result<Vec<Found>, Unavailable> {
+            self.check()?;
+            Ok(self
+                .items()
+                .iter()
+                .filter(|i| {
+                    attributes
+                        .iter()
+                        .all(|(k, v)| i.0.iter().any(|(ik, iv)| ik == k && iv == v))
+                })
+                .map(|i| Found {
+                    key: ItemKey::found(i.1.clone(), i.0.clone()),
+                    secret: Zeroizing::new(i.2.clone()),
+                })
+                .collect())
+        }
+
+        fn save_raw(&self, key: &ItemKey, secret: &[u8]) -> Result<(), Unavailable> {
+            self.check()?;
+            self.save_bytes(key, secret);
             Ok(())
         }
     }
@@ -673,6 +931,188 @@ mod tests {
         assert_eq!(fake.stored(), vec![TOK.to_owned()]);
     }
 
+    // The migration's ids, written out so the tests mean something even
+    // while the former and the current product constants are the same.
+    const OLD: (&str, &str) = ("org.example.Old", "Old");
+    const NEW: (&str, &str) = ("org.example.New", "New");
+
+    fn old_items(fake: &Fake) {
+        fake.insert(
+            "Old tracker session (faketracker)",
+            &[("application", OLD.0), ("tracker", "faketracker")],
+            b"FICTIONAL-session-token-0001",
+        );
+        fake.insert(
+            "Old feed key: Mine",
+            &[
+                ("application", OLD.0),
+                ("kind", "feed-api-key"),
+                ("feed", "f1"),
+            ],
+            b"FICTIONAL-feed-key-0001",
+        );
+        fake.insert(
+            "Somebody else's",
+            &[
+                ("application", "org.example.Other"),
+                ("tracker", "faketracker"),
+            ],
+            b"FICTIONAL-other-0001",
+        );
+    }
+
+    fn owned(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn migration_moves_items_with_their_attributes() {
+        let fake = Fake::default();
+        old_items(&fake);
+        let done = migrate_app_id(&fake, OLD, NEW).unwrap();
+        assert_eq!(done, Migrated { moved: 2, kept: 0 });
+        let mut now: Vec<_> = fake
+            .attributes()
+            .into_iter()
+            .zip(fake.labels())
+            .zip(fake.stored())
+            .map(|((a, l), s)| (a, l, s))
+            .collect();
+        now.sort();
+        let mut want = vec![
+            (
+                owned(&[
+                    ("application", "org.example.Other"),
+                    ("tracker", "faketracker"),
+                ]),
+                "Somebody else's".to_owned(),
+                "FICTIONAL-other-0001".to_owned(),
+            ),
+            (
+                owned(&[("application", NEW.0), ("tracker", "faketracker")]),
+                "New tracker session (faketracker)".to_owned(),
+                "FICTIONAL-session-token-0001".to_owned(),
+            ),
+            (
+                owned(&[
+                    ("application", NEW.0),
+                    ("kind", "feed-api-key"),
+                    ("feed", "f1"),
+                ]),
+                "New feed key: Mine".to_owned(),
+                "FICTIONAL-feed-key-0001".to_owned(),
+            ),
+        ];
+        want.sort();
+        assert_eq!(now, want);
+        // A second run finds nothing to move.
+        assert_eq!(
+            migrate_app_id(&fake, OLD, NEW).unwrap(),
+            Migrated::default()
+        );
+        assert_eq!(fake.stored().len(), 3);
+    }
+
+    #[test]
+    fn migration_with_the_same_ids_touches_nothing() {
+        let fake = Fake::default();
+        old_items(&fake);
+        fake.go_down(Some(Unavailable::Locked));
+        // Not even a call: a locked store would fail it.
+        assert_eq!(
+            migrate_app_id(&fake, OLD, OLD).unwrap(),
+            Migrated::default()
+        );
+    }
+
+    #[test]
+    fn a_locked_store_keeps_the_old_items_for_a_later_run() {
+        let fake = Fake::default();
+        old_items(&fake);
+        fake.go_down(Some(Unavailable::Locked));
+        assert_eq!(
+            migrate_app_id(&fake, OLD, NEW).unwrap_err(),
+            Unavailable::Locked
+        );
+        fake.go_down(None);
+        assert_eq!(fake.stored().len(), 3);
+        assert!(fake.labels().iter().all(|l| !l.starts_with("New")));
+        // Unlocked later, the next start moves them.
+        assert_eq!(migrate_app_id(&fake, OLD, NEW).unwrap().moved, 2);
+    }
+
+    #[test]
+    fn an_item_that_reads_back_wrong_keeps_its_old_copy() {
+        let fake = Fake::default();
+        old_items(&fake);
+        *fake.garble_loads.lock().unwrap() = Some(b"something else".to_vec());
+        let done = migrate_app_id(&fake, OLD, NEW).unwrap();
+        assert_eq!(done, Migrated { moved: 0, kept: 2 });
+        let old = fake
+            .attributes()
+            .iter()
+            .filter(|a| a.contains(&("application".to_owned(), OLD.0.to_owned())))
+            .count();
+        assert_eq!(old, 2, "both old items are still there");
+        *fake.garble_loads.lock().unwrap() = None;
+        assert_eq!(migrate_app_id(&fake, OLD, NEW).unwrap().moved, 2);
+        assert_eq!(fake.stored().len(), 3);
+    }
+
+    #[test]
+    fn a_store_that_fails_before_the_delete_keeps_the_old_copy() {
+        let fake = Fake::default();
+        old_items(&fake);
+        // find, save and load work; the delete fails.
+        *fake.down_after.lock().unwrap() = Some((3, Unavailable::Locked));
+        assert!(migrate_app_id(&fake, OLD, NEW).is_err());
+        *fake.down_after.lock().unwrap() = None;
+        let secrets = fake.stored();
+        assert_eq!(
+            secrets
+                .iter()
+                .filter(|s| *s == "FICTIONAL-session-token-0001" || *s == "FICTIONAL-feed-key-0001")
+                .count(),
+            3,
+            "one item written twice, the other not yet moved: {secrets:?}"
+        );
+        assert_eq!(migrate_app_id(&fake, OLD, NEW).unwrap().moved, 2);
+        assert_eq!(fake.stored().len(), 3);
+    }
+
+    #[test]
+    fn signing_out_deletes_under_the_former_app_id_too() {
+        let fake = Fake::default();
+        let key = ItemKey::session("faketracker");
+        fake.save(&key, TOK).unwrap();
+        if let Some(old) = key.former() {
+            fake.save(&old, TOK).unwrap();
+        }
+        delete_with_former(&fake, &key).unwrap();
+        assert_eq!(fake.stored(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_former_key_differs_only_in_the_app_id() {
+        let key = ItemKey::session("faketracker");
+        match key.former() {
+            None => assert_eq!(domain::product::FORMER_APP_ID, domain::product::APP_ID),
+            Some(old) => {
+                assert_eq!(old.label(), key.label());
+                assert_eq!(
+                    old.attrs(),
+                    [
+                        ("application", domain::product::FORMER_APP_ID),
+                        ("tracker", "faketracker")
+                    ]
+                );
+            }
+        }
+    }
+
     /// Opt-in: saves, reads back and deletes a fictional token in the real
     /// Secret Service, under a test-only item that it removes again.
     /// `TRACKER_SECRET_TESTS=1 cargo test -p tracker -- --ignored secret_`
@@ -682,13 +1122,13 @@ mod tests {
         if std::env::var_os("TRACKER_SECRET_TESTS").is_none() {
             return;
         }
-        let key = ItemKey {
-            label: format!("{} test item, safe to delete", domain::product::NAME),
-            attributes: vec![
+        let key = ItemKey::new(
+            format!("{} test item, safe to delete", domain::product::NAME),
+            vec![
                 ("application", format!("{}.Test", domain::product::APP_ID)),
                 ("tracker", "test-only".to_owned()),
             ],
-        };
+        );
         let mut s = SessionStore::with_backend(key, Oo7::connect());
         match s.status().clone() {
             StoreStatus::MemoryOnly(why) => {

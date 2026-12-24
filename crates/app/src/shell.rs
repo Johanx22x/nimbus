@@ -230,6 +230,11 @@ pub fn run() -> ExitCode {
         "running instance"
     );
 
+    // Before anything opens the settings, library, caches or keyring.
+    if !migrated() {
+        return ExitCode::FAILURE;
+    }
+
     let Ok(writer) = writer_lock() else {
         return ExitCode::FAILURE;
     };
@@ -501,6 +506,20 @@ const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 /// and no runtime directory, or a broken socket), the lock still keeps a
 /// second copy from writing the database. That copy stops and says why:
 /// the check found no instance to hand the request to.
+/// Moves the data of the former name (ADR 0036). Only the primary
+/// instance runs it. `false` when the app must not start: the message is
+/// on the terminal and in the log.
+fn migrated() -> bool {
+    match crate::migrate::at_start() {
+        crate::migrate::Start::Continue => true,
+        crate::migrate::Start::Refuse(why) => {
+            tracing::error!("{why}");
+            eprintln!("{}: {why}", product::BINARY);
+            false
+        }
+    }
+}
+
 fn writer_lock() -> Result<Option<storage::WriterLock>, ()> {
     lock_or_refuse(storage::WriterLock::acquire_default, LOCK_WAIT, LOCK_RETRY).map_err(|err| {
         tracing::error!("{err}");
