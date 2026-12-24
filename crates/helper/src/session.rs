@@ -9,9 +9,11 @@
 //! The order Teno follows (ADR 0032): hello, then the formats and a
 //! size in either order; the helper builds its pool when it has both and
 //! acknowledges the size with a pool reset; frames follow, each sent only
-//! once its fence has signalled, because version 1 of the protocol has
-//! no fence fd (the helper waits for the GPU, not Teno). One frame is in
-//! flight at a time: the next is rendered after this one is sent.
+//! once its fence has signalled, because the protocol has no fence fd
+//! (the helper waits for the GPU, not Teno). One frame is in flight at a
+//! time: the next is rendered after this one is sent. Each frame carries
+//! its target display time, and Teno reports when it was shown, for A/V
+//! sync (`pacing.rs`).
 //!
 //! Teno is trusted here (it is the helper that is not), but a message out
 //! of order still ends the session rather than being guessed at.
@@ -51,6 +53,14 @@ pub enum Incoming {
     },
     /// Stop.
     Shutdown,
+    /// What became of the frame `sequence` on screen: shown at `time_ns`
+    /// (`CLOCK_MONOTONIC`), or `None` when it was not shown.
+    Presented {
+        /// The frame's sequence.
+        sequence: u64,
+        /// When it was shown.
+        time_ns: Option<u64>,
+    },
 }
 
 /// Why the helper reports an error to Teno (the frame crate's closed
@@ -118,6 +128,17 @@ pub enum Action {
         slot: u8,
         /// The frame's sequence in its pool, echoed in its release.
         sequence: u64,
+        /// When it should be shown, `CLOCK_MONOTONIC` ns; 0 for "as
+        /// soon as possible".
+        pts_ns: u64,
+    },
+    /// Frame `sequence` was shown at `time_ns`, or not (`None`): for
+    /// the A/V sync.
+    Presented {
+        /// The frame's sequence.
+        sequence: u64,
+        /// When it was shown.
+        time_ns: Option<u64>,
     },
     /// End the session.
     Exit,
@@ -155,8 +176,8 @@ pub struct Session {
     /// The serial the pool being built answers.
     building: Option<u32>,
     ready: bool,
-    /// Rendered, its fence not signalled yet: (slot, sequence).
-    in_flight: Option<(u8, u64)>,
+    /// Rendered, its fence not signalled yet: (slot, sequence, pts).
+    in_flight: Option<(u8, u64, u64)>,
     /// The frame last sent in each slot and not released yet.
     sent: BTreeMap<u8, u64>,
 }
@@ -246,6 +267,9 @@ impl Session {
                 Ok(self.rebuild())
             }
             (_, Incoming::Released { slot, sequence }) => Ok(self.released(slot, sequence)),
+            (_, Incoming::Presented { sequence, time_ns }) => {
+                Ok(vec![Action::Presented { sequence, time_ns }])
+            }
             (_, Incoming::Shutdown) => unreachable!("handled above"),
         }
     }
@@ -300,21 +324,25 @@ impl Session {
         }
     }
 
-    /// A frame was rendered into `slot` as `sequence`; its fence is
-    /// pending.
-    pub fn rendered(&mut self, slot: u8, sequence: u64) {
+    /// A frame was rendered into `slot` as `sequence`, to be shown at
+    /// `pts_ns`; its fence is pending.
+    pub fn rendered(&mut self, slot: u8, sequence: u64, pts_ns: u64) {
         if self.may_render() {
-            self.in_flight = Some((slot, sequence));
+            self.in_flight = Some((slot, sequence, pts_ns));
         }
     }
 
     /// The fence of the frame in flight signalled: send it.
     pub fn fence_signalled(&mut self) -> Vec<Action> {
-        let Some((slot, sequence)) = self.in_flight.take() else {
+        let Some((slot, sequence, pts_ns)) = self.in_flight.take() else {
             return Vec::new();
         };
         self.sent.insert(slot, sequence);
-        vec![Action::SendFrame { slot, sequence }]
+        vec![Action::SendFrame {
+            slot,
+            sequence,
+            pts_ns,
+        }]
     }
 
     /// Rendering failed: tell Teno. The loop gives the slot back itself.
@@ -449,13 +477,14 @@ mod tests {
     fn a_frame_goes_out_when_its_fence_signals_and_one_at_a_time() {
         let mut s = running();
         assert_eq!(s.fence_signalled(), [], "nothing in flight");
-        s.rendered(0, 1);
+        s.rendered(0, 1, 77);
         assert!(!s.may_render(), "one frame in flight");
         assert_eq!(
             s.fence_signalled(),
             [Action::SendFrame {
                 slot: 0,
-                sequence: 1
+                sequence: 1,
+                pts_ns: 77
             }]
         );
         assert!(s.may_render());
@@ -465,7 +494,7 @@ mod tests {
     #[test]
     fn a_release_frees_the_frame_last_sent_in_the_slot() {
         let mut s = running();
-        s.rendered(1, 4);
+        s.rendered(1, 4, 0);
         let _ = s.fence_signalled();
         // By slot alone (protocol version 1).
         assert_eq!(
@@ -489,7 +518,7 @@ mod tests {
             []
         );
         // By sequence: only the frame that is out.
-        s.rendered(2, 5);
+        s.rendered(2, 5, 0);
         let _ = s.fence_signalled();
         let release = |seq| Incoming::Released {
             slot: 2,
@@ -517,9 +546,9 @@ mod tests {
     #[test]
     fn a_new_size_rebuilds_the_pool_and_forgets_what_was_out() {
         let mut s = running();
-        s.rendered(0, 1);
+        s.rendered(0, 1, 0);
         let _ = s.fence_signalled();
-        s.rendered(1, 2);
+        s.rendered(1, 2, 0);
         assert!(matches!(
             s.receive(size(8)).unwrap().as_slice(),
             [Action::BuildPool { .. }]
@@ -545,6 +574,35 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_report_goes_to_the_av_sync_and_only_after_the_hello() {
+        let report = Incoming::Presented {
+            sequence: 3,
+            time_ns: Some(9),
+        };
+        let mut s = Session::new((1, 1), 3);
+        assert_eq!(s.receive(report.clone()), Err(Violation::NoHello));
+        let mut s = running();
+        assert_eq!(
+            s.receive(report).unwrap(),
+            [Action::Presented {
+                sequence: 3,
+                time_ns: Some(9)
+            }]
+        );
+        assert_eq!(
+            s.receive(Incoming::Presented {
+                sequence: 4,
+                time_ns: None
+            })
+            .unwrap(),
+            [Action::Presented {
+                sequence: 4,
+                time_ns: None
+            }]
+        );
+    }
+
+    #[test]
     fn a_pool_that_cannot_be_built_is_reported_and_nothing_renders() {
         let mut s = negotiated();
         let _ = s.receive(size(3)).unwrap();
@@ -557,14 +615,14 @@ mod tests {
             })]
         );
         assert!(!s.may_render());
-        s.rendered(0, 1);
+        s.rendered(0, 1, 0);
         assert_eq!(s.fence_signalled(), [], "nothing renders without a pool");
     }
 
     #[test]
     fn a_failed_render_is_reported_and_frees_the_loop() {
         let mut s = running();
-        s.rendered(0, 1);
+        s.rendered(0, 1, 0);
         assert_eq!(
             s.render_failed(9),
             [Action::Send(Outgoing::Error {

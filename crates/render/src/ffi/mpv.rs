@@ -354,6 +354,18 @@ impl std::fmt::Debug for Core {
     }
 }
 
+impl Core {
+    /// mpv's clock now, in nanoseconds (`mpv_get_time_ns`): the clock of
+    /// [`FrameInfo::target_time_ns`](crate::FrameInfo::target_time_ns).
+    /// It is `CLOCK_MONOTONIC` with an origin of mpv's own, so the
+    /// difference to `CLOCK_MONOTONIC` is fixed for the process.
+    #[must_use]
+    pub fn clock_ns(&self) -> i64 {
+        // SAFETY: thread-safe on a live handle; reads a clock.
+        unsafe { sys::mpv_get_time_ns(self.handle.0) }
+    }
+}
+
 /// Interrupts a [`Mpv::wait_event`] (`mpv_wakeup`).
 #[derive(Clone)]
 pub struct Waker {

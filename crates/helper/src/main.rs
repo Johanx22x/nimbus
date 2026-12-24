@@ -27,6 +27,7 @@
 mod args;
 mod core;
 mod fds;
+mod pacing;
 mod renderer;
 mod session;
 mod wire;
@@ -92,10 +93,12 @@ fn run() -> Exit {
         return Exit::Thread;
     };
     let ended = Arc::new(AtomicBool::new(false));
+    let delay = Arc::new(pacing::DelayRequest::default());
     let render = {
         let core = mpv.core();
         let waker = mpv.waker();
         let ended = Arc::clone(&ended);
+        let delay = Arc::clone(&delay);
         let node = args.render_node.clone();
         thread::Builder::new().name("render".into()).spawn(move || {
             let end = renderer::run(renderer::Inputs {
@@ -103,6 +106,8 @@ fn run() -> Exit {
                 core,
                 channel: HelperEnd::new(Channel::from_fd(frames)),
                 stop: stop_for_render,
+                delay,
+                waker: waker.clone(),
             });
             ended.store(true, Ordering::Release);
             waker.wake();
@@ -112,7 +117,7 @@ fn run() -> Exit {
     let Ok(render) = render else {
         return Exit::Thread;
     };
-    let stop_reason = core::run(&mut mpv, &ended);
+    let stop_reason = core::run(&mut mpv, &ended, &delay);
     if stop_reason == core::Stop::CoreShutdown {
         signal(&stop);
     }

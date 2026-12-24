@@ -24,6 +24,10 @@
 //! - flood Teno with frames it must refuse: more than
 //!   [`MAX_REJECTS`] rejects within [`REJECT_WINDOW`] end the session.
 //!
+//! It also keeps Teno's own reports straight: one
+//! [`ToHelper::FramePresented`] per accepted frame of the current pool
+//! ([`Session::presented`]).
+//!
 //! Pure: the caller passes the time in.
 //!
 //! [`ToTeno::PoolReset`]: crate::ToTeno::PoolReset
@@ -31,7 +35,7 @@
 use std::time::{Duration, Instant};
 
 use crate::validate::{Feedback, FileId, ReceivedFd, Reject, Request, ValidatedFrame, validate};
-use crate::wire::{FrameReady, MAX_SLOTS, Size, ToHelper};
+use crate::wire::{Fate, FrameReady, MAX_SLOTS, Size, ToHelper};
 
 /// Rejects tolerated within [`REJECT_WINDOW`]. A feedback change can
 /// legitimately refuse every slot of the pool once; a few more is a
@@ -77,6 +81,8 @@ struct Slot {
     held: Option<u64>,
     /// The sequence of the slot's latest accepted frame in this pool.
     last: Option<u64>,
+    /// The sequence of the slot's latest frame whose fate was reported.
+    fated: Option<u64>,
     pinned: Option<FileId>,
 }
 
@@ -283,6 +289,35 @@ impl Session {
         }
     }
 
+    /// What became of an accepted frame on screen: `serial`, `slot` and
+    /// `sequence` are the frame's, as for [`Session::release`]. Returns
+    /// the message telling the helper, or `None` (nothing to send) for
+    /// a frame of an earlier pool, one this slot never had, or a second
+    /// report for a frame (or one older than the slot's last report):
+    /// the helper counts on one per frame, in order.
+    pub fn presented(
+        &mut self,
+        serial: u32,
+        slot: u32,
+        sequence: u64,
+        fate: Fate,
+    ) -> Option<ToHelper> {
+        if self.current.is_none_or(|(s, _)| s != serial) {
+            return None;
+        }
+        let s = self.slots.get_mut(slot as usize)?;
+        let accepted = s.last.is_some_and(|last| sequence <= last);
+        if !accepted || s.fated.is_some_and(|f| sequence <= f) {
+            return None;
+        }
+        s.fated = Some(sequence);
+        Some(ToHelper::FramePresented {
+            slot,
+            sequence,
+            fate,
+        })
+    }
+
     /// Slots the compositor holds now: at most the pool size.
     #[must_use]
     pub fn in_flight(&self) -> usize {
@@ -383,6 +418,53 @@ mod tests {
         s.frame(&frame(slot), buffer(ino), false, &feedback(), now)
             .expect("the session goes on")
             .map(|v| v.slot())
+    }
+
+    #[test]
+    fn a_frame_gets_one_fate_and_only_in_its_pool() {
+        let mut s = ready(2);
+        let now = Instant::now();
+        let serial = s.request().unwrap().serial;
+        let shown = Fate::Presented {
+            time_ns: 5,
+            refresh_ns: 6,
+        };
+        // Nothing accepted in slot 0 yet.
+        assert_eq!(s.presented(serial, 0, 1, shown), None);
+        assert_eq!(send(&mut s, 0, 1, now), Ok(0));
+        let first = s.slots[0].last.unwrap();
+        assert_eq!(
+            s.presented(serial, 0, first, shown),
+            Some(ToHelper::FramePresented {
+                slot: 0,
+                sequence: first,
+                fate: shown
+            })
+        );
+        // Once per frame.
+        assert_eq!(s.presented(serial, 0, first, Fate::Discarded), None);
+        rel(&mut s, serial, 0).unwrap();
+        assert_eq!(send(&mut s, 0, 1, now), Ok(0));
+        let second = s.slots[0].last.unwrap();
+        // Not a frame the slot had yet, nor another pool's, nor past it.
+        assert_eq!(s.presented(serial, 0, second + 1, shown), None);
+        assert_eq!(s.presented(serial + 1, 0, second, shown), None);
+        assert_eq!(s.presented(serial, 7, second, shown), None);
+        assert_eq!(
+            s.presented(serial, 0, second, Fate::NotShown),
+            Some(ToHelper::FramePresented {
+                slot: 0,
+                sequence: second,
+                fate: Fate::NotShown
+            })
+        );
+        // After a reset the old pool's frames get none.
+        let Some(ToHelper::SetSize { serial: next, .. }) = s.set_size(SIZE) else {
+            panic!("nothing pending");
+        };
+        s.pool_reset(next).unwrap();
+        assert_eq!(s.presented(serial, 0, second, shown), None);
+        assert_eq!(s.presented(next, 0, second, shown), None);
     }
 
     #[test]
