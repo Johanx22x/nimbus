@@ -18,6 +18,19 @@
 //!   whose release this is (for the log). The helper renders into a slot
 //!   again only after its release.
 //!
+//! - S5e, "presented": 32 bytes, `TNPF`, a flags word (1 presented, 2
+//!   discarded by the compositor, 4 dropped by Teno before commit), the
+//!   frame's sequence number, the presentation time (CLOCK_MONOTONIC
+//!   ns, 0 unless presented), the output's refresh in ns (0 if unknown)
+//!   and zero padding. Sent for every frame the helper sent, once its
+//!   fate is known, so the helper can call `report_swap` at the real
+//!   presentation.
+//!
+//! Helper to Teno, S5e:
+//! - "repeat": 16 bytes, `TNRP`, zero, the sequence number: show the
+//!   frame on screen again (mpv's display-sync repeats) and send its
+//!   presentation feedback; no new buffer.
+//!
 //! - test hook only, "hostile fence": 16 bytes, `TNHF`, a duration in
 //!   ms, a mode (next frame, late, race) and a delay in µs. The helper then behaves as a hostile one
 //!   would: it puts a write fence that does not signal for that long on
@@ -43,6 +56,12 @@ pub const FRAME_LEN: usize = 32;
 pub const RELEASE_MAGIC: [u8; 4] = *b"TNRL";
 pub const RELEASE_LEN: usize = 16;
 pub const HOSTILE_MAGIC: [u8; 4] = *b"TNHF";
+pub const PRESENTED_MAGIC: [u8; 4] = *b"TNPF";
+pub const PRESENTED_LEN: usize = 32;
+pub const REPEAT_MAGIC: [u8; 4] = *b"TNRP";
+pub const FATE_PRESENTED: u32 = 1;
+pub const FATE_DISCARDED: u32 = 2;
+pub const FATE_DROPPED: u32 = 4;
 const FLAG_FENCE: u32 = 1;
 /// One more than the largest message, so an oversized one shows up as
 /// `MSG_TRUNC` instead of fitting by accident.
@@ -66,6 +85,8 @@ pub enum FromHelper {
         frame: FrameReady,
         fence: Option<OwnedFd>,
     },
+    /// S5e: show frame `seq` again.
+    Repeat(u64),
 }
 
 #[derive(Debug)]
@@ -202,8 +223,37 @@ pub fn recv_from_helper(sock: BorrowedFd<'_>) -> Result<Option<FromHelper>, Prot
                 fence: fds.pop(),
             }))
         }
+        (REPEAT_MAGIC, RELEASE_LEN) if fds.is_empty() => {
+            Ok(Some(FromHelper::Repeat(u64_at(&bytes, 8))))
+        }
         (m, n) => Err(ProtoError::Unknown(m, n)),
     }
+}
+
+pub fn send_repeat(sock: BorrowedFd<'_>, seq: u64) -> Result<(), ProtoError> {
+    let mut b = [0u8; RELEASE_LEN];
+    b[0..4].copy_from_slice(&REPEAT_MAGIC);
+    b[8..16].copy_from_slice(&seq.to_le_bytes());
+    send(sock, &b, &[])
+}
+
+/// S5e: what became of a frame the helper sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Presented {
+    pub fate: u32,
+    pub seq: u64,
+    pub presented_ns: u64,
+    pub refresh_ns: u32,
+}
+
+pub fn send_presented(sock: BorrowedFd<'_>, p: &Presented) -> Result<(), ProtoError> {
+    let mut b = [0u8; PRESENTED_LEN];
+    b[0..4].copy_from_slice(&PRESENTED_MAGIC);
+    b[4..8].copy_from_slice(&p.fate.to_le_bytes());
+    b[8..16].copy_from_slice(&p.seq.to_le_bytes());
+    b[16..24].copy_from_slice(&p.presented_ns.to_le_bytes());
+    b[24..28].copy_from_slice(&p.refresh_ns.to_le_bytes());
+    send(sock, &b, &[])
 }
 
 pub fn send_release(sock: BorrowedFd<'_>, slot: u32, seq: u64) -> Result<(), ProtoError> {
@@ -224,6 +274,8 @@ pub enum Release {
         ms: u32,
         mode: HostileMode,
     },
+    /// S5e: a frame's fate.
+    Presented(Presented),
     Nothing,
     Eof,
 }
@@ -259,6 +311,14 @@ pub fn recv_release(sock: BorrowedFd<'_>, nonblocking: bool) -> Result<Release, 
                     ms: u32_at(&b, 4),
                     mode,
                 });
+            }
+            if b.len() == PRESENTED_LEN && b[0..4] == PRESENTED_MAGIC {
+                return Ok(Release::Presented(Presented {
+                    fate: u32_at(&b, 4),
+                    seq: u64_at(&b, 8),
+                    presented_ns: u64_at(&b, 16),
+                    refresh_ns: u32_at(&b, 24),
+                }));
             }
             if b.len() != RELEASE_LEN || b[0..4] != RELEASE_MAGIC {
                 return Err(ProtoError::Unknown(

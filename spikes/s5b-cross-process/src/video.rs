@@ -98,6 +98,9 @@ pub struct HelperSpec {
     pub hwdec: String,
     pub ignore_release: bool,
     pub report: Option<String>,
+    /// S5e: passed to the helper as they are (`--swap present`, `--mpv
+    /// K=V`, ...).
+    pub extra: Vec<String>,
 }
 
 /// One presented video frame, all times CLOCK_MONOTONIC ns.
@@ -148,6 +151,8 @@ pub struct Stats {
     /// Frames whose buffer was not ready when they arrived, mitigation
     /// or not.
     pub not_ready_at_receive: u64,
+    /// S5e: frames shown again at the helper's request (`TNRP`).
+    pub repeats: u64,
     pub errors: Vec<String>,
 }
 
@@ -216,6 +221,18 @@ impl Shared {
         if by_timeout {
             s.hold_timeouts += 1;
         }
+    }
+
+    /// S5e: tells the helper what became of frame `seq`, so it can
+    /// report the swap to mpv at the real presentation.
+    fn forward_fate(&self, fate: u32, seq: u64, presented_ns: u64, refresh_ns: u32) {
+        let p = proto::Presented {
+            fate,
+            seq,
+            presented_ns,
+            refresh_ns,
+        };
+        let _ = proto::send_presented(self.sock.as_fd(), &p);
     }
 
     fn forward_release(&self, slot: u32) {
@@ -411,6 +428,7 @@ impl VideoSurface {
         if let Some(r) = &spec.report {
             cmd.args(["--report", r]);
         }
+        cmd.args(&spec.extra);
         let child = cmd
             .stdin(Stdio::from(theirs))
             .spawn()
@@ -847,6 +865,8 @@ impl Receiver {
                         drop(ctl);
                         let _ =
                             proto::send_release(self.shared.sock.as_fd(), frame.slot, frame.seq);
+                        self.shared
+                            .forward_fate(proto::FATE_DROPPED, frame.seq, 0, 0);
                         let mut s = self.shared.stats.lock().unwrap();
                         if unmapped {
                             s.unmapped_drops += 1;
@@ -863,6 +883,8 @@ impl Receiver {
                         drop(ctl);
                         let _ =
                             proto::send_release(self.shared.sock.as_fd(), frame.slot, frame.seq);
+                        self.shared
+                            .forward_fate(proto::FATE_DROPPED, frame.seq, 0, 0);
                         self.shared.stats.lock().unwrap().not_ready_drops += 1;
                         continue;
                     }
@@ -897,6 +919,41 @@ impl Receiver {
                     }
                     // The fence drops here; the compositor never sees it
                     // (niri has no explicit sync).
+                }
+                FromHelper::Repeat(seq) => {
+                    // S5e: the same picture for one more refresh. Re-attach
+                    // the buffer on screen with damage, so the compositor
+                    // repaints and presentation feedback comes back.
+                    let ctl = self.shared.ctl.lock().unwrap();
+                    let unmapped = ctl.geometry.is_none_or(|g| g.is_empty());
+                    let Some(slot) = ctl
+                        .current
+                        .filter(|_| !unmapped && ctl.hold_since.is_none())
+                    else {
+                        drop(ctl);
+                        self.shared.forward_fate(proto::FATE_DROPPED, seq, 0, 0);
+                        continue;
+                    };
+                    let buffer = ctl.slots[slot].buffer.clone().unwrap();
+                    self.surface.attach(Some(&buffer), 0, 0);
+                    self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+                    let now = proto::monotonic_ns();
+                    self.presentation.feedback(
+                        &self.surface,
+                        &self.qh,
+                        Kind::Video(Rec {
+                            seq,
+                            rendered: now,
+                            received: now,
+                            fenced: now,
+                            committed: now,
+                            presented: 0,
+                        }),
+                    );
+                    self.surface.commit();
+                    let _ = self.conn.flush();
+                    drop(ctl);
+                    self.shared.stats.lock().unwrap().repeats += 1;
                 }
             }
         }
@@ -1120,6 +1177,7 @@ impl Dispatch<WpPresentationFeedback, Kind> for State {
                 tv_sec_hi,
                 tv_sec_lo,
                 tv_nsec,
+                refresh,
                 flags,
                 ..
             } => {
@@ -1128,6 +1186,8 @@ impl Dispatch<WpPresentationFeedback, Kind> for State {
                 match *kind {
                     Kind::Video(mut r) => {
                         r.presented = t;
+                        st.shared
+                            .forward_fate(proto::FATE_PRESENTED, r.seq, t, refresh);
                         s.presented.push(r);
                         if let wayland_client::WEnum::Value(f) = flags
                             && f.contains(wp_presentation_feedback::Kind::ZeroCopy)
@@ -1139,8 +1199,9 @@ impl Dispatch<WpPresentationFeedback, Kind> for State {
                 }
             }
             wp_presentation_feedback::Event::Discarded => {
-                if matches!(kind, Kind::Video(_)) {
+                if let Kind::Video(r) = *kind {
                     s.discarded += 1;
+                    st.shared.forward_fate(proto::FATE_DISCARDED, r.seq, 0, 0);
                 }
             }
             _ => {}

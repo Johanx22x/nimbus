@@ -30,6 +30,14 @@
 #   --udmabuf       also expose /dev/udmabuf in the sandbox
 #   --poison-guard  test only: record the instance's own labwc socket as
 #                   one of the owner's, so the socket guard must refuse
+#   --labwc-mode M  set labwc's output to M (WxH@HZ, e.g. 1280x720@165)
+#                   before niri starts, with hc-mode (wlr-output-management);
+#                   HC_MODE_BIN overrides target/release/hc-mode
+#   --scale S       niri's output scale (e.g. 1.25): a copy of niri.kdl
+#                   with an output "winit" block, in DIR
+#   --quiet         no debug logs from labwc, and niri at warn unless
+#                   HC_RUST_LOG says otherwise: for timing runs (the debug
+#                   logs can stall the stack on disk writeback, s5b.md)
 #
 # Exit status: the test's own status if the compositor survived;
 #   70 the target compositor died or stopped answering (DIR/result says
@@ -55,6 +63,9 @@ target=niri
 capture=0
 udmabuf=0
 poison=0
+labwc_mode=""
+quiet=0
+scale=""
 while (($#)); do
     case "$1" in
     --out) out="$2"; shift 2 ;;
@@ -64,12 +75,21 @@ while (($#)); do
     --capture) capture=1; shift ;;
     --udmabuf) udmabuf=1; shift ;;
     --poison-guard) poison=1; shift ;;
+    --labwc-mode) labwc_mode="$2"; shift 2 ;;
+    --quiet) quiet=1; shift ;;
+    --scale) scale="$2"; shift 2 ;;
     --) shift; break ;;
     -*) die "unknown option $1" ;;
     *) break ;;
     esac
 done
 (($#)) || die "usage: run.sh [options] [--] <test-binary> [args...]"
+mode_bin=""
+if [[ -n $labwc_mode ]]; then
+    [[ $labwc_mode =~ ^[0-9]+x[0-9]+@[0-9.]+$ ]] || die "--labwc-mode must be WxH@HZ"
+    mode_bin="$(realpath -e "${HC_MODE_BIN:-$here/target/release/hc-mode}")" ||
+        die "hc-mode not found; build it (cargo build --release) or set HC_MODE_BIN"
+fi
 case "$target" in niri | labwc) ;; *) die "--target must be niri or labwc" ;; esac
 
 for tool in bwrap labwc niri; do
@@ -114,7 +134,13 @@ if [[ -d "$owner_rt" ]]; then
 fi
 find /tmp/.X11-unix -maxdepth 1 -type s -printf '%D:%i %p\n' 2>/dev/null >>"$out/owner-sockets" || true
 
-niri validate -c "$here/niri.kdl" >"$out/niri-validate.log" 2>&1 ||
+niri_config="$here/niri.kdl"
+if [[ -n $scale ]]; then
+    [[ $scale =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--scale must be a number"
+    niri_config="$out/niri.kdl"
+    { cat "$here/niri.kdl"; printf '\noutput "winit" {\n    scale %s\n}\n' "$scale"; } >"$niri_config"
+fi
+niri validate -c "$niri_config" >"$out/niri-validate.log" 2>&1 ||
     die "niri.kdl does not validate (niri would fall back to its default config); see $out/niri-validate.log"
 
 # Only the NVIDIA GPU: its render node and the proprietary driver's
@@ -152,8 +178,11 @@ bwrap \
     --setenv HC_CAPTURE "$capture" \
     --setenv HC_POISON "$poison" \
     --setenv NO_COLOR 1 \
-    --setenv HC_NIRI_CONFIG "$here/niri.kdl" \
-    --setenv RUST_LOG "${HC_RUST_LOG:-niri=debug,smithay=debug}" \
+    --setenv HC_NIRI_CONFIG "$niri_config" \
+    --setenv RUST_LOG "${HC_RUST_LOG:-$( ((quiet)) && echo warn || echo niri=debug,smithay=debug)}" \
+    --setenv HC_LABWC_DEBUG "$( ((quiet)) || echo 1)" \
+    --setenv HC_LABWC_MODE "$labwc_mode" \
+    --setenv HC_MODE_BIN "$mode_bin" \
     -- bash "$here/inner.sh" "$test_bin" "$@"
 status=$?
 set -e

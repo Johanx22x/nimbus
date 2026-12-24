@@ -101,12 +101,26 @@ the validator accepts, unless the point is to measure the driver.
 
 ```sh
 cd spikes/headless-compositor
-cargo build --release              # hc-check, hc-smoke
+cargo build --release              # hc-check, hc-smoke, hc-mode
 ./selftest.sh                      # the harness checks itself
 ./run.sh [--target niri|labwc] [--capture] [--udmabuf] \
          [--settle SECS] [--timeout SECS] [--out DIR] \
+         [--quiet] [--labwc-mode WxH@HZ] [--scale S] \
          [--] <test-binary> [args...]
 ```
+
+For timing runs (S5e):
+
+- `--quiet` turns off labwc's debug log and puts niri at `warn`, unless
+  `HC_RUST_LOG` says otherwise. The debug logs can stall the stack on
+  disk writeback (s5b.md).
+- `--labwc-mode 1280x720@165` sets the headless labwc's output mode
+  before niri starts, with `hc-mode` (wlr-output-management). The
+  headless backend paces frames with a millisecond timer that restarts
+  after each render. "165 Hz" therefore runs at about 160 Hz, and
+  "60 Hz" at about 61.3 Hz (s5e.md).
+- `--scale 1.25` gives niri's output that scale, through a copy of
+  `niri.kdl` in the out dir with an `output "winit"` block.
 
 The test gets `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `HC_OUT` (the
 writable dir), `HC_NIRI_SOCKET` (niri's IPC) and `HC_NIRI_PID`. After

@@ -32,7 +32,9 @@ Options:
   --steady S          seconds of steady playback (default 8)
   --no-capture        no screencopy captures (on the real desktop)
   --helper PATH       the helper binary (default: next to this one)
-  --out DIR           where the helper writes its report (default $HC_OUT or .)";
+  --out DIR           where the helper writes its report (default $HC_OUT or .)
+  --helper-arg A      pass A to the helper (repeatable; S5e: --swap present,
+                      --mpv K=V, --block 0|1, --readback, --repeat-skip)";
 
 mod video;
 
@@ -194,6 +196,11 @@ fn main() {
             hwdec: arg(&args, "--hwdec").unwrap_or_else(|| "auto-safe".into()),
             ignore_release: has("--ignore-release"),
             report: Some(format!("{out_dir}/helper-report.json")),
+            extra: args
+                .windows(2)
+                .filter(|w| w[0] == "--helper-arg")
+                .map(|w| w[1].clone())
+                .collect(),
         },
         fps: arg(&args, "--fps").map_or(60.0, |s| s.parse().expect("--fps")),
         fence_wait: !has("--no-fence-wait"),
@@ -656,6 +663,14 @@ fn bench(ui: &Ui, v: &VideoSurface, o: &Opts) -> Value {
         "fence_wait_ms": summary(s.fence_wait_ms.clone()), "fence_timeouts": s.fence_timeouts,
         "gpui_frames_presented": s.parent_presented.len(),
         "helper_pid": s.helper_pid,
+        "repeats": s.repeats,
     });
+    // S5e: every presented video frame, for s5e-analyze.py.
+    report["s5e_presented"] = json!(
+        s.presented
+            .iter()
+            .map(|r| (r.seq, r.committed, r.presented))
+            .collect::<Vec<_>>()
+    );
     report
 }

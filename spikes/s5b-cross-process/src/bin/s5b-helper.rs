@@ -8,6 +8,26 @@
 //!
 //! Usage: s5b-helper --node N --file F --size WxH [--pool N] [--hwdec M]
 //!                   [--ignore-release] [--report PATH]
+//!                   [--swap send|present] [--block 0|1] [--mpv K=V]...
+//!                   [--readback] [--repeat-skip] [--ao A]
+//!
+//! S5e (pacing):
+//! - `--swap present` calls `mpv_render_context_report_swap` when Teno
+//!   forwards the frame's presentation feedback (`TNPF`), instead of
+//!   right after sending it (`send`, the default and S5b's behaviour).
+//! - `--block` is `MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME` (default 1, as
+//!   in the production helper; S5b ran with 0).
+//! - `--mpv K=V` sets any mpv option (video-sync, video-timing-offset,
+//!   display-fps-override, ...). `display-fps-override=auto` sets it at
+//!   run time from the refresh the first presentation feedback reports.
+//! - `--readback` reads one row of each rendered frame back (synchronous
+//!   `glReadPixels`, which waits for the GPU like the production helper's
+//!   fence wait) and decodes the frame number of the test pattern.
+//! - `--repeat-skip`: a frame mpv marks as a repeat (display-sync modes)
+//!   is not rendered again; Teno is asked to show the last one again
+//!   (`TNRP`) and its feedback counts as the swap.
+//! - The report gets one record per frame sent and samples of the audio
+//!   clock, for `s5e-analyze.py`.
 //!
 //! `--ignore-release` reuses slots round-robin without waiting for their
 //! release: the early-reuse experiment.
@@ -43,6 +63,83 @@ use s5d_dmabuf_validate::wire::{FrameMsg, MAX_PLANES, WirePlane};
 use serde_json::json;
 
 use ffi::*;
+
+#[repr(C)]
+struct MpvRenderFrameInfo {
+    flags: u64,
+    target_time: i64,
+}
+
+const MPV_RENDER_PARAM_NEXT_FRAME_INFO: c_int = 11;
+const MPV_RENDER_PARAM_SKIP_RENDERING: c_int = 13;
+const FRAME_INFO_REPEAT: u64 = 4;
+
+#[link(name = "mpv")]
+unsafe extern "C" {
+    fn mpv_get_time_ns(h: Ptr) -> i64;
+    fn mpv_render_context_get_info(ctx: Ptr, param: MpvRenderParam) -> c_int;
+    fn mpv_set_property_string(h: Ptr, name: *const c_char, data: *const c_char) -> c_int;
+}
+
+#[derive(Default)]
+struct AvComp {
+    late: Vec<f64>,
+    delay: f64,
+    changes: Vec<(u64, f64)>,
+}
+
+/// The output's refresh period from presentation times (ns): the
+/// intervals fall in clusters at whole multiples of it, so it is the
+/// smallest gap between two cluster centres (or the one centre), refined
+/// by least squares over all the intervals.
+fn estimate_period_ns(times: &[u64]) -> Option<f64> {
+    let mut iv: Vec<f64> = times
+        .windows(2)
+        .map(|w| w[1] as f64 - w[0] as f64)
+        .filter(|d| *d > 1e6)
+        .collect();
+    iv.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mut centres = Vec::new();
+    let mut start = 0;
+    for i in 1..=iv.len() {
+        if i == iv.len() || iv[i] - iv[i - 1] > 1e6 {
+            if (i - start) * 20 >= iv.len() {
+                centres.push(iv[(start + i) / 2]);
+            }
+            start = i;
+        }
+    }
+    let p = match centres.len() {
+        0 => return None,
+        1 => centres[0],
+        _ => centres
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .fold(f64::MAX, f64::min),
+    };
+    let (num, den) = iv.iter().fold((0.0, 0.0), |(n, d), &x| {
+        let k = (x / p).round();
+        (n + x * k, d + k * k)
+    });
+    (den > 0.0).then(|| num / den)
+}
+
+/// The test pattern's frame number from one RGBA row of a band
+/// (gen-media.sh: bit b in columns 2b and 2b+1 of 32, red 1, blue 0).
+fn decode_row(row: &[u8], w: usize) -> Option<u16> {
+    let mut n = 0u16;
+    for bit in 0..16 {
+        let x = ((2 * bit + 1) * w) / 32;
+        let p = &row[x * 4..x * 4 + 4];
+        let (r, b) = (p[0], p[2]);
+        if r > 170 && b < 80 {
+            n |= 1 << bit;
+        } else if !(b > 170 && r < 80) {
+            return None;
+        }
+    }
+    Some(n)
+}
 use gpu::Gpu;
 use hostile_fence::HostileFence;
 
@@ -185,6 +282,11 @@ fn hostile_fence_on(
 struct Wake {
     m: Mutex<bool>,
     cv: Condvar,
+    /// S5e: also an eventfd, so the loop can poll it with the socket and
+    /// read a presentation feedback the moment it comes (a condvar wait
+    /// with a 10 ms timeout delayed report_swap by up to 10 ms, which
+    /// capped display-sync's flips near 60 Hz).
+    efd: OwnedFd,
 }
 
 unsafe extern "C" fn on_update(ctx: Ptr) {
@@ -192,6 +294,7 @@ unsafe extern "C" fn on_update(ctx: Ptr) {
     let w = unsafe { &*(ctx as *const Wake) };
     *w.m.lock().unwrap() = true;
     w.cv.notify_one();
+    let _ = rustix::io::write(&w.efd, &1u64.to_ne_bytes());
 }
 
 unsafe extern "C" fn get_proc(_: Ptr, name: *const c_char) -> Ptr {
@@ -261,6 +364,24 @@ fn run() -> Result<(), String> {
     let hwdec = arg(&args, "--hwdec").unwrap_or_else(|| "auto-safe".into());
     let ignore_release = args.iter().any(|a| a == "--ignore-release");
     let report = arg(&args, "--report");
+    let swap_on_present = arg(&args, "--swap").as_deref() == Some("present");
+    let block_flag: c_int = arg(&args, "--block").map_or(1, |s| s.parse().unwrap_or(1));
+    let readback = args.iter().any(|a| a == "--readback");
+    let swap_credit: u32 = arg(&args, "--swap-credit").map_or(0, |s| s.parse().unwrap_or(0));
+    let av_comp = args.iter().any(|a| a == "--av-comp");
+    let repeat_skip = args.iter().any(|a| a == "--repeat-skip");
+    let ao = arg(&args, "--ao").unwrap_or_else(|| "null".into());
+    let extra: Vec<(String, String)> = args
+        .windows(2)
+        .filter(|w| w[0] == "--mpv")
+        .filter_map(|w| {
+            w[1].split_once('=')
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+        })
+        .collect();
+    let fps_auto = extra
+        .iter()
+        .any(|(k, v)| k == "display-fps-override" && v == "auto");
 
     // SAFETY: fd 0 is the socket Teno passed as stdin; we own it from here.
     let sock = unsafe { OwnedFd::from_raw_fd(0) };
@@ -301,7 +422,7 @@ fn run() -> Result<(), String> {
     }
     for (k, v) in [
         ("vo", "libmpv"),
-        ("ao", "null"),
+        ("ao", ao.as_str()),
         ("hwdec", hwdec.as_str()),
         ("keep-open", "no"),
         // Loops, so long hostile runs keep video playing; the normal
@@ -311,6 +432,11 @@ fn run() -> Result<(), String> {
         ("terminal", "no"),
     ] {
         mpv_set(mpv, k, v)?;
+    }
+    for (k, v) in &extra {
+        if !(k == "display-fps-override" && v == "auto") {
+            mpv_set(mpv, k, v)?;
+        }
     }
     if unsafe { mpv_initialize(mpv) } < 0 {
         return Err("mpv_initialize failed".into());
@@ -340,6 +466,11 @@ fn run() -> Result<(), String> {
     let wake = Arc::new(Wake {
         m: Mutex::new(false),
         cv: Condvar::new(),
+        efd: rustix::event::eventfd(
+            0,
+            rustix::event::EventfdFlags::NONBLOCK | rustix::event::EventfdFlags::CLOEXEC,
+        )
+        .map_err(|e| format!("eventfd: {e}"))?,
     });
     unsafe {
         mpv_render_context_set_update_callback(rc, Some(on_update), Arc::as_ptr(&wake) as Ptr)
@@ -348,6 +479,12 @@ fn run() -> Result<(), String> {
     let cmd = [c"loadfile".as_ptr(), cfile.as_ptr(), std::ptr::null()];
     unsafe { mpv_command(mpv, cmd.as_ptr()) };
 
+    // --swap-credit N: N swaps reported up front, so that with --swap
+    // present mpv's VO waits for the presentation of the frame N before
+    // the one it is flipping, not of that frame: N frames in flight.
+    for _ in 0..swap_credit {
+        unsafe { mpv_render_context_report_swap(rc) };
+    }
     let mut free = vec![true; pool_n];
     let mut seq = 0u64;
     let (mut releases, mut stalls, mut stall_ms) = (0u64, 0u64, 0f64);
@@ -363,6 +500,90 @@ fn run() -> Result<(), String> {
     let mut hostile_until: Option<(Instant, HostileFence)> = None;
     let mut hostile_log: Vec<String> = Vec::new();
     let mut retired: Vec<HostileFence> = Vec::new();
+    // S5e records: per frame sent (seq, frame number, target time and
+    // render time on CLOCK_MONOTONIC ns, mpv's frame-info flags), the
+    // fates Teno reported (seq, fate, presented, refresh), and the audio
+    // clock (CLOCK_MONOTONIC ns, audio-pts, avsync, time-pos).
+    let mut frames_log: Vec<(u64, Option<u16>, i64, u64, u64)> = Vec::new();
+    let mut fates_log: Vec<(u64, u32, u64, u32)> = Vec::new();
+    let mut audio_log: Vec<(u64, String, String, String)> = Vec::new();
+    let mut last_audio = Instant::now();
+    let mut fps_set = false;
+    let mut swaps = 0u64;
+    let mut row = vec![0u8; w as usize * 4];
+    // CLOCK_MONOTONIC minus mpv's clock, both ns (mpv's clock has its own
+    // origin). NEXT_FRAME_INFO's target_time is documented in
+    // mpv_get_time_us() units, but mpv 0.42 fills it with the frame's
+    // pts in mp_time_ns() units: nanoseconds (measured, and
+    // vo_libmpv.c sets `target_time = frame->pts`).
+    let mpv_offset_ns = |h: Ptr| -> i64 {
+        let a = proto::monotonic_ns() as i64;
+        let m = unsafe { mpv_get_time_ns(h) };
+        let b = proto::monotonic_ns() as i64;
+        (a + b) / 2 - m
+    };
+    // --av-comp: audio-delay follows the measured lateness of the
+    // presentation against mpv's target time (median of the last 60),
+    // changed only when it moves by more than 4 ms.
+    let mut comp = AvComp::default();
+    let on_fate = |p: proto::Presented,
+                   fates_log: &mut Vec<(u64, u32, u64, u32)>,
+                   fps_set: &mut bool,
+                   swaps: &mut u64,
+                   frames_log: &[(u64, Option<u16>, i64, u64, u64)],
+                   comp: &mut AvComp| {
+        fates_log.push((p.seq, p.fate, p.presented_ns, p.refresh_ns));
+        if av_comp && p.fate == proto::FATE_PRESENTED {
+            let target = frames_log
+                .iter()
+                .rev()
+                .take(16)
+                .find(|f| f.0 == p.seq)
+                .map_or(0, |f| f.2);
+            if target > 0 {
+                comp.late.push(p.presented_ns as f64 - target as f64);
+            }
+            if comp.late.len() >= 60 {
+                comp.late.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let median = comp.late[comp.late.len() / 2] / 1e9;
+                comp.late.clear();
+                if (median - comp.delay).abs() > 0.004 {
+                    comp.delay = median;
+                    comp.changes.push((proto::monotonic_ns(), median));
+                    let v = CString::new(format!("{median:.4}")).unwrap();
+                    unsafe { mpv_set_property_string(mpv, c"audio-delay".as_ptr(), v.as_ptr()) };
+                }
+            }
+        }
+        // The refresh the compositor reports, else (niri's winit backend
+        // reports 0) an estimate from 120 presentation intervals.
+        let refresh_ns = if p.refresh_ns > 0 {
+            Some(f64::from(p.refresh_ns))
+        } else {
+            let times: Vec<u64> = fates_log
+                .iter()
+                .filter(|f| f.1 == proto::FATE_PRESENTED)
+                .map(|f| f.2)
+                .collect();
+            (times.len() > 120)
+                .then(|| estimate_period_ns(&times))
+                .flatten()
+        };
+        if fps_auto
+            && !*fps_set
+            && let Some(r) = refresh_ns
+        {
+            *fps_set = true;
+            let fps = format!("{:.6}", 1e9 / r);
+            eprintln!("s5b-helper: display-fps-override={fps}");
+            let (k, v) = (c"display-fps-override", CString::new(fps).unwrap());
+            unsafe { mpv_set_property_string(mpv, k.as_ptr(), v.as_ptr()) };
+        }
+        if swap_on_present {
+            unsafe { mpv_render_context_report_swap(rc) };
+            *swaps += 1;
+        }
+    };
     'outer: loop {
         // mpv events: stop at the end of the file.
         loop {
@@ -382,6 +603,14 @@ fn run() -> Result<(), String> {
                 }
                 Ok(Release::Slot(..)) => return Err("release of an unknown slot".into()),
                 Ok(Release::Hostile { ms, mode }) => hostile_next = Some((ms, mode)),
+                Ok(Release::Presented(p)) => on_fate(
+                    p,
+                    &mut fates_log,
+                    &mut fps_set,
+                    &mut swaps,
+                    &frames_log,
+                    &mut comp,
+                ),
                 Ok(Release::Nothing) => break,
                 Ok(Release::Eof) | Err(_) => {
                     teno_gone = true;
@@ -389,16 +618,30 @@ fn run() -> Result<(), String> {
                 }
             }
         }
-        {
-            let mut f = wake.m.lock().unwrap();
-            if !*f {
-                f = wake
-                    .cv
-                    .wait_timeout(f, Duration::from_millis(10))
-                    .unwrap()
-                    .0;
-            }
-            *f = false;
+        if !*wake.m.lock().unwrap() {
+            let mut pf = [
+                PollFd::new(&sock, PollFlags::IN),
+                PollFd::new(&wake.efd, PollFlags::IN),
+            ];
+            let _ = poll(
+                &mut pf,
+                Some(&rustix::event::Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 10_000_000,
+                }),
+            );
+        }
+        let mut buf = [0u8; 8];
+        let _ = rustix::io::read(&wake.efd, &mut buf);
+        *wake.m.lock().unwrap() = false;
+        if last_audio.elapsed() >= Duration::from_millis(20) {
+            last_audio = Instant::now();
+            audio_log.push((
+                proto::monotonic_ns(),
+                mpv_get(mpv, "audio-pts"),
+                mpv_get(mpv, "avsync"),
+                mpv_get(mpv, "time-pos"),
+            ));
         }
         if let Some((until, _)) = &hostile_until
             && Instant::now() >= *until
@@ -426,6 +669,55 @@ fn run() -> Result<(), String> {
         }
         let flags = unsafe { mpv_render_context_update(rc) };
         if flags & MPV_RENDER_UPDATE_FRAME == 0 || hostile_until.is_some() {
+            continue;
+        }
+        let mut info = MpvRenderFrameInfo {
+            flags: 0,
+            target_time: 0,
+        };
+        unsafe {
+            mpv_render_context_get_info(
+                rc,
+                MpvRenderParam {
+                    kind: MPV_RENDER_PARAM_NEXT_FRAME_INFO,
+                    data: &mut info as *mut _ as Ptr,
+                },
+            )
+        };
+        let target_mono = if info.target_time > 0 {
+            info.target_time + mpv_offset_ns(mpv)
+        } else {
+            0
+        };
+        if repeat_skip && info.flags & FRAME_INFO_REPEAT != 0 && last_slot.is_some() {
+            // The same picture again: mpv counts it as rendered, Teno
+            // shows the last buffer again and its feedback is the swap.
+            let mut skip: c_int = 1;
+            let mut block: c_int = block_flag;
+            let mut rp = [
+                MpvRenderParam {
+                    kind: MPV_RENDER_PARAM_SKIP_RENDERING,
+                    data: &mut skip as *mut _ as Ptr,
+                },
+                MpvRenderParam {
+                    kind: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                    data: &mut block as *mut _ as Ptr,
+                },
+                MpvRenderParam {
+                    kind: MPV_RENDER_PARAM_INVALID,
+                    data: null_mut(),
+                },
+            ];
+            unsafe { mpv_render_context_render(rc, rp.as_mut_ptr()) };
+            seq += 1;
+            frames_log.push((seq, None, target_mono, proto::monotonic_ns(), info.flags));
+            if proto::send_repeat(sock_fd, seq).is_err() {
+                teno_gone = true;
+                break;
+            }
+            if !swap_on_present {
+                unsafe { mpv_render_context_report_swap(rc) };
+            }
             continue;
         }
         // A slot to render into: the next free one, or with
@@ -462,6 +754,14 @@ fn run() -> Result<(), String> {
                         releases += 1;
                     }
                     Ok(Release::Nothing) => {}
+                    Ok(Release::Presented(p)) => on_fate(
+                        p,
+                        &mut fates_log,
+                        &mut fps_set,
+                        &mut swaps,
+                        &frames_log,
+                        &mut comp,
+                    ),
                     Ok(Release::Hostile { ms, mode }) => hostile_next = Some((ms, mode)),
                     _ => {
                         teno_gone = true;
@@ -503,7 +803,7 @@ fn run() -> Result<(), String> {
             internal_format: GL_RGBA8 as c_int,
         };
         let mut flip: c_int = 0;
-        let mut block: c_int = 0;
+        let mut block: c_int = block_flag;
         let mut rp = [
             MpvRenderParam {
                 kind: MPV_RENDER_PARAM_OPENGL_FBO,
@@ -548,8 +848,27 @@ fn run() -> Result<(), String> {
         let fence = unsafe { OwnedFd::from_raw_fd(fence_fd) };
         let rendered_ns = proto::monotonic_ns();
         render_ms.push(tr.elapsed().as_secs_f64() * 1000.0);
+        let number = if readback {
+            unsafe {
+                (g.gl.bind_framebuffer)(GL_FRAMEBUFFER, t.fbo);
+                (g.gl.pixel_storei)(GL_PACK_ALIGNMENT, 1);
+                (g.gl.read_pixels)(
+                    0,
+                    h / 9,
+                    w,
+                    1,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    row.as_mut_ptr() as Ptr,
+                );
+            }
+            decode_row(&row, w as usize)
+        } else {
+            None
+        };
         free[slot] = false;
         seq += 1;
+        frames_log.push((seq, number, target_mono, rendered_ns, info.flags));
         let frame = FrameReady {
             slot: slot as u32,
             seq,
@@ -582,7 +901,9 @@ fn run() -> Result<(), String> {
                 t0.elapsed().as_secs_f64()
             ));
         }
-        unsafe { mpv_render_context_report_swap(rc) };
+        if !swap_on_present {
+            unsafe { mpv_render_context_report_swap(rc) };
+        }
     }
     let wall = t0.elapsed().as_secs_f64();
     render_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -602,6 +923,16 @@ fn run() -> Result<(), String> {
         "hwdec_current": mpv_get(mpv, "hwdec-current"),
         "hostile": hostile_log,
         "frame_drop_count": mpv_get(mpv, "frame-drop-count"),
+        "vo_delayed_frame_count": mpv_get(mpv, "vo-delayed-frame-count"),
+        "mistimed_frame_count": mpv_get(mpv, "mistimed-frame-count"),
+        "video_sync": mpv_get(mpv, "video-sync"),
+        "display_fps": mpv_get(mpv, "display-fps"),
+        "estimated_display_fps": mpv_get(mpv, "estimated-display-fps"),
+        "vsync_jitter": mpv_get(mpv, "vsync-jitter"),
+        "swap_on_present": swap_on_present, "block": block_flag, "swaps_on_present": swaps,
+        "mpv_options": extra.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
+        "swap_credit": swap_credit, "av_comp_changes": comp.changes,
+        "s5e_frames": frames_log, "s5e_fates": fates_log, "s5e_audio": audio_log,
         "buffer": {"fourcc": targets[0].fourcc, "modifier": format!("{:#x}", targets[0].modifier),
                    "stride": targets[0].planes[0].1, "size": [w, h]},
     });
