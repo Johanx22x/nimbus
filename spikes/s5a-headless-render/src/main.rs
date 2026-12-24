@@ -28,9 +28,14 @@
 //!   --gl-timer          wrap render() in a GL_TIME_ELAPSED query (clashes with mpv's own)
 //!   --log LEVEL         mpv log level to collect (default info)
 //!   --opt k=v           extra mpv option (repeatable)
+//!   --peer-stdin        fd 0 is already a socket to an importer started by
+//!                       someone else (S5c: the importer is outside the sandbox)
+//!   --probes FILE       S5c: once playback is over, try each access in FILE
+//!                       (see probes.rs) and report what was allowed
 
 mod ffi;
 mod gpu;
+mod probes;
 
 use std::ffi::{CString, c_char, c_int};
 use std::io::{BufRead, BufReader, IoSlice, IoSliceMut, Write};
@@ -448,14 +453,18 @@ fn render(args: &[String]) -> Result<(), String> {
     });
 
     // The importer: another process, started now so its setup is not timed.
-    let importer = if verify_at > 0 {
+    let importer = if verify_at > 0 && flag(args, "--peer-stdin") {
+        // S5c: the importer was started outside the sandbox; fd 0 is ours.
+        let sock = unsafe { UnixStream::from_raw_fd(0) };
+        Some((sock, None))
+    } else if verify_at > 0 {
         let (ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["import", "--node", &import_node])
             .stdin(Stdio::from(OwnedFd::from(theirs)))
             .spawn()
             .map_err(|e| e.to_string())?;
-        Some((ours, child))
+        Some((ours, Some(child)))
     } else {
         None
     };
@@ -728,6 +737,8 @@ fn render(args: &[String]) -> Result<(), String> {
             first_frame_ms = Some(round(ms(t_signalled - t_load)));
             out["hwdec_current"] = json!(mpv_get(mpv, "hwdec-current"));
             out["hwdec_interop"] = json!(mpv_get(mpv, "hwdec-interop"));
+            out["current_ao"] = json!(mpv_get(mpv, "current-ao"));
+            out["audio_codec"] = json!(mpv_get(mpv, "audio-codec-name"));
             out["video_params"] = json!({
                 "pixelformat": mpv_get(mpv, "video-params/pixelformat"),
                 "hw_pixelformat": mpv_get(mpv, "video-params/hw-pixelformat"),
@@ -786,6 +797,10 @@ fn render(args: &[String]) -> Result<(), String> {
         "fd_kind": fence_kind, "pending_right_after_flush": fence_pending_at_dup, "of": frames,
     });
     out["mpv_log"] = json!(warnings);
+    if let Some(file) = arg(args, "--probes") {
+        // While mpv, its threads and the EGL context are still alive.
+        out["probes"] = probes::run(file)?;
+    }
 
     // Teardown order: render context, mpv, then GL objects and EGL.
     unsafe {
@@ -803,9 +818,11 @@ fn render(args: &[String]) -> Result<(), String> {
             gbm_device_destroy(gbm);
         }
     }
-    if let Some((sock, mut child)) = importer {
+    if let Some((sock, child)) = importer {
         drop(sock);
-        let _ = child.wait();
+        if let Some(mut child) = child {
+            let _ = child.wait();
+        }
     }
     println!("{}", serde_json::to_string_pretty(&out).unwrap());
     Ok(())
@@ -859,6 +876,8 @@ fn import(args: &[String]) -> Result<(), String> {
         Ok(v) => v,
         Err(e) => json!({"ok": false, "error": e}),
     };
+    // S5c reads the importer's own view from its standard output.
+    println!("{reply}");
     (&sock)
         .write_all(format!("{reply}\n").as_bytes())
         .map_err(|e| e.to_string())?;

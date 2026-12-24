@@ -39,11 +39,13 @@ impl Gpu {
             }
             let want = pci_of(node).ok_or_else(|| format!("no sysfs entry for {node}"))?;
             let mut chosen = Vec::new();
+            let mut seen = Vec::new();
             for &d in &devs[..n as usize] {
                 // Render node string where the driver has it, else the
                 // primary node; both map to the same PCI device.
                 for attr in [EGL_DRM_RENDER_NODE_FILE_EXT, EGL_DRM_DEVICE_FILE_EXT] {
                     let s = cstr((egl.query_device_string)(d, attr));
+                    seen.push(s.clone());
                     if !s.is_empty() && pci_of(&s).as_ref() == Some(&want) && !chosen.contains(&d) {
                         chosen.push(d);
                     }
@@ -51,7 +53,14 @@ impl Gpu {
                 eglGetError(); // clear EGL_BAD_PARAMETER from a missing string
             }
             if chosen.is_empty() {
-                return Err(format!("no EGL device for {node} among {n}"));
+                // S5c: what each device said, to see what a sandbox hid.
+                let exts: Vec<String> = devs[..n as usize]
+                    .iter()
+                    .map(|&d| cstr((egl.query_device_string)(d, EGL_EXTENSIONS)))
+                    .collect();
+                return Err(format!(
+                    "no EGL device for {node} among {n}: DRM files {seen:?}, extensions {exts:?}"
+                ));
             }
             // With glvnd, more than one vendor library can list the same
             // GPU (Mesa lists the NVIDIA card too, then fails to
