@@ -65,6 +65,7 @@ zip = { version = "9.10.0", default-features = false, features = ["deflate-flate
 zeroize = "1"
 
 [dev-dependencies]
+video = { path = "../video", features = ["test-support"] }
 gpui = { version = "=0.3.0", features = ["test-support"] }
 # Property tests of the release grouping and the file selection.
 proptest = "1.12.0"

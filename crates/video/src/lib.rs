@@ -18,6 +18,7 @@
 
 mod ffi;
 pub mod machine;
+mod panic;
 mod surface;
 
 pub use machine::{Rect, Stats};
@@ -45,6 +46,9 @@ pub enum AttachError {
     /// The compositor lacks a global the importer needs.
     #[error("the compositor has no {0}")]
     Missing(&'static str),
+    /// The compositor did not answer in time.
+    #[error("the compositor did not answer in time")]
+    Timeout,
     /// No dmabuf feedback came for the subsurface.
     #[error("no dmabuf feedback for the video surface")]
     NoFeedback,

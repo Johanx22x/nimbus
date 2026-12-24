@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Test tool: puts a write fence that stays pending on the dmabuf it gets
+# on stdin, holds it for a while, then lets it complete. It plays the
+# hostile helper of spike S5b without libmpv or a compositor. Throwaway
+# code outside the main workspace.
+
+[package]
+name = "hostile-fence"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Its own workspace, so the main CI never builds it.
+[workspace]
+
+[dependencies]
+# The same versions as spike S5b, whose fence code this reuses.
+ash = "0.38"
+libc = "0.2"
+
+[profile.release]
+debug = 0

@@ -8,10 +8,15 @@
 //! centred in it (`video::fit`). Once a frame is on the subsurface, that
 //! rectangle is a hole: nothing of GPUI's is painted there, the root's
 //! background included ([`Hole`]), and the window is transparent, so
-//! the subsurface below shows through. Until then it is black too.
+//! the subsurface below shows through. Until then it is black too, and
+//! the window opaque. GPUI draws again when a frame starts or stops
+//! showing (`crate::in_window::keep_in_step`), so the area needs no
+//! animation frames.
 //!
 //! Each frame the area is drawn, it tells the subsurface where it is
 //! (`place`) and that GPUI is drawing (`painted`, the watchdog's clock).
+//! When a session is on but the area is not drawn, the root hides the
+//! subsurface ([`not_drawn`]).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -49,12 +54,7 @@ pub fn video_area(surface: video::VideoSurface, hole: Hole) -> impl IntoElement 
             surface.painted();
             surface.place(fitted, window.scale_factor());
             let showing = surface.showing();
-            if !showing {
-                // The first frame comes from another thread: look again
-                // next frame.
-                window.request_animation_frame();
-            }
-            let fitted = to_bounds(fitted);
+            let fitted = overlap(to_bounds(fitted), window.scale_factor());
             hole.set((showing && fitted.size.width > px(0.0)).then_some(fitted));
             showing.then_some(fitted)
         },
@@ -63,6 +63,34 @@ pub fn video_area(surface: video::VideoSurface, hole: Hole) -> impl IntoElement 
         },
     )
     .size_full()
+}
+
+/// The hole for the video at `fitted`, at `scale`. At a fractional
+/// scale, the video's edges fall inside physical pixels that the
+/// compositor and GPUI each cover only in part, so the window's
+/// backdrop showed through as a line around the video. There GPUI's
+/// black overlaps the video by one logical pixel on each side.
+///
+/// Rejected: snapping the video to whole physical pixels. The viewport's
+/// destination is in logical pixels, so that is possible only at some
+/// positions and sizes, and a resize would jump.
+#[must_use]
+pub fn overlap(fitted: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
+    if scale.fract() == 0.0 || fitted.size.width <= px(2.0) || fitted.size.height <= px(2.0) {
+        return fitted;
+    }
+    Bounds::new(
+        point(fitted.origin.x + px(1.0), fitted.origin.y + px(1.0)),
+        size(fitted.size.width - px(2.0), fitted.size.height - px(2.0)),
+    )
+}
+
+/// A session is on but no area is drawn this frame: the subsurface is
+/// unmapped, so no video shows over a screen that is not the player's.
+pub fn not_drawn(surface: &video::VideoSurface, scale: f32) {
+    if surface.live() {
+        surface.place(video::Rect::default(), scale);
+    }
 }
 
 /// Paints `bounds` in `colour`, all but `hole`.
@@ -136,7 +164,39 @@ fn to_bounds(rect: video::Rect) -> Bounds<Pixels> {
 mod tests {
     use gpui::{Bounds, point, px, size};
 
-    use super::{around, whole_pixels};
+    use super::{around, not_drawn, overlap, whole_pixels};
+
+    #[test]
+    fn the_hole_overlaps_the_video_only_at_a_fractional_scale() {
+        let fitted = b(10.0, 20.0, 640.0, 360.0);
+        assert_eq!(overlap(fitted, 1.0), fitted);
+        assert_eq!(overlap(fitted, 2.0), fitted);
+        assert_eq!(overlap(fitted, 1.25), b(11.0, 21.0, 638.0, 358.0));
+        let tiny = b(0.0, 0.0, 2.0, 2.0);
+        assert_eq!(overlap(tiny, 1.5), tiny);
+    }
+
+    #[test]
+    fn a_live_session_not_drawn_is_hidden() {
+        let surface = video::VideoSurface::without_wayland();
+        not_drawn(&surface, 1.0);
+        assert_eq!(surface.stats().placed, 0, "no session: nothing to hide");
+        let _sink = surface.sink();
+        surface.place(
+            video::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 360,
+            },
+            1.0,
+        );
+        assert_eq!(surface.stats().placed, 1);
+        not_drawn(&surface, 1.0);
+        assert_eq!(surface.stats().placed, 2, "hidden");
+        not_drawn(&surface, 1.0);
+        assert_eq!(surface.stats().placed, 2, "already hidden");
+    }
 
     fn b(x: f32, y: f32, w: f32, h: f32) -> Bounds<gpui::Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))

@@ -77,14 +77,10 @@ pub enum Action<F> {
     /// Desync mode.
     SetDesync,
     /// The subsurface's position, the viewport destination (never a
-    /// source) and opaque region; with `reattach`, the slot shown before
-    /// the subsurface was unmapped. Then commit.
-    Place {
-        /// The new geometry; never empty.
-        rect: Rect,
-        /// Attach this slot's buffer again.
-        reattach: Option<usize>,
-    },
+    /// source) and opaque region, then commit. No buffer is attached:
+    /// after a [`Action::Hide`], the next frame maps the subsurface
+    /// again, through the readiness check.
+    Place(Rect),
     /// The subsurface's position only, then the unmapping commit.
     Hide {
         /// The new position.
@@ -122,6 +118,10 @@ pub struct Stats {
     /// Geometry changes made without sync mode, because the buffer on
     /// screen was not readable.
     pub sync_skipped: u64,
+    /// Times the watchdog started watching one of GPUI's frames.
+    pub watches: u64,
+    /// Geometry changes made in sync mode, each a hold.
+    pub holds: u64,
     /// Holds that ended by [`HOLD_LIMIT`].
     pub hold_timeouts: u64,
     /// Geometry changes.
@@ -225,15 +225,22 @@ impl<F> Machine<F> {
         self.slots.get(slot)?.waiting.as_ref()
     }
 
-    /// The frame on screen.
-    fn on_screen(&self) -> Option<&F> {
+    /// The newest frame on screen.
+    #[must_use]
+    pub fn on_screen(&self) -> Option<&F> {
         let slot = self.current.filter(|_| self.mapped)?;
         self.slots[slot].shown.as_ref()
     }
 
-    /// Whether the buffer on screen polls readable (`true` for none).
+    /// Whether every buffer the compositor may still read polls
+    /// readable (`true` for none): each frame committed and not yet
+    /// released, not only the newest, since the compositor may hold an
+    /// older one until it releases it.
     fn screen_readable(&self, readable: &dyn Fn(&F) -> bool) -> bool {
-        self.on_screen().is_none_or(readable)
+        self.slots
+            .iter()
+            .filter_map(|s| s.shown.as_ref())
+            .all(readable)
     }
 
     /// A helper session starts: frames will come, for a new pool.
@@ -393,6 +400,7 @@ impl<F> Machine<F> {
         }
         self.generation += 1;
         if sync {
+            self.stats.holds += 1;
             actions.push(Action::SetSync);
             self.hold = Some(Hold {
                 since: now,
@@ -408,17 +416,14 @@ impl<F> Machine<F> {
                 x: rect.x,
                 y: rect.y,
             });
+            // Never attached again: the compositor releases what it
+            // showed (its frame goes back then), and the next frame maps
+            // the subsurface, readiness checked. A buffer attached again
+            // could be released by the unmapping commit's late release
+            // while on screen.
             self.mapped = false;
         } else {
-            let reattach = if self.mapped {
-                None
-            } else {
-                self.current.filter(|&s| self.slots[s].shown.is_some())
-            };
-            if reattach.is_some() {
-                self.mapped = true;
-            }
-            actions.push(Action::Place { rect, reattach });
+            actions.push(Action::Place(rect));
         }
         if self.hold.is_some() {
             actions.push(Action::AppliedFeedback(self.generation));
@@ -444,6 +449,7 @@ impl<F> Machine<F> {
             return Vec::new();
         }
         self.painted = Some(now);
+        self.stats.watches += 1;
         vec![Action::ParentFeedback]
     }
 

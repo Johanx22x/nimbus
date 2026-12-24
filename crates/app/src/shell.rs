@@ -376,6 +376,9 @@ fn quit_with_the_window(cx: &mut App) {
 /// makes the player again now that video can play in the window.
 fn attach_video(window: &gpui::Window, services: &gpui::Entity<Services>, cx: &mut App) {
     let in_window = crate::in_window::InWindow::attach(window);
+    if let Some(in_window) = &in_window {
+        crate::in_window::keep_in_step(&in_window.surface, cx);
+    }
     cx.set_global(crate::in_window::InWindowGlobal(in_window));
     if let Some(setup) = player_setup(cx) {
         services.update(cx, |s, cx| {

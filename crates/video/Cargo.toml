@@ -11,7 +11,14 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# `VideoSurface::on_screen_dmabuf`, for the app's end-to-end test.
+test-support = []
+
 [dependencies]
+# Wakes GPUI when what the subsurface shows changes. Already in the
+# tree (app, player).
+async-channel = "2.5"
 # The checked frames and the compositor's feedback (ADR 0032).
 frame = { path = "../frame" }
 # The `FrameSink` contract the importer fills, and the kill handle.
@@ -33,6 +40,10 @@ wayland-protocols = { version = "0.32.13", features = ["client"] }
 # (ADR 0035, after ADR 0033's render): `deny` instead of `forbid`, so
 # that src/ffi.rs (and only it) can allow it. The rest repeats the
 # workspace lints, since Cargo cannot inherit them and change one.
+[dev-dependencies]
+# Fake sysfs trees and format tables.
+tempfile = "3.27"
+
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

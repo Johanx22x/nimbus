@@ -14,6 +14,21 @@
 //! - after the helper is killed: GPUI goes on drawing, the video is
 //!   gone, and the player falls back for good.
 //!
+//! The helper is killed in one of two ways, one test each:
+//!
+//! - as asked (`kill_helper`);
+//! - by the watchdog itself. The video is paused and GPUI is idle, and
+//!   `hostile-fence` (`spikes/hostile-fence`) puts a write fence that
+//!   never signals in time on the buffer on screen. Only the app's
+//!   timer (`keep_in_step`) can find it.
+//!
+//! A third test panics on GPUI's thread once the video shows, and checks
+//! that the crate's panic hook shut the subsurface down before the
+//! unwinding reached the view.
+//!
+//! The window draws only when the script asks, never by animation
+//! frames, so that an idle GPUI is idle here as in the app.
+//!
 //! The test needs a compositor, an NVIDIA GPU, ffmpeg, grim and the
 //! helper binary, so it is ignored by default. It runs only against
 //! the disposable headless compositor (`spikes/headless-compositor`),
@@ -39,6 +54,10 @@
 //! is not an absolute path inside it, or with an X11 `DISPLAY`.
 //! `TENO_TEST_HELPER` names the helper binary; by default it is the
 //! first `helper` in a folder above the test's, `target/debug/helper`.
+//! `TENO_TEST_HOSTILE_FENCE` names the `hostile-fence` binary, which the
+//! watchdog's test needs. With `TENO_TEST_SEAM`, the captures are also
+//! checked for a seam around the video, for a compositor at a
+//! fractional scale whose backdrop is magenta (`#ff00ff`).
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -68,6 +87,13 @@ struct Script {
     quit: AtomicBool,
     /// Frames GPUI drew.
     frames: AtomicU64,
+    /// Bumped by the script for each frame it wants drawn.
+    wake: AtomicU64,
+    /// The next draw panics.
+    panic: AtomicBool,
+    /// Whether the subsurface was shut down when that panic's unwinding
+    /// reached the view.
+    shut_when_unwound: Mutex<Option<bool>>,
     /// The window's size, logical px, and its scale (×1000).
     viewport: Mutex<(f32, f32)>,
     scale: AtomicU32,
@@ -86,7 +112,10 @@ impl Render for View {
             self.surface.shutdown();
             cx.quit();
         }
-        window.request_animation_frame();
+        if self.script.panic.load(Ordering::SeqCst) {
+            let _seen = Unwound(Arc::clone(&self.script), self.surface.clone());
+            panic!("a deliberate panic on GPUI's thread");
+        }
         self.script.frames.fetch_add(1, Ordering::SeqCst);
         let viewport = window.viewport_size();
         *self.script.viewport.lock().unwrap() =
@@ -121,6 +150,16 @@ impl Render for View {
                     .h_full()
                     .child(video_area(self.surface.clone(), self.hole.clone())),
             )
+    }
+}
+
+/// Notes, as the panic unwinds through the view, whether the hook has
+/// already shut the subsurface down.
+struct Unwound(Arc<Script>, video::VideoSurface);
+
+impl Drop for Unwound {
+    fn drop(&mut self) {
+        *self.0.shut_when_unwound.lock().unwrap() = Some(self.1.is_shut_down());
     }
 }
 
@@ -296,7 +335,24 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) -> Result<(), String> {
 }
 
 /// The script, on its own thread while GPUI runs.
-fn script(script: &Arc<Script>, clip: &Path, runtime: &Path) -> Result<(), String> {
+/// How the helper dies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// `kill_helper`.
+    Asked,
+    /// The watchdog, over a stalled buffer.
+    Watchdog,
+    /// No kill: a panic on GPUI's thread, which must shut the
+    /// subsurface down before GPUI unwinds.
+    Panic,
+}
+
+/// Has the window drawn again.
+fn redraw(script: &Script) {
+    script.wake.fetch_add(1, Ordering::SeqCst);
+}
+
+fn script(script: &Arc<Script>, clip: &Path, runtime: &Path, ending: Ending) -> Result<(), String> {
     wait_for("the subsurface", || {
         script.surface.lock().unwrap().is_some()
     })?;
@@ -322,33 +378,88 @@ fn script(script: &Arc<Script>, clip: &Path, runtime: &Path) -> Result<(), Strin
         let seen: Vec<PlayerEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         format!("{e}: {:?}; events {seen:?}", surface.stats())
     })?;
+    redraw(script);
     std::thread::sleep(Duration::from_millis(500));
-    check_size(quadrants(&capture())?, expected(script, NARROW), "at first")?;
-
-    // Resized, and back, and again: each change is a sync hold.
-    let placed = surface.stats().placed;
-    for (i, panel) in [WIDE, NARROW, WIDE, NARROW, WIDE].into_iter().enumerate() {
-        script.panel.store(panel, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(if i == 4 { 800 } else { 250 }));
+    let first = capture();
+    check_size(quadrants(&first)?, expected(script, NARROW), "at first")?;
+    if std::env::var_os("TENO_TEST_SEAM").is_some() {
+        seam(&first)?;
     }
-    check_size(quadrants(&capture())?, expected(script, WIDE), "resized")?;
-    let stats = surface.stats();
-    eprintln!("after the resizes: {stats:?}");
-    if stats.placed < placed + 5 {
+
+    resizes(script, &surface)?;
+    if ending == Ending::Panic {
+        script.panic.store(true, Ordering::SeqCst);
+        redraw(script);
+        wait_for("the hook's shutdown", || surface.is_shut_down())?;
+        if surface.live() {
+            return Err("live after the panic".into());
+        }
+        player.shutdown();
+        return Ok(());
+    }
+    let mut fence = None;
+    match ending {
+        Ending::Panic => unreachable!(),
+        Ending::Asked => surface.kill_helper(),
+        Ending::Watchdog => {
+            player
+                .control(player::Control::Pause)
+                .map_err(|e| format!("{e:?}"))?;
+            std::thread::sleep(Duration::from_millis(700));
+            fence = Some(stall(&surface)?);
+        }
+    }
+    let asked = Instant::now();
+    let exited = exit(&events);
+    if exited != Some(true) {
+        return Err(format!("the helper's exit: {exited:?}"));
+    }
+    let killed = surface.stats().killed;
+    eprintln!("killed {:?} after it was asked or stalled", asked.elapsed());
+    match ending {
+        Ending::Asked if killed != 1 => return Err(format!("{killed} kills")),
+        Ending::Watchdog if killed != 1 => {
+            return Err(format!("{killed} kills by the watchdog"));
+        }
+        _ => {}
+    }
+    if ending == Ending::Watchdog && asked.elapsed() > Duration::from_millis(2500) {
+        return Err(format!("the watchdog took {:?}", asked.elapsed()));
+    }
+    if surface.live() || surface.showing() {
+        return Err("the subsurface still shows the killed helper".into());
+    }
+    // GPUI goes on: 20 frames asked for in a second, one at a time.
+    let before = script.frames.load(Ordering::SeqCst);
+    for _ in 0..20 {
+        redraw(script);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let drawn = script.frames.load(Ordering::SeqCst) - before;
+    if drawn < 15 {
         return Err(format!(
-            "{} geometry changes for 5 resizes",
-            stats.placed - placed
+            "GPUI drew {drawn} of 20 frames in the second after the kill"
         ));
     }
-    if let Some(e) = surface.protocol_error() {
-        return Err(format!("protocol error: {e}"));
-    }
-    if stats.not_ready > 0 {
-        eprintln!("note: {} frames were not readable", stats.not_ready);
+    if let Ok(q) = quadrants(&capture()) {
+        return Err(format!(
+            "the video is still on screen after the kill: {q:?}"
+        ));
     }
 
-    // The helper killed, as the watchdog does: GPUI goes on.
-    surface.kill_helper();
+    fall_back(&player, &events, clip)?;
+    player.shutdown();
+    if let Some(mut fence) = fence {
+        let exit = fence.wait().map_err(|e| e.to_string())?;
+        if !exit.success() {
+            return Err(format!("hostile-fence: {exit}"));
+        }
+    }
+    Ok(())
+}
+
+/// How the helper exited: killed or not, `None` if it did not.
+fn exit(events: &async_channel::Receiver<PlayerEvent>) -> Option<bool> {
     let mut exited = None;
     let deadline = Instant::now() + WAIT;
     while exited.is_none() && Instant::now() < deadline {
@@ -358,26 +469,54 @@ fn script(script: &Arc<Script>, clip: &Path, runtime: &Path) -> Result<(), Strin
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
     }
-    if exited != Some(true) {
-        return Err(format!("the helper's exit: {exited:?}"));
+    exited
+}
+
+/// Resized, and back, and again.
+fn resizes(script: &Script, surface: &video::VideoSurface) -> Result<(), String> {
+    // Resized, and back, and again: each change is a sync hold.
+    let placed = surface.stats().placed;
+    for (i, panel) in [WIDE, NARROW, WIDE, NARROW, WIDE].into_iter().enumerate() {
+        script.panel.store(panel, Ordering::SeqCst);
+        redraw(script);
+        std::thread::sleep(Duration::from_millis(if i == 4 { 800 } else { 250 }));
     }
-    if surface.live() || surface.showing() {
-        return Err("the subsurface still shows the killed helper".into());
+    let resized = capture();
+    check_size(quadrants(&resized)?, expected(script, WIDE), "resized")?;
+    if std::env::var_os("TENO_TEST_SEAM").is_some() {
+        seam(&resized)?;
     }
-    let before = script.frames.load(Ordering::SeqCst);
-    std::thread::sleep(Duration::from_secs(1));
-    let drawn = script.frames.load(Ordering::SeqCst) - before;
-    if drawn < 20 {
+    let stats = surface.stats();
+    eprintln!("after the resizes: {stats:?}");
+    if stats.placed < placed + 5 {
         return Err(format!(
-            "GPUI drew {drawn} frames in the second after the kill"
+            "{} geometry changes for 5 resizes",
+            stats.placed - placed
         ));
     }
-    if let Ok(q) = quadrants(&capture()) {
+    // Each resize, a hold, unless the buffer on screen was not ready.
+    if stats.holds + stats.sync_skipped < 5 || stats.holds < 3 {
         return Err(format!(
-            "the video is still on screen after the kill: {q:?}"
+            "{} holds ({} skipped) for 5 resizes",
+            stats.holds, stats.sync_skipped
         ));
+    }
+    if let Some(e) = surface.protocol_error() {
+        return Err(format!("protocol error: {e}"));
+    }
+    if stats.not_ready > 0 {
+        eprintln!("note: {} frames were not readable", stats.not_ready);
     }
 
+    Ok(())
+}
+
+/// The next file, after the kill.
+fn fall_back(
+    player: &player::HelperPlayer,
+    events: &async_channel::Receiver<PlayerEvent>,
+    clip: &Path,
+) -> Result<(), String> {
     // The fall back is for good: no helper for the next file, and no
     // window player was given, so it is unavailable.
     let media = Media::new(Location::file(clip).unwrap(), Container::Matroska, "Again")
@@ -404,13 +543,110 @@ fn script(script: &Arc<Script>, clip: &Path, runtime: &Path) -> Result<(), Strin
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
     }
-    player.shutdown();
     Ok(())
+}
+
+/// Puts a write fence that signals only in 6 s on the buffer on screen,
+/// through `hostile-fence`, and returns once it is on.
+fn stall(surface: &video::VideoSurface) -> Result<std::process::Child, String> {
+    use std::io::BufRead as _;
+    let tool = std::env::var_os("TENO_TEST_HOSTILE_FENCE")
+        .ok_or("TENO_TEST_HOSTILE_FENCE: the hostile-fence binary")?;
+    let dmabuf = surface
+        .on_screen_dmabuf()
+        .ok_or("no buffer on screen to stall")?;
+    let mut child = Command::new(tool)
+        .arg("6000")
+        .stdin(std::process::Stdio::from(dmabuf))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("hostile-fence: {e}"))?;
+    let mut line = String::new();
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    std::io::BufReader::new(stdout)
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    if line.trim() != "armed" {
+        let _ = child.wait();
+        return Err(format!("hostile-fence did not arm: {line:?}"));
+    }
+    Ok(child)
+}
+
+/// Fails if the compositor's backdrop shows around the video: the hole
+/// and the subsurface out of step by a pixel at a fractional scale. For
+/// this the compositor's backdrop must be magenta (`TENO_TEST_SEAM`).
+/// The pixels one and two outside the picture are checked where a
+/// magenta tint cannot come from the picture's own edge: over red at
+/// the top, over blue at the bottom, all down the left.
+fn seam(c: &Capture) -> Result<(), String> {
+    let (red, white) = (
+        find(c, [255, 0, 0]).ok_or("no red")?,
+        find(c, [255, 255, 255]).ok_or("no white")?,
+    );
+    let (x0, y0, x1, y1) = (red.0, red.1, white.2, white.3);
+    let magenta = |x: usize, y: usize| {
+        let at = (y * c.width + x) * 3;
+        let rgb = [c.rgb[at], c.rgb[at + 1], c.rgb[at + 2]];
+        let green = rgb[1].saturating_add(24);
+        (rgb[0] > green && rgb[2] > green).then_some((x, y, rgb))
+    };
+    let (mid_x, mid_y) = (usize::midpoint(x0, x1), usize::midpoint(y0, y1));
+    let mut points = Vec::new();
+    for d in 1..=2 {
+        if y0 >= d {
+            points.extend((x0 + 2..mid_x - 2).map(|x| (x, y0 - d)));
+        }
+        if y1 + d <= c.height {
+            points.extend((x0 + 2..mid_x - 2).map(|x| (x, y1 + d - 1)));
+        }
+        if x0 >= d {
+            points.extend(
+                (y0 + 2..y1 - 2)
+                    .filter(|&y| y.abs_diff(mid_y) > 3)
+                    .map(|y| (x0 - d, y)),
+            );
+        }
+    }
+    let bad: Vec<_> = points
+        .into_iter()
+        .filter_map(|(x, y)| magenta(x, y))
+        .collect();
+    eprintln!(
+        "seam check: {} tinted pixels, first {:?}",
+        bad.len(),
+        bad.first()
+    );
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "a seam around the video: {} pixels show the backdrop, first {:?}",
+            bad.len(),
+            bad.first()
+        ))
+    }
 }
 
 #[test]
 #[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
 fn video_plays_in_the_window_resizes_and_survives_a_killed_helper() {
+    end_to_end(Ending::Asked);
+}
+
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim, the helper and hostile-fence"]
+fn the_watchdog_kills_a_helper_whose_buffer_stalls_on_screen() {
+    end_to_end(Ending::Watchdog);
+}
+
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+fn a_panic_on_gpuis_thread_shuts_the_subsurface_down_first() {
+    end_to_end(Ending::Panic);
+}
+
+fn end_to_end(ending: Ending) {
     // Only the disposable compositor, named by an absolute path inside
     // its own folder: never a session's.
     let out = std::env::var_os("HC_OUT").expect("HC_OUT: the harness's folder");
@@ -439,31 +675,66 @@ fn video_plays_in_the_window_resizes_and_survives_a_killed_helper() {
     let result = Arc::new(Mutex::new(None));
     let (s, r) = (Arc::clone(&shared), Arc::clone(&result));
     let worker = std::thread::spawn(move || {
-        let outcome = script(&s, &clip, &runtime);
+        let outcome = script(&s, &clip, &runtime, ending);
         *r.lock().unwrap() = Some(outcome);
         s.quit.store(true, Ordering::SeqCst);
     });
     let window_script = Arc::clone(&shared);
-    gpui_platform::application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.0), px(720.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
-        cx.open_window(options, move |window, cx| {
-            let in_window = InWindow::attach_with(window, helper.clone())
-                .expect("the video subsurface attaches");
-            let surface = in_window.surface.clone();
-            *window_script.surface.lock().unwrap() = Some(in_window);
-            cx.new(|_| View {
-                script: window_script,
-                surface,
-                hole: Hole::default(),
+    let run = std::panic::AssertUnwindSafe(move || {
+        gpui_platform::application().run(move |cx: &mut App| {
+            let bounds = Bounds::centered(None, size(px(1280.0), px(720.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            };
+            cx.open_window(options, move |window, cx| {
+                let in_window = InWindow::attach_with(window, helper.clone())
+                    .expect("the video subsurface attaches");
+                let surface = in_window.surface.clone();
+                app::in_window::keep_in_step(&surface, cx);
+                *window_script.surface.lock().unwrap() = Some(in_window);
+                cx.new(|cx| {
+                    // Draws when the script asks: a poll, which draws nothing
+                    // by itself.
+                    let script = Arc::clone(&window_script);
+                    cx.spawn(async move |view, cx| {
+                        let mut seen = 0;
+                        loop {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(10))
+                                .await;
+                            let wake = script.wake.load(Ordering::SeqCst);
+                            let quit = script.quit.load(Ordering::SeqCst);
+                            if wake != seen || quit {
+                                seen = wake;
+                                if view.update(cx, |_, cx| cx.notify()).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    })
+                    .detach();
+                    View {
+                        script: window_script,
+                        surface,
+                        hole: Hole::default(),
+                    }
+                })
             })
-        })
-        .detach();
+            .detach();
+        });
     });
+    let unwound = std::panic::catch_unwind(run);
+    if ending == Ending::Panic {
+        assert!(unwound.is_err(), "GPUI's thread panicked");
+        // GPUI is gone: the script must not wait on it.
+        shared.quit.store(true, Ordering::SeqCst);
+        let shut = *shared.shut_when_unwound.lock().unwrap();
+        assert_eq!(shut, Some(true), "shut down before the unwinding");
+    } else if let Err(e) = unwound {
+        std::panic::resume_unwind(e);
+    }
     worker.join().unwrap();
     let outcome = result.lock().unwrap().take().expect("the script ran");
     if let Err(e) = outcome {
