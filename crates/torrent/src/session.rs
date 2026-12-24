@@ -1052,7 +1052,7 @@ impl Engine for Session {
             }
             inner.stopped = true;
             if let Some(session) = inner.session.take() {
-                session.stop().await;
+                stop_at_once(&session).await;
             }
             inner.torrents.clear();
             let _ = tx.send(());
@@ -1069,6 +1069,19 @@ impl Engine for Session {
             runtime.shutdown_timeout(Duration::from_secs(5));
         }
     }
+}
+
+/// Stops `session` for good, as [`librqbit::Session::stop`] does (every
+/// torrent paused, its tasks told to end) without the full second that
+/// call then sleeps for them to wind down: the runtime's shutdown, right
+/// after, ends what is left, and waits for a disk write under way. With
+/// the sleep, a quit always took longer than the app may wait for it.
+async fn stop_at_once(session: &librqbit::Session) {
+    let torrents = session.with_torrents(|all| all.map(|(_, t)| Arc::clone(t)).collect::<Vec<_>>());
+    for torrent in &torrents {
+        let _ = session.pause(torrent).await;
+    }
+    session.cancellation_token().cancel();
 }
 
 impl Inner {

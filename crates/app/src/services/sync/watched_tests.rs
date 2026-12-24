@@ -587,9 +587,9 @@ fn a_streamed_episode_of_a_work_not_in_the_library_reaches_its_entry() {
     let four = cached_stream(&f, &key, SHOW_ID, 4, 2);
     let sink = sink(&f, &e);
     let played = |download| Episode::Streamed { download, file: 0 };
-    sink.record(played(five), partway(10));
+    sink.record(played(five), partway(10), true);
     assert_eq!(f.store.outbox_dequeue(&key, 10).unwrap(), [], "short of it");
-    sink.record(played(five), watched(20));
+    sink.record(played(five), watched(20), true);
     let rows = f.store.outbox_dequeue(&key, 10).unwrap();
     assert_eq!(rows.len(), 1, "queued with the playback");
     assert_eq!(
@@ -606,7 +606,7 @@ fn a_streamed_episode_of_a_work_not_in_the_library_reaches_its_entry() {
             .is_some_and(|p| p.watched.is_some())
     );
     // An earlier episode streamed after it adds nothing.
-    sink.record(played(four), watched(30));
+    sink.record(played(four), watched(30), true);
     assert_eq!(f.store.outbox_dequeue(&key, 10).unwrap().len(), 1);
     e.cycle(now());
     assert_eq!(pushed(&f), [update(SHOW_ID, 5, None)]);
@@ -623,7 +623,7 @@ fn a_streamed_episode_past_the_count_or_of_an_entry_on_no_list_queues_nothing() 
     let unlisted = cached_stream(&f, &key, 999, 2, 2);
     let sink = sink(&f, &e);
     for download in [past, unlisted] {
-        sink.record(Episode::Streamed { download, file: 0 }, watched(10));
+        sink.record(Episode::Streamed { download, file: 0 }, watched(10), true);
         assert!(
             f.store.download_files(download).unwrap()[0]
                 .playback
@@ -649,6 +649,7 @@ fn a_streamed_episode_of_a_linked_work_goes_to_that_work() {
             file: 0,
         },
         watched(10),
+        true,
     );
     let rows = f.store.outbox_dequeue(&key, 10).unwrap();
     assert_eq!(rows.len(), 1);
