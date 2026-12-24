@@ -28,6 +28,7 @@ pub mod layout;
 pub mod library;
 pub mod lists;
 pub mod login;
+pub mod mini_player;
 pub mod multi_select;
 pub mod now_playing;
 pub mod palette;
@@ -153,6 +154,13 @@ pub fn hold_focus<V: 'static>(trap: &FocusHandle, cx: &mut gpui::Context<V>) {
     .detach();
 }
 
+/// Whether a modal was drawn in the frame before this one: what a modal
+/// in a cached page, whose drawing is reused, still says.
+pub(crate) fn modal_rendered(window: &Window, cx: &App) -> bool {
+    cx.try_global::<Modals>()
+        .is_some_and(|m| m.0.iter().any(|h| h.is_rendered(window)))
+}
+
 /// How many modals hold focus now, for tests.
 #[cfg(test)]
 pub(crate) fn open_modals(cx: &App) -> usize {
@@ -163,7 +171,10 @@ pub(crate) fn open_modals(cx: &App) -> usize {
 /// press on its background does not take focus from its controls.
 #[must_use]
 pub fn focus_trap(el: Stateful<Div>, trap: &FocusHandle) -> Stateful<Div> {
-    el.track_focus(trap)
+    // A modal's backdrop covers the window: the mini player's video goes
+    // while one is drawn.
+    el.child(mini_player::over_video_whole_window())
+        .track_focus(trap)
         .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
             window.prevent_default();
         })

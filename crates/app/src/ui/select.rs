@@ -54,6 +54,9 @@ pub struct Select {
     height: Option<Pixels>,
     /// Closes the menu when focus leaves: see [`super::close_on_focus_out`].
     focus_out: Vec<gpui::Subscription>,
+    /// The open menu tells the mini player where it is, so that the video
+    /// never covers it (see [`Select::over_video`]).
+    over_video: bool,
 }
 
 impl EventEmitter<SelectEvent> for Select {}
@@ -90,7 +93,18 @@ impl Select {
             dots: Vec::new(),
             height: None,
             focus_out: Vec::new(),
+            over_video: false,
         }
+    }
+
+    /// The menu, while open, is one of the overlays the mini player's
+    /// video must not cover (`super::mini_player::over_video`). Only for
+    /// selects that are drawn every frame, as the Now playing bar's: one
+    /// in a cached page would say so only on the frames the page is drawn.
+    #[must_use]
+    pub fn over_video(mut self) -> Self {
+        self.over_video = true;
+        self
     }
 
     /// Puts a dot of `dots[i]` before option `i`, in the menu and in the
@@ -433,7 +447,14 @@ impl Render for Select {
                         anchored()
                             .attach(self.trigger, Anchor::BottomLeft)
                             .offset(point(px(0.0), theme.spacing.xs))
-                            .child(self.menu(cx)),
+                            .child(
+                                div()
+                                    .relative()
+                                    .child(self.menu(cx))
+                                    .when(self.over_video, |d| {
+                                        d.child(super::mini_player::over_video())
+                                    }),
+                            ),
                     )
                     .with_priority(1),
                 )

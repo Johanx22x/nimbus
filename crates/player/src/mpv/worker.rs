@@ -389,6 +389,10 @@ impl Worker {
             });
         if !observed || forwarder.is_err() {
             // Dropping the process stops it.
+            tracing::warn!(
+                observed,
+                "mpv started but did not take its observers: the load is unavailable"
+            );
             return false;
         }
         self.mpv = Some(Running {

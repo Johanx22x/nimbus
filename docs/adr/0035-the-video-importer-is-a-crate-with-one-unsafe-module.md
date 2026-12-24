@@ -218,3 +218,12 @@ These were set before the options were compared.
   check could then wait on the fence instead of polling.
 - Compositors apply sync subsurface commits without waiting on unready
   buffers. The watchdog would then never fire and could go.
+
+## 2026-12-23: the mini player stacks the video above
+
+ADR 0037 adds `Stack` and `VideoSurface::place_stacked`. In the mini
+player's box the subsurface is placed above GPUI's surface, with no hole
+and an opaque window; in the full view it is below, as above. The
+stacking goes out in the geometry's batch, through the same sync hold,
+and the compositor applies it with GPUI's next commit. No rule of this
+ADR's safety model changes.

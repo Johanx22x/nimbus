@@ -32,6 +32,8 @@ pub struct HelperLaunch {
     program: PathBuf,
     options: HelperOptions,
     hwdec: bool,
+    /// How long the helper has to say hello.
+    start_timeout: std::time::Duration,
 }
 
 impl HelperLaunch {
@@ -43,7 +45,16 @@ impl HelperLaunch {
             program: program.into(),
             options,
             hwdec: true,
+            start_timeout: super::START_TIMEOUT,
         }
+    }
+
+    /// How long the helper has to say hello once started, instead of
+    /// the start's limit (15 s): for tests of a helper that never does.
+    #[must_use]
+    pub fn start_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.start_timeout = timeout;
+        self
     }
 
     /// Hardware decoding where mpv knows it to be safe, or none.
@@ -139,7 +150,7 @@ impl HelperMpv {
         // Before anything else goes over the IPC: the helper answers the
         // hello once it can render (see `frames::greet`).
         let greeted =
-            crate::frames::greet(frames, super::START_TIMEOUT).map_err(SpawnError::Frames)?;
+            crate::frames::greet(frames, launch.start_timeout).map_err(SpawnError::Frames)?;
         verify(&helper.client, &checks)?;
         Ok((helper, notices, greeted))
     }

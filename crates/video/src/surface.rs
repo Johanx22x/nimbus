@@ -54,7 +54,7 @@ use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 
-use crate::machine::{Action, Machine, POOL, Rect, Stats};
+use crate::machine::{Action, Machine, POOL, Rect, Stack, Stats};
 use crate::{AttachError, buffer_size};
 
 /// `CLOCK_MONOTONIC`'s id, as `wp_presentation.clock_id` gives it.
@@ -530,9 +530,17 @@ impl VideoSurface {
     }
 
     /// From the window's drawing: the video goes at `rect`, in the
-    /// window's logical pixels, at `scale` physical pixels to one. The
-    /// scale sets the buffer size of the next helper session.
+    /// window's logical pixels, at `scale` physical pixels to one, below
+    /// GPUI's surface. The scale sets the buffer size of the next helper
+    /// session.
     pub fn place(&self, rect: Rect, scale: f32) {
+        self.place_stacked(rect, Stack::Below, scale);
+    }
+
+    /// As [`VideoSurface::place`], stacked at `stack` against GPUI's
+    /// surface. The stacking goes out in the same batch as the geometry,
+    /// before GPUI's commit of the frame being drawn, which applies both.
+    pub fn place_stacked(&self, rect: Rect, stack: Stack, scale: f32) {
         let mut ctl = self.inner.lock();
         if !rect.is_empty() {
             #[expect(
@@ -544,7 +552,9 @@ impl VideoSurface {
             let physical = (rect.width as f32 * scale.max(1.0)).round().max(0.0) as u32;
             ctl.size = buffer_size(physical);
         }
-        let actions = ctl.machine.place(rect, Instant::now(), &held_readable);
+        let actions = ctl
+            .machine
+            .place_stacked(rect, stack, Instant::now(), &held_readable);
         run(&self.inner, ctl, Vec::new(), actions);
     }
 
@@ -583,6 +593,13 @@ impl VideoSurface {
     #[must_use]
     pub fn showing(&self) -> bool {
         self.inner.lock().machine.mapped()
+    }
+
+    /// Where the video was placed last, and how it is stacked: an empty
+    /// rectangle while it is hidden.
+    #[must_use]
+    pub fn geometry(&self) -> Option<(Rect, Stack)> {
+        self.inner.lock().machine.geometry()
     }
 
     /// The counters so far.
@@ -702,6 +719,7 @@ enum Op {
     Unmap,
     SetSync,
     SetDesync,
+    Stack(Stack),
     Place(Rect),
     Hide(i32, i32),
     AppliedFeedback(u64),
@@ -772,6 +790,7 @@ fn run(inner: &Inner, mut ctl: MutexGuard<'_, Ctl>, before: Vec<Op>, actions: Ve
             Action::Unmap => Op::Unmap,
             Action::SetSync => Op::SetSync,
             Action::SetDesync => Op::SetDesync,
+            Action::Stack(stack) => Op::Stack(stack),
             Action::Place(rect) => Op::Place(rect),
             Action::Hide { x, y } => Op::Hide(x, y),
             Action::AppliedFeedback(generation) => Op::AppliedFeedback(generation),
@@ -832,6 +851,9 @@ fn request(wl: &mut Wl, op: Op) {
         }
         Op::SetSync => wl.subsurface.set_sync(),
         Op::SetDesync => wl.subsurface.set_desync(),
+        // The parent is always a valid sibling: never `bad_surface`.
+        Op::Stack(Stack::Below) => wl.subsurface.place_below(&wl.parent),
+        Op::Stack(Stack::Above) => wl.subsurface.place_above(&wl.parent),
         Op::Place(rect) => {
             wl.subsurface.set_position(rect.x, rect.y);
             // The destination only, never a source: a source outside
