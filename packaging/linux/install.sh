@@ -131,8 +131,9 @@ fi
 for bin in "$binary" helper; do
     [[ -x "$here/lib/$binary/$bin" ]] || die "the package lacks lib/$binary/$bin"
 done
-mkdir -p "$prefix" 2>/dev/null && [[ -w "$prefix" ]] ||
+if ! mkdir -p "$prefix" 2>/dev/null || [[ ! -w "$prefix" ]]; then
     die "cannot write to $prefix; for a system install, run it with sudo"
+fi
 if [[ -e "$prefix/bin/$binary" && ! -L "$prefix/bin/$binary" ]]; then
     die "$prefix/bin/$binary exists and is not this package's link; remove it first"
 fi

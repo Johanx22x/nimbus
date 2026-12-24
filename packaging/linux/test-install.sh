@@ -114,7 +114,7 @@ check_installed() {
 # What is left under $1 besides the files in $2 (a pattern of paths) and
 # the desktop database's caches.
 leftovers() {
-    (cd "$1" && find . \( -type f -o -type l \) ! -name "*.cache" | grep -v -E "$2" || true)
+    find "$1" \( -type f -o -type l \) ! -name "*.cache" -printf './%P\n' | { grep -v -E "$2" || true; }
 }
 
 # 1. The per-user default, twice, then removed.
