@@ -125,8 +125,8 @@ jobs:
 
   # Windows (beta.2): not a required check until the port is done. The
   # crates listed already build there and must keep building, tests
-  # included; the whole workspace does not yet (the player, the app and
-  # the crates that test through the player), so that step may fail.
+  # included; the whole workspace does not yet (the app and the crates
+  # that test through it), so that step may fail.
   windows-check:
     runs-on: windows-2025
     continue-on-error: true
@@ -143,6 +143,14 @@ jobs:
           cargo check --all-targets --locked
           -p platform -p domain -p parser -p pixels -p sources -p reader
           -p storage -p fetch -p torrent -p tracker -p frame -p render
+          -p winsys -p player
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-nextest
+      # The Win32 wrappers and the Windows process layer (job object,
+      # private pipe, binary and run-folder checks) run only here.
+      - name: The player's tests
+        run: cargo nextest run --locked -p winsys -p player
       - name: The whole workspace
         continue-on-error: true
         run: cargo check --workspace --all-targets --locked

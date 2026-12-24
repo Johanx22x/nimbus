@@ -18,14 +18,15 @@ use crate::clock::WatchClock;
 use crate::contract::{
     Control, EndReason, ExternalTrack, Failure, LoadId, Location, Media, PlayerEvent, Snapshot,
 };
+#[cfg(unix)]
 use crate::frames::{FrameNotice, FrameSink, Stopper};
 use crate::ipc::{
     self, AddFlag, Command, Demuxers, Event, FileOptions, FontsDir, HrSeek, LoadMode, Property,
     PropertyValue, SeekPrecision, SeekTarget, Setting, Target, TargetError,
 };
-use crate::process::{
-    Access, Exit, HelperLaunch, HelperMpv, LaunchOptions, MpvBinary, MpvProcess, Notice, SpawnError,
-};
+use crate::process::{Access, Exit, LaunchOptions, MpvBinary, MpvProcess, Notice};
+#[cfg(unix)]
+use crate::process::{HelperLaunch, HelperMpv, SpawnError};
 
 /// How long a reply from mpv may take.
 const REPLY: Duration = Duration::from_secs(5);
@@ -53,9 +54,12 @@ const OBSERVED: [Property; 14] = [
 ];
 
 /// How the worker starts its player.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one per player, made once and never moved"
+#[cfg_attr(
+    unix,
+    expect(
+        clippy::large_enum_variant,
+        reason = "one per player, made once and never moved"
+    )
 )]
 pub(crate) enum Launch {
     /// mpv in its own window (M3).
@@ -64,7 +68,8 @@ pub(crate) enum Launch {
         options: LaunchOptions,
     },
     /// The helper (M4), its frames to a new sink for each process; the
-    /// window player when the helper cannot be started.
+    /// window player when the helper cannot be started. Unix only.
+    #[cfg(unix)]
     Helper {
         helper: HelperLaunch,
         sink: Box<dyn FnMut() -> Box<dyn FrameSink> + Send>,
@@ -75,13 +80,18 @@ pub(crate) enum Launch {
 /// The process the worker drives: both speak the same IPC.
 enum Process {
     Window(MpvProcess),
-    Helper { helper: HelperMpv, frames: Frames },
+    #[cfg(unix)]
+    Helper {
+        helper: HelperMpv,
+        frames: Frames,
+    },
 }
 
 /// A helper's frame session thread and what it reports. Dropping it
 /// stops the thread and waits for it, whatever the helper does: a fork
 /// of the helper holding the socket open cannot keep it running (ADR
 /// 0034).
+#[cfg(unix)]
 struct Frames {
     stop: Stopper,
     thread: Option<thread::JoinHandle<()>>,
@@ -90,6 +100,7 @@ struct Frames {
     notices: mpsc::Receiver<FrameNotice>,
 }
 
+#[cfg(unix)]
 impl Drop for Frames {
     fn drop(&mut self) {
         self.stop.stop();
@@ -100,6 +111,7 @@ impl Drop for Frames {
 }
 
 /// Whether the helper is tried for the next process.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HelperState {
     /// It is tried.
@@ -114,6 +126,7 @@ enum HelperState {
 
 /// How long the helper is left alone after `failures` failures in a
 /// row that may pass: 2, 4, 8 ... seconds, at most a minute.
+#[cfg(unix)]
 pub(super) fn backoff(failures: u32) -> Duration {
     Duration::from_secs(1u64 << failures.clamp(1, 6)).min(Duration::from_secs(60))
 }
@@ -122,6 +135,7 @@ impl Process {
     fn client(&self) -> &ipc::Client {
         match self {
             Self::Window(p) => p.client(),
+            #[cfg(unix)]
             Self::Helper { helper, .. } => helper.client(),
         }
     }
@@ -129,10 +143,12 @@ impl Process {
     fn exit(&self) -> Option<Exit> {
         match self {
             Self::Window(p) => p.exit(),
+            #[cfg(unix)]
             Self::Helper { helper, .. } => helper.exit(),
         }
     }
 
+    #[cfg(unix)]
     fn is_window(&self) -> bool {
         matches!(self, Self::Window(_))
     }
@@ -140,6 +156,7 @@ impl Process {
     fn covers(&self, access: &Access) -> bool {
         match self {
             Self::Window(p) => p.covers(access),
+            #[cfg(unix)]
             Self::Helper { helper, .. } => helper.covers(access),
         }
     }
@@ -147,6 +164,7 @@ impl Process {
     fn shutdown(self) -> Exit {
         match self {
             Self::Window(p) => p.shutdown(),
+            #[cfg(unix)]
             Self::Helper { helper, frames } => {
                 // The session first: Nimbus's end closes, so the helper's
                 // render thread ends and the helper exits sooner.
@@ -174,11 +192,14 @@ pub(super) struct Worker {
     launch: Launch,
     /// Whether the helper is tried; the window player stands in when
     /// it is not.
+    #[cfg(unix)]
     helper: HelperState,
     /// A sink killed a helper ([`crate::process::HelperKill`]): the
     /// window player stands in for the rest of this player's life.
+    #[cfg(unix)]
     killed_helper: Arc<std::sync::atomic::AtomicBool>,
     /// The load whose decoder was reported.
+    #[cfg(unix)]
     decoder_for: Option<LoadId>,
     inbox: Receiver<Inbox>,
     notices_to: SyncSender<Inbox>,
@@ -201,8 +222,11 @@ impl Worker {
     ) -> Self {
         Self {
             launch,
+            #[cfg(unix)]
             helper: HelperState::Usable,
+            #[cfg(unix)]
             killed_helper: Arc::default(),
+            #[cfg(unix)]
             decoder_for: None,
             inbox,
             notices_to,
@@ -233,6 +257,7 @@ impl Worker {
                 Ok(item) => self.handle(item),
                 Err(RecvTimeoutError::Timeout) => self.reap_if_gone(),
             }
+            #[cfg(unix)]
             self.frame_notices();
             self.send_out();
             if self.mirror.dirty
@@ -266,8 +291,10 @@ impl Worker {
                 }
             }
             // Frame notices are read after every item.
-            Inbox::Frames | Inbox::Shutdown => {}
-            #[cfg(feature = "test-support")]
+            #[cfg(unix)]
+            Inbox::Frames => {}
+            Inbox::Shutdown => {}
+            #[cfg(all(unix, feature = "test-support"))]
             Inbox::Get(property, reply) => {
                 let value = self.mpv.as_ref().and_then(|m| {
                     m.process
@@ -353,11 +380,11 @@ impl Worker {
     /// has already ended), and a new one started for `access`.
     fn ensure_running(&mut self, access: &Access) -> bool {
         self.reap_if_gone();
-        let retry = self.helper_due();
-        if let Some(running) = self
-            .mpv
-            .take_if(|m| !m.process.covers(access) || (retry && m.process.is_window()))
-        {
+        #[cfg(unix)]
+        let retry = self.helper_due() && self.mpv.as_ref().is_some_and(|m| m.process.is_window());
+        #[cfg(windows)]
+        let retry = false;
+        if let Some(running) = self.mpv.take_if(|m| retry || !m.process.covers(access)) {
             // Its notices carry an old generation and are ignored.
             let _ = running.process.shutdown();
             self.mirror.state.running = false;
@@ -412,8 +439,20 @@ impl Worker {
         true
     }
 
+    /// Starts the player for `access`: mpv in its own window, the only
+    /// player on Windows.
+    #[cfg(windows)]
+    fn spawn(&mut self, access: &Access) -> Option<(Process, mpsc::Receiver<Notice>)> {
+        let Launch::Window { binary, options } = &self.launch;
+        let options = options.clone().access(access.clone());
+        MpvProcess::spawn(binary, &options)
+            .ok()
+            .map(|(p, n)| (Process::Window(p), n))
+    }
+
     /// Starts the player for `access`: the helper, or the window player
     /// in its place when the helper cannot be started.
+    #[cfg(unix)]
     fn spawn(&mut self, access: &Access) -> Option<(Process, mpsc::Receiver<Notice>)> {
         let window = |binary: &MpvBinary, options: &LaunchOptions| {
             let options = options.clone().access(access.clone());
@@ -461,6 +500,7 @@ impl Worker {
     }
 
     /// Whether the helper is to be tried for a new process.
+    #[cfg(unix)]
     fn helper_due(&self) -> bool {
         match self.helper {
             HelperState::Usable => matches!(self.launch, Launch::Helper { .. }),
@@ -471,6 +511,7 @@ impl Worker {
 
     /// The helper did not start: given up on for good when that will
     /// repeat, else tried again after a backoff.
+    #[cfg(unix)]
     fn helper_failed(&mut self, e: &SpawnError) {
         tracing::warn!(error = %e, repeats = e.repeats(), "the player helper did not start");
         self.helper = if e.repeats() {
@@ -488,6 +529,7 @@ impl Worker {
     }
 
     /// Reads what the running helper's frame session reported.
+    #[cfg(unix)]
     fn frame_notices(&mut self) {
         let notices: Vec<FrameNotice> = match self.mpv.as_ref().map(|m| &m.process) {
             Some(Process::Helper { frames, .. }) => frames.notices.try_iter().collect(),
@@ -499,6 +541,7 @@ impl Worker {
     }
 
     /// What the helper's frame session reported.
+    #[cfg(unix)]
     fn frames(&mut self, notice: FrameNotice) {
         let Launch::Helper { helper, .. } = &self.launch else {
             return;
@@ -523,6 +566,7 @@ impl Worker {
     /// decoder it uses. A helper that does not answer holds the worker
     /// up to [`REPLY`] once per load: off the UI thread, the same wait
     /// as any command (accepted, ADR 0034).
+    #[cfg(unix)]
     fn report_decoder(&mut self) {
         let helper = self
             .mpv
@@ -661,6 +705,7 @@ impl Worker {
             self.mirror.emit(PlayerEvent::FileLoaded { load });
         }
         if restart {
+            #[cfg(unix)]
             self.report_decoder();
         }
     }
@@ -765,6 +810,7 @@ fn resolve(location: &Location) -> Result<Target, TargetError> {
 }
 
 /// Starts the thread that runs a helper's frame session into `sink`.
+#[cfg(unix)]
 fn frames_thread(
     greeted: crate::frames::Greeted,
     mut sink: Box<dyn FrameSink>,
@@ -790,7 +836,7 @@ fn frames_thread(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::ipc::MpvError;

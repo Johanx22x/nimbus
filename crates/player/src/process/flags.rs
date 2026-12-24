@@ -7,8 +7,8 @@
 //! Command-line options are applied after any configuration file, so
 //! with the user's own configuration on these still win; the read-back
 //! after start is what proves it. Nothing secret is ever on the command
-//! line (`/proc/<pid>/cmdline` is world-readable): files and URLs go
-//! over IPC.
+//! line (`/proc/<pid>/cmdline` is world-readable, and on Windows any
+//! process of the session can read it): files and URLs go over IPC.
 
 use domain::product;
 
@@ -182,8 +182,7 @@ pub(crate) fn security_flags(plan: &Plan<'_>) -> Vec<Flag> {
         text(OptionName::new("options/input-ipc-client"), IPC_FD),
         off(OptionName::new("options/terminal")),
         off(OptionName::new("options/input-terminal")),
-        // Waits for files and keeps the last frame; a window of its own
-        // that a compositor rule can match.
+        // Waits for files and keeps the last frame.
         on(OptionName::new("options/idle")),
         on(OptionName::new("options/keep-open")),
         // Track choices and subtitle timing belong to one file: track ids
@@ -207,11 +206,15 @@ pub(crate) fn security_flags(plan: &Plan<'_>) -> Vec<Flag> {
                 expect: Scalar::List(vec![hwdec.to_owned()]),
             }
         },
-        text(
-            OptionName::new("options/wayland-app-id"),
-            &format!("{}-player", product::BINARY),
-        ),
     ]);
+    // A window of its own that a compositor rule can match. Windows
+    // builds of mpv have no Wayland and no such option: one they do not
+    // know would stop them starting.
+    #[cfg(unix)]
+    flags.push(text(
+        OptionName::new("options/wayland-app-id"),
+        &format!("{}-player", product::BINARY),
+    ));
     flags
 }
 

@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Finding the mpv binary, checking who may change it, and reading its
-//! version.
+//! version. The checks differ by platform (`unix` and `windows` below);
+//! finding it and reading its version do not, except that Windows also
+//! looks beside Nimbus's own executable, where the release bundles mpv.
 
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -27,8 +28,15 @@ use std::time::{Duration, Instant};
 /// needs each flag checked against that release's option list.
 pub const MIN_VERSION: Version = Version::new(0, 42, 0);
 
-/// The executable's name looked up on `PATH`.
+/// The program's name, as the first word of `mpv --version`.
 const NAME: &str = "mpv";
+
+/// The executable's file name, looked up on `PATH` (and beside Nimbus on
+/// Windows).
+#[cfg(unix)]
+const FILE_NAME: &str = "mpv";
+#[cfg(windows)]
+const FILE_NAME: &str = "mpv.exe";
 
 /// How long `mpv --version` may take. It answers in tens of
 /// milliseconds on an idle machine, but much later on one that is busy
@@ -141,7 +149,7 @@ pub enum FindError {
     /// The path is not a regular file.
     #[error("the mpv path is not a file")]
     NotAFile,
-    /// The file has no execute bit.
+    /// The file has no execute bit (on Windows: is not an `.exe`).
     #[error("the mpv binary is not executable")]
     NotExecutable,
     /// Group or others may write to it: anyone in that group could
@@ -155,6 +163,9 @@ pub enum FindError {
     /// be parsed with another user's rights.
     #[error("the mpv binary is set-user-ID or set-group-ID")]
     SetId,
+    /// Its owner or access list could not be read (Windows).
+    #[error("who may change {0} could not be read")]
+    Unreadable(Checked),
     /// `mpv --version` failed, timed out, or printed no version.
     #[error("the mpv version could not be read")]
     NoVersion,
@@ -164,11 +175,18 @@ pub enum FindError {
 }
 
 /// An mpv binary that passed the checks: an absolute canonical path,
-/// owned by root or this user, not set-user-ID or set-group-ID, not
-/// writable by group or others (nor its folder, nor a folder above
-/// unless it is sticky), every folder on the way owned by root or this
-/// user, and at least [`MIN_VERSION`]. Since only root or this user can
-/// change the path, it is started by path later.
+/// at least [`MIN_VERSION`], and that only this user or the system can
+/// change, so it is started by path later.
+///
+/// - On Unix: owned by root or this user, not set-user-ID or
+///   set-group-ID, not writable by group or others (nor its folder, nor
+///   a folder above unless it is sticky), every folder on the way owned
+///   by root or this user.
+/// - On Windows: a regular `.exe`, not a reparse point; it, its folder
+///   and every folder above owned by this user, `SYSTEM`,
+///   Administrators or `TrustedInstaller`; no one else allowed to change
+///   it, to add a file to its folder (a DLL it would load first), or to
+///   delete or rename a folder above (`winsys::acl`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MpvBinary {
     path: PathBuf,
@@ -176,8 +194,9 @@ pub struct MpvBinary {
 }
 
 impl MpvBinary {
-    /// The configured binary, or the first `mpv` on this process's
-    /// `PATH` when `configured` is `None` or empty.
+    /// The configured binary, or (on Windows) the bundled one beside
+    /// Nimbus ([`bundled_dir`]), or the first `mpv` on this process's
+    /// `PATH`, when `configured` is `None` or empty.
     ///
     /// # Errors
     ///
@@ -198,7 +217,22 @@ impl MpvBinary {
         configured: Option<&Path>,
         search_path: Option<&OsStr>,
     ) -> Result<Self, FindError> {
-        let candidate = Self::candidate(configured, search_path)?;
+        Self::find_with(configured, bundled_dir().as_deref(), search_path)
+    }
+
+    /// As [`MpvBinary::find_in`], with `bundled` as the folder a bundled
+    /// mpv is looked for in, after the configured path and before
+    /// `PATH`.
+    ///
+    /// # Errors
+    ///
+    /// The first check that fails ([`FindError`]).
+    pub fn find_with(
+        configured: Option<&Path>,
+        bundled: Option<&Path>,
+        search_path: Option<&OsStr>,
+    ) -> Result<Self, FindError> {
+        let candidate = Self::candidate_with(configured, bundled, search_path)?;
         let path = std::fs::canonicalize(&candidate).map_err(|_| FindError::NotFound)?;
         check_binary(&path)?;
         let version = read_version(&path)?;
@@ -221,10 +255,30 @@ impl MpvBinary {
         configured: Option<&Path>,
         search_path: Option<&OsStr>,
     ) -> Result<PathBuf, FindError> {
+        Self::candidate_with(configured, bundled_dir().as_deref(), search_path)
+    }
+
+    /// As [`MpvBinary::candidate`], with `bundled` as the folder a
+    /// bundled mpv is looked for in: its `mpv` file, when there is one,
+    /// comes after the configured path and before `PATH`.
+    ///
+    /// # Errors
+    ///
+    /// As [`MpvBinary::candidate`].
+    pub fn candidate_with(
+        configured: Option<&Path>,
+        bundled: Option<&Path>,
+        search_path: Option<&OsStr>,
+    ) -> Result<PathBuf, FindError> {
         match configured.filter(|p| !p.as_os_str().is_empty()) {
             Some(path) if !path.is_absolute() => Err(FindError::NotAbsolute),
             Some(path) => Ok(path.to_path_buf()),
-            None => search_path.and_then(look_up).ok_or(FindError::NotFound),
+            None => bundled
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(FILE_NAME))
+                .filter(|file| file.is_file())
+                .or_else(|| search_path.and_then(look_up))
+                .ok_or(FindError::NotFound),
         }
     }
 
@@ -241,67 +295,43 @@ impl MpvBinary {
     }
 }
 
+/// Where a bundled mpv is looked for: the folder of Nimbus's own
+/// executable on Windows, where the release puts `mpv.exe`; none on Unix,
+/// whose packages use the system's mpv.
+#[must_use]
+pub fn bundled_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    }
+    #[cfg(unix)]
+    {
+        None
+    }
+}
+
 /// The first absolute `PATH` entry holding an executable `mpv` file.
 fn look_up(search_path: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(search_path)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(NAME))
-        .find(|candidate| {
-            std::fs::metadata(candidate)
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        .map(|dir| dir.join(FILE_NAME))
+        .find(|candidate| std::fs::metadata(candidate).is_ok_and(|m| os::runnable(&m)))
 }
 
-/// The checks on a canonical path and its folder.
-pub(crate) fn check_binary(path: &Path) -> Result<(), FindError> {
-    let me = rustix::process::getuid().as_raw();
-    let meta = std::fs::metadata(path).map_err(|_| FindError::NotFound)?;
-    if !meta.is_file() {
-        return Err(FindError::NotAFile);
-    }
-    if meta.mode() & 0o111 == 0 {
-        return Err(FindError::NotExecutable);
-    }
-    if meta.mode() & 0o6000 != 0 {
-        return Err(FindError::SetId);
-    }
-    check_owner_and_mode(Checked::Binary, meta.uid(), meta.mode(), me)?;
-    // A canonical absolute path to a file always has a parent.
-    let folder = path.parent().ok_or(FindError::NotAFile)?;
-    let meta = std::fs::metadata(folder).map_err(|_| FindError::NotFound)?;
-    check_owner_and_mode(Checked::Folder, meta.uid(), meta.mode(), me)?;
-    // The path is canonical, so these are real folders, not links.
-    for ancestor in folder.ancestors().skip(1) {
-        let meta = std::fs::metadata(ancestor).map_err(|_| FindError::NotFound)?;
-        check_ancestor(meta.uid(), meta.mode(), me)?;
-    }
-    Ok(())
-}
+pub(crate) use os::check_binary;
+#[cfg(all(test, unix))]
+pub(crate) use os::{check_ancestor, check_owner_and_mode};
 
-/// Owned by root or `me`, and not writable by group or others. A
-/// sticky folder that everyone may write to (`/tmp`) fails too: anyone
-/// could have put the binary there.
-pub(crate) fn check_owner_and_mode(
-    what: Checked,
-    uid: u32,
-    mode: u32,
-    me: u32,
-) -> Result<(), FindError> {
-    if uid != 0 && uid != me {
-        return Err(FindError::Owner(what));
-    }
-    if mode & 0o022 != 0 {
-        return Err(FindError::Writable(what));
-    }
-    Ok(())
-}
-
-/// Runs `<path> --no-config --version` with an empty environment and
-/// reads the version from what it prints.
+/// Runs `<path> --no-config --version` with an empty environment (on
+/// Windows, `SystemRoot` alone, without which a program may not start)
+/// and reads the version from what it prints.
 fn read_version(path: &Path) -> Result<Version, FindError> {
     let mut child = Command::new(path)
         .args(["--no-config", "--version"])
         .env_clear()
+        .envs(os::version_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -348,17 +378,152 @@ fn read_version(path: &Path) -> Result<Version, FindError> {
     Version::parse(&text).ok_or(FindError::NoVersion)
 }
 
-/// A folder above the binary's: owned by root or `me`, and not
-/// writable by group or others unless it is sticky (`/tmp`, a package
-/// store), where no one else may rename what is ours. Otherwise anyone
-/// who may write to it could move the binary's folder away and put
-/// another in its place between the check and the start.
-pub(crate) fn check_ancestor(uid: u32, mode: u32, me: u32) -> Result<(), FindError> {
-    if uid != 0 && uid != me {
-        return Err(FindError::Owner(Checked::Ancestor));
+#[cfg(unix)]
+mod os {
+    use std::ffi::OsString;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::Path;
+
+    use super::{Checked, FindError};
+
+    /// A file `PATH` lookup takes: a regular file with an execute bit.
+    pub(super) fn runnable(meta: &std::fs::Metadata) -> bool {
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
-    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
-        return Err(FindError::Writable(Checked::Ancestor));
+
+    /// Nothing: the version probe's environment is empty.
+    pub(super) fn version_env() -> Vec<(OsString, OsString)> {
+        Vec::new()
     }
-    Ok(())
+
+    /// The checks on a canonical path and its folder.
+    pub(crate) fn check_binary(path: &Path) -> Result<(), FindError> {
+        let me = rustix::process::getuid().as_raw();
+        let meta = std::fs::metadata(path).map_err(|_| FindError::NotFound)?;
+        if !meta.is_file() {
+            return Err(FindError::NotAFile);
+        }
+        if meta.mode() & 0o111 == 0 {
+            return Err(FindError::NotExecutable);
+        }
+        if meta.mode() & 0o6000 != 0 {
+            return Err(FindError::SetId);
+        }
+        check_owner_and_mode(Checked::Binary, meta.uid(), meta.mode(), me)?;
+        // A canonical absolute path to a file always has a parent.
+        let folder = path.parent().ok_or(FindError::NotAFile)?;
+        let meta = std::fs::metadata(folder).map_err(|_| FindError::NotFound)?;
+        check_owner_and_mode(Checked::Folder, meta.uid(), meta.mode(), me)?;
+        // The path is canonical, so these are real folders, not links.
+        for ancestor in folder.ancestors().skip(1) {
+            let meta = std::fs::metadata(ancestor).map_err(|_| FindError::NotFound)?;
+            check_ancestor(meta.uid(), meta.mode(), me)?;
+        }
+        Ok(())
+    }
+
+    /// Owned by root or `me`, and not writable by group or others. A
+    /// sticky folder that everyone may write to (`/tmp`) fails too: anyone
+    /// could have put the binary there.
+    pub(crate) fn check_owner_and_mode(
+        what: Checked,
+        uid: u32,
+        mode: u32,
+        me: u32,
+    ) -> Result<(), FindError> {
+        if uid != 0 && uid != me {
+            return Err(FindError::Owner(what));
+        }
+        if mode & 0o022 != 0 {
+            return Err(FindError::Writable(what));
+        }
+        Ok(())
+    }
+
+    /// A folder above the binary's: owned by root or `me`, and not
+    /// writable by group or others unless it is sticky (`/tmp`, a package
+    /// store), where no one else may rename what is ours. Otherwise anyone
+    /// who may write to it could move the binary's folder away and put
+    /// another in its place between the check and the start.
+    pub(crate) fn check_ancestor(uid: u32, mode: u32, me: u32) -> Result<(), FindError> {
+        if uid != 0 && uid != me {
+            return Err(FindError::Owner(Checked::Ancestor));
+        }
+        if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+            return Err(FindError::Writable(Checked::Ancestor));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod os {
+    use std::ffi::OsString;
+    use std::os::windows::fs::MetadataExt;
+    use std::path::Path;
+
+    use winsys::acl::{Untrusted, rights};
+
+    use super::{Checked, FindError};
+
+    /// `FILE_ATTRIBUTE_REPARSE_POINT`: a link, junction or the like.
+    const REPARSE_POINT: u32 = 0x400;
+
+    /// A file `PATH` lookup takes: a regular file (Windows has no
+    /// execute bit; the name is `mpv.exe`).
+    pub(super) fn runnable(meta: &std::fs::Metadata) -> bool {
+        meta.is_file()
+    }
+
+    /// `SystemRoot`, without which a Windows program may fail to start.
+    pub(super) fn version_env() -> Vec<(OsString, OsString)> {
+        std::env::var_os("SystemRoot")
+            .map(|root| (OsString::from("SystemRoot"), root))
+            .into_iter()
+            .collect()
+    }
+
+    /// The checks on a canonical path, its folder and the folders above.
+    pub(crate) fn check_binary(path: &Path) -> Result<(), FindError> {
+        let meta = std::fs::symlink_metadata(path).map_err(|_| FindError::NotFound)?;
+        if meta.file_attributes() & REPARSE_POINT != 0 || !meta.is_file() {
+            return Err(FindError::NotAFile);
+        }
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            return Err(FindError::NotExecutable);
+        }
+        let me = winsys::current_user_sid().map_err(|_| FindError::Unreadable(Checked::Binary))?;
+        judge(Checked::Binary, path, &me, rights::FILE_CHANGE)?;
+        // A canonical absolute path to a file always has a parent.
+        let folder = path.parent().ok_or(FindError::NotAFile)?;
+        judge(Checked::Folder, folder, &me, rights::FOLDER_CHANGE)?;
+        for ancestor in folder.ancestors().skip(1) {
+            judge(Checked::Ancestor, ancestor, &me, ancestor_mask(ancestor))?;
+        }
+        Ok(())
+    }
+
+    /// What may not be allowed on a folder above the binary's. A drive
+    /// root cannot be deleted or renamed, so delete rights on it do not
+    /// matter (a freshly formatted drive gives every signed-in user
+    /// Modify on its root, which includes them).
+    pub(crate) fn ancestor_mask(ancestor: &Path) -> u32 {
+        if ancestor.parent().is_none() {
+            rights::ANCESTOR_CHANGE & !rights::DELETE
+        } else {
+            rights::ANCESTOR_CHANGE
+        }
+    }
+
+    fn judge(what: Checked, path: &Path, me: &str, mask: u32) -> Result<(), FindError> {
+        let security = winsys::file_security(path).map_err(|_| FindError::Unreadable(what))?;
+        match security.untrusted(me, mask) {
+            None => Ok(()),
+            Some(Untrusted::Owner(_)) => Err(FindError::Owner(what)),
+            Some(Untrusted::Writer(_) | Untrusted::NullDacl) => Err(FindError::Writable(what)),
+        }
+    }
 }

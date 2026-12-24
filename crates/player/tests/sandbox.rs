@@ -16,6 +16,10 @@
 //! the real-mpv suites run in the sandbox this machine has, or in one
 //! chosen with `NIMBUS_TEST_SANDBOX=landlock` or `bubblewrap`.
 
+// mpv started the Unix way, with the sandbox and stub scripts; the
+// Windows process layer has its own tests (src/process/windows_tests.rs).
+#![cfg(unix)]
+
 mod support;
 
 use std::fs;

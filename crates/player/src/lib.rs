@@ -12,23 +12,28 @@
 //! Underneath, [`ipc`] speaks mpv's JSON IPC protocol over any byte
 //! stream, and [`process`] finds, checks, starts and stops the mpv
 //! process and hands [`ipc`] its socket.
+//!
+//! Two platforms:
+//!
+//! - **Unix** (Linux): mpv in its own window or the player helper
+//!   ([`HelperPlayer`], frames in Nimbus's window), in a sandbox
+//!   (`process::sandbox`), over a socket pair.
+//! - **Windows**: mpv in its own window only (ADR 0040), in a job object,
+//!   over a private pipe. The helper, its frames (`frames`) and the
+//!   sandbox are not built there.
 
-// The mpv process, its IPC socket, the player helper and the sandbox are
-// written for Unix (Linux for the helper and the sandbox). On Windows mpv
-// will run in its own window over a named pipe, without the helper; until
-// then this crate does not build there.
-#[cfg(not(unix))]
-compile_error!(
-    "the player runs mpv over Unix sockets and Linux sandboxes: not ported to Windows yet"
-);
+#[cfg(not(any(unix, windows)))]
+compile_error!("the player runs on Unix and Windows only");
 
 mod clock;
 mod contract;
 mod fake;
+#[cfg(unix)]
 pub mod frames;
 pub mod ipc;
 mod mpv;
 pub mod process;
+mod session_end;
 
 pub use clock::{COVER_SLACK, OVERRUN_SECS, Sample, WatchClock, WatchProgress};
 pub use contract::{
@@ -36,9 +41,11 @@ pub use contract::{
     MediaError, Player, PlayerError, PlayerEvent, SeekTo, Snapshot, VideoOutput,
 };
 pub use fake::{Call, FAKE_TICK, FakeMedia, FakeOutcome, FakePlayer};
-#[cfg(feature = "test-support")]
+#[cfg(all(unix, feature = "test-support"))]
 pub use frames::testing;
-pub use frames::{
-    FrameNotice, FramePresentation, FrameRelease, FrameSink, SessionEnd, is_readable,
-};
-pub use mpv::{HelperPlayer, MpvPlayer, PUBLISH_EVERY};
+#[cfg(unix)]
+pub use frames::{FrameNotice, FramePresentation, FrameRelease, FrameSink, is_readable};
+#[cfg(unix)]
+pub use mpv::HelperPlayer;
+pub use mpv::{MpvPlayer, PUBLISH_EVERY};
+pub use session_end::SessionEnd;

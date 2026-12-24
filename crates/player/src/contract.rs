@@ -664,7 +664,7 @@ pub enum PlayerEvent {
     /// [`crate::HelperPlayer`] only): no more frames come from it.
     FramesEnded {
         /// Why.
-        reason: crate::frames::SessionEnd,
+        reason: crate::SessionEnd,
     },
     /// The mpv process ended. The next open starts a new one.
     Exited {

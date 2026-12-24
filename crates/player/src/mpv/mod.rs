@@ -17,7 +17,7 @@ mod mirror;
 mod worker;
 
 /// The worker's backoff after `failures` helper starts that may pass.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn backoff_for_tests(failures: u32) -> Duration {
     worker::backoff(failures)
 }
@@ -32,8 +32,11 @@ use std::time::Duration;
 use async_channel::Receiver;
 
 use crate::contract::{Control, LoadId, Media, Player, PlayerError, PlayerEvent, Snapshot};
+#[cfg(unix)]
 use crate::frames::FrameSink;
-use crate::process::{HelperLaunch, LaunchOptions, MpvBinary, Notice};
+#[cfg(unix)]
+use crate::process::HelperLaunch;
+use crate::process::{LaunchOptions, MpvBinary, Notice};
 
 /// The state is published at most this often: four times a second.
 pub const PUBLISH_EVERY: Duration = Duration::from_millis(250);
@@ -55,11 +58,12 @@ enum Inbox {
     Notice(u64, Notice),
     /// The running helper's frame session has a notice (only a nudge:
     /// the notices themselves are kept with the process).
+    #[cfg(unix)]
     Frames,
     Shutdown,
     /// A property read for a test; `None` when there is no process or
     /// the read failed.
-    #[cfg(feature = "test-support")]
+    #[cfg(all(unix, feature = "test-support"))]
     Get(
         crate::ipc::Property,
         std::sync::mpsc::SyncSender<Option<crate::ipc::PropertyValue>>,
@@ -202,14 +206,17 @@ impl Player for MpvPlayer {
 /// process. When the helper cannot be started, the window player is
 /// started in its place, and stays for this player's life; the change
 /// comes as [`PlayerEvent::Output`].
+#[cfg(unix)]
 pub struct HelperPlayer(MpvPlayer);
 
+#[cfg(unix)]
 impl std::fmt::Debug for HelperPlayer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HelperPlayer").finish_non_exhaustive()
     }
 }
 
+#[cfg(unix)]
 impl HelperPlayer {
     /// A player on the helper `helper`, whose frames go to the sinks
     /// `sink` makes; `fallback` is the window player to start when the
@@ -257,6 +264,7 @@ impl HelperPlayer {
     }
 }
 
+#[cfg(unix)]
 impl Player for HelperPlayer {
     fn open(&self, media: Media) -> Result<LoadId, PlayerError> {
         self.0.open(media)

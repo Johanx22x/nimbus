@@ -3,10 +3,14 @@
 
 //! The codec against scripted mpv peers, in memory.
 
-use std::io::{self, BufRead, BufReader, Cursor, Write};
+use std::io::{self, Cursor, Write};
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::thread;
 use std::time::Duration;
 
@@ -526,6 +530,8 @@ fn targets_are_local_files_or_loopback_urls() {
     assert_eq!(Target::loopback(&long), Err(TargetError::TooLong));
 }
 
+// Unix sockets, links or /proc.
+#[cfg(unix)]
 #[test]
 fn file_targets_are_canonical_regular_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -648,6 +654,8 @@ fn debug_output_never_shows_text_from_media() {
 
 // Replies.
 
+// Unix sockets, links or /proc.
+#[cfg(unix)]
 #[test]
 fn replies_are_matched_by_id_in_any_order() {
     let (client, event_loop) = {
@@ -753,6 +761,8 @@ fn a_loadfile_reply_carries_the_new_entry() {
     assert_eq!(stop.wait(WAIT).unwrap(), None);
 }
 
+// Unix sockets, links or /proc.
+#[cfg(unix)]
 #[test]
 fn a_reply_without_data_to_a_get_is_unavailable() {
     use std::io::BufRead;
@@ -798,6 +808,8 @@ fn at_most_256_requests_wait() {
     assert!(client.send(&Command::Stop).is_ok());
 }
 
+// Unix sockets, links or /proc.
+#[cfg(unix)]
 #[test]
 fn the_end_of_the_stream_wakes_every_waiter() {
     let (ours, theirs) = UnixStream::pair().unwrap();
