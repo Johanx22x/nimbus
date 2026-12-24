@@ -28,6 +28,11 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_sink(|store| Arc::new(StoreSink(store.clone())))
+    }
+
+    /// [`Fixture::new`] writing through the sink `sink` makes.
+    fn with_sink(sink: impl FnOnce(&Store) -> Arc<dyn ProgressSink>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("Anime");
         let work = root.join("Example Anime");
@@ -47,10 +52,11 @@ impl Fixture {
             )
             .unwrap();
         let player = Arc::new(FakePlayer::new());
+        let sink = sink(&store);
         let playback = Playback::new(
             player.clone(),
             store.clone(),
-            Arc::new(StoreSink(store.clone())),
+            sink,
             Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
         );
         Self {
@@ -330,12 +336,60 @@ fn the_sync_sink_writes_and_tells_the_worker() {
         watched: None,
         updated_at: Timestamp::from_millis(1_900_000_000_000),
     };
-    sink.record(Episode::Chapter(one), progress);
+    sink.record(Episode::Chapter(one), progress, true);
     assert_eq!(secs(&fx.saved(one).unwrap()), 60);
     assert!(matches!(
         rx.try_recv(),
         Ok(Command::ProgressSaved { queued: false })
     ));
+}
+
+/// A watched episode queues its tracker update once per play: the
+/// saves after it, which keep the position, queue nothing, even once the
+/// first update was sent and before the lists show it.
+#[test]
+fn a_watched_episode_queues_its_update_once() {
+    let key = domain::tracker::TrackerKey::new("example-tracker").unwrap();
+    let fx = Fixture::with_sink(|store| {
+        Arc::new(SyncSink {
+            store: store.clone(),
+            key: Some(key.clone()),
+            signed: SignedInAccount::default(),
+            image_hosts: &[],
+            sync: None,
+        })
+    });
+    // On the list as being watched, none of it confirmed.
+    fx.store
+        .set_link(domain::tracker::TrackerLink {
+            work: fx.store.works(None).unwrap()[0].id,
+            tracker: key.clone(),
+            remote_id: crate::services::convert::to_domain_remote(tracker::RemoteId(1)),
+            status: Some(domain::tracker::ListStatus::Current),
+            score: None,
+            remote_progress: Some(0),
+            synced_at: None,
+        })
+        .unwrap();
+    let one = fx.episodes()[0];
+    fx.play(one);
+    fx.pump(Duration::from_secs(1300));
+    assert!(fx.saved(one).unwrap().watched.is_some());
+    let sent = fx.store.outbox_dequeue(&key, 10).unwrap();
+    assert_eq!(sent.len(), 1, "queued as it counts as watched: {sent:?}");
+    // The sync worker sends it; the link still says what it said before.
+    assert!(fx.store.outbox_ack(sent[0].id).unwrap());
+    fx.pump(Duration::from_secs(60));
+    fx.player.control(player::Control::Pause).unwrap();
+    fx.pump(Duration::ZERO);
+    fx.player.stop().unwrap();
+    fx.pump(Duration::ZERO);
+    assert!(secs(&fx.saved(one).unwrap()) >= 1350, "the saves went on");
+    assert_eq!(
+        fx.store.outbox_dequeue(&key, 10).unwrap(),
+        [],
+        "queued again"
+    );
 }
 
 /// Japanese and English audio, English and Spanish subtitles; the first

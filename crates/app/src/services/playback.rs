@@ -86,9 +86,13 @@ pub enum Episode {
 
 /// Where an episode's progress is written.
 pub trait ProgressSink: Send + Sync {
-    /// Records `progress` of `episode`, with the tracker update it calls
-    /// for. Errors are the sink's to report: playback goes on.
-    fn record(&self, episode: Episode, progress: EpisodeProgress);
+    /// Records `progress` of `episode` and, if `queue_update`, the
+    /// tracker update it calls for. Playback asks for the update once
+    /// per play, on the first write that carries the watched mark: the
+    /// saves after it only keep the position, so a sent update is never
+    /// queued again before the lists show it. Errors are the sink's to
+    /// report: playback goes on.
+    fn record(&self, episode: Episode, progress: EpisodeProgress, queue_update: bool);
 }
 
 /// Writes straight to the store, with no tracker: for a library with no
@@ -96,7 +100,7 @@ pub trait ProgressSink: Send + Sync {
 pub struct StoreSink(pub Store);
 
 impl ProgressSink for StoreSink {
-    fn record(&self, episode: Episode, progress: EpisodeProgress) {
+    fn record(&self, episode: Episode, progress: EpisodeProgress, _queue_update: bool) {
         let written = match episode {
             Episode::Chapter(chapter) => self.0.record_playback(chapter, progress, None).map(drop),
             Episode::Streamed { download, file } => self
@@ -150,9 +154,9 @@ impl SyncSink {
 }
 
 impl ProgressSink for SyncSink {
-    fn record(&self, episode: Episode, progress: EpisodeProgress) {
-        let Some(key) = &self.key else {
-            StoreSink(self.store.clone()).record(episode, progress);
+    fn record(&self, episode: Episode, progress: EpisodeProgress, queue_update: bool) {
+        let Some(key) = self.key.as_ref().filter(|_| queue_update) else {
+            StoreSink(self.store.clone()).record(episode, progress, false);
             if let Some(sync) = &self.sync {
                 let _ = sync.send(Command::ProgressSaved { queued: false });
             }
@@ -413,6 +417,9 @@ struct Playing {
     paused: bool,
     played: Duration,
     watched: Option<Watched>,
+    /// The watched mark a write already handed to the sink with its
+    /// tracker update: the writes after it only save.
+    queued: Option<Watched>,
     saved_at: Option<Instant>,
     /// Whose track choices this episode uses and keeps.
     owner: Option<TrackPrefsOwner>,
@@ -1224,6 +1231,7 @@ impl Playback {
             paused: false,
             played: Duration::ZERO,
             watched: before.and_then(|p| p.watched),
+            queued: None,
             saved_at: None,
             owner,
             next,
@@ -1730,7 +1738,15 @@ impl Playback {
         if progress.position.is_none() && progress.watched.is_none() {
             return;
         }
-        self.sink.record(p.episode, progress);
+        // Decided under the lock, so two writes of the same play never
+        // both queue; a play already ended decides by its own copy.
+        let queue_update = progress.watched.is_some_and(|mark| {
+            self.lock()
+                .as_mut()
+                .filter(|c| c.load == p.load)
+                .map_or(p.queued.is_none(), |c| c.queued.replace(mark).is_none())
+        });
+        self.sink.record(p.episode, progress, queue_update);
         if let Some(current) = self.lock().as_mut().filter(|c| c.load == p.load) {
             current.saved_at = Some(now);
         }
