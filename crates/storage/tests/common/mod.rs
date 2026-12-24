@@ -97,3 +97,15 @@ pub fn sample(folder: &Path) -> ScannedLibrary {
         ],
     )
 }
+
+/// `unix`, an absolute Unix path such as `/lib`: itself on Unix, on
+/// drive `C:` (`C:\lib`) on Windows, so a test means the same folder on
+/// both.
+pub fn abs(unix: &str) -> PathBuf {
+    assert!(unix.starts_with('/'), "{unix:?}");
+    if cfg!(unix) {
+        PathBuf::from(unix)
+    } else {
+        PathBuf::from(format!("C:{}", unix.replace('/', "\\")))
+    }
+}

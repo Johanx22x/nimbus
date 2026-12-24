@@ -5,8 +5,6 @@
 
 mod common;
 
-use std::path::Path;
-
 use common::{Fixture, at, chapter, library, work};
 
 /// No titles.
@@ -39,7 +37,7 @@ fn fixture() -> Fixture {
         })
         .collect();
     f.store
-        .upsert_library(library(Path::new("/library"), works), at(1))
+        .upsert_library(library(&common::abs("/library"), works), at(1))
         .unwrap();
     f
 }
@@ -153,7 +151,7 @@ fn renamed_titles_are_reindexed_and_missing_works_hidden() {
     works[0].title = "Renamed Placeholder".into();
     works.remove(1); // "Another Example" is gone from disk.
     f.store
-        .upsert_library(library(Path::new("/library"), works), at(2))
+        .upsert_library(library(&common::abs("/library"), works), at(2))
         .unwrap();
     assert_eq!(titles(&f, "example"), NONE);
     assert_eq!(titles(&f, "renamed"), ["Renamed Placeholder"]);

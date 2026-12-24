@@ -530,8 +530,8 @@ fn a_removed_download_can_be_added_again_before_it_is_purged() {
 fn the_folders_the_app_created_are_recorded() {
     let fx = Fixture::new();
     let s = &fx.store;
-    let root = Path::new("/srv/Manga");
-    let other = Path::new("/srv/Other");
+    let (root, other) = (common::abs("/srv/Manga"), common::abs("/srv/Other"));
+    let (root, other) = (root.as_path(), other.as_path());
     assert_eq!(
         s.download_folders_created(MediaKind::Manga, root).unwrap(),
         Vec::<PathBuf>::new()
@@ -598,15 +598,15 @@ fn the_library_root_is_set_once() {
     assert_eq!(fx.store.download(id).unwrap().unwrap().library_root, None);
     let first = fx
         .store
-        .download_set_library_root(id, Path::new("/srv/Manga/"))
+        .download_set_library_root(id, &common::abs("/srv/Manga/"))
         .unwrap();
-    assert_eq!(first, Path::new("/srv/Manga"));
+    assert_eq!(first, common::abs("/srv/Manga"));
     // A later setting never moves what was placed.
     let again = fx
         .store
-        .download_set_library_root(id, Path::new("/srv/Other"))
+        .download_set_library_root(id, &common::abs("/srv/Other"))
         .unwrap();
-    assert_eq!(again, Path::new("/srv/Manga"));
+    assert_eq!(again, common::abs("/srv/Manga"));
     assert_eq!(
         fx.store
             .download(id)
@@ -614,7 +614,7 @@ fn the_library_root_is_set_once() {
             .unwrap()
             .library_root
             .as_deref(),
-        Some(Path::new("/srv/Manga"))
+        Some(common::abs("/srv/Manga").as_path())
     );
     assert!(matches!(
         fx.store
@@ -624,7 +624,7 @@ fn the_library_root_is_set_once() {
     fx.store.download_remove(id, true).unwrap();
     assert!(matches!(
         fx.store
-            .download_set_library_root(id, Path::new("/srv/Manga")),
+            .download_set_library_root(id, &common::abs("/srv/Manga")),
         Err(Error::Invalid(_))
     ));
 }

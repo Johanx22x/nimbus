@@ -5,8 +5,6 @@
 
 mod common;
 
-use std::path::Path;
-
 use common::{Fixture, at, sample};
 use domain::ids::{OutboxId, WorkId};
 use domain::outbox::{OutboxTarget, ProgressUpdate};
@@ -35,7 +33,7 @@ fn update(chapters: u32) -> ProgressUpdate {
 fn setup() -> (Fixture, WorkId, WorkId, TrackerKey) {
     let f = Fixture::new();
     f.store
-        .upsert_library(sample(Path::new("/lib")), at(1))
+        .upsert_library(sample(&common::abs("/lib")), at(1))
         .unwrap();
     let works = f.store.works(None).unwrap();
     (

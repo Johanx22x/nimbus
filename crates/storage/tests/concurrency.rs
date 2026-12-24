@@ -5,7 +5,6 @@
 
 mod common;
 
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -26,7 +25,7 @@ fn scan(count: usize) -> ScannedLibrary {
         })
         .collect();
     library(
-        Path::new("/lib"),
+        &common::abs("/lib"),
         vec![work("Example Series", "Example Series", chapters)],
     )
 }

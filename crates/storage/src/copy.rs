@@ -72,7 +72,11 @@ pub fn copy_database(src: &Path, dst: &Path) -> Result<()> {
     // Folds the copy into one file: no `-wal` is left beside it.
     copy.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
     drop(copy);
-    std::fs::File::open(dst)
+    // Writable: Windows flushes a file only through a handle that may
+    // write it.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dst)
         .and_then(|f| f.sync_all())
         .map_err(|source| Error::Io {
             path: dst.to_owned(),
