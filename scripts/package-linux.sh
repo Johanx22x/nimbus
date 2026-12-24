@@ -108,6 +108,9 @@ for file in README.md CHANGELOG.md; do
         install -Dm644 "$file" "$doc/$file"
     fi
 done
+# cargo-about reads every platform's crates, and a build only downloads its
+# own target's (the macOS ones were missing on the release runner).
+cargo fetch --locked
 "$cargo_about" generate --frozen --fail --workspace --all-features \
     -c packaging/about.toml -o "$doc/THIRD-PARTY-CRATES.txt" packaging/about.hbs
 
