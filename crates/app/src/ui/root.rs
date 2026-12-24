@@ -71,10 +71,14 @@ use crate::{
     theme::Theme,
 };
 
+mod video_mode;
+
 /// The root view.
 pub struct AppRoot {
     /// Where the video's hole is this frame, if it plays in the window.
     video_hole: super::video_area::Hole,
+    /// The bar over the video, fullscreen and the video's keys.
+    chrome: video_mode::VideoChrome,
     /// Whether that video fills the content column or sits in the mini
     /// player's box.
     mini: super::mini_player::MiniPlayer,
@@ -718,9 +722,15 @@ impl AppRoot {
                         panel.update(cx, FindEpisodes::choose_by_hand);
                     }
                 }
+                super::now_playing::NowPlayingEvent::ToggleFullscreen => {
+                    this.toggle_video_fullscreen(window, cx);
+                }
             },
         )
         .detach();
+        // Whether the bar may hide over the video follows its hover and
+        // its menus.
+        cx.observe(&now_playing, |_, _, cx| cx.notify()).detach();
         // The mini reader sits beside the sidebar's edge, which moves
         // while the sidebar folds or opens.
         cx.observe(&sidebar, |this, _, cx| {
@@ -891,6 +901,7 @@ impl AppRoot {
             sidebar,
             now_playing,
             video_hole: super::video_area::Hole::default(),
+            chrome: video_mode::VideoChrome::new(cx.background_executor().now()),
             mini: super::mini_player::MiniPlayer::default(),
         };
         // Home starts hidden behind the first run.
@@ -1829,16 +1840,27 @@ impl Render for AppRoot {
             s.set_active_downloads(active);
         });
         let reading_notice = self.reading.update(cx, |r, cx| r.notice(cx));
+        // Fullscreen for the video: only the video and its bar. The bar
+        // floats over the video and hides only in the full view, not in
+        // the mini player's box.
+        let playing = self.video(cx).is_some();
+        let full_view = playing && self.mini.mode() == super::mini_player::Mode::Full;
+        let fullscreen = self.follow_video(full_view, window, cx);
         // Docked, a column after the screen; full or mini, over everything
         // but dialogs and the palette.
-        let sidebar = self.lay_out_column(window, cx);
+        let sidebar = self.lay_out_column(fullscreen, window, cx);
         let reader = self.reading.update(cx, |r, cx| r.layer(sidebar, cx));
         let (screen, mini, in_window) = self.screen_or_video(window, cx);
         let undo = self.undo_layer(&theme, cx);
-        div()
+        // The video's keys, in the full view and the box alike, while
+        // nothing is open over it.
+        let video_keys = playing && !self.open_over_screen();
+        let root = div()
             .id("root")
             .track_focus(&self.focus)
-            .key_context("shell")
+            .key_context(if video_keys { "shell video" } else { "shell" });
+        Self::video_actions(root, cx)
+            .when(in_window, |d| Self::video_activity(d, cx))
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.back(cx)))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.forward(cx)))
             .on_action(
@@ -1873,7 +1895,7 @@ impl Render for AppRoot {
             .relative()
             .size_full()
             .flex()
-            .child(self.sidebar.clone())
+            .when(!fullscreen, |d| d.child(self.sidebar.clone()))
             .child(
                 div()
                     .debug_selector(|| "screen".into())
@@ -1886,16 +1908,8 @@ impl Render for AppRoot {
                         this.child(Self::notice_bar(err, cx))
                     })
                     .children(reading_notice)
-                    .child(
-                        div()
-                            .debug_selector(|| "screen-area".into())
-                            .flex_1()
-                            .min_h_0()
-                            .relative()
-                            .child(screen)
-                            .children(mini),
-                    )
-                    .child(self.now_playing.clone())
+                    .child(self.screen_area(screen, mini, in_window, cx))
+                    .when(!in_window, |d| d.child(self.now_playing.clone()))
                     .children(undo),
             )
             .when_some(reader, |d, (_, reader)| d.child(reader))
@@ -1950,6 +1964,29 @@ impl AppRoot {
             ),
             None => (self.screen(cx), None, false),
         }
+    }
+
+    /// The screen's area: the screen, or in the full view the video with
+    /// the bar floating on it, taking no room of its own; and the mini
+    /// player's box, floating over the page.
+    fn screen_area(
+        &self,
+        screen: AnyElement,
+        mini: Option<AnyElement>,
+        full_view: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .debug_selector(|| "screen-area".into())
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .child(if full_view {
+                self.video_column(screen, cx)
+            } else {
+                screen
+            })
+            .children(mini)
     }
 
     /// The mini player's box, over the screen.
@@ -2026,8 +2063,8 @@ impl AppRoot {
     /// The window's video subsurface, if it has one.
     fn surface(cx: &App) -> Option<video::VideoSurface> {
         #[cfg(test)]
-        if let Some(test) = cx.try_global::<super::mini_player::TestSurface>() {
-            return Some(test.0.clone());
+        if let Some(surface) = cx.try_global::<crate::in_window::TestSurface>() {
+            return Some(surface.0.clone());
         }
         Some(
             cx.try_global::<crate::in_window::InWindowGlobal>()?
@@ -2048,10 +2085,32 @@ impl AppRoot {
         (loaded && surface.live()).then_some(surface)
     }
 
-    /// The sidebar's width this frame; the content column beside it is
-    /// what the Now playing bar is sized to.
-    fn lay_out_column(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Pixels {
-        let sidebar = self.sidebar.read(cx).shown_width(window, cx);
+    /// Whether a dialog, a finder or the palette is open over the
+    /// screen: the video's keys are theirs then.
+    fn open_over_screen(&self) -> bool {
+        self.dialog.is_some()
+            || self.conflicts.is_some()
+            || self.mpv_needed.is_some()
+            || self.entry_dialog.is_some()
+            || self.find.is_some()
+            || self.files.is_some()
+            || self.palette.is_some()
+    }
+
+    /// The sidebar's width this frame, none when the video is
+    /// fullscreen; the content column beside it is what the Now playing
+    /// bar is sized to.
+    fn lay_out_column(
+        &mut self,
+        fullscreen: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Pixels {
+        let sidebar = if fullscreen {
+            gpui::px(0.0)
+        } else {
+            self.sidebar.read(cx).shown_width(window, cx)
+        };
         let column = window.viewport_size().width - sidebar;
         let change = self.follow_changes(cx);
         let finding = self.finding(cx);

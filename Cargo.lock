@@ -204,11 +204,13 @@ name = "app"
 version = "0.0.0"
 dependencies = [
  "async-channel",
+ "async-signal",
  "directories",
  "domain",
  "fetch",
  "fluent-bundle",
  "fluent-syntax",
+ "futures-lite",
  "getrandom 0.3.4",
  "gpui",
  "gpui_platform",
@@ -220,6 +222,7 @@ dependencies = [
  "player",
  "proptest",
  "reader",
+ "resvg",
  "rusqlite",
  "rustix",
  "serde",
@@ -7076,6 +7079,7 @@ version = "0.0.0"
 dependencies = [
  "domain",
  "jiff 0.2.46",
+ "parser",
  "proptest",
  "quick-xml 0.42.0",
  "rustls",

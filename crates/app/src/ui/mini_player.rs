@@ -363,13 +363,5 @@ fn mini_video(surface: video::VideoSurface) -> impl IntoElement {
     .size_full()
 }
 
-/// A live surface for the root's tests, standing in for the main
-/// window's (`InWindowGlobal`), which needs a GPU.
-#[cfg(test)]
-pub(crate) struct TestSurface(pub video::VideoSurface);
-
-#[cfg(test)]
-impl gpui::Global for TestSurface {}
-
 #[cfg(test)]
 mod tests;

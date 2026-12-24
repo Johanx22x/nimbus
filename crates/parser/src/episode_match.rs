@@ -38,6 +38,12 @@
 //! - **Batches.** A range is split over the seasons it crosses, one
 //!   [`Span`] per entry. A batch with no numbers covers the seasons it
 //!   names, or the whole target, when their counts are known.
+//!   A release a feed lists with no number and no batch marker
+//!   (`Example Show (BD 1080p)`) is read as such a batch only by
+//!   [`match_listed`], when the name's tags or the release's size say it
+//!   holds several episodes and the season is certain; never for the
+//!   name of a file inside a release. Disc volumes (`Volume 1-3`) hold
+//!   unknown episodes and match nothing.
 //! - **Totals.** Nothing is ever matched past a known total: a range is
 //!   cut at it ([`Reason::ClampedToTotal`]), a number past it does not
 //!   match. A season still airing uses its planned count, if any, as the
@@ -295,6 +301,12 @@ pub enum Reason {
     NotAnEpisode,
     /// The name has no episode number and is no batch.
     NoNumber,
+    /// The name gives disc volumes (`Volume 1-3`) and no episodes: which
+    /// episodes a volume holds is not known.
+    Volumes,
+    /// A release a feed lists, with no number and no batch marker, read
+    /// as a whole-season pack: see [`match_listed`].
+    UnnumberedPack,
     /// A number too large to keep.
     OutOfRange,
     /// A range with decimal ends.
@@ -324,13 +336,15 @@ impl Reason {
             | Self::EpisodeZero
             | Self::GuessedNumber
             | Self::PartMarker
-            | Self::OnaMarker => Confidence::Likely,
+            | Self::OnaMarker
+            | Self::UnnumberedPack => Confidence::Likely,
             Self::RelativeOrAbsolute => Confidence::Ambiguous,
             Self::PastTotal
             | Self::SeasonNotInChain
             | Self::ExtraKind
             | Self::NotAnEpisode
             | Self::NoNumber
+            | Self::Volumes
             | Self::OutOfRange
             | Self::DecimalRange => Confidence::NoMatch,
         }
@@ -537,17 +551,66 @@ impl Counts {
 }
 
 /// Matches `release` for `target` on `chain`, by the rules of the
-/// [module](self).
+/// [module](self). For a name of a file inside a release: an unnumbered
+/// name is never read as a pack here ([`match_listed`] does that for a
+/// release a feed lists).
 #[must_use]
 pub fn match_release<Id: Clone + PartialEq>(
     release: &AnimeRelease,
     target: &Target<Id>,
     chain: &Chain<Id>,
 ) -> EpisodeMatch<Id> {
+    matched(release, target, chain, None)
+}
+
+/// What a feed says of a release besides its name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Listing {
+    /// Its size in bytes, when the feed gives one.
+    pub size: Option<u64>,
+}
+
+/// Bytes an episode takes at least, for [`match_listed`] to read an
+/// unnumbered release's size as several episodes: 0.6 × 250 MB, a
+/// lean 1080p episode of 24 minutes.
+pub const PACK_BYTES_PER_EPISODE: u64 = 150_000_000;
+
+/// Matches `release`, a whole release a feed lists as `listing`, for
+/// `target` on `chain`: as [`match_release`], and besides, a name with
+/// no episode number, no batch marker and no kind word is read as a
+/// whole-season pack ([`Reason::UnnumberedPack`], likely at best) when
+/// every one of these holds:
+///
+/// - the target is a series;
+/// - the name gives a season, which is placed on a usable chain; or it
+///   gives none, and the chain is usable and holds one season only, the
+///   target (on a longer chain the season cannot be told);
+/// - every season it covers has a known count above one;
+/// - the name gives a source, resolution or codec tag, or the listing's
+///   size reaches [`PACK_BYTES_PER_EPISODE`] times the episodes covered.
+///
+/// A name with disc volumes ([`Reason::Volumes`]) is never a pack.
+#[must_use]
+pub fn match_listed<Id: Clone + PartialEq>(
+    release: &AnimeRelease,
+    target: &Target<Id>,
+    chain: &Chain<Id>,
+    listing: Listing,
+) -> EpisodeMatch<Id> {
+    matched(release, target, chain, Some(listing))
+}
+
+fn matched<Id: Clone + PartialEq>(
+    release: &AnimeRelease,
+    target: &Target<Id>,
+    chain: &Chain<Id>,
+    listing: Option<Listing>,
+) -> EpisodeMatch<Id> {
     let mut m = Matcher {
         target,
         chain,
         part: release.part.filter(|p| *p > 1),
+        listing,
         notes: Vec::new(),
     };
     let attempts = m.readings(release);
@@ -596,6 +659,8 @@ struct Matcher<'a, Id> {
     chain: &'a Chain<Id>,
     /// The part or cour the name gives, when above 1.
     part: Option<u32>,
+    /// What the feed says of the release, when it is one a feed lists.
+    listing: Option<Listing>,
     /// Reasons that hold whatever the reading.
     notes: Vec<Reason>,
 }
@@ -674,6 +739,14 @@ impl<Id: Clone + PartialEq> Matcher<'_, Id> {
             return vec![self.extra(ExtraKind::Special, r.episodes.map(|p| p.range))];
         }
         let Some(parsed) = r.episodes else {
+            if r.volumes.is_some() {
+                return vec![Err(Reason::Volumes)];
+            }
+            if !(r.batch || r.complete)
+                && let Some(listing) = self.listing
+            {
+                return vec![self.pack(r, seasons, listing)];
+            }
             return vec![self.unnumbered(r.batch || r.complete, seasons)];
         };
         let range = parsed.range;
@@ -1099,6 +1172,51 @@ impl<Id: Clone + PartialEq> Matcher<'_, Id> {
             coverage: Coverage::Episodes(spans),
             reasons,
         })
+    }
+
+    /// An unnumbered release with no batch marker that a feed lists, read
+    /// as whole seasons by the rules of [`match_listed`]; else
+    /// [`Reason::NoNumber`].
+    fn pack(
+        &self,
+        r: &AnimeRelease,
+        seasons: Option<(Season, Season)>,
+        listing: Listing,
+    ) -> Attempt<Id> {
+        let alone = self.chain.seasons.len() == 1 && self.position() == Some(0);
+        let placed = self.target.kind == EntryKind::Series
+            && self.chain.usable()
+            && self.part.is_none()
+            && (seasons.is_some() || alone);
+        if !placed {
+            return Err(Reason::NoNumber);
+        }
+        let mut reading = self
+            .unnumbered(true, seasons)
+            .map_err(|_| Reason::NoNumber)?;
+        let Coverage::Episodes(spans) = &reading.coverage else {
+            return Err(Reason::NoNumber);
+        };
+        let lengths = spans.iter().map(|s| {
+            u64::from(s.episodes.end().number().floor() - s.episodes.start().number().floor()) + 1
+        });
+        let mut episodes: u64 = 0;
+        for n in lengths {
+            if n < 2 {
+                return Err(Reason::NoNumber);
+            }
+            episodes = episodes.saturating_add(n);
+        }
+        let t = &r.tags;
+        let tagged = t.source.is_some() || t.resolution.is_some() || t.video.is_some();
+        let sized = listing
+            .size
+            .is_some_and(|b| b >= episodes.saturating_mul(PACK_BYTES_PER_EPISODE));
+        if !(tagged || sized) {
+            return Err(Reason::NoNumber);
+        }
+        reading.reasons.push(Reason::UnnumberedPack);
+        Ok(reading)
     }
 
     /// A special, OVA, film or recap: only for a target of its kind, in

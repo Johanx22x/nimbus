@@ -119,6 +119,13 @@ video.
 
 - ADR 0035's "placed below it" now holds in the full view only, and its
   transparency rule reads "while a frame shows in the full view's hole".
+- With the bar's controls over the video (player controls, M4): in the
+  full view the bar floats over the video's foot and hides while it
+  plays undisturbed; in the box the bar sits under the page and never
+  hides. The video's keys (space, the arrows, m, f) work in both.
+  Fullscreen from the box expands the video first; going to the box
+  leaves the fullscreen the video asked for. The bar's order is audio,
+  subtitles, volume, Stop, mini player, fullscreen.
 - In the box the video is above everything GPUI draws: a dialog, the
   palette or a tooltip that reaches the box's corner is under the video
   there.

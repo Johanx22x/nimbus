@@ -138,18 +138,23 @@ from the package's `icons/` folder into `crates/app/assets/icons/`:
   `settings`, `refresh-cw`, `pause`, `play`, `wifi-off`, `panel-right`,
   `picture-in-picture-2`, `panel-left-close`, `panel-left-open`, `star`,
   `sliders-horizontal`, `heart`, `pencil`, `eye-off`, `undo-2`,
-  `skip-back`, `skip-forward`, `captions`, `audio-lines`, `loader-circle`.
+  `skip-back`, `skip-forward`, `captions`, `audio-lines`, `loader-circle`,
+  `volume-2`, `volume-x`.
 - ISC and MIT (also `2013-present Cole Bemis`, listed in the package's
   licence as derived from Feather): `compass`, `search`, `calendar`, `rss`,
   `download`, `check`, `x`, `chevron-up`, `chevron-down`, `circle-alert`
   (listed there as `alert-circle`), `log-in`, `chevron-left`,
   `chevron-right`, `maximize`, `clock`, `minus`, `info`, `plus`, `trash-2`,
   `lock`, `smile`, `meh`, `frown`, `square`, `ellipsis` (listed there as
-  `more-horizontal`).
+  `more-horizontal`), `minimize`.
 
 `REUSE.toml` records each file's licence; the texts are in
 `LICENSES/ISC.txt` and `LICENSES/MIT.txt`. To add an icon, copy it from the
 same package version and add it to both lists.
+
+The logo (`crates/app/assets/brand/`) and the app icons rendered from it
+(`assets/app-icon/`) are not third-party: they are the project's own
+artwork, under the repository's licence, GPL-3.0-or-later.
 
 ## Test-only libraries
 

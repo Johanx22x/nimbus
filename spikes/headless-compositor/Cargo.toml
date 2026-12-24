@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Clients for the headless compositor harness (run.sh): `hc-check` lists
+# what the compositor offers, `hc-smoke` shows an NVIDIA dmabuf on a
+# subsurface. Throwaway code outside the main workspace.
+
+[package]
+name = "headless-compositor"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Its own workspace, so the main CI never builds it.
+[workspace]
+
+[dependencies]
+libc = "0.2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }

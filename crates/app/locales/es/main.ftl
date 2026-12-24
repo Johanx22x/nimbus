@@ -1087,6 +1087,21 @@ find-feed-found = { $count ->
     [one] 1 elemento
    *[other] { $count } elementos
 }
+find-feed-left-out = { $count } filtrados
+find-feed-left-out-capped = { $count }+ filtrados
+find-feed-left-query = { $count ->
+    [one] 1 sin todas las palabras de la búsqueda
+   *[other] { $count } sin todas las palabras de la búsqueda
+}
+find-feed-left-links = { $count ->
+    [one] 1 descartado por las reglas de enlaces
+   *[other] { $count } descartados por las reglas de enlaces
+}
+find-feed-left-unreadable = { $count ->
+    [one] 1 sin título ni enlace
+   *[other] { $count } sin título ni enlace
+}
+find-feed-left-capped = Se alcanzó el límite de elementos: el resto no se leyó
 find-key-locked = El llavero está bloqueado, así que no se pudo leer la clave de esta fuente.
 find-show-weak = { $count ->
     [one] Mostrar 1 coincidencia débil
@@ -1372,6 +1387,11 @@ now-playing-pause = Pausa
 now-playing-next = Siguiente episodio
 now-playing-stop = Detener
 now-playing-small-window = Ventana pequeña
+now-playing-mute = Silenciar
+now-playing-unmute = Activar el sonido
+now-playing-volume = Volumen
+now-playing-fullscreen = Pantalla completa
+now-playing-leave-fullscreen = Salir de pantalla completa
 mini-player = Minirreproductor
 mini-player-expand = Ampliar
 mini-player-close = Cerrar
@@ -1478,3 +1498,4 @@ now-playing-keep-ask = ¿Guardar este episodio en tu biblioteca?
 now-playing-keep-no = No
 migrate-former-running = { $former } sigue abierto. Cierra { $former } y vuelve a abrir { -app-name }.
 migrate-failed = { -app-name } no pudo mover tus datos de { $former }: { $error }. No se ha borrado nada. Vuelve a abrir { -app-name } para intentarlo de nuevo.
+migrate-another-start = Otro { -app-name } sigue moviendo tus datos de { $former }. Vuelve a abrir { -app-name } dentro de un momento.

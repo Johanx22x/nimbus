@@ -1079,6 +1079,21 @@ find-feed-found = { $count ->
     [one] 1 item
    *[other] { $count } items
 }
+find-feed-left-out = { $count } filtered
+find-feed-left-out-capped = { $count }+ filtered
+find-feed-left-query = { $count ->
+    [one] 1 without every query word
+   *[other] { $count } without every query word
+}
+find-feed-left-links = { $count ->
+    [one] 1 dropped by the link rules
+   *[other] { $count } dropped by the link rules
+}
+find-feed-left-unreadable = { $count ->
+    [one] 1 with no title or link
+   *[other] { $count } with no title or link
+}
+find-feed-left-capped = Item cap reached: the rest was not read
 find-key-locked = The keyring is locked, so this feed's key could not be read.
 find-show-weak = { $count ->
     [one] Show 1 weak match
@@ -1364,6 +1379,11 @@ now-playing-pause = Pause
 now-playing-next = Next episode
 now-playing-stop = Stop
 now-playing-small-window = Small window
+now-playing-mute = Mute
+now-playing-unmute = Unmute
+now-playing-volume = Volume
+now-playing-fullscreen = Fullscreen
+now-playing-leave-fullscreen = Exit fullscreen
 mini-player = Mini player
 mini-player-expand = Expand
 mini-player-close = Close
@@ -1470,3 +1490,4 @@ now-playing-keep-ask = Keep this episode in your library?
 now-playing-keep-no = No
 migrate-former-running = { $former } is still running. Close { $former }, then start { -app-name } again.
 migrate-failed = { -app-name } could not move your data from { $former }: { $error }. Nothing was deleted. Start { -app-name } again to retry.
+migrate-another-start = Another { -app-name } is still moving your data from { $former }. Start { -app-name } again in a moment.

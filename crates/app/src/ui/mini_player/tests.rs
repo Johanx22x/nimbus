@@ -11,7 +11,8 @@ use gpui::{
 };
 use player::{Call, Control, FakePlayer, Player as _, Snapshot};
 
-use super::{MIN_WIDTH, MiniPlayer, Mode, Placement, STRIP_BELOW, TestSurface, WIDTH, placement};
+use super::{MIN_WIDTH, MiniPlayer, Mode, Placement, STRIP_BELOW, WIDTH, placement};
+use crate::in_window::TestSurface;
 use crate::{
     i18n::I18n,
     images::ImageCache,
@@ -235,11 +236,22 @@ fn the_bars_button_shrinks_the_video_and_brings_it_back(cx: &mut TestAppContext)
     let stats = shell.surface.stats();
     assert!(stats.placed > placed, "the subsurface goes to the box");
     assert_eq!(stats.restacked, 1, "above GPUI's surface");
-    // The bar stays, under the box, and the page keeps all its room: the
-    // box floats over it.
+    // The bar stays, under the box, and the page keeps all its room down
+    // to the bar: the box floats over it. (In the full view the bar
+    // floats over the video instead, so the area reached the window's
+    // foot there.)
     let (video, bar) = (bounds(cx, "mini-player"), bounds(cx, "now-playing"));
     assert!(video.bottom() <= bar.top(), "{video:?} {bar:?}");
-    assert_eq!(bounds(cx, "screen-area"), page, "the page is not shortened");
+    let area = bounds(cx, "screen-area");
+    assert_eq!(
+        (area.origin, area.size.width),
+        (page.origin, page.size.width),
+        "the page is not narrowed or moved"
+    );
+    assert!(
+        (area.bottom() - bar.top()).abs() < px(0.5),
+        "the page reaches the bar: {area:?} {bar:?}"
+    );
     let controls = bounds(cx, "mini-player-controls");
     assert!(
         controls.top() >= video.bottom(),
@@ -357,6 +369,59 @@ fn the_box_keeps_its_corner_as_the_window_resizes(cx: &mut TestAppContext) {
     for width in [1280.0, 2560.0, 900.0, 480.0, 360.0, 1280.0] {
         check(cx, width);
     }
+}
+
+/// In the box the video's keys still drive the player and the bar never
+/// hides; fullscreen, from the box, expands the video first, and the box
+/// again leaves the fullscreen the video asked for.
+#[gpui::test]
+fn in_the_box_the_keys_work_and_fullscreen_expands(cx: &mut TestAppContext) {
+    let (shell, cx) = shell(1280.0, true, cx);
+    report(&shell, true, cx);
+    click(cx, "now-playing-small");
+    assert!(mini_shown(cx));
+    let full = |cx: &mut VisualTestContext| cx.update(|window, _| window.is_fullscreen());
+    cx.simulate_keystrokes("space m");
+    draw(cx);
+    let controls: Vec<_> = shell
+        .player
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Control(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        controls,
+        vec![Control::TogglePause, Control::Mute(true)],
+        "the keys reach the player from the box"
+    );
+    cx.executor()
+        .advance_clock(crate::ui::video_controls::HIDE_AFTER * 3);
+    draw(cx);
+    assert!(
+        !root(cx).read_with(cx, |r, _| r.video_bar_hidden()),
+        "the bar never hides under the box"
+    );
+    // The bar's order: audio, subtitles, volume, Stop, mini, fullscreen.
+    let order = [
+        "now-playing-mute",
+        "now-playing-stop",
+        "now-playing-small",
+        "now-playing-fullscreen",
+    ];
+    let xs: Vec<_> = order.iter().map(|s| bounds(cx, s).left()).collect();
+    assert!(xs.is_sorted(), "{order:?}: {xs:?}");
+    cx.simulate_keystrokes("f");
+    draw(cx);
+    assert!(!mini_shown(cx), "expanded");
+    assert!(full(cx), "and fullscreen");
+    click(cx, "now-playing-small");
+    assert!(mini_shown(cx));
+    assert!(!full(cx), "the box leaves the video's fullscreen");
+    click(cx, "now-playing-fullscreen");
+    assert!(!mini_shown(cx) && full(cx), "the bar's button too");
 }
 
 /// Where the subsurface is now: shown in the box, above, or hidden.

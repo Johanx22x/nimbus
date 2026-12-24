@@ -941,3 +941,34 @@ mod properties {
         }
     }
 }
+
+#[test]
+fn disc_volumes_are_not_episodes() {
+    for (name, volumes) in [
+        ("[Example Subs] Example Show - Volume 1-3 (BD 720p)", (1, 3)),
+        ("[Example Subs] Example Show Vol.2 [BD 1080p]", (2, 2)),
+        ("[Example Subs] Example Show Vol. 1 - 4 (BD 1080p)", (1, 4)),
+        ("[Example Subs] Example Show Vols 4-6 (DVD)", (4, 6)),
+        ("[Example Subs] Example Show [Volume 5] (BD)", (5, 5)),
+    ] {
+        let r = parse(name);
+        assert_eq!(r.title.as_deref(), Some("Example Show"), "{name}");
+        assert_eq!(r.volumes, Some(volumes), "{name}");
+        assert_eq!(r.episodes, None, "{name}");
+    }
+    // A volume beside an episode number leaves the episode alone.
+    let r = parse("[Example Subs] Example Show Vol.2 - 05 [1080p]");
+    assert_eq!(r.volumes, Some((2, 2)));
+    assert_eq!(
+        r.episodes.map(|p| p.range.start),
+        Some(parser::manga::Number::whole(5))
+    );
+    // `Volume` with no number, or a word that only starts like it, is
+    // part of the title.
+    let r = parse("[Example Subs] Example Volume Club - 03 [1080p]");
+    assert_eq!(r.title.as_deref(), Some("Example Volume Club"));
+    assert_eq!(r.volumes, None);
+    let r = parse("[Example Subs] Voltage Example - 03 [1080p]");
+    assert_eq!(r.title.as_deref(), Some("Voltage Example"));
+    assert_eq!(r.volumes, None);
+}

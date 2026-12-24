@@ -7,8 +7,8 @@
 use domain::episode::Season;
 use parser::anime::{self, AnimeRelease, Kind};
 use parser::episode_match::{
-    Chain, ChainSeason, Confidence, Coverage, EntryKind, EpisodeMatch, ExtraKind, Reason, Target,
-    match_release,
+    Chain, ChainSeason, Confidence, Coverage, EntryKind, EpisodeMatch, ExtraKind, Listing,
+    PACK_BYTES_PER_EPISODE, Reason, Target, match_listed, match_release,
 };
 use parser::manga::{Confidence as Parsed, Number, NumberRange, Parsed as NumberParsed};
 
@@ -1295,5 +1295,174 @@ mod split_seasons {
         );
         assert_eq!(m.confidence(), Confidence::Exact, "{m:?}");
         assert_eq!(spans(&m), one(2, Some(2), "12"));
+    }
+}
+
+/// One finished season of 26, id 1: a single-season show.
+fn one_season() -> Chain<u32> {
+    chain(&[(1, Some(26), true)])
+}
+
+/// `name` matched as a release a feed lists, of `size` bytes.
+fn listed(
+    name: &str,
+    target: &Target<u32>,
+    chain: &Chain<u32>,
+    size: Option<u64>,
+) -> EpisodeMatch<u32> {
+    match_listed(&anime::parse(name), target, chain, Listing { size })
+}
+
+/// Whether `m` is the whole-season pack `range` of entry `entry`.
+fn is_pack(m: &EpisodeMatch<u32>, entry: u32, season: u32, range: &str) -> bool {
+    m.confidence() == Confidence::Likely
+        && has(m, Reason::UnnumberedPack)
+        && spans(m) == one(entry, Some(season), range)
+}
+
+/// A pack of `PACK_BYTES_PER_EPISODE` per episode of 26.
+const PACK_OF_26: u64 = 26 * PACK_BYTES_PER_EPISODE;
+
+#[test]
+fn an_unnumbered_listed_release_with_tags_is_a_whole_season_pack() {
+    let target = series(1, Some(26));
+    for name in [
+        "[Example Subs] Example Show (BD 1080p)",
+        "[Example Subs] Example Show [1080p]",
+        "[Example Subs] Example Show [HEVC]",
+        "[Example Subs] Example Show (DVD)",
+        "[Example Subs] Example Show [WEB-DL]",
+    ] {
+        let m = listed(name, &target, &one_season(), None);
+        assert!(is_pack(&m, 1, 1, "1-26"), "{name}: {m:?}");
+        assert!(m.confidence() < Confidence::Exact);
+    }
+    // The same name as a file inside a release is never a pack.
+    let m = run(
+        "[Example Subs] Example Show (BD 1080p)",
+        &target,
+        &one_season(),
+    );
+    assert_eq!(m.confidence(), Confidence::NoMatch);
+    assert!(has(&m, Reason::NoNumber));
+}
+
+#[test]
+fn an_untagged_unnumbered_release_is_a_pack_only_by_its_size() {
+    let target = series(1, Some(26));
+    let name = "[Example Subs] Example Show";
+    let m = listed(name, &target, &one_season(), Some(PACK_OF_26));
+    assert!(is_pack(&m, 1, 1, "1-26"), "{m:?}");
+    for size in [None, Some(PACK_OF_26 - 1), Some(1_200_000_000)] {
+        let m = listed(name, &target, &one_season(), size);
+        assert_eq!(m.confidence(), Confidence::NoMatch, "{size:?}");
+        assert!(has(&m, Reason::NoNumber), "{size:?}");
+    }
+}
+
+#[test]
+fn kind_words_keep_an_unnumbered_release_out_of_the_season() {
+    let target = series(1, Some(26));
+    for name in [
+        "[Example Subs] Example Show Movie (BD 1080p)",
+        "[Example Subs] Example Show The Movie (BD 1080p)",
+        "[Example Subs] Example Show OVA (BD 1080p)",
+        "[Example Subs] Example Show Special (BD 1080p)",
+        "[Example Subs] Example Show SP (BD 1080p)",
+        "[Example Subs] Example Show Recap (BD 1080p)",
+        "[Example Subs] Example Show NCOP (BD 1080p)",
+        "[Example Subs] Example Show NCED (BD 1080p)",
+        "[Example Subs] Example Show PV (BD 1080p)",
+        "[Example Subs] Example Show Trailer (BD 1080p)",
+    ] {
+        let m = listed(name, &target, &one_season(), Some(PACK_OF_26));
+        assert_eq!(m.confidence(), Confidence::NoMatch, "{name}: {m:?}");
+        assert!(!has(&m, Reason::UnnumberedPack), "{name}");
+    }
+}
+
+#[test]
+fn an_unnumbered_film_on_a_film_entry_is_unchanged() {
+    let film = extra_entry(5, EntryKind::Movie, Some(1));
+    let name = "[Example Subs] Example Feature (BD 1080p)";
+    let m = listed(name, &film, &Chain::unknown(), Some(PACK_OF_26));
+    assert_eq!(m, run(name, &film, &Chain::unknown()));
+    assert!(has(&m, Reason::NoNumber));
+}
+
+#[test]
+fn an_unnumbered_pack_needs_a_series_of_several_known_episodes() {
+    let name = "[Example Subs] Example Show (BD 1080p)";
+    // One episode.
+    let m = listed(
+        name,
+        &series(1, Some(1)),
+        &chain(&[(1, Some(1), true)]),
+        None,
+    );
+    assert!(has(&m, Reason::NoNumber), "{m:?}");
+    // An unknown count.
+    let m = listed(name, &series(1, None), &chain(&[(1, None, false)]), None);
+    assert_eq!(m.confidence(), Confidence::NoMatch);
+    assert!(has(&m, Reason::NoNumber), "{m:?}");
+    // No usable chain: the season cannot be told.
+    let m = listed(name, &series(1, Some(26)), &Chain::unknown(), None);
+    assert!(has(&m, Reason::NoNumber), "{m:?}");
+    // A part above 1 is not the whole entry.
+    let m = listed(
+        "[Example Subs] Example Show Part 2 (BD 1080p)",
+        &series(1, Some(26)),
+        &one_season(),
+        None,
+    );
+    assert!(!has(&m, Reason::UnnumberedPack), "{m:?}");
+}
+
+#[test]
+fn an_unnumbered_pack_on_a_longer_chain_needs_a_season_word() {
+    let name = "[Example Subs] Example Show (BD 1080p)";
+    for target in [series(1, Some(24)), series(2, Some(12))] {
+        let m = listed(name, &target, &two_seasons(), None);
+        assert_eq!(m.confidence(), Confidence::NoMatch, "{m:?}");
+        assert!(has(&m, Reason::NoNumber));
+    }
+    let m = listed(
+        "[Example Subs] Example Show S2 (BD 1080p)",
+        &series(2, Some(12)),
+        &two_seasons(),
+        None,
+    );
+    assert!(is_pack(&m, 2, 2, "1-12"), "{m:?}");
+    let m = listed(
+        "[Example Subs] Example Show Season 1 [1080p]",
+        &series(1, Some(24)),
+        &two_seasons(),
+        None,
+    );
+    assert!(is_pack(&m, 1, 1, "1-24"), "{m:?}");
+    // A season off the chain.
+    let m = listed(
+        "[Example Subs] Example Show S3 (BD 1080p)",
+        &series(1, Some(24)),
+        &two_seasons(),
+        None,
+    );
+    assert_eq!(m.confidence(), Confidence::NoMatch);
+}
+
+#[test]
+fn disc_volumes_match_nothing() {
+    let target = series(1, Some(26));
+    for name in [
+        "[Example Subs] Example Show - Volume 1-3 (BD 720p)",
+        "[Example Subs] Example Show Vol.2 [BD 1080p] [Batch]",
+    ] {
+        for m in [
+            run(name, &target, &one_season()),
+            listed(name, &target, &one_season(), Some(PACK_OF_26)),
+        ] {
+            assert_eq!(m.confidence(), Confidence::NoMatch, "{name}: {m:?}");
+            assert_eq!(m.reasons(), [Reason::Volumes], "{name}");
+        }
     }
 }

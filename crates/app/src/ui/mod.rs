@@ -46,6 +46,7 @@ pub mod text_area;
 mod title_language_tests;
 pub mod tracked;
 pub mod video_area;
+pub mod video_controls;
 pub mod work;
 pub mod work_details;
 pub mod work_header;

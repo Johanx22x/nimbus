@@ -853,18 +853,48 @@ fn keep(
     out
 }
 
-/// Whether `title` holds every word of `query`, ignoring case and
-/// punctuation. An empty query matches everything.
+/// Whether `title` holds every word of `query`, both compared as anime
+/// and manga titles are ([`parser::matching::romanise`]): case, width,
+/// accents and punctuation folded, long vowels read as one (`ou`, `oo`,
+/// `oh` and `uu` as `o` and `u`), and a hyphen inside a word either
+/// splitting it or dropped (`Exam-ple` is `exam ple` and `example`), so
+/// `Examplou` meets `Exam-plo`. An empty query matches everything.
 #[must_use]
 pub fn matches_query(title: &str, query: &str) -> bool {
+    let title: std::collections::HashSet<String> = forms(title).into_iter().flatten().collect();
+    forms(query)
+        .iter()
+        .any(|words| words.iter().all(|w| title.contains(w)))
+}
+
+/// The words of `text` respelled, with its in-word hyphens read as
+/// spaces, then dropped.
+fn forms(text: &str) -> [Vec<String>; 2] {
     let words = |s: &str| -> Vec<String> {
-        s.split(|c: char| !c.is_alphanumeric())
+        parser::matching::romanise(s)
+            .split(' ')
             .filter(|w| !w.is_empty())
-            .map(str::to_lowercase)
+            .map(str::to_owned)
             .collect()
     };
-    let title = words(title);
-    words(query).iter().all(|w| title.contains(w))
+    [words(text), words(&joined(text))]
+}
+
+/// `text` with every hyphen between two letters or digits taken out.
+fn joined(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let hyphen = |c: char| matches!(c, '-' | '\u{2010}' | '\u{2011}');
+    chars
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| {
+            !(hyphen(c)
+                && i > 0
+                && chars[i - 1].is_alphanumeric()
+                && chars.get(i + 1).is_some_and(|n| n.is_alphanumeric()))
+        })
+        .map(|(_, &c)| c)
+        .collect()
 }
 
 /// One feed's answer from [`search_all`].
