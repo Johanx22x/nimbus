@@ -5,11 +5,13 @@
 //!
 //! - Unix: the XDG folders, as `directories` gives them for the binary's
 //!   name (`~/.config/nimbus`, `~/.local/share/nimbus`,
-//!   `~/.cache/nimbus`), as before this module.
+//!   `~/.cache/nimbus`), as before this module; the logs under the state
+//!   folder (`~/.local/state/nimbus/logs`), or the local data folder where
+//!   there is none.
 //! - Windows: the settings roam with the user (`%APPDATA%\Nimbus`); the
 //!   database and the caches stay on this machine
-//!   (`%LOCALAPPDATA%\Nimbus\data`, `\cache`), since SQLite files and
-//!   caches should not roam.
+//!   (`%LOCALAPPDATA%\Nimbus\data`, `\cache`, `\logs`), since SQLite
+//!   files, caches and logs should not roam.
 
 use std::path::PathBuf;
 
@@ -22,6 +24,8 @@ pub struct AppDirs {
     pub data: PathBuf,
     /// Caches: covers, the catalog, the stream cache.
     pub cache: PathBuf,
+    /// The log files.
+    pub logs: PathBuf,
 }
 
 impl AppDirs {
@@ -37,6 +41,10 @@ impl AppDirs {
                 config: dirs.config_dir().to_owned(),
                 data: dirs.data_dir().to_owned(),
                 cache: dirs.cache_dir().to_owned(),
+                logs: dirs
+                    .state_dir()
+                    .unwrap_or_else(|| dirs.data_local_dir())
+                    .join("logs"),
             })
         }
         #[cfg(not(unix))]
@@ -48,6 +56,7 @@ impl AppDirs {
                 config: base.config_dir().join(name),
                 data: local.join("data"),
                 cache: local.join("cache"),
+                logs: local.join("logs"),
             })
         }
     }
@@ -65,6 +74,8 @@ mod tests {
         assert_eq!(dirs.config, xdg.config_dir());
         assert_eq!(dirs.data, xdg.data_dir());
         assert_eq!(dirs.cache, xdg.cache_dir());
+        let state = xdg.state_dir().unwrap_or_else(|| xdg.data_local_dir());
+        assert_eq!(dirs.logs, state.join("logs"));
     }
 
     #[cfg(windows)]
@@ -80,6 +91,10 @@ mod tests {
         assert_eq!(
             dirs.cache,
             base.data_local_dir().join("Example App").join("cache")
+        );
+        assert_eq!(
+            dirs.logs,
+            base.data_local_dir().join("Example App").join("logs")
         );
         assert_ne!(
             base.config_dir(),
