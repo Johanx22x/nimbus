@@ -45,7 +45,10 @@ pub struct Colors {
     /// Text on the accent colour (`--on`).
     pub on_accent: Rgba,
     /// A deeper shade of the accent, for decoration only (never under
-    /// text): the far end of the sidebar logo's gradient.
+    /// text): the colour of the logo on light grounds, such as print or a
+    /// white page, where the accent itself is too pale. The app's own
+    /// dark grounds draw the logo in [`Self::accent`], so no view uses
+    /// it today; it stays so the brand colours live in one place.
     pub accent_deep: Rgba,
     /// Done: a read chapter (`--ok`).
     pub success: Rgba,

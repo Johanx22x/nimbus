@@ -1,0 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 The Nimbus contributors -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <path d="M32 12A20 20 0 1 1 14.7 42" fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round"/>
+  <circle cx="32" cy="32" r="7" fill="currentColor"/>
+</svg>
