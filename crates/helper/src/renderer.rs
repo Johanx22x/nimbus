@@ -71,6 +71,9 @@ pub struct Inputs<'a> {
     pub delay: Arc<DelayRequest>,
     /// Wakes the core thread to set it.
     pub waker: Waker,
+    /// Print each full A/V sync window to standard error
+    /// (`TENO_DEBUG_AVSYNC=1`, `main.rs`).
+    pub debug_avsync: bool,
 }
 
 /// `CLOCK_MONOTONIC` now, in nanoseconds.
@@ -215,12 +218,9 @@ pub fn run(inputs: Inputs<'_>) -> End {
         stop,
         delay,
         waker,
+        debug_avsync,
     } = inputs;
-    let mut av = Pacing {
-        sync: AvSync::default(),
-        delay,
-        waker,
-    };
+    let mut av = Pacing::new(delay, waker, debug_avsync);
     let mut gpu = match Gpu::open(node, &core) {
         Ok(gpu) => gpu,
         Err(e) => {
@@ -412,16 +412,34 @@ struct Pacing {
     sync: AvSync,
     delay: Arc<DelayRequest>,
     waker: Waker,
+    /// Report each full window (the debug readout).
+    debug: bool,
 }
 
 impl Pacing {
+    fn new(delay: Arc<DelayRequest>, waker: Waker, debug: bool) -> Self {
+        if debug {
+            // Says the switch got through the sandbox.
+            eprintln!("avsync readout on");
+        }
+        Self {
+            sync: AvSync::default(),
+            delay,
+            waker,
+            debug,
+        }
+    }
+
     /// Frame `sequence` was shown at `time_ns`, or not (`None`): a new
-    /// delay goes to the core thread, which is woken to set it.
-    fn presented(&mut self, sequence: u64, time_ns: Option<u64>) {
-        if let Some(ns) = self.sync.fate(sequence, time_ns, self.delay.applied()) {
+    /// delay goes to the core thread, which is woken to set it. Returns
+    /// the readout's line for a full window, when it is on.
+    fn presented(&mut self, sequence: u64, time_ns: Option<u64>) -> Option<String> {
+        let window = self.sync.fate(sequence, time_ns, self.delay.applied())?;
+        if let Some(ns) = window.ask {
             self.delay.put(ns);
             self.waker.wake();
         }
+        self.debug.then(|| window.to_string())
     }
 }
 
@@ -478,7 +496,11 @@ fn apply(
                 gpu.rc.report_swap();
                 av.sync.sent(sequence, pts_ns, at_ns);
             }
-            Action::Presented { sequence, time_ns } => av.presented(sequence, time_ns),
+            Action::Presented { sequence, time_ns } => {
+                if let Some(line) = av.presented(sequence, time_ns) {
+                    eprintln!("{line}");
+                }
+            }
             Action::Exit => return Err(End::Done),
         }
     }
@@ -526,12 +548,14 @@ mod tests {
             sync: AvSync::default(),
             delay: Arc::clone(&delay),
             waker: mpv.waker(),
+            debug: false,
         };
         let period = WINDOW / 50;
         for seq in 1..=MIN_SAMPLES as u64 {
             let pts = 1_000_000_000 + seq * period;
             av.sync.sent(seq, pts, pts - 1_000_000);
-            av.presented(seq, Some(pts + 30_000_000));
+            // The readout is off.
+            assert_eq!(av.presented(seq, Some(pts + 30_000_000)), None);
             if seq < MIN_SAMPLES as u64 {
                 assert!(!delay.pending(), "{seq}");
             }
@@ -541,14 +565,24 @@ mod tests {
         let waited = Instant::now();
         let _ = mpv.wait_event(Some(Duration::from_secs(5)));
         assert!(waited.elapsed() < Duration::from_secs(2), "not woken");
-        // Once mpv has it, the same lateness asks for nothing more.
+        // Once mpv has it, the same lateness asks for nothing more; with
+        // the readout on, the window is reported once, when full.
         delay.confirm(30_000_000);
+        av.debug = true;
+        let mut lines = Vec::new();
         for seq in 1..=MIN_SAMPLES as u64 {
             let pts = 10_000_000_000 + seq * period;
             av.sync.sent(seq, pts, pts - 1_000_000);
-            av.presented(seq, Some(pts + 30_000_000));
+            lines.extend(av.presented(seq, Some(pts + 30_000_000)));
         }
         assert!(!delay.pending());
+        assert_eq!(
+            lines,
+            [
+                "avsync window: n=60 span=2.36s presented-target median=+30.00ms \
+              p10=+30.00ms p90=+30.00ms audio-delay=+30.00ms (kept)"
+            ]
+        );
     }
 
     fn incoming(teno: &TenoEnd, messages: &[ToHelper]) {

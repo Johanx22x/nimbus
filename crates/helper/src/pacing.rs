@@ -113,14 +113,14 @@ impl AvSync {
     }
 
     /// Frame `sequence` was shown at `time_ns`, or not at all (`None`).
-    /// Returns the audio delay in nanoseconds to ask for, when a full
-    /// window's median is more than [`HYSTERESIS`] from `applied`, the
-    /// delay mpv has now.
+    /// Returns the window it completed, if it did: with the audio delay
+    /// in nanoseconds to ask for ([`Window::ask`]) when the median is
+    /// more than [`HYSTERESIS`] from `applied`, the delay mpv has now.
     ///
     /// A presentation earlier than the frame's send is an older pool's
     /// frame of the same sequence (a report that crossed the pool reset)
     /// and is ignored.
-    pub fn fate(&mut self, sequence: u64, time_ns: Option<u64>, applied: i64) -> Option<i64> {
+    pub fn fate(&mut self, sequence: u64, time_ns: Option<u64>, applied: i64) -> Option<Window> {
         let at = self.sent.iter().position(|s| s.sequence == sequence)?;
         // Only this frame: an earlier one's report may still come.
         let sent = self.sent.remove(at)?;
@@ -136,8 +136,62 @@ impl AvSync {
         }
         let mut values: Vec<i64> = self.late.drain(..).map(|l| l.1).collect();
         values.sort_unstable();
-        let median = values[values.len() / 2].clamp(MIN_DELAY, MAX_DELAY);
-        (median.abs_diff(applied) > HYSTERESIS.unsigned_abs()).then_some(median)
+        let at = |q: usize| values[(values.len() - 1) * q / 100];
+        let median = values[values.len() / 2];
+        let clamped = median.clamp(MIN_DELAY, MAX_DELAY);
+        Some(Window {
+            count: values.len(),
+            span_ns: time_ns.saturating_sub(first),
+            median_ns: median,
+            p10_ns: at(10),
+            p90_ns: at(90),
+            applied_ns: applied,
+            ask: (clamped.abs_diff(applied) > HYSTERESIS.unsigned_abs()).then_some(clamped),
+        })
+    }
+}
+
+/// A full window of presentations: how late the compositor showed the
+/// frames (presented minus target), and what came of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    /// Presentations in it.
+    pub count: usize,
+    /// From its first presentation to its last.
+    pub span_ns: u64,
+    /// The median lateness, before the bounds.
+    pub median_ns: i64,
+    /// The 10th percentile.
+    pub p10_ns: i64,
+    /// The 90th percentile.
+    pub p90_ns: i64,
+    /// The delay mpv had.
+    pub applied_ns: i64,
+    /// The delay to ask for, if it should change.
+    pub ask: Option<i64>,
+}
+
+impl std::fmt::Display for Window {
+    /// The debug readout's line (`TENO_DEBUG_AVSYNC=1`, `main.rs`).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[expect(clippy::cast_precision_loss, reason = "milliseconds for a log line")]
+        let ms = |ns: i64| ns as f64 / 1e6;
+        #[expect(clippy::cast_precision_loss, reason = "seconds for a log line")]
+        let span = self.span_ns as f64 / 1e9;
+        write!(
+            f,
+            "avsync window: n={} span={span:.2}s presented-target median={:+.2}ms \
+             p10={:+.2}ms p90={:+.2}ms audio-delay={:+.2}ms",
+            self.count,
+            ms(self.median_ns),
+            ms(self.p10_ns),
+            ms(self.p90_ns),
+            ms(self.applied_ns),
+        )?;
+        match self.ask {
+            Some(ns) => write!(f, " -> {:+.2}ms", ms(ns)),
+            None => write!(f, " (kept)"),
+        }
     }
 }
 
@@ -229,7 +283,10 @@ mod tests {
 
     impl Rig {
         fn fate(&mut self, sequence: u64, time_ns: Option<u64>) -> Option<i64> {
-            let asked = self.av.fate(sequence, time_ns, self.applied);
+            let asked = self
+                .av
+                .fate(sequence, time_ns, self.applied)
+                .and_then(|w| w.ask);
             if let Some(ns) = asked {
                 self.applied = ns;
             }
@@ -272,7 +329,7 @@ mod tests {
                 let pts = 1_000 * MS + seq * 41 * MS;
                 av.sent(seq, pts, pts - MS);
                 // Never applied: mpv still has 0.
-                asked.extend(av.fate(seq, Some(pts + 25 * MS), 0));
+                asked.extend(av.fate(seq, Some(pts + 25 * MS), 0).and_then(|w| w.ask));
             }
         }
         assert_eq!(asked, [25 * MS_I, 25 * MS_I]);
@@ -424,6 +481,41 @@ mod tests {
         assert_eq!(r.applied(), 25_300_000);
         // Nothing asked: nothing set.
         r.apply(|_| -> Result<(), ()> { panic!("nothing to set") });
+    }
+
+    #[test]
+    fn a_full_window_reports_its_spread_and_what_came_of_it() {
+        let mut av = AvSync::default();
+        let mut windows = Vec::new();
+        // 100 frames at 25 ms, late by 1..=100 ms, mpv at 5 ms.
+        for i in 0..100u64 {
+            let pts = 1_000 * MS + i * 25 * MS;
+            av.sent(i + 1, pts, pts - MS);
+            windows.extend(av.fate(i + 1, Some(pts + (i + 1) * MS), 5 * MS_I));
+        }
+        // The window filled at the 78th (2 s from the first).
+        let [w] = windows.as_slice() else {
+            panic!("{windows:?}");
+        };
+        assert_eq!(
+            *w,
+            Window {
+                count: 78,
+                span_ns: 2_002 * MS,
+                median_ns: 40 * MS_I,
+                p10_ns: 8 * MS_I,
+                p90_ns: 70 * MS_I,
+                applied_ns: 5 * MS_I,
+                ask: Some(40 * MS_I),
+            }
+        );
+        assert_eq!(
+            w.to_string(),
+            "avsync window: n=78 span=2.00s presented-target median=+40.00ms \
+             p10=+8.00ms p90=+70.00ms audio-delay=+5.00ms -> +40.00ms"
+        );
+        let kept = Window { ask: None, ..*w };
+        assert!(kept.to_string().ends_with("audio-delay=+5.00ms (kept)"));
     }
 
     #[test]

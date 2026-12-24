@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use super::env::for_helper_never;
-use super::{Dirs, environment};
+use super::{Dirs, STDERR_LINE, STDERR_LINES, debug_avsync, environment, forward_stderr};
 
 fn vars(list: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
     list.iter()
@@ -78,6 +78,53 @@ fn the_helper_gets_its_own_folders_and_nothing_of_the_session() {
         !got.iter()
             .any(|(k, _)| k.to_string_lossy().starts_with("PIPEWIRE"))
     );
+}
+
+#[test]
+fn the_avsync_readout_switch_reaches_the_helper_and_turns_on_its_stderr() {
+    let dirs = Dirs::in_run_dir(Path::new("/run/user/1000/teno/player/r"));
+    let given = vars(&[("TENO_DEBUG_AVSYNC", "1"), ("TENO_OTHER", "1")]);
+    let got = environment(&given, &dirs, None);
+    assert!(
+        got.iter()
+            .any(|(k, v)| k == "TENO_DEBUG_AVSYNC" && v == "1")
+    );
+    assert!(!got.iter().any(|(k, _)| k == "TENO_OTHER"));
+    // Only `1` turns the stderr pipe on.
+    assert!(debug_avsync(&given));
+    for off in [
+        &[][..],
+        &[("TENO_DEBUG_AVSYNC", "0")],
+        &[("TENO_DEBUG_AVSYNC", "yes")],
+    ] {
+        assert!(!debug_avsync(&vars(off)), "{off:?}");
+    }
+}
+
+fn forwarded(input: &[u8]) -> Vec<String> {
+    let mut lines = Vec::new();
+    forward_stderr(input, |l| lines.push(l.to_owned()));
+    lines
+}
+
+#[test]
+fn the_helpers_stderr_is_logged_line_by_line_and_made_safe() {
+    assert_eq!(forwarded(b"one\ntwo\n\nlast"), ["one", "two", "", "last"]);
+    // Control characters (a terminal's escapes) and invalid UTF-8.
+    assert_eq!(
+        forwarded(b"a\x1b[2Jb\tc\r\n\xff\n"),
+        ["a?[2Jb\tc?", "\u{fffd}"]
+    );
+    // A long line is cut, and its rest is not taken for another line.
+    let mut long = vec![b'x'; STDERR_LINE * 20];
+    long.extend_from_slice(b"\nnext\n");
+    let got = forwarded(&long);
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].len(), STDERR_LINE);
+    assert_eq!(got[1], "next");
+    // At most so many lines; the rest is read and dropped.
+    let many = "l\n".repeat(STDERR_LINES + 5);
+    assert_eq!(forwarded(many.as_bytes()).len(), STDERR_LINES);
 }
 
 #[test]

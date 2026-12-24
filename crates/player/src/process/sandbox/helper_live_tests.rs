@@ -288,6 +288,7 @@ impl HelperWorld {
             ),
             ("PULSE_SERVER", b.runtime.join("pulse/native").as_os_str()),
             ("LANG", "C.UTF-8".as_ref()),
+            ("TENO_DEBUG_AVSYNC", "1".as_ref()),
         ]
         .into_iter()
         .map(|(k, v)| (k.into(), v.to_owned()))
@@ -390,6 +391,8 @@ fn check_env(world: &HelperWorld, seen: &Seen) {
             world.base.runtime.join("pipewire-0").display().to_string(),
         ),
         ("LANG", "C.UTF-8".to_owned()),
+        // The readout's switch passes through either sandbox.
+        ("TENO_DEBUG_AVSYNC", "1".to_owned()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
