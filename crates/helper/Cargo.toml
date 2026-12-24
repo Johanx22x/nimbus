@@ -21,7 +21,7 @@ render = { path = "../render" }
 # Polling the frame socket, the update signal and the fence together;
 # moving the frame socket off standard output (`dup2`); checking its
 # socket type. Already in the tree.
-rustix = { version = "1", default-features = false, features = ["event", "net", "std", "stdio"] }
+rustix = { version = "1", default-features = false, features = ["event", "net", "std", "stdio", "time"] }
 
 [dev-dependencies]
 # The player's events, waited on with a deadline.

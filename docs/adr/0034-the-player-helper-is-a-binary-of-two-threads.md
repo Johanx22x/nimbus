@@ -81,7 +81,8 @@ Rejected:
 
 - **The core thread** (main) owns the `Mpv` handle and waits on its
   events. `MPV_EVENT_SHUTDOWN` (the IPC socket closed, or `quit`) ends
-  the helper.
+  the helper. It also sets `audio-delay` when the render thread's A/V
+  sync asks it to (below): the render thread calls no property.
 - **The render thread** owns EGL, the render context and the pool. It
   polls together:
   - the frame socket;
@@ -99,7 +100,7 @@ the core's events would then wait behind rendering, failing criterion 3.
 
 ### The fence is waited on in the helper
 
-Version 1 of the protocol carries no fence fd. The helper sends
+The protocol carries no fence fd. The helper sends
 FrameReady only once the frame's native fence has signalled, and polls
 it with the other fds, so the thread never blocks on it. Teno then
 applies S5b's readiness check: it polls the dmabuf for POLLIN
@@ -110,13 +111,32 @@ the importer can use it.
 ### Pool, pacing and releases
 
 - **Four slots**, as S5b settled on.
-- **Pacing:** `block_for_target_time` paces rendering for now, and
-  FrameReady's `pts` is 0 ("as soon as possible"). Proper pacing
-  belongs to spike S5e.
+- **Pacing** (spike S5e, `docs/spikes/s5e.md`):
+  `block_for_target_time` paces rendering. FrameReady's `pts` is the
+  frame's target time from `MPV_RENDER_PARAM_NEXT_FRAME_INFO`, converted
+  from mpv's clock to `CLOCK_MONOTONIC` with one offset taken at start
+  (mpv's clock is `CLOCK_MONOTONIC` from its own origin). mpv 0.42 gives
+  that target in nanoseconds, not the microseconds `render.h` says;
+  the render crate's GPU tests pin it. The duration stays 0: the render
+  API has none.
+- **A/V sync:** Teno reports each frame's presentation
+  (FramePresented, protocol version 2). The render thread's `AvSync`
+  (`crates/helper/src/pacing.rs`) takes the median of presented minus
+  `pts` over at least 60 presentations and 2 s, and when it moves by
+  more than 8 ms, hands it to the core thread as `audio-delay` (bounded
+  to −100..500 ms). S5e measured the picture 9 ms late on a 160 Hz
+  output and 25 ms on a 61 Hz one without it, and about 0 ms with it.
+  `audio-delay` is the helper's: a user A/V offset, if Teno ever offers
+  one, must come to the helper as a term to add.
 - **Releases:** a release frees a slot only when its sequence matches
   the frame last sent in that slot. Unknown and stale releases are
   ignored.
-- **Swaps:** `report_swap` is called after each send.
+- **Swaps:** `report_swap` is called after each send, not at the
+  presentation. S5e measured the presentation-time swap halving the
+  frame rate (60 fps played at 30) once the presentation took two
+  refreshes: libmpv's flip waits for one more swap after each draw, so
+  the next frame was always late. It is what display-sync modes need,
+  so those stay off (`video-sync=audio`, mpv's default).
 
 ### Teno waits for the helper's hello
 
@@ -244,7 +264,11 @@ test job also builds the app and checks that its `NEEDED` entries
 ## What would reopen it
 
 - A frame-protocol version with a fence fd: the helper stops waiting.
-- S5e's pacing: `pts` and `block_for_target_time` change.
+- The real desktop measuring a presentation latency below one
+  refresh: display-sync with the swap at the presentation could then
+  be tried again (the refresh is already in FramePresented).
+- A user A/V offset in Teno: it must be added to the helper's
+  `audio-delay`, not set over IPC beside it.
 - A helper that can fail per file rather than per machine: a failure
   that "repeats" would then cost too much.
 - A sandbox for the helper without a PID namespace and without

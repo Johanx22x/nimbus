@@ -125,13 +125,22 @@ for each kind.
     device: the feedback's main-device tranches intersected with the
     allow-list, so exactly what the validator accepts;
   - frame released, echoing the frame's sequence;
-  - shutdown.
+  - shutdown;
+  - frame presented (version 2, spike S5e): the frame's slot and
+    sequence and its fate, which is one of:
+    - presented, with the time on `CLOCK_MONOTONIC` and the refresh;
+    - discarded;
+    - not shown.
+
+    There is one per accepted frame of the current pool, for the
+    helper's A/V sync.
 - **The helper to Teno**:
   - hello, with the version picked and the pool size (1 to 4);
   - frame ready, with one fd per plane: slot, size, fourcc, one
     modifier, up to four planes as {offset, stride}, the presentation
-    time and duration S5e will need, and a sequence (u64, increasing
-    from frame to frame within a pool);
+    time (mpv's target time on `CLOCK_MONOTONIC` since version 2), a
+    duration (0, unknown) and a sequence (u64, increasing from frame
+    to frame within a pool);
   - pool reset, acknowledging a size serial;
   - errors, with a code from a closed list.
 
@@ -243,6 +252,9 @@ keep writing to.
   pool, and a release frees the slot only when its sequence is that of
   the frame the slot holds: a late duplicate release is stale and
   frees nothing (agreed with the render crate's review, PR #62);
+- one frame-presented report per accepted frame of the current pool,
+  in sequence order per slot: a second report, an older pool's frame or
+  a frame the slot never had sends nothing (`Session::presented`);
 - more than 8 rejects within a second end the session.
 
 ### The importer's rules (for the code that uses this crate)
@@ -257,6 +269,10 @@ keep writing to.
 - Drop frames that are no longer current (`Session::is_current`).
 - A `Reject` drops the frame and frees the slot. Repeated rejects end
   the session.
+- Report every frame's `wp_presentation` feedback through its
+  `FramePresentation` (`player::frames`): presented (time on
+  `CLOCK_MONOTONIC`, the refresh), discarded, or dropped for a frame
+  never committed.
 
 ### The channel
 
@@ -317,6 +333,20 @@ keep writing to.
 - A target GPU whose buffers use a modifier off the allow-list.
 
 ## Implementation notes
+
+- 2026-12-23, version 2 (spike S5e, `docs/spikes/s5e.md`):
+  - FramePresented (0x0006, 48 bytes: slot, fate, sequence, time,
+    refresh, reserved). Only a presented frame may carry a time and a
+    refresh; any other fate with either set is a parse error, like an
+    unknown fate.
+  - FrameReady's `pts_ns` carries mpv's target time on
+    `CLOCK_MONOTONIC`; still only a hint, clamped as before.
+  - Version 1 is no longer spoken (`choose_version` picks 2 or
+    nothing): Teno and the helper ship from one tree.
+  - Rejected: putting the fate in FrameReleased. The compositor
+    releases a buffer when the next one replaces it, after its
+    presentation, and a release that waited for the feedback would hold
+    the slot longer.
 
 - 2026-12-23 (`crates/frame`):
   - unit tests for every parse error and every reject reason, at each

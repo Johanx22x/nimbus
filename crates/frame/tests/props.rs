@@ -22,8 +22,8 @@ use frame::validate::{
 };
 use frame::wire::{MAX_FORMATS, MAX_MESSAGE_LEN, MAX_PLANES};
 use frame::{
-    ErrorCode, FdFacts, Feedback, FileId, FormatList, FormatPair, FrameReady, Plane, ReceivedFd,
-    Request, Size, ToHelper, ToTeno, Tranche, ValidatedFrame, validate,
+    ErrorCode, Fate, FdFacts, Feedback, FileId, FormatList, FormatPair, FrameReady, Plane,
+    ReceivedFd, Request, Size, ToHelper, ToTeno, Tranche, ValidatedFrame, validate,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
@@ -313,6 +313,23 @@ fn to_helper() -> impl Strategy<Value = ToHelper> {
         (any::<u32>(), any::<u64>())
             .prop_map(|(slot, sequence)| ToHelper::FrameReleased { slot, sequence }),
         Just(ToHelper::Shutdown),
+        (
+            any::<u32>(),
+            any::<u64>(),
+            prop_oneof![
+                (any::<u64>(), any::<u32>()).prop_map(|(time_ns, refresh_ns)| Fate::Presented {
+                    time_ns,
+                    refresh_ns
+                }),
+                Just(Fate::Discarded),
+                Just(Fate::NotShown),
+            ]
+        )
+            .prop_map(|(slot, sequence, fate)| ToHelper::FramePresented {
+                slot,
+                sequence,
+                fate
+            }),
     ]
 }
 
