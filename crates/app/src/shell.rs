@@ -66,6 +66,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", CloseReading, None),
     ];
     bindings.extend(crate::reader_view::key_bindings());
+    bindings.extend(crate::ui::video_controls::key_bindings());
     bindings.extend(crate::ui::focus_key_bindings());
     bindings
 }

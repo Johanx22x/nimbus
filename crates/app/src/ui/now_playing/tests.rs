@@ -1987,3 +1987,6 @@ fn change_follows_the_entry_recorded_for_the_video(cx: &mut TestAppContext) {
     assert_eq!(open.remote.map(|k| k.id), Some(tracker::RemoteId(2)));
     assert_eq!(open.title, "Example Anime Second Season");
 }
+
+#[path = "tests/video.rs"]
+mod video;

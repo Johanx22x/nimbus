@@ -110,11 +110,17 @@ pub enum Icon {
     More,
     /// Something is on its way.
     Loading,
+    /// The sound, to mute.
+    Volume,
+    /// Muted.
+    Muted,
+    /// Out of fullscreen.
+    Minimize,
 }
 
 impl Icon {
     /// Every icon, for the asset table and its tests.
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 50] = [
         Self::Home,
         Self::Library,
         Self::Discover,
@@ -162,6 +168,9 @@ impl Icon {
         Self::Audio,
         Self::More,
         Self::Loading,
+        Self::Volume,
+        Self::Muted,
+        Self::Minimize,
     ];
 
     /// The asset path GPUI loads it from.
@@ -215,6 +224,9 @@ impl Icon {
             Self::Audio => "icons/audio-lines.svg",
             Self::More => "icons/ellipsis.svg",
             Self::Loading => "icons/loader-circle.svg",
+            Self::Volume => "icons/volume-2.svg",
+            Self::Muted => "icons/volume-x.svg",
+            Self::Minimize => "icons/minimize.svg",
         }
     }
 
@@ -274,6 +286,9 @@ impl Icon {
             Self::Audio => file!("audio-lines"),
             Self::More => file!("ellipsis"),
             Self::Loading => file!("loader-circle"),
+            Self::Volume => file!("volume-2"),
+            Self::Muted => file!("volume-x"),
+            Self::Minimize => file!("minimize"),
         }
     }
 }
