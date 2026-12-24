@@ -260,7 +260,7 @@ impl Session {
         let roots = RootSet::open(&config.roots)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("teno-engine")
+            .thread_name("nimbus-engine")
             .enable_all()
             .build()
             .map_err(|e| EngineError::Io("start the engine runtime", e.kind()))?;

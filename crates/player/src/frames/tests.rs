@@ -126,7 +126,7 @@ fn the_session_starts_with_hello_then_formats_and_size() {
 }
 
 #[test]
-fn a_hello_teno_does_not_speak_ends_the_session() {
+fn a_hello_the_app_does_not_speak_ends_the_session() {
     let cases = [
         (
             ToApp::Hello {

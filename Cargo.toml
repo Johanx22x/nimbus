@@ -14,7 +14,7 @@ version = "0.0.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/Johanx22x/teno"
+repository = "https://github.com/Johanx22x/nimbus"
 # No crate is published: the product name lives in one place (ADR 0003),
 # and unpublished crates keep renaming cheap.
 publish = false

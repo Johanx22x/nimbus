@@ -29,7 +29,10 @@ pub const WAIT: Duration = Duration::from_secs(10);
 pub fn private_dir() -> tempfile::TempDir {
     // Not hidden (`.tmp…`): the sandbox never grants beside a file in a
     // hidden folder, nor screenshots there.
-    let dir = tempfile::Builder::new().prefix("teno-").tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("nimbus-")
+        .tempdir()
+        .unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     dir
 }

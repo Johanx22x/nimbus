@@ -167,7 +167,7 @@ fn no_wire_trace() -> tracing_subscriber::filter::FilterFn<impl Fn(&tracing::Met
 /// information, by default), never the HTTP wire traces nor anything
 /// the download engine logs. The player helper's own lines
 /// (`player::helper`) show by default too: there are none unless
-/// `TENO_DEBUG_AVSYNC=1` asks for its A/V sync readout.
+/// `NIMBUS_DEBUG_AVSYNC=1` asks for its A/V sync readout.
 fn init_logging() {
     use tracing_subscriber::util::SubscriberInitExt as _;
     subscriber(

@@ -83,7 +83,7 @@ use sha2::{Digest as _, Sha256};
 use crate::metainfo::Metainfo;
 
 /// First line of a record.
-const HEADER: &str = "teno-engine-verified 1";
+const HEADER: &str = "teno-engine-verified 1"; // Format tag: keeps the former name (ADR 0036).
 
 /// Largest record read back: a torrent of 10,000 files and a million
 /// pieces fits.
@@ -621,7 +621,7 @@ mod tests {
         let other = metainfo(5001, 3 * PIECE);
         assert_eq!(trusted(text.as_bytes(), &other, &s.folder), None, "hash");
         let edits: Vec<Edit> = vec![
-            Box::new(|l| l[0] = "teno-engine-verified 2".into()),
+            Box::new(|l| l[0] = HEADER.replace(" 1", " 2")),
             Box::new(|l| l[2] = "pieces 5".into()),
             Box::new(|l| l[3] = "bits f8".into()),
             Box::new(|l| l[3] = "bits f000".into()),
@@ -728,5 +728,12 @@ mod tests {
         assert_eq!(unhex("abc"), None);
         assert_eq!(unhex("zz"), None);
         assert_eq!(unhex("AB"), None);
+    }
+
+    /// The tags in files written before the rename (ADR 0036): changing
+    /// one makes every existing file unreadable.
+    #[test]
+    fn the_format_tags_keep_the_former_name() {
+        assert_eq!(HEADER, "teno-engine-verified 1"); // Format tag: keeps the former name (ADR 0036).
     }
 }

@@ -25,7 +25,7 @@
 //!   the descriptors `std` hands a child without `unsafe` code.
 //! - **No protocol here**: the sockets are handed to the caller as they
 //!   are (`HelperMpv` speaks both).
-//! - **Standard error** goes nowhere, unless `TENO_DEBUG_AVSYNC=1` is in
+//! - **Standard error** goes nowhere, unless `NIMBUS_DEBUG_AVSYNC=1` is in
 //!   Teno's environment: the helper then gets that variable and prints
 //!   its A/V sync readout (S5e), and Teno reads its standard error into
 //!   its own log, at `info` under the target `player::helper`. The lines

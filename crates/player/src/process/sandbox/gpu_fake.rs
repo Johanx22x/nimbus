@@ -24,7 +24,7 @@ pub(crate) struct Tree {
 impl Tree {
     pub(crate) fn new() -> Self {
         let dir = tempfile::Builder::new()
-            .prefix("teno-gpu-")
+            .prefix("nimbus-gpu-")
             .tempdir()
             .unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();

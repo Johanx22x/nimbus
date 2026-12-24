@@ -14,7 +14,7 @@ publish.workspace = true
 # The executable name is the second and last place the product name is
 # written (ADR 0003); a test in this crate checks it matches domain::product.
 [[bin]]
-name = "teno"
+name = "nimbus"
 path = "src/main.rs"
 
 [dependencies]

@@ -449,7 +449,7 @@ impl FakeEngine {
             *runtime = Some(
                 tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(1)
-                    .thread_name("teno-fake-stream")
+                    .thread_name("nimbus-fake-stream")
                     .enable_all()
                     .build()
                     .map_err(|e| EngineError::Io("start the stream runtime", e.kind()))?,

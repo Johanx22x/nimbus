@@ -188,7 +188,7 @@ impl World {
     pub(super) fn new() -> Self {
         // Not hidden (`.tmp…`): a hidden folder is never granted whole.
         let root = tempfile::Builder::new()
-            .prefix("teno-sandbox-")
+            .prefix("nimbus-sandbox-")
             .tempdir()
             .unwrap();
         let base = fs::canonicalize(root.path()).unwrap();
@@ -203,8 +203,8 @@ impl World {
         let media = dir("media");
         let shots = dir("shots");
         fs::write(home.join("secret.txt"), "example-secret").unwrap();
-        fs::create_dir_all(home.join(".local/share/teno")).unwrap();
-        fs::write(home.join(".local/share/teno/teno.db"), "example-db").unwrap();
+        fs::create_dir_all(home.join(".local/share/nimbus")).unwrap();
+        fs::write(home.join(".local/share/nimbus/nimbus.db"), "example-db").unwrap();
         let episode = media.join("Example Show - 01.mkv");
         fs::write(&episode, [0x1a, 0x45, 0xdf, 0xa3]).unwrap();
         fs::write(media.join("Example Show - 01.ass"), "[Script Info]\n").unwrap();
@@ -220,13 +220,13 @@ impl World {
         fs::write(home.join(".Xauthority"), "example-cookie").unwrap();
         // Descriptors of Teno's own that a thread's `fd/` would show.
         let memfd =
-            rustix::fs::memfd_create("teno-example", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+            rustix::fs::memfd_create("nimbus-example", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
         rustix::io::write(&memfd, b"example-secret").unwrap();
         let (pipe_out, mut pipe_in) = std::io::pipe().unwrap();
         std::io::Write::write_all(&mut pipe_in, b"example-secret").unwrap();
         let listen = |path: PathBuf| UnixListener::bind(path).unwrap();
         let abstract_name = format!(
-            "teno-sandbox-test-{}-{}",
+            "nimbus-sandbox-test-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
@@ -303,7 +303,7 @@ impl World {
             (
                 "Teno's database",
                 "read",
-                p(&self.home.join(".local/share/teno/teno.db")),
+                p(&self.home.join(".local/share/nimbus/nimbus.db")),
                 false,
             ),
             (
@@ -451,7 +451,7 @@ impl World {
             (
                 "a new screenshot",
                 "write",
-                p(&self.shots.join("Teno/teno-shot.png")),
+                p(&self.shots.join(domain::product::NAME).join("shot.png")),
                 true,
             ),
             ("the system's files", "list", "/usr/share".to_owned(), true),
@@ -548,14 +548,20 @@ fn check(sandbox: Sandbox) {
     ] {
         assert!(!planted.exists(), "{}", planted.display());
     }
-    assert!(world.shots.join("Teno/teno-shot.png").exists());
+    assert!(
+        world
+            .shots
+            .join(domain::product::NAME)
+            .join("shot.png")
+            .exists()
+    );
 }
 
 /// A screenshot folder that is a link to a wider folder is not granted,
 /// so nothing can be written there through it.
 fn a_linked_screenshot_folder_is_refused(sandbox: Sandbox) {
     let world = World::new();
-    std::os::unix::fs::symlink(&world.shots, world.shots.join("Teno")).unwrap();
+    std::os::unix::fs::symlink(&world.shots, world.shots.join(domain::product::NAME)).unwrap();
     let Some(results) = run(&world, sandbox) else {
         return;
     };
@@ -563,7 +569,7 @@ fn a_linked_screenshot_folder_is_refused(sandbox: Sandbox) {
         .get("a new screenshot")
         .map_or("missing", String::as_str);
     assert_ne!(got, "ok", "{sandbox:?}");
-    assert!(!world.shots.join("teno-shot.png").exists(), "{sandbox:?}");
+    assert!(!world.shots.join("shot.png").exists(), "{sandbox:?}");
 }
 
 #[test]
@@ -593,7 +599,7 @@ fn bubblewrap_holds_mpv_to_what_it_needs() {
 fn every_probe_reaches_its_target_without_a_sandbox() {
     let world = World::new();
     // mpv makes it itself without a sandbox; the stub does not.
-    fs::create_dir(world.shots.join("Teno")).unwrap();
+    fs::create_dir(world.shots.join(domain::product::NAME)).unwrap();
     let results = run(&world, Sandbox::Off).expect("python3 is installed");
     let failed: Vec<String> = world
         .probes()

@@ -126,7 +126,7 @@ fn only_folders_of_their_own_are_granted_whole() {
         "/run/media",
         "/run/dbus",
         "/srv/data",
-        "/srv/data/teno",
+        "/srv/data/nimbus",
         "/srv",
         "/usr/share/videos",
         "/etc/videos",
@@ -151,13 +151,13 @@ fn only_folders_of_their_own_are_granted_whole() {
     ]));
     for dir in ["/srv/runtime", "/srv/config", "/srv/data", "/srv/cache"] {
         assert!(!apart.folder_is_safe(Path::new(dir)), "{dir}");
-        let inside = format!("{dir}/teno");
+        let inside = format!("{dir}/nimbus");
         assert!(!apart.folder_is_safe(Path::new(&inside)), "{inside}");
     }
     assert!(apart.folder_is_safe(Path::new("/srv/library")));
     // The default XDG folders are hidden ones in the home folder.
     let defaults = session();
-    assert!(!defaults.folder_is_safe(Path::new("/home/someone/.local/share/teno")));
+    assert!(!defaults.folder_is_safe(Path::new("/home/someone/.local/share/nimbus")));
     assert!(!defaults.folder_is_safe(Path::new("/home/someone/.config")));
 }
 
@@ -167,7 +167,7 @@ fn the_display_and_sound_sockets_follow_the_environment() {
         let session = Session::from_env(&env(vars));
         rules(&Launch {
             program: Path::new("/usr/bin/mpv"),
-            run_dir: Path::new("/run/user/1000/teno/player/r"),
+            run_dir: Path::new("/run/user/1000/nimbus/player/r"),
             session: &session,
             reads: &Reads::default(),
             ports: &BTreeSet::new(),
@@ -280,12 +280,12 @@ fn the_rules_grant_what_mpv_needs_and_nothing_of_the_session() {
     let gpu = [PathBuf::from("/dev/nvidia0")];
     let launch = |own_config| Launch {
         program: Path::new("/opt/mpv/bin/mpv"),
-        run_dir: Path::new("/run/user/1000/teno/player/r"),
+        run_dir: Path::new("/run/user/1000/nimbus/player/r"),
         session: &s,
         reads: &reads,
         ports: &ports,
         profile: Profile::Window {
-            screenshot_dir: Some(Path::new("/home/someone/Pictures/Teno")),
+            screenshot_dir: Some(Path::new("/home/someone/Pictures/Nimbus")),
             own_config,
             gpu_devices: &gpu,
         },
@@ -325,8 +325,8 @@ fn the_rules_grant_what_mpv_needs_and_nothing_of_the_session() {
     // On Wayland, nothing of X11.
     assert!(ungranted(&r, "/tmp/.X11-unix/X0"));
     assert!(ungranted(&r, "/run/user/1000/xauth"));
-    assert!(has(&r, "/run/user/1000/teno/player/r", Grant::Private));
-    assert!(has(&r, "/home/someone/Pictures/Teno", Grant::Shots));
+    assert!(has(&r, "/run/user/1000/nimbus/player/r", Grant::Private));
+    assert!(has(&r, "/home/someone/Pictures/Nimbus", Grant::Shots));
     assert_eq!(r.ports, ports);
     // The user's mpv folder only with their configuration on.
     assert!(ungranted(&r, "/home/someone/.config/mpv"));
@@ -340,7 +340,7 @@ fn the_rules_grant_what_mpv_needs_and_nothing_of_the_session() {
     for never in [
         "/home/someone",
         "/home/someone/.local/share",
-        "/home/someone/.local/share/teno",
+        "/home/someone/.local/share/nimbus",
         "/run/user/1000",
         "/run/user/1000/bus",
         "/run",
@@ -447,7 +447,7 @@ struct Library {
 impl Library {
     fn new() -> Self {
         let root = tempfile::Builder::new()
-            .prefix("teno-library-")
+            .prefix("nimbus-library-")
             .tempdir()
             .unwrap();
         let base = fs::canonicalize(root.path()).unwrap();
@@ -604,12 +604,12 @@ fn a_sandbox_covers_the_files_and_ports_it_was_given() {
 #[test]
 fn a_home_folder_behind_a_link_is_known_by_its_real_path() {
     let root = tempfile::Builder::new()
-        .prefix("teno-home-")
+        .prefix("nimbus-home-")
         .tempdir()
         .unwrap();
     let base = fs::canonicalize(root.path()).unwrap();
     let real = base.join("real-home");
-    fs::create_dir_all(real.join(".local/share/teno")).unwrap();
+    fs::create_dir_all(real.join(".local/share/nimbus")).unwrap();
     fs::create_dir_all(real.join("Videos")).unwrap();
     let link = base.join("home");
     symlink(&real, &link).unwrap();
@@ -626,7 +626,7 @@ fn a_home_folder_behind_a_link_is_known_by_its_real_path() {
     for refused in [
         real.clone(),
         base.clone(),
-        real.join(".local/share/teno"),
+        real.join(".local/share/nimbus"),
         run.clone(),
         run.join("sub"),
     ] {
@@ -650,19 +650,17 @@ fn without_home_the_user_database_gives_it() {
 }
 
 #[test]
-fn screenshots_go_to_a_folder_of_teno_s_own() {
+fn screenshots_go_to_a_folder_of_the_app_s_own() {
     use super::screenshot_folder;
+    use domain::product::{BINARY, NAME};
+    let pictures = Path::new("/home/someone/Pictures");
+    let own = pictures.join(NAME);
+    assert_eq!(screenshot_folder(&own), own);
+    assert_eq!(screenshot_folder(pictures), own);
+    // The name must match exactly: the lower-case one is another folder.
     assert_eq!(
-        screenshot_folder(Path::new("/home/someone/Pictures/Teno")),
-        Path::new("/home/someone/Pictures/Teno")
-    );
-    assert_eq!(
-        screenshot_folder(Path::new("/home/someone/Pictures")),
-        Path::new("/home/someone/Pictures/Teno")
-    );
-    assert_eq!(
-        screenshot_folder(Path::new("/home/someone/Pictures/teno")),
-        Path::new("/home/someone/Pictures/teno/Teno")
+        screenshot_folder(&pictures.join(BINARY)),
+        pictures.join(BINARY).join(NAME)
     );
 }
 
@@ -922,8 +920,8 @@ fn helper_rules_for(
     let gpu = super::Gpu::look_up(&tree.dev.join("dri/renderD128"), tree.roots()).unwrap();
     let grants = super::HelperGrants::new(gpu).sound(sound);
     rules(&Launch {
-        program: Path::new("/usr/lib/teno/teno-player"),
-        run_dir: Path::new("/run/user/1000/teno/player/r"),
+        program: Path::new("/usr/lib/nimbus/nimbus-player"),
+        run_dir: Path::new("/run/user/1000/nimbus/player/r"),
         session,
         reads,
         ports: &[41_000].into(),
@@ -954,13 +952,13 @@ fn the_helper_gets_one_gpu_and_no_display() {
     for dir in ["/usr", "/etc", "/bin", "/sbin", "/lib", "/lib32", "/lib64"] {
         assert!(has(&r, dir, Grant::Exec), "{dir}");
     }
-    assert!(has(&r, "/usr/lib/teno/teno-player", Grant::Exec));
+    assert!(has(&r, "/usr/lib/nimbus/nimbus-player", Grant::Exec));
     assert!(has(&r, "/var/cache/fontconfig", Grant::Read));
     assert!(has(&r, "/proc", Grant::Kernel));
     assert!(has(&r, "/dev/null", Grant::Device));
     assert!(has(&r, "/srv/library/Example Show/01.mkv", Grant::Read));
     assert!(has(&r, "/srv/library/Example Show/fonts", Grant::List));
-    assert!(has(&r, "/run/user/1000/teno/player/r", Grant::Private));
+    assert!(has(&r, "/run/user/1000/nimbus/player/r", Grant::Private));
     assert_eq!(r.ports, [41_000].into());
     // The GPU: its nodes, `/dev/dri` to list, its sysfs paths.
     for node in ["dri/renderD128", "nvidiactl", "nvidia0", "nvidia-uvm"] {
@@ -1042,7 +1040,7 @@ fn the_window_profile_keeps_what_the_helper_lacks() {
     let gpu = [PathBuf::from("/dev/nvidia-modeset")];
     let r = rules(&Launch {
         program: Path::new("/usr/bin/mpv"),
-        run_dir: Path::new("/run/user/1000/teno/player/r"),
+        run_dir: Path::new("/run/user/1000/nimbus/player/r"),
         session: &s,
         reads: &Reads::default(),
         ports: &BTreeSet::new(),
@@ -1094,7 +1092,7 @@ fn the_helper_rules_keep_mount_order() {
 #[test]
 fn a_socket_grant_that_names_a_folder_is_left_out() {
     let dir = tempfile::Builder::new()
-        .prefix("teno-socket-")
+        .prefix("nimbus-socket-")
         .tempdir()
         .unwrap();
     let socket = dir.path().join("pipewire-0");

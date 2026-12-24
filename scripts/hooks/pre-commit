@@ -4,13 +4,19 @@
 #
 # Blocks a commit whose staged lines or file paths match the local content
 # denylist, or that adds a binary file outside assets/. The list lives
-# outside the repository, in ${XDG_CONFIG_HOME:-~/.config}/teno-dev/denylist
+# outside the repository, in ${XDG_CONFIG_HOME:-~/.config}/nimbus-dev/denylist
 # (one regex per line). Install with scripts/install-hooks.sh. CI runs the
 # full check (scripts/content-policy.sh) on every pull request.
 
 set -euo pipefail
 
-list="${XDG_CONFIG_HOME:-$HOME/.config}/teno-dev/denylist"
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+list="$config/nimbus-dev/denylist"
+# The folder's name before the rename (ADR 0036), until it is moved.
+if [[ ! -e "$list" && -e "$config/teno-dev/denylist" ]]; then
+    echo "pre-commit: reading the denylist from teno-dev; move the folder to nimbus-dev" >&2
+    list="$config/teno-dev/denylist"
+fi
 [[ -s "$list" ]] || exit 0
 
 patterns=$(mktemp)

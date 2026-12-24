@@ -51,9 +51,16 @@ pub const PIN_REDIRECT: &str = "https://anilist.co/api/v2/oauth/pin";
 pub const GRAPHQL_URL: &str = "https://graphql.anilist.co";
 /// Environment variables that set the client ids, for development and
 /// forks (ADR 0006). The release build will carry its own default.
-pub const ENV_CLIENT_ID: &str = "TENO_ANILIST_CLIENT_ID";
+pub const ENV_CLIENT_ID: &str = "NIMBUS_ANILIST_CLIENT_ID";
 /// See [`ENV_CLIENT_ID`]; the client whose redirect is [`PIN_REDIRECT`].
-pub const ENV_PIN_CLIENT_ID: &str = "TENO_ANILIST_PIN_CLIENT_ID";
+pub const ENV_PIN_CLIENT_ID: &str = "NIMBUS_ANILIST_PIN_CLIENT_ID";
+/// The names under the former product name, read for one release when
+/// the new ones are unset, so a development setup keeps its login
+/// through the rename (ADR 0036).
+const FORMER_ENV: [(&str, &str); 2] = [
+    (ENV_CLIENT_ID, "TENO_ANILIST_CLIENT_ID"), // deprecated fallback
+    (ENV_PIN_CLIENT_ID, "TENO_ANILIST_PIN_CLIENT_ID"), // deprecated fallback
+];
 /// The limiter starts at the degraded limit; the server's header raises it.
 const INITIAL_LIMIT_PER_MIN: u32 = 30;
 /// Results of one search.
@@ -88,14 +95,22 @@ pub struct ClientIds {
 
 impl ClientIds {
     /// Reads [`ENV_CLIENT_ID`] and [`ENV_PIN_CLIENT_ID`]; invalid values
-    /// are ignored.
+    /// are ignored. While a variable is unset, its name under the former
+    /// product name is read instead, with a warning on stderr.
     #[must_use]
     pub fn from_env() -> Self {
-        let read = |name| {
-            std::env::var(name)
-                .ok()
-                .as_deref()
-                .and_then(ClientId::parse)
+        Self::from_vars(&|name| std::env::var(name).ok())
+    }
+
+    fn from_vars(get: &dyn Fn(&str) -> Option<String>) -> Self {
+        let read = |name: &str| {
+            let value = get(name).or_else(|| {
+                let (_, former) = FORMER_ENV.iter().find(|(new, _)| *new == name)?;
+                let value = get(former)?;
+                eprintln!("{former} is deprecated: set {name} instead");
+                Some(value)
+            });
+            value.as_deref().and_then(ClientId::parse)
         };
         Self {
             redirect: read(ENV_CLIENT_ID),

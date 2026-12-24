@@ -5,16 +5,16 @@
 //! code, so a rename starts here (see docs/adr/0003-product-name-is-a-parameter.md).
 
 /// Display name, as shown in the UI and window titles.
-pub const NAME: &str = "Teno";
+pub const NAME: &str = "Nimbus";
 
 /// Executable name and the folder name under the XDG base directories.
-pub const BINARY: &str = "teno";
+pub const BINARY: &str = "nimbus";
 
 /// Reverse-DNS application id: desktop file, D-Bus and Wayland `app_id`.
-pub const APP_ID: &str = "io.github.johanx22x.Teno";
+pub const APP_ID: &str = "io.github.johanx22x.Nimbus";
 
 /// URI scheme the OS hands back to the app, e.g. for the tracker login redirect.
-pub const URI_SCHEME: &str = "teno";
+pub const URI_SCHEME: &str = "nimbus";
 
 /// The name the product had before (ADR 0036). Only the migration of
 /// existing data, and the message that asks to close the former app,

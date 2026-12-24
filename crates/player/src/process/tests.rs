@@ -45,7 +45,10 @@ fn stub(dir: &Path, name: &str, body: &str) -> PathBuf {
 fn private_dir() -> tempfile::TempDir {
     // Not hidden (`.tmp…`): the sandbox never grants beside a file in a
     // hidden folder, nor screenshots there.
-    let dir = tempfile::Builder::new().prefix("teno-").tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("nimbus-")
+        .tempdir()
+        .unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     dir
 }
@@ -431,7 +434,7 @@ fn only_allowed_variables_pass() {
         "MESA_",
         "XLC_ALL",
         "SSH_AUTH_SOCK",
-        "TENO_SECRET",
+        "NIMBUS_SECRET",
     ];
     let mut input: Vec<(OsString, OsString)> = vars
         .iter()
@@ -551,7 +554,7 @@ fn the_command_line_holds_every_security_flag_and_nothing_secret() {
         "--terminal=no",
         "--log-file=",
         "--screenshot-dir=/home/someone/Pictures",
-        "--screenshot-template=teno-%tY%tm%td-%tH%tM%tS",
+        "--screenshot-template=nimbus-%tY%tm%td-%tH%tM%tS",
         "--demuxer-lavf-o=format_whitelist=[mov,matroska,ass,srt,webvtt]",
     ] {
         assert!(args.iter().any(|a| a == want), "{want} missing: {args:?}");
@@ -742,7 +745,7 @@ fn the_child_gets_the_socket_the_allowlist_and_the_flags() {
         ("LD_LIBRARY_PATH", "/nonexistent"),
         ("http_proxy", "http://proxy.example.test:3128"),
         ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent"),
-        ("TENO_TOKEN", "example-secret"),
+        ("NIMBUS_TOKEN", "example-secret"),
     ]
     .into_iter()
     .map(|(k, v)| (k.into(), v.into()))

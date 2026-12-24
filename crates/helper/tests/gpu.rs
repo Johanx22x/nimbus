@@ -238,7 +238,7 @@ fn read_back(display: &Display, frame: &ValidatedFrame<OwnedFd>) -> Vec<u8> {
 
 #[test]
 #[ignore = "needs an NVIDIA GPU, ffmpeg and libmpv"]
-fn gpu_the_helper_plays_in_the_sandbox_and_its_frames_pass_tenos_checks() {
+fn gpu_the_helper_plays_in_the_sandbox_and_its_frames_pass_the_apps_checks() {
     let node = node();
     let root = tempfile::tempdir().unwrap();
     let clip = media(root.path());

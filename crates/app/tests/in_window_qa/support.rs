@@ -144,7 +144,7 @@ pub fn runtime_dir(root: &Path) -> PathBuf {
 }
 
 pub fn helper() -> PathBuf {
-    if let Some(path) = std::env::var_os("TENO_TEST_HELPER") {
+    if let Some(path) = std::env::var_os("NIMBUS_TEST_HELPER") {
         return PathBuf::from(path);
     }
     let exe = std::env::current_exe().unwrap();

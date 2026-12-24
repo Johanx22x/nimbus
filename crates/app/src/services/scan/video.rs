@@ -772,7 +772,7 @@ fn attach(list: &mut [Episode], found: Vec<Found>, role: CompanionRole, skipped:
             Ok(true) => {}
             Ok(false) => {
                 tracing::info!(
-                    "skipped {}: not a {} file Teno records",
+                    "skipped {}: not a {} file the app records",
                     companion.path.display(),
                     role.as_str()
                 );

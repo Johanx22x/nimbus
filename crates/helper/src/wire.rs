@@ -129,7 +129,7 @@ mod tests {
     use render::{Fourcc, Modifier, PlaneLayout};
 
     #[test]
-    fn every_message_from_teno_maps_to_the_session() {
+    fn every_message_from_the_app_maps_to_the_session() {
         let pair = FormatPair {
             fourcc: 0x3432_4241,
             modifier: 7,

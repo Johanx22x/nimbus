@@ -145,7 +145,7 @@ fn every_message_crosses_both_ways() {
 }
 
 #[test]
-fn a_frame_brings_its_fd_close_on_exec_with_facts_teno_gathered() {
+fn a_frame_brings_its_fd_close_on_exec_with_facts_the_app_gathered() {
     let (app, helper) = ends();
     let buffer = memfd(4096);
     helper
@@ -220,7 +220,7 @@ fn only_a_dmabuf_link_gets_measured() {
 }
 
 #[test]
-fn a_helper_that_never_reads_ends_the_session_and_never_blocks_teno() {
+fn a_helper_that_never_reads_ends_the_session_and_never_blocks_the_app() {
     let (app, helper) = ends();
     let (done, finished) = std::sync::mpsc::channel();
     // Without a non-blocking end this thread would block for good; the

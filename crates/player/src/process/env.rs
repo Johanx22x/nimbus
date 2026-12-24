@@ -124,7 +124,7 @@ const HELPER_ALLOWED: &[&str] = &[
 ];
 
 /// Turns on the helper's A/V sync readout when it is `1`.
-pub(crate) const DEBUG_AVSYNC: &str = "TENO_DEBUG_AVSYNC";
+pub(crate) const DEBUG_AVSYNC: &str = "NIMBUS_DEBUG_AVSYNC";
 
 /// Prefixes no variable the helper gets may have, whatever the lists
 /// say: the session bus, the compositor.

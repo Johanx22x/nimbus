@@ -72,7 +72,7 @@ pub struct Inputs<'a> {
     /// Wakes the core thread to set it.
     pub waker: Waker,
     /// Print each full A/V sync window to standard error
-    /// (`TENO_DEBUG_AVSYNC=1`, `main.rs`).
+    /// (`NIMBUS_DEBUG_AVSYNC=1`, `main.rs`).
     pub debug_avsync: bool,
 }
 

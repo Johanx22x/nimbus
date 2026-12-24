@@ -764,3 +764,30 @@ fn a_saved_entry_keeps_its_art() {
         );
     }
 }
+
+fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+    move |name| {
+        pairs
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| (*v).to_owned())
+    }
+}
+
+#[test]
+fn client_ids_fall_back_to_the_former_variable_names() {
+    let [(_, former), (_, former_pin)] = FORMER_ENV;
+    let all = [
+        (ENV_CLIENT_ID, "111"),
+        (ENV_PIN_CLIENT_ID, "222"),
+        (former, "333"),
+        (former_pin, "444"),
+    ];
+    let both = ClientIds::from_vars(&lookup(&all));
+    assert_eq!(both.redirect, ClientId::parse("111"), "the new name wins");
+    assert_eq!(both.pin, ClientId::parse("222"));
+    let old = ClientIds::from_vars(&lookup(&all[2..]));
+    assert_eq!(old.redirect, ClientId::parse("333"));
+    assert_eq!(old.pin, ClientId::parse("444"));
+    assert_eq!(ClientIds::from_vars(&|_| None), ClientIds::default());
+}

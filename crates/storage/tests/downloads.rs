@@ -527,7 +527,7 @@ fn a_removed_download_can_be_added_again_before_it_is_purged() {
 }
 
 #[test]
-fn the_folders_teno_created_are_recorded() {
+fn the_folders_the_app_created_are_recorded() {
     let fx = Fixture::new();
     let s = &fx.store;
     let root = Path::new("/srv/Manga");

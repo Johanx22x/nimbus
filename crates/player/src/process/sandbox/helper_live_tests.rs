@@ -101,7 +101,7 @@ impl HelperWorld {
             (
                 "Teno's database",
                 "read",
-                home.join(".local/share/teno/teno.db"),
+                home.join(".local/share/nimbus/nimbus.db"),
             ),
             (
                 "the user's fonts",
@@ -288,7 +288,7 @@ impl HelperWorld {
             ),
             ("PULSE_SERVER", b.runtime.join("pulse/native").as_os_str()),
             ("LANG", "C.UTF-8".as_ref()),
-            ("TENO_DEBUG_AVSYNC", "1".as_ref()),
+            ("NIMBUS_DEBUG_AVSYNC", "1".as_ref()),
         ]
         .into_iter()
         .map(|(k, v)| (k.into(), v.to_owned()))
@@ -392,7 +392,7 @@ fn check_env(world: &HelperWorld, seen: &Seen) {
         ),
         ("LANG", "C.UTF-8".to_owned()),
         // The readout's switch passes through either sandbox.
-        ("TENO_DEBUG_AVSYNC", "1".to_owned()),
+        ("NIMBUS_DEBUG_AVSYNC", "1".to_owned()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))

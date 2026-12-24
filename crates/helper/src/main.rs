@@ -24,7 +24,7 @@
 //! prints the reason to standard error, which is `/dev/null` under Teno
 //! and only shows when it is run by hand.
 //!
-//! **The A/V sync readout.** With `TENO_DEBUG_AVSYNC=1` in its
+//! **The A/V sync readout.** With `NIMBUS_DEBUG_AVSYNC=1` in its
 //! environment, the render thread prints each full A/V sync window to
 //! standard error: the count, the span, the median, p10 and p90 of
 //! presented minus target, and the `audio-delay` applied (`pacing.rs`,
@@ -118,7 +118,7 @@ fn run() -> Exit {
                 stop: stop_for_render,
                 delay,
                 waker: waker.clone(),
-                debug_avsync: std::env::var_os("TENO_DEBUG_AVSYNC").is_some_and(|v| v == "1"),
+                debug_avsync: std::env::var_os("NIMBUS_DEBUG_AVSYNC").is_some_and(|v| v == "1"),
             });
             ended.store(true, Ordering::Release);
             waker.wake();

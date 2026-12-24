@@ -172,7 +172,7 @@ pub struct Window {
 }
 
 impl std::fmt::Display for Window {
-    /// The debug readout's line (`TENO_DEBUG_AVSYNC=1`, `main.rs`).
+    /// The debug readout's line (`NIMBUS_DEBUG_AVSYNC=1`, `main.rs`).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         #[expect(clippy::cast_precision_loss, reason = "milliseconds for a log line")]
         let ms = |ns: i64| ns as f64 / 1e6;

@@ -1257,10 +1257,16 @@ fn file_name(path: &Path) -> String {
 /// The temporary name a copy of file `index` of `id` is written under,
 /// hidden from the scanner, and ours by its name alone.
 fn part_name(id: DownloadId, index: u32) -> String {
-    format!(".teno-{}-{index}.part", id.raw())
+    part_name_of(domain::product::BINARY, id, index)
 }
 
-/// Deletes a copy's temporary file a crash left next to `intent`.
+fn part_name_of(binary: &str, id: DownloadId, index: u32) -> String {
+    format!(".{binary}-{}-{index}.part", id.raw())
+}
+
+/// Deletes a copy's temporary file a crash left next to `intent`, under
+/// the current name or the former one (ADR 0036): a crash before the
+/// rename left the latter.
 fn remove_part(root: &Path, intent: &Path, id: DownloadId, index: u32) {
     let Some(parent) = intent.parent() else {
         return;
@@ -1268,7 +1274,10 @@ fn remove_part(root: &Path, intent: &Path, id: DownloadId, index: u32) {
     let Ok(dir) = open_rel_dir(root, parent) else {
         return;
     };
-    let _ = rustix::fs::unlinkat(&dir, part_name(id, index).as_str(), AtFlags::empty());
+    for binary in [domain::product::BINARY, domain::product::FORMER_BINARY] {
+        let name = part_name_of(binary, id, index);
+        let _ = rustix::fs::unlinkat(&dir, name.as_str(), AtFlags::empty());
+    }
 }
 
 /// Whether a book opens with the reader's limits and has pages.

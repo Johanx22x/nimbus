@@ -51,7 +51,7 @@
 //! ```
 //!
 //! The seam check runs the same way, with niri at a fractional scale and
-//! a magenta backdrop, and `TENO_TEST_SEAM=1` added to the test's
+//! a magenta backdrop, and `NIMBUS_TEST_SEAM=1` added to the test's
 //! environment:
 //!
 //! ```text
@@ -62,10 +62,10 @@
 //!
 //! It refuses to run without `HC_OUT`, or with a `WAYLAND_DISPLAY` that
 //! is not an absolute path inside it, or with an X11 `DISPLAY`.
-//! `TENO_TEST_HELPER` names the helper binary; by default it is the
+//! `NIMBUS_TEST_HELPER` names the helper binary; by default it is the
 //! first `helper` in a folder above the test's, `target/debug/helper`.
-//! `TENO_TEST_HOSTILE_FENCE` names the `hostile-fence` binary, which the
-//! watchdog's test needs. With `TENO_TEST_SEAM`, the captures are also
+//! `NIMBUS_TEST_HOSTILE_FENCE` names the `hostile-fence` binary, which the
+//! watchdog's test needs. With `NIMBUS_TEST_SEAM`, the captures are also
 //! checked for a seam around the video. That needs the harness's
 //! `--scale` and `--backdrop ff00ff` options (on `m4/harness-scale`).
 
@@ -174,7 +174,7 @@ impl Drop for Unwound {
 }
 
 fn helper() -> PathBuf {
-    if let Some(path) = std::env::var_os("TENO_TEST_HELPER") {
+    if let Some(path) = std::env::var_os("NIMBUS_TEST_HELPER") {
         return PathBuf::from(path);
     }
     // The profile's folder (`target/debug`) holds the binaries; the
@@ -393,7 +393,7 @@ fn script(script: &Arc<Script>, clip: &Path, runtime: &Path, ending: Ending) -> 
     std::thread::sleep(Duration::from_millis(500));
     let first = capture();
     check_size(quadrants(&first)?, expected(script, NARROW), "at first")?;
-    if std::env::var_os("TENO_TEST_SEAM").is_some() {
+    if std::env::var_os("NIMBUS_TEST_SEAM").is_some() {
         seam(&first)?;
     }
 
@@ -531,7 +531,7 @@ fn resizes(script: &Script, surface: &video::VideoSurface) -> Result<(), String>
     }
     let resized = capture();
     check_size(quadrants(&resized)?, expected(script, WIDE), "resized")?;
-    if std::env::var_os("TENO_TEST_SEAM").is_some() {
+    if std::env::var_os("NIMBUS_TEST_SEAM").is_some() {
         seam(&resized)?;
     }
     let stats = surface.stats();
@@ -598,8 +598,8 @@ fn fall_back(
 /// through `hostile-fence`, and returns once it is on.
 fn stall(surface: &video::VideoSurface) -> Result<std::process::Child, String> {
     use std::io::BufRead as _;
-    let tool = std::env::var_os("TENO_TEST_HOSTILE_FENCE")
-        .ok_or("TENO_TEST_HOSTILE_FENCE: the hostile-fence binary")?;
+    let tool = std::env::var_os("NIMBUS_TEST_HOSTILE_FENCE")
+        .ok_or("NIMBUS_TEST_HOSTILE_FENCE: the hostile-fence binary")?;
     let dmabuf = surface
         .on_screen_dmabuf()
         .ok_or("no buffer on screen to stall")?;
@@ -623,7 +623,7 @@ fn stall(surface: &video::VideoSurface) -> Result<std::process::Child, String> {
 
 /// Fails if the compositor's backdrop shows around the video: the hole
 /// and the subsurface out of step by a pixel at a fractional scale. For
-/// this the compositor's backdrop must be magenta (`TENO_TEST_SEAM`).
+/// this the compositor's backdrop must be magenta (`NIMBUS_TEST_SEAM`).
 /// The pixels one and two outside the picture are checked where a
 /// magenta tint cannot come from the picture's own edge: over red at
 /// the top, over blue at the bottom, all down the left.

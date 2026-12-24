@@ -142,7 +142,7 @@ pub fn mechanism(choice: Sandbox) -> Result<Option<Mechanism>, SandboxError> {
     Ok(Some(found))
 }
 
-/// The sandbox tests of mpv run in: `TENO_TEST_SANDBOX` (`landlock`,
+/// The sandbox tests of mpv run in: `NIMBUS_TEST_SANDBOX` (`landlock`,
 /// `bubblewrap` or `off`) when set, for running a suite under one
 /// mechanism by hand; else the one this machine has, or none, said on
 /// standard error, so the checks of mpv itself still run where no
@@ -151,7 +151,7 @@ pub fn mechanism(choice: Sandbox) -> Result<Option<Mechanism>, SandboxError> {
 #[doc(hidden)]
 #[must_use]
 pub fn for_tests() -> Sandbox {
-    match std::env::var("TENO_TEST_SANDBOX").as_deref() {
+    match std::env::var("NIMBUS_TEST_SANDBOX").as_deref() {
         Ok("landlock") => return Sandbox::Landlock,
         Ok("bubblewrap") => return Sandbox::Bubblewrap,
         Ok("off") => return Sandbox::Off,
@@ -409,7 +409,7 @@ impl Granted {
 
 /// The folder mpv's screenshots go to: one of Teno's own, which Teno
 /// makes and mpv may write in (ADR 0031). It is `chosen` when that is
-/// named after the product (the default, `~/Pictures/Teno`), else a
+/// named after the product (the default, `~/Pictures/Nimbus`), else a
 /// folder so named inside it, so mpv never writes among the user's
 /// other files.
 #[must_use]

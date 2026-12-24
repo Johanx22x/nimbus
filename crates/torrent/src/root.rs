@@ -60,15 +60,15 @@ const STATE_DIR: &str = ".state";
 /// The peer blocklist, there only while a session starts.
 const BLOCKLIST: &str = "blocked-networks";
 /// First line of a state file.
-const STATE_HEADER: &str = "teno-engine-state 2";
+const STATE_HEADER: &str = "teno-engine-state 2"; // Format tag: keeps the former name (ADR 0036).
 /// First line of a state file written before the seeding counts: read
 /// back with zero counts and the default limits.
-const STATE_HEADER_V1: &str = "teno-engine-state 1";
+const STATE_HEADER_V1: &str = "teno-engine-state 1"; // Format tag: keeps the former name (ADR 0036).
 /// Largest state file read back: the selection of 10,000 files fits.
 const MAX_STATE_BYTES: u64 = 128 * 1024;
 /// First line of a move journal; the second names the kind of root it
 /// goes to, the third that root's canonical path, its bytes in hex.
-const MOVE_HEADER: &str = "teno-engine-move 2";
+const MOVE_HEADER: &str = "teno-engine-move 2"; // Format tag: keeps the former name (ADR 0036).
 /// Largest move journal read back: a path of `PATH_MAX` bytes fits.
 const MAX_MOVE_BYTES: u64 = 16 * 1024;
 /// Suffix of a copy coming in from another root.
@@ -1324,17 +1324,24 @@ mod tests {
         root.save(&saved).expect("save");
         let hash = saved.metainfo.info_hashes.primary();
         let file = root.state_dir().join(format!("{hash}.state"));
-        fs::write(&file, "teno-engine-state 1\nselected 0\npaused 0\n").expect("write");
+        fs::write(&file, format!("{STATE_HEADER_V1}\nselected 0\npaused 0\n")).expect("write");
         assert_eq!(root.load().expect("load")[0].saved.as_ref(), Some(&saved));
         // Anything else odd is unreadable, not guessed at.
+        let newer = STATE_HEADER.replace(" 2", " 3");
         for bad in [
-            "teno-engine-state 2\nselected 0\npaused 0\n",
-            "teno-engine-state 2\nselected 0\npaused 0\nuploaded x\nseeding 0\nlimits default\nfinished no\n",
-            "teno-engine-state 2\nselected 0\npaused 0\nuploaded 0\nseeding 0\nlimits 1\nfinished no\n",
-            "teno-engine-state 2\nselected 0\npaused 0\nuploaded 0\nseeding 0\nlimits default\nfinished maybe\n",
-            "teno-engine-state 3\nselected 0\npaused 0\n",
+            format!("{STATE_HEADER}\nselected 0\npaused 0\n"),
+            format!(
+                "{STATE_HEADER}\nselected 0\npaused 0\nuploaded x\nseeding 0\nlimits default\nfinished no\n"
+            ),
+            format!(
+                "{STATE_HEADER}\nselected 0\npaused 0\nuploaded 0\nseeding 0\nlimits 1\nfinished no\n"
+            ),
+            format!(
+                "{STATE_HEADER}\nselected 0\npaused 0\nuploaded 0\nseeding 0\nlimits default\nfinished maybe\n"
+            ),
+            format!("{newer}\nselected 0\npaused 0\n"),
         ] {
-            fs::write(&file, bad).expect("write");
+            fs::write(&file, &bad).expect("write");
             assert_eq!(root.load().expect("load")[0].saved, None, "{bad:?}");
         }
     }
@@ -1634,7 +1641,8 @@ mod tests {
         assert_eq!(set.recover(), Vec::<InfoHash>::new());
         assert_eq!(whole_in(&set, &saved), RootKind::Cache);
         // A journal that does not read back leaves the torrent where it is.
-        fs::write(cache.move_journal(hash), "teno-engine-move 1\nelsewhere\n").expect("write");
+        let older = MOVE_HEADER.replace(" 2", " 1");
+        fs::write(cache.move_journal(hash), format!("{older}\nelsewhere\n")).expect("write");
         assert_eq!(set.recover(), Vec::<InfoHash>::new());
         assert_eq!(whole_in(&set, &saved), RootKind::Cache);
     }
@@ -1817,5 +1825,14 @@ mod tests {
         assert_eq!(left.len(), 2, "{left:?}");
         assert_eq!(fs::read(outside.join("keep")).expect("read"), b"k");
         assert_eq!(cache.sweep(&keep), 0);
+    }
+
+    /// The tags in files written before the rename (ADR 0036): changing
+    /// one makes every existing file unreadable.
+    #[test]
+    fn the_format_tags_keep_the_former_name() {
+        assert_eq!(STATE_HEADER, "teno-engine-state 2"); // Format tag: keeps the former name (ADR 0036).
+        assert_eq!(STATE_HEADER_V1, "teno-engine-state 1"); // Format tag: keeps the former name (ADR 0036).
+        assert_eq!(MOVE_HEADER, "teno-engine-move 2"); // Format tag: keeps the former name (ADR 0036).
     }
 }
