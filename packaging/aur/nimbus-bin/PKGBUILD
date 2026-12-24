@@ -1,0 +1,64 @@
+# SPDX-FileCopyrightText: 2026 The Nimbus contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Maintainer: Johanx22x <https://github.com/Johanx22x>
+#
+# AUR package that repacks the Linux release tarball (docs/release.md).
+# The release workflow fills in _version and the checksum with
+# packaging/aur/update-pkgbuild.sh and uploads the result; regenerate
+# .SRCINFO with `makepkg --printsrcinfo > .SRCINFO` before pushing to the
+# AUR.
+
+pkgname=nimbus-bin
+_version=0.0.0
+pkgver=${_version//-/}
+pkgrel=1
+pkgdesc='Read manga and watch anime, with list sync'
+arch=('x86_64')
+url='https://github.com/Johanx22x/nimbus'
+license=('GPL-3.0-or-later')
+# The helper links libmpv.so.2 (mpv), libEGL (libglvnd) and libgbm (mesa);
+# the app links libxcb and libxkbcommon(-x11) and opens Wayland, Vulkan and
+# fontconfig at run time; the icons go in the hicolor theme. bubblewrap, util-linux (prlimit) and libarchive
+# (bsdtar) sandbox the player and open archives. Arch's mpv carries the
+# epoch 1, which a bare 0.42 would always be below.
+depends=(
+    'mpv>=1:0.42'
+    'bubblewrap'
+    'libarchive'
+    'util-linux'
+    'libxcb'
+    'libxkbcommon'
+    'libxkbcommon-x11'
+    'wayland'
+    'fontconfig'
+    'libglvnd'
+    'mesa'
+    'vulkan-icd-loader'
+    'libgcc'
+    'glibc'
+    'hicolor-icon-theme'
+)
+optdepends=(
+    'org.freedesktop.secrets: keep the tracker login between runs'
+)
+provides=('nimbus')
+conflicts=('nimbus')
+# Prebuilt binaries: no debug package to split out.
+options=('!debug')
+source_x86_64=("https://github.com/Johanx22x/nimbus/releases/download/v${_version}/nimbus-${_version}-linux-x86_64.tar.gz")
+sha256sums_x86_64=('0000000000000000000000000000000000000000000000000000000000000000')
+
+package() {
+    cd "nimbus-${_version}-linux-${CARCH}"
+    install -Dm755 lib/nimbus/nimbus "$pkgdir/usr/lib/nimbus/nimbus"
+    install -Dm755 lib/nimbus/helper "$pkgdir/usr/lib/nimbus/helper"
+    install -d "$pkgdir/usr/bin"
+    ln -s ../lib/nimbus/nimbus "$pkgdir/usr/bin/nimbus"
+    # The desktop and service files are rendered for /usr/bin already.
+    install -d "$pkgdir/usr/share/doc"
+    cp -R share/applications share/dbus-1 share/icons "$pkgdir/usr/share/"
+    cp -R share/doc/nimbus "$pkgdir/usr/share/doc/nimbus"
+    install -d "$pkgdir/usr/share/licenses/$pkgname"
+    ln -s ../../doc/nimbus/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    ln -s ../../doc/nimbus/THIRD-PARTY-CRATES.txt "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-CRATES.txt"
+}
