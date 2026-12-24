@@ -52,14 +52,14 @@ spike has proposed a change that the maintainer has not decided yet.
 | directories | MIT OR Apache-2.0 | XDG paths: the database (`storage` crate) and app settings | in use (M1) |
 | toml | MIT OR Apache-2.0 | Config | in use (app settings) |
 | serde | MIT OR Apache-2.0 | Serialisation | in use (`tracker`, app) |
-| tracing, tracing-subscriber | MIT | Logs | in use (app) |
+| tracing, tracing-subscriber | MIT | Logs; tracing alone in `render` | in use (app, `render`) |
 | zbus | MIT | Single instance and link handoff over D-Bus (`org.freedesktop.Application`); reduce-motion preference from the Settings portal | in use (app) |
 | fluent-bundle, unic-langid | Apache-2.0 OR MIT | UI strings (Fluent) and language tags | in use (app) |
 | async-channel | Apache-2.0 OR MIT | Hands D-Bus, socket and worker events to the UI thread; the engine's stats stream; the player's events | in use (app, `torrent`, `player`) |
 | rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`); the engine root's, the mpv binary's and the player run folder's owner checks (`getuid`); mpv's core file limit set to 0 (`prlimit`); placing and deleting library files without following links (`openat`, `renameat2`, `FICLONE`, `unlinkat`) and the free space (`statvfs`); a memfd in the player's sandbox tests (`memfd_create`); the player helper's socketpair and fd passing (`SOCK_SEQPACKET`, `SCM_RIGHTS`) and the received buffers' checks (`fstatfs`, `lseek`) | in use (app, `reader`, `torrent`, `player`, `frame`) |
 | jiff | Unlicense OR MIT | Local days and times on Home: today, the seven days of "This week", airing times in the system time zone (already in the tree through GPUI); feed dates (RFC 2822, RFC 3339) | in use (app, `sources`) |
 | landlock | MIT OR Apache-2.0 | The player's sandbox (ADR 0031): Landlock rules for the thread that starts mpv, through a safe API. Its dependency enumflags2 (MIT OR Apache-2.0) was already in the tree through zbus | in use (`player`) |
-| libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
+| libmpv | GPL-2.0-or-later (distribution build) | The player helper renders video with it, headless, into dmabufs (ADR 0031, ADR 0033): its core and its OpenGL render API, linked from the system by the `render` crate only, never by the app process. That crate also links the system's libEGL (glvnd) and libgbm (Mesa), as GPUI links the system's font and window libraries | in use (`render`) |
 
 Considered and left out: anitomy-ng (MPL-2.0), an anime release-name
 parser, planned for M3 by ADR 0002 and ADR 0021. M3 uses its own parser

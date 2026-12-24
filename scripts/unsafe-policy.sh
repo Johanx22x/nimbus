@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Fails if unsafe code, or a lint that allows it, appears in the workspace
+# anywhere but the render crate's FFI modules (ADR 0033).
+#
+# The compiler already enforces `unsafe_code = "forbid"` in every crate
+# that inherits the workspace lints. This catches what it cannot: an
+# `allow(unsafe_code)` or unsafe block in the render crate outside
+# src/ffi/, and a crate manifest that changes the lint.
+#
+# Checked: tracked Rust files under crates/ (comment lines skipped) and
+# the crates' Cargo.toml files. Spikes, fuzz targets and vendored crates
+# are outside the workspace's rules and not checked.
+
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+allowed_dir='crates/render/src/ffi/'
+allowed_manifest='crates/render/Cargo.toml'
+code='(^|[^A-Za-z0-9_])unsafe[[:space:]]*(\{|fn[[:space:]]|impl[[:space:]]|extern[[:space:]]|trait[[:space:]])|#\[unsafe\(|(allow|expect)\([^)]*unsafe_code'
+
+bad=0
+while IFS= read -r -d '' file; do
+    [[ "$file" == "$allowed_dir"* ]] && continue
+    if grep -nE "$code" "$file" | grep -vE '^[0-9]+:[[:space:]]*//' ; then
+        echo "error: unsafe code outside $allowed_dir: $file" >&2
+        bad=1
+    fi
+done < <(git ls-files -z -- 'crates/*.rs' 'crates/**/*.rs')
+
+while IFS= read -r -d '' manifest; do
+    [[ "$manifest" == "$allowed_manifest" ]] && continue
+    if grep -nE 'unsafe_code' "$manifest"; then
+        echo "error: $manifest changes the unsafe_code lint" >&2
+        bad=1
+    fi
+done < <(git ls-files -z -- 'crates/*/Cargo.toml')
+
+if ((bad)); then
+    exit 1
+fi
+echo "unsafe policy: clean"
