@@ -16,16 +16,20 @@ use std::time::{Duration, Instant};
 
 /// The oldest mpv this crate starts.
 ///
-/// Every flag in the launch set exists in it, checked against
-/// `mpv --list-options` of 0.42.0. Some of them are much older, but
-/// `--load-console`, `--load-select`, `--load-positioning`,
-/// `--load-commands`, `--load-context-menu`, `--autoload-files`,
-/// `--save-watch-history` and `--watch-history-path` arrived in recent
-/// releases and could not be dated from this machine, so 0.42.0, the
-/// one verified, is the floor. An mpv that does not know a flag refuses
-/// to start, so a lower floor would fail closed, not open; lowering it
-/// needs each flag checked against that release's option list.
-pub const MIN_VERSION: Version = Version::new(0, 42, 0);
+/// Every flag in the launch set and every per-file option is in
+/// `mpv --list-options` of 0.41.0 and 0.42.0, and 0.41.0 embeds the same
+/// built-in scripts as 0.42.0 (`console`, `select`, `context_menu`,
+/// `commands`, `positioning`, `stats`, `osc`, `auto_profiles`,
+/// `ytdl_hook`), each one either turned off by a flag or not reading the
+/// audio device list. 0.40.0 has no `--load-context-menu` (and no
+/// context menu script): mpv refuses to start on an unknown flag, so it
+/// fails closed, and supporting it needs that flag left out by version
+/// in both launch paths, the helper's libmpv included. Below 0.40 the
+/// console's flag is `--load-osd-console` and `--load-commands`,
+/// `--save-watch-history` and `--watch-history-path` do not exist
+/// (mpv's `DOCS/interface-changes.rst`). The `play` flag of `loadfile`
+/// (`append+play`) is 0.42's, so no load uses it.
+pub const MIN_VERSION: Version = Version::new(0, 41, 0);
 
 /// The executable's name looked up on `PATH`.
 const NAME: &str = "mpv";

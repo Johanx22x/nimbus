@@ -236,7 +236,7 @@ fn commands_are_arrays_of_typed_arguments() {
         (
             Command::LoadFile {
                 target: url,
-                mode: LoadMode::AppendPlay,
+                mode: LoadMode::Append,
                 options: FileOptions {
                     demuxers: Demuxers::for_container(domain::media::Container::Mp4),
                     ..FileOptions::new(title("Example Show - 02"))
@@ -245,7 +245,7 @@ fn commands_are_arrays_of_typed_arguments() {
             json!([
                 "loadfile",
                 "http://127.0.0.1:41234/stream/abc?t=x%20y",
-                "append+play",
+                "append",
                 -1,
                 "demuxer=lavf,sub-demuxer=lavf,audio-demuxer=lavf,force-media-title=%17%Example Show - 02"
             ]),
