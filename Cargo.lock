@@ -207,6 +207,7 @@ dependencies = [
  "async-signal",
  "directories",
  "domain",
+ "embed-resource",
  "fetch",
  "fluent-bundle",
  "fluent-syntax",
@@ -243,6 +244,7 @@ dependencies = [
  "video",
  "wayland-client",
  "wayland-protocols-wlr",
+ "winsys",
  "zbus 5.19.0",
  "zeroize",
  "zip",
@@ -3902,6 +3904,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "keyring-core"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "281c851dbae0de36d405299dd463126df4826dc32665c1314e931696b8cdee77"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5554,6 +5565,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 name = "platform"
 version = "0.1.0-beta.1"
 dependencies = [
+ "directories",
  "rustix",
  "tempfile",
  "winsys",
@@ -7164,7 +7176,6 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 name = "storage"
 version = "0.1.0-beta.1"
 dependencies = [
- "directories",
  "domain",
  "platform",
  "proptest",
@@ -7825,6 +7836,7 @@ dependencies = [
  "form_urlencoded",
  "futures-lite",
  "getrandom 0.3.4",
+ "keyring-core",
  "oo7",
  "platform",
  "proptest",
@@ -7832,6 +7844,7 @@ dependencies = [
  "serde",
  "serde_json",
  "ureq",
+ "windows-native-keyring-store",
  "zeroize",
 ]
 
@@ -8890,6 +8903,19 @@ name = "windows-link"
 version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
+name = "windows-native-keyring-store"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "063426e76fdec7438d56bb777f67e318a84a25c707b07e575cb8b78e10c028f8"
+dependencies = [
+ "byteorder",
+ "keyring-core",
+ "regex",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
 
 [[package]]
 name = "windows-numerics"

@@ -370,7 +370,7 @@ impl ListDialog {
                         )
                         .child(
                             div()
-                                .font_family("monospace")
+                                .font_family(crate::theme::MONOSPACE)
                                 .text_size(theme.text.small)
                                 .text_color(c.text_sub)
                                 .whitespace_normal()

@@ -37,9 +37,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE,
-    GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+    ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -63,12 +64,16 @@ use windows_sys::Win32::System::JobObjects::{
     QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetCurrentProcessId, INFINITE, OpenProcessToken, SetEvent,
-    WaitForMultipleObjects,
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, INFINITE, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, SetEvent, WaitForMultipleObjects,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
 };
 use windows_sys::core::BOOL;
 
@@ -162,10 +167,47 @@ unsafe fn sid_string(sid: PSID) -> io::Result<String> {
 ///
 /// When the process token cannot be read.
 pub fn current_user_sid() -> io::Result<String> {
+    // SAFETY: no arguments: the pseudo-handle of this process, which
+    // needs no closing.
+    token_user_sid(unsafe { GetCurrentProcess() })
+}
+
+/// Whether Windows animates controls and elements inside windows: off
+/// when the user turned off "Animation effects" (Settings, Accessibility,
+/// Visual effects), the system's ask for less motion.
+///
+/// # Errors
+///
+/// When the setting cannot be read.
+pub fn animations_on() -> io::Result<bool> {
+    let mut on: BOOL = 1;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL through the
+    // pointer, which is valid and aligned for the call; no other argument
+    // is read.
+    check(unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&raw mut on).cast::<c_void>(),
+            0,
+        )
+    })?;
+    Ok(on != 0)
+}
+
+/// The SID of the user the process with id `pid` runs as.
+fn process_user_sid(pid: u32) -> io::Result<String> {
+    // SAFETY: plain arguments; the handle is owned below.
+    let process = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
+    token_user_sid(process.as_raw_handle())
+}
+
+/// The SID of the user whose token the process `process` holds.
+fn token_user_sid(process: HANDLE) -> io::Result<String> {
     let mut token: HANDLE = null_mut();
-    // SAFETY: the pseudo-handle of this process; `token` receives a new
-    // handle, owned below.
-    check(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) })?;
+    // SAFETY: a process handle valid for the call (ours, or the pseudo
+    // handle); `token` receives a new handle, owned below.
+    check(unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) })?;
     let token = owned(token)?;
     let mut len = 0u32;
     // SAFETY: a size query: no buffer, `len` receives the size needed. It
@@ -376,6 +418,68 @@ impl Job {
     }
 }
 
+/// `\\.\pipe\<name>` as a NUL-terminated UTF-16 string, for a `name` of
+/// 1 to `max` ASCII letters, digits and `-`.
+fn pipe_path(name: &str, max: usize) -> io::Result<Vec<u16>> {
+    if name.is_empty()
+        || name.len() > max
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the pipe name is not ASCII letters, digits and dashes",
+        ));
+    }
+    wide(OsStr::new(&format!(r"\\.\pipe\{name}")))
+}
+
+/// A new instance of the pipe at `path` (from [`pipe_path`]), duplex and
+/// overlapped, of at most `instances` instances. Protected (no inherited
+/// entries), full access to this user alone, and never from another
+/// machine (`PIPE_REJECT_REMOTE_CLIENTS`). With `first`, the call fails
+/// with `ERROR_ACCESS_DENIED` if the pipe exists already
+/// (`FILE_FLAG_FIRST_PIPE_INSTANCE`), so no one made it before us.
+fn create_pipe(path: &[u16], instances: u32, first: bool) -> io::Result<OwnedHandle> {
+    let sddl = wide(OsStr::new(&format!("D:P(A;;GA;;;{})", current_user_sid()?)))?;
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `sddl` is NUL-terminated; `descriptor` receives memory
+    // Win32 allocates, freed by `_free`.
+    check(unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut descriptor,
+            null_mut(),
+        )
+    })?;
+    let _free = Local(descriptor);
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_u32::<SECURITY_ATTRIBUTES>(),
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let first = if first {
+        FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        0
+    };
+    // SAFETY: `path` is NUL-terminated (from `pipe_path`) and
+    // `attributes` points at a valid descriptor, both alive for the call;
+    // the handle is owned below.
+    owned(unsafe {
+        CreateNamedPipeW(
+            path.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | first,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            instances,
+            PIPE_BUFFER,
+            PIPE_BUFFER,
+            0,
+            &raw const attributes,
+        )
+    })
+}
+
 /// A manual-reset event, not signalled.
 fn event() -> io::Result<OwnedHandle> {
     // SAFETY: no attributes, no name: an anonymous event, owned below.
@@ -390,6 +494,7 @@ struct Shared {
     /// Set by [`Pipe::close`]: ends every operation.
     closed: OwnedHandle,
     write_timeout: Mutex<Option<Duration>>,
+    read_timeout: Mutex<Option<Duration>>,
 }
 
 /// Our end of a private duplex pipe (see [`Pipe::pair`]).
@@ -439,51 +544,8 @@ impl Pipe {
     ///
     /// An invalid name, a pipe that exists already, or any failed call.
     pub fn pair(name: &str) -> io::Result<(Self, OwnedHandle)> {
-        if name.is_empty()
-            || name.len() > 100
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the pipe name is not ASCII letters, digits and dashes",
-            ));
-        }
-        let path = wide(OsStr::new(&format!(r"\\.\pipe\{name}")))?;
-        // Protected (no inherited entries), and full access to this user
-        // alone.
-        let sddl = wide(OsStr::new(&format!("D:P(A;;GA;;;{})", current_user_sid()?)))?;
-        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-        // SAFETY: `sddl` is NUL-terminated; `descriptor` receives memory
-        // Win32 allocates, freed by `_free`.
-        check(unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &raw mut descriptor,
-                null_mut(),
-            )
-        })?;
-        let _free = Local(descriptor);
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_u32::<SECURITY_ATTRIBUTES>(),
-            lpSecurityDescriptor: descriptor,
-            bInheritHandle: 0,
-        };
-        // SAFETY: `path` is NUL-terminated and `attributes` points at a
-        // valid descriptor, both alive for the call; the handle is owned
-        // below.
-        let server = owned(unsafe {
-            CreateNamedPipeW(
-                path.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
-                PIPE_BUFFER,
-                PIPE_BUFFER,
-                0,
-                &raw const attributes,
-            )
-        })?;
+        let path = pipe_path(name, 100)?;
+        let server = create_pipe(&path, 1, true)?;
         // SAFETY: `path` is NUL-terminated; no attributes (not inheritable),
         // no template. Anonymous impersonation level: the server end, ours,
         // learns nothing of our token anyway.
@@ -513,6 +575,7 @@ impl Pipe {
             handle: server,
             closed: event()?,
             write_timeout: Mutex::new(None),
+            read_timeout: Mutex::new(None),
         });
         Ok((
             Self {
@@ -538,6 +601,7 @@ impl Pipe {
                 handle,
                 closed: event()?,
                 write_timeout: Mutex::new(None),
+                read_timeout: Mutex::new(None),
             }),
             event: event()?,
         })
@@ -561,6 +625,17 @@ impl Pipe {
         *self
             .shared
             .write_timeout
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = timeout;
+    }
+
+    /// How long a read may wait for the other end to write, on every
+    /// clone; `None` (the default) waits for as long as it takes. A read
+    /// that runs out of time fails with [`io::ErrorKind::TimedOut`].
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) {
+        *self
+            .shared
+            .read_timeout
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = timeout;
     }
@@ -645,7 +720,7 @@ impl Pipe {
         Err(match cancel {
             Some(Cancel::Closed) if aborted => closed_error(),
             Some(Cancel::TimedOut) if aborted => {
-                io::Error::new(io::ErrorKind::TimedOut, "the pipe write timed out")
+                io::Error::new(io::ErrorKind::TimedOut, "the pipe operation timed out")
             }
             _ => error,
         })
@@ -710,6 +785,182 @@ fn connected(server: &OwnedHandle) -> io::Result<()> {
     }
 }
 
+/// The pipe a running instance listens on for later launches (the app's
+/// single instance): `\\.\pipe\<name>`, made first by this process
+/// (`FILE_FLAG_FIRST_PIPE_INSTANCE`), open to this user alone and never
+/// from another machine. One instance always waits for the next client,
+/// so the name stays ours for as long as the value lives.
+#[derive(Debug)]
+pub struct InstancePipe {
+    path: Vec<u16>,
+    /// The instance waiting for the next client.
+    next: Mutex<Option<OwnedHandle>>,
+    /// Set by [`InstancePipe::stop`]: ends a pending accept.
+    stop: OwnedHandle,
+}
+
+impl InstancePipe {
+    /// Makes the pipe `name` (1 to 200 ASCII letters, digits and `-`).
+    /// `None` when it exists already: another instance runs, or someone
+    /// else took the name, which [`connect_instance`] tells apart.
+    ///
+    /// # Errors
+    ///
+    /// An invalid name, or any other failed call.
+    pub fn create(name: &str) -> io::Result<Option<Self>> {
+        let path = pipe_path(name, MAX_INSTANCE_NAME)?;
+        match create_pipe(&path, PIPE_UNLIMITED_INSTANCES, true) {
+            Ok(first) => Ok(Some(Self {
+                path,
+                next: Mutex::new(Some(first)),
+                stop: event()?,
+            })),
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED.cast_signed()) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Waits for the next client and returns its connection; `None` once
+    /// [`InstancePipe::stop`] was called. Before it returns, another
+    /// instance is made to wait for the client after, so the name is
+    /// never free. One caller at a time.
+    ///
+    /// # Errors
+    ///
+    /// When the connection or the next instance cannot be made.
+    pub fn accept(&self) -> io::Result<Option<Pipe>> {
+        let waiting = self
+            .next
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let server = match waiting {
+            Some(server) => server,
+            // The last attempt failed to make one: make it first again, so
+            // a pipe someone else made meanwhile is never joined.
+            None => create_pipe(&self.path, PIPE_UNLIMITED_INSTANCES, true)?,
+        };
+        let event = event()?;
+        let mut overlapped = OVERLAPPED {
+            hEvent: event.as_raw_handle(),
+            ..OVERLAPPED::default()
+        };
+        let handle = server.as_raw_handle();
+        // SAFETY: our server handle and event; `overlapped` stays alive
+        // until the operation, if one started, completed or was cancelled
+        // and waited for below.
+        let ok = unsafe { ConnectNamedPipe(handle, &raw mut overlapped) };
+        if ok == 0 {
+            // SAFETY: no arguments; the error of the call just made.
+            match unsafe { GetLastError() } {
+                // Connected before the call, or connected and gone already
+                // (its read then ends at once).
+                ERROR_PIPE_CONNECTED | ERROR_NO_DATA => {}
+                ERROR_IO_PENDING => {
+                    let events = [event.as_raw_handle(), self.stop.as_raw_handle()];
+                    // SAFETY: two valid handles, read for the call.
+                    let woke = unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, INFINITE) };
+                    if woke != WAIT_OBJECT_0 {
+                        let failed = io::Error::last_os_error();
+                        // SAFETY: cancels this connect only, then waits for
+                        // it, after which `overlapped` is no longer used.
+                        unsafe {
+                            CancelIoEx(handle, &raw const overlapped);
+                            let mut done = 0u32;
+                            GetOverlappedResult(handle, &raw const overlapped, &raw mut done, 1);
+                        }
+                        *self.next.lock().unwrap_or_else(PoisonError::into_inner) = Some(server);
+                        return if woke == WAIT_OBJECT_0 + 1 {
+                            Ok(None)
+                        } else {
+                            Err(failed)
+                        };
+                    }
+                    let mut done = 0u32;
+                    // SAFETY: the connect completed (its event is set); this
+                    // reads its result, after which `overlapped` is unused.
+                    check(unsafe {
+                        GetOverlappedResult(handle, &raw const overlapped, &raw mut done, 1)
+                    })?;
+                }
+                error => return Err(io::Error::from_raw_os_error(error.cast_signed())),
+            }
+        }
+        let next = create_pipe(&self.path, PIPE_UNLIMITED_INSTANCES, false)?;
+        *self.next.lock().unwrap_or_else(PoisonError::into_inner) = Some(next);
+        Pipe::from_handle(server).map(Some)
+    }
+
+    /// Ends a pending [`InstancePipe::accept`], and every later one.
+    pub fn stop(&self) {
+        // SAFETY: our event handle, valid while `self` is.
+        unsafe { SetEvent(self.stop.as_raw_handle()) };
+    }
+}
+
+/// The longest name an [`InstancePipe`] takes: room for an app id and a
+/// user's SID, well inside the 256 characters of a pipe path.
+const MAX_INSTANCE_NAME: usize = 200;
+
+/// Connects to the running instance's [`InstancePipe`] `name`, waiting
+/// up to `timeout` while it is busy with another client, and checks that
+/// the process serving it runs as this user: a pipe of that name made by
+/// someone else is refused before anything is sent. The server cannot
+/// act as us (anonymous impersonation level).
+///
+/// # Errors
+///
+/// [`io::ErrorKind::NotFound`] when no one serves the name;
+/// [`io::ErrorKind::PermissionDenied`] when another user does;
+/// [`io::ErrorKind::TimedOut`] when it stays busy.
+pub fn connect_instance(name: &str, timeout: Duration) -> io::Result<Pipe> {
+    let path = pipe_path(name, MAX_INSTANCE_NAME)?;
+    let end = std::time::Instant::now() + timeout;
+    let handle = loop {
+        // SAFETY: `path` is NUL-terminated; no attributes (not
+        // inheritable), no template; the handle is owned below.
+        let made = owned(unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+                null_mut(),
+            )
+        });
+        match made {
+            Ok(handle) => break handle,
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.cast_signed()) => {
+                let left = end.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the running instance stayed busy",
+                    ));
+                }
+                let millis = u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1);
+                // SAFETY: `path` is NUL-terminated. A failure (the pipe
+                // gone, or the time out) shows at the next try.
+                unsafe { WaitNamedPipeW(path.as_ptr(), millis) };
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let mut pid = 0u32;
+    // SAFETY: our client handle; `pid` receives the server's id.
+    check(unsafe { GetNamedPipeServerProcessId(handle.as_raw_handle(), &raw mut pid) })?;
+    let ours = process_user_sid(pid).is_ok_and(|sid| current_user_sid().is_ok_and(|me| me == sid));
+    if !ours {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the pipe is served by another user",
+        ));
+    }
+    Pipe::from_handle(handle)
+}
+
 impl Read for Pipe {
     /// Reads what the other end wrote; `Ok(0)` once it is gone or the
     /// pipe is closed.
@@ -717,7 +968,12 @@ impl Read for Pipe {
         if buf.is_empty() {
             return Ok(0);
         }
-        match self.run(Op::Read(buf), None) {
+        let timeout = *self
+            .shared
+            .read_timeout
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match self.run(Op::Read(buf), timeout) {
             Ok(n) => Ok(n as usize),
             Err(e) if is_end(&e) => Ok(0),
             Err(e) => Err(e),

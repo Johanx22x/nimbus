@@ -69,7 +69,8 @@ pub(crate) fn make_mpv(setup: &PlayerSetup) -> (Option<PathBuf>, Result<MadePlay
         }
     };
     // Checked at each look, so a sandbox made possible since (bubblewrap
-    // installed) is found by "Check again".
+    // installed) is found by "Check again". None on Windows (ADR 0040).
+    #[cfg(unix)]
     if let Err(e) = player::process::sandbox::mechanism(player::process::Sandbox::Auto) {
         tracing::warn!("mpv cannot be sandboxed: {e}");
         return (candidate, Err(PlayerState::NoSandbox(e)));
@@ -79,6 +80,7 @@ pub(crate) fn make_mpv(setup: &PlayerSetup) -> (Option<PathBuf>, Result<MadePlay
     let options = player::process::LaunchOptions::new(&setup.runtime_dir, &setup.screenshot_dir)
         .hardware_decoding(setup.hwdec)
         .own_config(setup.own_config);
+    #[cfg(target_os = "linux")]
     let made: std::io::Result<Arc<dyn player::Player>> = match in_window(setup) {
         Some(in_window) => in_window
             .player(
@@ -90,6 +92,10 @@ pub(crate) fn make_mpv(setup: &PlayerSetup) -> (Option<PathBuf>, Result<MadePlay
             .map(|p| Arc::new(p) as Arc<dyn player::Player>),
         None => player::MpvPlayer::new(binary, options).map(|p| Arc::new(p) as _),
     };
+    // Elsewhere video plays in mpv's own window only.
+    #[cfg(not(target_os = "linux"))]
+    let made: std::io::Result<Arc<dyn player::Player>> =
+        player::MpvPlayer::new(binary, options).map(|p| Arc::new(p) as _);
     match made {
         Ok(player) => (
             candidate,
@@ -108,6 +114,7 @@ pub(crate) fn make_mpv(setup: &PlayerSetup) -> (Option<PathBuf>, Result<MadePlay
 
 /// What video in the window needs, when `setup` plays there: chosen,
 /// or not chosen and available.
+#[cfg(target_os = "linux")]
 fn in_window(setup: &PlayerSetup) -> Option<&crate::in_window::InWindow> {
     use crate::settings::player::VideoPlace;
     match setup.video {

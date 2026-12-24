@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::acl::rights;
-use super::ffi::{Job, Pipe, current_user_sid, file_security};
+use super::ffi::{InstancePipe, Job, Pipe, connect_instance, current_user_sid, file_security};
 
 /// A pipe name of this test run's own.
 fn name(test: &str) -> String {
@@ -237,4 +237,89 @@ fn a_users_own_file_is_theirs() {
         "{security:?}"
     );
     assert!(security.dacl.is_some());
+}
+
+#[test]
+fn an_instance_pipe_is_made_once_and_free_again_after() {
+    let name = name("instance-once");
+    let first = InstancePipe::create(&name)
+        .unwrap()
+        .expect("the first makes it");
+    assert!(
+        InstancePipe::create(&name).unwrap().is_none(),
+        "a second must find it taken"
+    );
+    drop(first);
+    assert!(InstancePipe::create(&name).unwrap().is_some());
+}
+
+#[test]
+fn a_launch_reaches_the_instance_and_the_next_one_too() {
+    let name = name("instance-talk");
+    let server = std::sync::Arc::new(InstancePipe::create(&name).unwrap().unwrap());
+    let serving = std::sync::Arc::clone(&server);
+    let (tx, rx) = mpsc::channel();
+    let accepts = thread::spawn(move || {
+        while let Some(mut client) = serving.accept().unwrap() {
+            let mut got = [0u8; 5];
+            client.read_exact(&mut got).unwrap();
+            client.write_all(b"ok").unwrap();
+            tx.send(got).unwrap();
+        }
+    });
+    for message in [b"one!!", b"two!!"] {
+        let mut client = connect_instance(&name, Duration::from_secs(5)).unwrap();
+        client.write_all(message).unwrap();
+        assert_eq!(read_exact(&mut client, 2), b"ok");
+        assert_eq!(&rx.recv_timeout(Duration::from_secs(5)).unwrap(), message);
+    }
+    server.stop();
+    accepts.join().unwrap();
+}
+
+#[test]
+fn no_instance_is_not_found() {
+    let error = connect_instance(&name("instance-none"), Duration::from_millis(100)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+}
+
+#[test]
+fn stop_ends_a_pending_accept() {
+    let server = std::sync::Arc::new(
+        InstancePipe::create(&name("instance-stop"))
+            .unwrap()
+            .unwrap(),
+    );
+    let serving = std::sync::Arc::clone(&server);
+    let accepts = thread::spawn(move || serving.accept().unwrap().is_none());
+    thread::sleep(Duration::from_millis(100));
+    server.stop();
+    assert!(accepts.join().unwrap(), "stopped, not connected");
+}
+
+#[test]
+fn a_client_that_sends_nothing_times_out_the_read() {
+    let name = name("instance-silent");
+    let server = InstancePipe::create(&name).unwrap().unwrap();
+    let _client = connect_instance(&name, Duration::from_secs(5)).unwrap();
+    let mut connection = server.accept().unwrap().unwrap();
+    connection.set_read_timeout(Some(Duration::from_millis(200)));
+    let start = Instant::now();
+    let error = connection.read(&mut [0u8; 8]).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn instance_names_are_checked() {
+    for bad in ["", "has space", "back\\slash", &"x".repeat(201)] {
+        assert!(InstancePipe::create(bad).is_err(), "{bad:?}");
+        assert!(connect_instance(bad, Duration::ZERO).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn the_animation_setting_reads() {
+    // Either value is right: the call is made and its answer read.
+    super::animations_on().unwrap();
 }

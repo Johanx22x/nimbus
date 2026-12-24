@@ -88,7 +88,8 @@
 
 mod anime;
 mod names;
-#[cfg(test)]
+// Unix modes, inodes and the archive tests' shell scripts: Unix only.
+#[cfg(all(test, unix))]
 mod tests;
 
 /// Entry points for the fuzz targets (`fuzz/`), built only under

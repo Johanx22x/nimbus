@@ -439,6 +439,7 @@ impl FolderProblem {
 
 /// System folders downloads never go into; mounted disks under
 /// `/run/media` are the exception to `/run`.
+#[cfg(unix)]
 const SYSTEM: [&str; 17] = [
     "/bin",
     "/boot",
@@ -460,10 +461,28 @@ const SYSTEM: [&str; 17] = [
 ];
 
 /// Whether `path`, links resolved, is in a folder of the system.
+#[cfg(unix)]
 fn is_system(path: &Path) -> bool {
     SYSTEM
         .iter()
         .any(|s| path.starts_with(s) && !path.starts_with("/run/media"))
+}
+
+/// Whether `path`, links resolved, is in a folder of the system: Windows,
+/// the programs' folders and their shared data. A drive's root is refused
+/// as the root is on Unix (it has no parent).
+#[cfg(windows)]
+fn is_system(path: &Path) -> bool {
+    [
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+    ]
+    .iter()
+    .filter_map(std::env::var_os)
+    .filter_map(|dir| Path::new(&dir).canonicalize().ok())
+    .any(|dir| path.starts_with(dir))
 }
 
 /// Folders for temporary files, which the system clears on its own
@@ -568,6 +587,7 @@ fn unescape(field: &str) -> String {
 
 /// Whether we may make files in `path`: write and search permission,
 /// as the kernel grants them to us, a read-only mount included.
+#[cfg(unix)]
 fn writable(path: &Path) -> bool {
     use rustix::fs::{Access, AtFlags, CWD, accessat};
     accessat(
@@ -577,6 +597,33 @@ fn writable(path: &Path) -> bool {
         AtFlags::EACCESS,
     )
     .is_ok()
+}
+
+/// Whether we may make files in `path`: Windows has no `access`, so a
+/// file of a random name is made there and removed.
+#[cfg(windows)]
+fn writable(path: &Path) -> bool {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_err() {
+        return false;
+    }
+    let mut name = String::new();
+    for b in bytes {
+        let _ = std::fmt::Write::write_fmt(&mut name, format_args!("{b:02x}"));
+    }
+    let probe = path.join(format!(".nimbus-probe-{name}"));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// Checks a folder for downloads: an existing folder, links resolved,

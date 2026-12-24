@@ -47,8 +47,8 @@ use std::{
     },
 };
 
-use directories::ProjectDirs;
 use domain::product;
+use platform::dirs::AppDirs;
 use platform::fs::OpenOptionsExt;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
@@ -125,9 +125,8 @@ impl CatalogCache {
     ///
     /// [`Error::NoDataDir`] if the platform has no home directory.
     pub fn default_dir() -> Result<PathBuf> {
-        let dirs =
-            ProjectDirs::from_path(PathBuf::from(product::BINARY)).ok_or(Error::NoDataDir)?;
-        Ok(dirs.cache_dir().join("catalog"))
+        let dirs = AppDirs::new(product::BINARY, product::NAME).ok_or(Error::NoDataDir)?;
+        Ok(dirs.cache.join("catalog"))
     }
 
     /// Opens the cache in [`CatalogCache::default_dir`] with

@@ -7,7 +7,7 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use common::{Fixture, at, chapter, hash, library, sample};
 use domain::download::{
@@ -81,7 +81,7 @@ fn show(chapters: Vec<ScannedChapter>) -> ScannedWork {
 /// chapters by path.
 fn scan(store: &Store, chapters: Vec<ScannedChapter>) -> (WorkId, Vec<(PathBuf, ChapterId)>) {
     store
-        .upsert_library(library(Path::new(ROOT), vec![show(chapters)]), at(5))
+        .upsert_library(library(&common::abs(ROOT), vec![show(chapters)]), at(5))
         .unwrap();
     let work = store
         .works(None)
@@ -187,7 +187,7 @@ fn add(store: &Store, seed: u8, purpose: DownloadPurpose) -> DownloadId {
 /// placement service does.
 fn place_episode(store: &Store, id: DownloadId) {
     store
-        .download_set_library_root(id, Path::new(ROOT))
+        .download_set_library_root(id, &common::abs(ROOT))
         .unwrap();
     store
         .download_intend_placement(id, 0, &episode_path(1))
@@ -220,7 +220,7 @@ fn a_scanned_episode_keeps_its_scheme_season_and_companions() {
         .store
         .upsert_library(
             library(
-                Path::new(ROOT),
+                &common::abs(ROOT),
                 vec![show(vec![episode(1, vec![subtitle(1, "eng")])])],
             ),
             at(6),
@@ -233,7 +233,7 @@ fn a_scanned_episode_keeps_its_scheme_season_and_companions() {
         .store
         .upsert_library(
             library(
-                Path::new(ROOT),
+                &common::abs(ROOT),
                 vec![show(vec![episode(
                     1,
                     vec![subtitle(1, "spa"), subtitle(1, "eng")],
@@ -252,7 +252,7 @@ fn a_scanned_episode_keeps_its_scheme_season_and_companions() {
 
     // A manga chapter hashed whole files, as every chapter did before.
     f.store
-        .upsert_library(sample(Path::new("/lib")), at(8))
+        .upsert_library(sample(&common::abs("/lib")), at(8))
         .unwrap();
     let manga = f.store.works(None).unwrap();
     let manga = manga.iter().find(|w| w.kind == MediaKind::Manga).unwrap();
@@ -279,7 +279,7 @@ fn a_hash_names_content_only_under_its_scheme() {
     whole.file.path = PathBuf::from(format!("{SHOW}/renamed.mkv"));
     let report = f
         .store
-        .upsert_library(library(Path::new(ROOT), vec![show(vec![whole])]), at(9))
+        .upsert_library(library(&common::abs(ROOT), vec![show(vec![whole])]), at(9))
         .unwrap();
     assert_eq!((report.chapters_added, report.chapters_missing), (1, 1));
     assert!(
@@ -295,7 +295,7 @@ fn a_hash_names_content_only_under_its_scheme() {
     moved.file.path = PathBuf::from(format!("{SHOW}/moved.mkv"));
     let report = f
         .store
-        .upsert_library(library(Path::new(ROOT), vec![show(vec![moved])]), at(10))
+        .upsert_library(library(&common::abs(ROOT), vec![show(vec![moved])]), at(10))
         .unwrap();
     assert_eq!(report.chapters_moved, 1);
     assert!(
@@ -314,7 +314,7 @@ fn a_scan_refuses_companions_it_cannot_store() {
     let bad = |companion: Companion| {
         let result = f.store.upsert_library(
             library(
-                Path::new(ROOT),
+                &common::abs(ROOT),
                 vec![show(vec![episode(1, vec![companion])])],
             ),
             at(5),
@@ -344,7 +344,7 @@ fn a_scan_refuses_companions_it_cannot_store() {
     });
     let twice = f.store.upsert_library(
         library(
-            Path::new(ROOT),
+            &common::abs(ROOT),
             vec![show(vec![episode(
                 1,
                 vec![
@@ -367,7 +367,7 @@ fn a_scan_refuses_companions_it_cannot_store() {
     f.store
         .upsert_library(
             library(
-                Path::new(ROOT),
+                &common::abs(ROOT),
                 vec![show(vec![episode(
                     1,
                     vec![Companion {
@@ -605,7 +605,7 @@ fn watched_episodes_carry_their_numbers_and_seasons() {
 
     // A manga chapter is no episode.
     f.store
-        .upsert_library(sample(Path::new("/lib")), at(1))
+        .upsert_library(sample(&common::abs("/lib")), at(1))
         .unwrap();
     let manga = f
         .store
@@ -684,7 +684,7 @@ fn a_watched_episode_may_queue_for_another_entry() {
 fn playback_is_for_episodes_only() {
     let f = Fixture::new();
     f.store
-        .upsert_library(sample(Path::new("/lib")), at(1))
+        .upsert_library(sample(&common::abs("/lib")), at(1))
         .unwrap();
     let manga = f.store.works(None).unwrap()[0].id;
     let ch = f.store.chapters(manga).unwrap()[0].id;
@@ -1243,7 +1243,7 @@ fn a_file_whose_chapter_is_not_there_keeps_its_playback() {
     // Nor does a work in another folder take it.
     s.upsert_library(
         library(
-            Path::new("/elsewhere"),
+            &common::abs("/elsewhere"),
             vec![show(vec![episode(1, vec![])])],
         ),
         at(6),

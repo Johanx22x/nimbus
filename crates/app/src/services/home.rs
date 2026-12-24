@@ -1147,7 +1147,8 @@ mod tests {
         let aired = noon() - HOUR;
         let airings = vec![on_air(1, 6, aired), on_air(1, 7, aired + HOUR * 168)];
         let edge = aired + JUST_AIRED;
-        let before = edge - Duration::from_nanos(1);
+        // A tick before: Windows clocks count in 100 ns, so less is no time.
+        let before = edge - Duration::from_nanos(100);
         assert_eq!(airing(&items, &airings, before)[0].episode, 6);
         assert_eq!(
             airing(&items, &airings, edge)[0].episode,

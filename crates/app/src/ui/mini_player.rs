@@ -32,7 +32,7 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, fill, point,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point,
     prelude::FluentBuilder as _, px,
 };
 
@@ -171,7 +171,7 @@ pub struct Actions {
 #[must_use]
 pub fn card(
     at: Placement,
-    surface: video::VideoSurface,
+    surface: crate::in_window::Surface,
     paused: bool,
     actions: Actions,
     cx: &App,
@@ -253,11 +253,19 @@ pub fn card(
 /// The overlays laid out this frame that the video in the box must not
 /// cover, in window pixels.
 #[derive(Default)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "read only by the video in the box, Linux only")
+)]
 struct Overlays(Vec<Bounds<Pixels>>, AskedAgain);
 
 /// A frame was asked for because of [`Covered::ModalBefore`], and none
 /// since without it.
 #[derive(Default)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "read only by the video in the box, Linux only")
+)]
 struct AskedAgain(bool);
 
 impl gpui::Global for Overlays {}
@@ -333,11 +341,12 @@ pub fn covered(rect: Bounds<Pixels>, window: &Window, cx: &App) -> Option<Covere
 /// been laid out, and still before GPUI commits the frame. While an
 /// overlay meets the box, the video is unmapped through the same path
 /// (`place` at an empty rectangle).
+#[cfg(target_os = "linux")]
 fn mini_video(surface: video::VideoSurface) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, (), window, cx| {
-            window.paint_quad(fill(bounds, gpui::black()));
+            window.paint_quad(gpui::fill(bounds, gpui::black()));
             surface.painted();
             let scale = window.scale_factor();
             let why = covered(bounds, window, cx);
@@ -363,5 +372,16 @@ fn mini_video(surface: video::VideoSurface) -> impl IntoElement {
     .size_full()
 }
 
-#[cfg(test)]
+/// No video in the window here (`crate::in_window`).
+#[cfg(not(target_os = "linux"))]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the Linux one's signature; no value ever reaches it"
+)]
+fn mini_video(surface: crate::in_window::Surface) -> gpui::Div {
+    match surface {}
+}
+
+// The box shows video in the window: Linux only (`crate::in_window`).
+#[cfg(all(test, target_os = "linux"))]
 mod tests;

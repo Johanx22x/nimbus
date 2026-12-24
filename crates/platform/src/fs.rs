@@ -306,6 +306,74 @@ pub fn open_dir(path: &Path, follow: bool) -> io::Result<File> {
 }
 
 /// The Win32 constants and the opens built on them.
+/// Which file a path named when it was listed, or an open file is:
+/// device and inode on Unix, volume serial and file index on Windows.
+/// Two equal ids are one file, so a file swapped in under the same name
+/// between a listing and an open is told apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileId {
+    volume: u64,
+    index: u64,
+}
+
+impl FileId {
+    /// The id of what `path` named when `meta`, its metadata read
+    /// without following a link, was read. On Unix it is in `meta`; on
+    /// Windows it is not, so the path is opened again (for its
+    /// attributes only, not following a link), which a swap in between
+    /// would escape: call it right after the listing.
+    ///
+    /// # Errors
+    /// On Windows, what opening `path` failed with.
+    pub fn listed(path: &Path, meta: &Metadata) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let _ = path;
+            Ok(Self {
+                volume: meta.dev(),
+                index: meta.ino(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            let _ = meta;
+            let file = win::open_attributes(path)?;
+            Self::of_handle(&file)
+        }
+    }
+
+    /// The id of the open `file`, whose metadata is `meta`.
+    ///
+    /// # Errors
+    /// On Windows, what reading the file's information failed with.
+    pub fn opened(file: &File, meta: &Metadata) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let _ = file;
+            Ok(Self {
+                volume: meta.dev(),
+                index: meta.ino(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            let _ = meta;
+            Self::of_handle(file)
+        }
+    }
+
+    #[cfg(windows)]
+    fn of_handle(file: &File) -> io::Result<Self> {
+        let id = winsys::fs::identity(file)?;
+        Ok(Self {
+            volume: id.volume,
+            index: id.index,
+        })
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod win {
     use std::fs::{File, OpenOptions};
@@ -373,6 +441,18 @@ pub(crate) mod win {
             return Err(link_refused());
         }
         Ok(through)
+    }
+
+    /// `path` opened for its attributes only, a link or a folder
+    /// included and not followed, sharing everything, for
+    /// [`super::FileId::listed`].
+    pub(crate) fn open_attributes(path: &Path) -> io::Result<File> {
+        const FILE_SHARE_DELETE: u32 = 0x4;
+        OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
     }
 
     /// [`super::open_dir`].
@@ -558,5 +638,30 @@ mod windows_tests {
         );
         rename_noreplace(&from, &temp.path().join("free")).unwrap();
         assert!(free_bytes(temp.path()).unwrap() > 0);
+    }
+}
+
+#[cfg(test)]
+mod file_id_tests {
+    use std::fs;
+
+    use super::FileId;
+
+    #[test]
+    fn a_file_swapped_in_under_the_listed_name_has_another_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let (a, b) = (temp.path().join("a"), temp.path().join("b"));
+        fs::write(&a, b"aaaa").unwrap();
+        fs::write(&b, b"bbbb").unwrap();
+        let listed = FileId::listed(&a, &fs::symlink_metadata(&a).unwrap()).unwrap();
+        let same = fs::File::open(&a).unwrap();
+        let meta = same.metadata().unwrap();
+        assert_eq!(FileId::opened(&same, &meta).unwrap(), listed);
+        drop(same);
+        // Same name, same length: only the id tells them apart.
+        fs::rename(&b, &a).unwrap();
+        let swapped = fs::File::open(&a).unwrap();
+        let meta = swapped.metadata().unwrap();
+        assert_ne!(FileId::opened(&swapped, &meta).unwrap(), listed);
     }
 }

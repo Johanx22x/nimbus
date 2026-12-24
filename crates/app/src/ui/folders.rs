@@ -53,8 +53,11 @@ const MAX_PATH_CHARS: usize = 4096;
 pub fn expand_typed(typed: &str, home: Option<&Path>) -> PathBuf {
     let typed = typed.trim();
     match (typed.strip_prefix('~'), home) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
-            home.join(rest.trim_start_matches('/'))
+        // `~/` on Unix; `~/` or `~\` on Windows.
+        (Some(rest), Some(home))
+            if rest.is_empty() || rest.starts_with(std::path::is_separator) =>
+        {
+            home.join(rest.trim_start_matches(std::path::is_separator))
         }
         _ => PathBuf::from(typed),
     }
@@ -435,9 +438,17 @@ mod tests {
         };
 
         assert_eq!(typed("~/Books", &[]), Ok(books.clone()));
+        #[cfg(windows)]
+        assert_eq!(typed("~\\Books", &[]), Ok(books.clone()));
+        // As typed: the canonical form may be one nobody types
+        // (`\\?\C:\...` on Windows).
+        let spelled = home.path().join("Books");
         assert_eq!(
             check_new(
-                &expand_typed(&format!("  {}/  ", books.display()), None),
+                &expand_typed(
+                    &format!("  {}{}  ", spelled.display(), std::path::MAIN_SEPARATOR),
+                    None
+                ),
                 &[]
             ),
             Ok(books.clone())
@@ -450,7 +461,12 @@ mod tests {
             typed("~/Books/../Books", std::slice::from_ref(&books)),
             Err(FolderError::AlreadyAdded)
         );
-        assert_eq!(typed("/", &[]), Err(FolderError::Root));
+        // `/`, or the drive's root (`C:\`).
+        let root = home.path().ancestors().last().unwrap().to_owned();
+        assert_eq!(
+            typed(&root.display().to_string(), &[]),
+            Err(FolderError::Root)
+        );
     }
 
     #[test]
@@ -462,6 +478,7 @@ mod tests {
         assert_eq!(check_new(&odd, &[]), Ok(odd.canonicalize().unwrap()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn listed_folders_are_compared_resolved_and_may_not_nest() {
         let dir = tempfile::tempdir().unwrap();

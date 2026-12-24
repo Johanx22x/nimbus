@@ -324,7 +324,7 @@ impl AppRoot {
     }
 
     /// Whether the bar over the video is hidden.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn video_bar_hidden(&self) -> bool {
         self.chrome.auto.hidden()
     }

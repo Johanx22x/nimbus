@@ -52,7 +52,6 @@ icu_normalizer = { version = "2.4", default-features = false, features = ["compi
 # Local days and times for the airing schedule; already in the tree through GPUI.
 jiff = "0.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-rustix = { version = "1", features = ["fs", "net", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Content digests of library files; already in the tree through oo7.
@@ -63,16 +62,34 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unic-langid = "0.9"
 # Internationalised feed hosts to punycode; already in the tree through `sources`.
 url = "2.5.9"
-# The video in the window: the helper's frames on a subsurface (ADR 0035).
-video = { path = "../video" }
-zbus = "5.19"
 # Writes the CBZ that RAR, 7z and tar archives are repacked into (ADR 0028),
 # and the generated test CBZ; already in the tree through `reader`.
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zeroize = "1"
 
+# Unix only: the folder and process calls the app makes directly, and the
+# session bus for single instance (`desktop::instance`).
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "net", "process"] }
+zbus = "5.19"
+
+# The video in the window: the helper's frames on a Wayland subsurface
+# (ADR 0035). Elsewhere video plays in mpv's own window.
+[target.'cfg(target_os = "linux")'.dependencies]
+video = { path = "../video" }
+
+# The Win32 calls the app needs: the single-instance pipe (ADR 0039).
+[target.'cfg(windows)'.dependencies]
+winsys = { path = "../winsys" }
+
+# The icon and version resource in the executable (build.rs): the
+# product's names, and the resource compiler. Already in the tree
+# through GPUI.
+[target.'cfg(windows)'.build-dependencies]
+domain = { path = "../domain" }
+embed-resource = "3.0.12"
+
 [dev-dependencies]
-video = { path = "../video", features = ["test-support"] }
 # The helper's audio-delay, read in the in-window test.
 player = { path = "../player", features = ["test-support"] }
 gpui = { version = "=0.3.0", features = ["test-support"] }
@@ -98,6 +115,7 @@ sha1 = "0.11"
 # mini player's end-to-end test; both already in the tree through GPUI.
 # The harness is a Wayland compositor: Linux only.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+video = { path = "../video", features = ["test-support"] }
 wayland-client = "0.31.15"
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 

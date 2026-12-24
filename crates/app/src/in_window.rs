@@ -4,7 +4,8 @@
 //! Video in the window (M4, ADR 0035): the main window's video
 //! subsurface, the player helper beside Nimbus's executable, and the GPU
 //! they share. When any of the three is missing, video plays in mpv's
-//! own window, as in M3.
+//! own window, as in M3. Linux only: elsewhere `in_window_none.rs`
+//! stands in.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -12,6 +13,10 @@ use std::time::Duration;
 use player::process::{
     Gpu, HelperGrants, HelperLaunch, HelperOptions, LaunchOptions, MpvBinary, Sound,
 };
+
+/// The window's video subsurface (the other systems' module has a type
+/// of this name with no values).
+pub type Surface = video::VideoSurface;
 
 /// The helper's file name, beside Nimbus's executable (ADR 0034).
 pub const HELPER: &str = "helper";
@@ -36,6 +41,12 @@ impl PartialEq for InWindow {
 impl Eq for InWindow {}
 
 impl InWindow {
+    /// The window's video subsurface.
+    #[must_use]
+    pub fn surface(&self) -> &Surface {
+        &self.surface
+    }
+
     /// Attaches the video subsurface to `window` and finds the helper
     /// and the GPU. `None`, with the reason logged, when video cannot
     /// play in the window here.

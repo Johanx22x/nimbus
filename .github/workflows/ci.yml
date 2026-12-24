@@ -159,15 +159,17 @@ jobs:
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest
-      # The Win32 wrappers, the file-system port (ADR 0041) and the Windows
-      # process layer (job object, private pipe, binary and run-folder
-      # checks), tested where they run. The tests that make symbolic links
-      # need an administrator, which the runner is.
+      # The Win32 wrappers, the file-system port (ADR 0041), the Windows
+      # process layer (job object, private pipes, binary and run-folder
+      # checks), the Credential Manager store and the app folders, tested
+      # where they run. The tests that make symbolic links need an
+      # administrator, which the runner is.
       - name: The Windows tests
-        run: cargo nextest run --locked --no-fail-fast -p winsys -p platform -p torrent -p reader -p player
+        run: cargo nextest run --locked --no-fail-fast -p winsys -p platform -p torrent -p reader -p player -p tracker
       - name: The whole workspace
-        continue-on-error: true
         run: cargo check --workspace --all-targets --locked
+      - name: The app's and storage's tests
+        run: cargo nextest run --locked --no-fail-fast -p app -p storage
 
   content-policy:
     runs-on: ubuntu-24.04

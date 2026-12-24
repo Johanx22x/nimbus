@@ -48,11 +48,11 @@ fn choices_round_trip_through_the_file() {
     let path = dir.path().join("settings.toml");
     let mut store = SettingsStore::load(path.clone());
     let chosen = PlayerSettings {
-        mpv: Some(PathBuf::from("/opt/player/bin/mpv")),
+        mpv: Some(crate::test_paths::abs("/opt/player/bin/mpv")),
         hwdec: false,
         own_config: true,
         video: Some(VideoPlace::Separate),
-        screenshots: Some(PathBuf::from("/srv/shots")),
+        screenshots: Some(crate::test_paths::abs("/srv/shots")),
         subtitle_languages: Some(vec![CASTELLANO, EN]),
         audio_languages: Some(vec![LATINO, JA]),
         subtitles: false,
@@ -83,8 +83,14 @@ fn choices_round_trip_through_the_file() {
     assert_eq!(saved["volume"], toml::Value::from(35));
     let back = SettingsStore::load(path).get().player.clone();
     assert_eq!(back, chosen);
-    assert_eq!(back.mpv_path(), Some(Path::new("/opt/player/bin/mpv")));
-    assert_eq!(back.screenshot_folder(), Some(PathBuf::from("/srv/shots")));
+    assert_eq!(
+        back.mpv_path(),
+        Some(crate::test_paths::abs("/opt/player/bin/mpv").as_path())
+    );
+    assert_eq!(
+        back.screenshot_folder(),
+        Some(crate::test_paths::abs("/srv/shots"))
+    );
     assert_eq!(
         back.play_prefs("es"),
         PlayPrefs {
@@ -272,18 +278,18 @@ fn a_screenshot_folder_mpv_cannot_take_reads_as_the_default() {
         format!("/srv/{}", "a".repeat(1100)),
     ] {
         let s = PlayerSettings {
-            screenshots: Some(PathBuf::from(&bad)),
+            screenshots: Some(crate::test_paths::abs(&bad)),
             ..PlayerSettings::default()
         };
         assert_eq!(s.screenshot_folder(), default, "{bad:?}");
     }
     let fine = PlayerSettings {
-        screenshots: Some(PathBuf::from("/srv/shots de días")),
+        screenshots: Some(crate::test_paths::abs("/srv/shots de días")),
         ..PlayerSettings::default()
     };
     assert_eq!(
         fine.screenshot_folder(),
-        Some(PathBuf::from("/srv/shots de días"))
+        Some(crate::test_paths::abs("/srv/shots de días"))
     );
 }
 

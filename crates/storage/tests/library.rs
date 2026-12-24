@@ -18,7 +18,9 @@ use storage::Error;
 const FOLDER: &str = "/library/manga";
 
 fn folder() -> &'static Path {
-    Path::new(FOLDER)
+    static FOLDER_PATH: std::sync::LazyLock<PathBuf> =
+        std::sync::LazyLock::new(|| common::abs(FOLDER));
+    &FOLDER_PATH
 }
 
 fn read(page: u32, completed: bool, when: i64) -> ChapterProgress {
@@ -50,7 +52,7 @@ fn first_scan_adds_everything() {
     assert_eq!(report.chapters_added, 3);
     let folders = f.store.folders().unwrap();
     assert_eq!(folders.len(), 1);
-    assert_eq!(folders[0].path, PathBuf::from(FOLDER));
+    assert_eq!(folders[0].path, common::abs(FOLDER));
     assert_eq!(Some(folders[0].id), report.folder);
 
     let works = f.store.works(None).unwrap();
@@ -236,7 +238,7 @@ fn volumes_are_created_and_pruned() {
 fn folders_are_kept_apart() {
     let f = Fixture::new();
     f.store.upsert_library(sample(folder()), at(10)).unwrap();
-    let other = Path::new("/library/other");
+    let other = &common::abs("/library/other");
     f.store.upsert_library(sample(other), at(10)).unwrap();
     assert_eq!(f.store.works(None).unwrap().len(), 4);
 
@@ -461,22 +463,22 @@ fn identical_files_are_not_used_to_match() {
 fn the_same_folder_spelled_differently_is_one_folder() {
     let f = Fixture::new();
     f.store
-        .upsert_library(sample(Path::new("/lib")), at(10))
+        .upsert_library(sample(&common::abs("/lib")), at(10))
         .unwrap();
     for spelling in ["/lib/", "/lib/.", "/lib//", "/./lib/./"] {
         let report = f
             .store
-            .upsert_library(sample(Path::new(spelling)), at(20))
+            .upsert_library(sample(&common::abs(spelling)), at(20))
             .unwrap();
         assert!(report.is_unchanged(), "{spelling}: {report:?}");
     }
     let folders = f.store.folders().unwrap();
     assert_eq!(folders.len(), 1);
-    assert_eq!(folders[0].path, PathBuf::from("/lib"));
+    assert_eq!(folders[0].path, common::abs("/lib"));
     assert_eq!(f.store.works(None).unwrap().len(), 2);
 
     // Paths inside the folder are normalised the same way.
-    let mut scan = sample(Path::new("/lib"));
+    let mut scan = sample(&common::abs("/lib"));
     scan.works[0].path = "Example Series/".into();
     scan.works[0].chapters[0].file.path = "./Example Series/./ch1.cbz".into();
     assert!(f.store.upsert_library(scan, at(30)).unwrap().is_unchanged());
@@ -484,7 +486,7 @@ fn the_same_folder_spelled_differently_is_one_folder() {
     // `..` is not resolved, because a symbolic link would change its meaning.
     let err = f
         .store
-        .upsert_library(sample(Path::new("/a/../lib")), at(40))
+        .upsert_library(sample(&common::abs("/a/../lib")), at(40))
         .unwrap_err();
     assert!(matches!(err, Error::Invalid(_)), "{err}");
 }

@@ -11,6 +11,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+# The home, configuration and data folders. Already in the tree.
+directories = "6"
+
 # This user's uid for the owner check, the free space, the no-follow
 # opens and the calls relative to a folder. Already in the tree.
 [target.'cfg(unix)'.dependencies]

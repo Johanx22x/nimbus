@@ -14,6 +14,10 @@
 //!   that refuse a link, renames that never replace.
 //! - [`at`], for files and folders by name inside a folder held open, for
 //!   library placement.
+//! - [`dirs`], for where the app keeps its settings, database and caches.
+//! - [`path`], for writing a path inside a folder the same on every system.
 
 pub mod at;
+pub mod dirs;
 pub mod fs;
+pub mod path;

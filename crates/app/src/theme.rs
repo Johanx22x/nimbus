@@ -325,6 +325,7 @@ pub struct Layout {
 /// resolve on Linux (spike S1, finding 6), so the app names a family
 /// itself: the first of these that is installed. They are common on Linux
 /// desktops; none is bundled.
+#[cfg(not(windows))]
 pub const FONT_PREFERENCE: &[&str] = &[
     "Inter",
     "Noto Sans",
@@ -334,6 +335,21 @@ pub const FONT_PREFERENCE: &[&str] = &[
     "Ubuntu",
     "Roboto",
 ];
+
+/// UI font families to try, in order, on Windows, which has none of the
+/// Linux ones: Windows 11's UI font, then Windows 10's. DirectWrite falls
+/// back from them for scripts they lack.
+#[cfg(windows)]
+pub const FONT_PREFERENCE: &[&str] = &["Segoe UI Variable Text", "Segoe UI"];
+
+/// The monospace family, for code and the like: the generic name where
+/// fontconfig resolves it, Windows's own elsewhere (DirectWrite knows no
+/// generic names).
+#[cfg(not(windows))]
+pub const MONOSPACE: &str = "monospace";
+/// The monospace family on Windows.
+#[cfg(windows)]
+pub const MONOSPACE: &str = "Consolas";
 
 /// The cut of the UI font for large titles, if installed. The prototype
 /// tightens its headings by 2% of the size; GPUI has no letter spacing,
@@ -674,6 +690,8 @@ mod tests {
         assert!(w.medium.0 < w.semibold.0 && w.semibold.0 < w.strong.0);
     }
 
+    // The display cut belongs to the Linux preference's first family.
+    #[cfg(not(windows))]
     #[test]
     fn the_display_cut_is_used_only_with_its_family() {
         let both = installed(&["Inter", "Inter Display"]);
@@ -778,6 +796,7 @@ mod tests {
         assert!(peak > 1.0, "the spring overshoots: {peak}");
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn the_first_installed_preference_wins() {
         let fonts = installed(&["Zeta", "DejaVu Sans", "Noto Sans"]);
@@ -789,5 +808,14 @@ mod tests {
         let fonts = installed(&["Zeta Symbols"]);
         assert_eq!(pick_font(FONT_PREFERENCE, &fonts), FONT_PREFERENCE[0]);
         assert_eq!(pick_font(&[], &fonts), "sans-serif");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_uses_its_own_ui_font() {
+        let fonts = installed(&["Arial", "Segoe UI", "Segoe UI Variable Text"]);
+        assert_eq!(pick_font(FONT_PREFERENCE, &fonts), "Segoe UI Variable Text");
+        let older = installed(&["Arial", "Segoe UI"]);
+        assert_eq!(pick_font(FONT_PREFERENCE, &older), "Segoe UI");
     }
 }

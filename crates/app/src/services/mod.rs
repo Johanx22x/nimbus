@@ -237,7 +237,11 @@ pub enum PlayerState {
     Failed,
     /// mpv was found, and no sandbox can be made for it here (ADR
     /// 0031): it is not started.
+    #[cfg(unix)]
     NoSandbox(player::process::SandboxError),
+    /// Never on Windows, where mpv runs without a sandbox (ADR 0040).
+    #[cfg(not(unix))]
+    NoSandbox(std::convert::Infallible),
 }
 
 /// The services entity: the latest snapshots and the sync state, and the

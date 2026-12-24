@@ -23,16 +23,39 @@ pub fn blob_to_path(blob: Vec<u8>) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_vec(blob))
 }
 
-/// Paths are stored as their raw bytes, so names that are not UTF-8 survive.
+/// Paths are stored as UTF-8 (Windows names are UTF-16, and an unpaired
+/// surrogate is replaced). A path inside a library folder is stored with
+/// `/` between its parts, as on Unix, so stored rows have one spelling
+/// on every system; a library folder (`C:\...`) is stored as spelled.
 #[cfg(not(unix))]
 pub fn path_to_blob(path: &Path) -> Vec<u8> {
-    path.to_string_lossy().into_owned().into_bytes()
+    if is_inside(path) {
+        platform::path::slashed(path).into_bytes()
+    } else {
+        path.to_string_lossy().into_owned().into_bytes()
+    }
 }
 
-/// The inverse of [`path_to_blob`].
+/// The inverse of [`path_to_blob`]: a path inside a library folder comes
+/// back in the system's spelling, so it joins to a folder held as
+/// `\\?\C:\...`, where `/` is not a separator.
 #[cfg(not(unix))]
 pub fn blob_to_path(blob: Vec<u8>) -> PathBuf {
-    PathBuf::from(String::from_utf8_lossy(&blob).into_owned())
+    let text = String::from_utf8(blob)
+        .unwrap_or_else(|bad| String::from_utf8_lossy(bad.as_bytes()).into_owned());
+    let path = PathBuf::from(text);
+    if is_inside(&path) {
+        path.components().collect()
+    } else {
+        path
+    }
+}
+
+/// Neither a drive, a share nor a leading separator: a path to join to a
+/// folder.
+#[cfg(not(unix))]
+fn is_inside(path: &Path) -> bool {
+    !path.has_root() && !matches!(path.components().next(), Some(Component::Prefix(_)))
 }
 
 /// The canonical spelling of a library folder: absolute, with `.` and
@@ -111,4 +134,26 @@ pub fn size_to_sql(size: u64) -> Result<i64> {
 
 pub fn size_from_sql(v: i64) -> Result<u64> {
     u64::try_from(v).map_err(|_| Error::Invalid(format!("stored file size {v} is negative")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_inside_a_library_folder_are_stored_with_forward_slashes() {
+        let rel = Path::new("Example Show").join("Season 1").join("01.mkv");
+        assert_eq!(path_to_blob(&rel), b"Example Show/Season 1/01.mkv");
+        // Read back in the system's own spelling, so it joins to a root.
+        let back = blob_to_path(b"Example Show/Season 1/01.mkv".to_vec());
+        assert_eq!(back.as_os_str(), rel.as_os_str());
+    }
+
+    #[test]
+    fn library_folders_are_stored_as_spelled() {
+        let root = std::env::temp_dir().join("Example Library");
+        let blob = path_to_blob(&root);
+        assert_eq!(blob, root.to_str().unwrap().as_bytes());
+        assert_eq!(blob_to_path(blob).as_os_str(), root.as_os_str());
+    }
 }

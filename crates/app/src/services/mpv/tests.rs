@@ -130,17 +130,24 @@ fn the_services_state_reads_as_the_settings_show_it() {
         MpvState::from_player(&PlayerState::Missing(FindError::NotFound), None),
         MpvState::Missing
     );
-    // No sandbox: it is not started, so Play opens the dialog.
+    // No sandbox: it is not started, so Play opens the dialog. Unix
+    // only: Windows has no sandbox to miss (ADR 0040).
+    #[cfg(unix)]
+    no_sandbox_blocks_play(&at);
+}
+
+#[cfg(unix)]
+fn no_sandbox_blocks_play(at: &std::path::Path) {
     let unsafe_here = MpvState::from_player(
         &PlayerState::NoSandbox(player::process::SandboxError::NoBubblewrap),
-        Some(at.clone()),
+        Some(at.to_path_buf()),
     );
     assert_eq!(
         unsafe_here,
         MpvState::NoSandbox {
-            path: Some(at.clone())
+            path: Some(at.to_path_buf())
         }
     );
     assert!(unsafe_here.blocks_play() && !unsafe_here.is_ready());
-    assert_eq!(unsafe_here.path(), Some(at.as_path()));
+    assert_eq!(unsafe_here.path(), Some(at));
 }

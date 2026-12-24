@@ -2082,7 +2082,10 @@ impl AppRoot {
             }
         }
         let mini = self.mini.mode() == super::mini_player::Mode::Mini;
-        let showing = !mini && video.as_ref().is_some_and(video::VideoSurface::showing);
+        let showing = !mini
+            && video
+                .as_ref()
+                .is_some_and(crate::in_window::Surface::showing);
         window.set_background_appearance(if showing {
             gpui::WindowBackgroundAppearance::Transparent
         } else {
@@ -2128,7 +2131,7 @@ impl AppRoot {
     /// The mini player's box, over the screen.
     fn mini_card(
         &self,
-        surface: video::VideoSurface,
+        surface: crate::in_window::Surface,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2197,7 +2200,7 @@ impl AppRoot {
     /// The subsurface the video area shows, while a file plays in the
     /// window: a helper session is on and a file is loaded.
     /// The window's video subsurface, if it has one.
-    fn surface(cx: &App) -> Option<video::VideoSurface> {
+    fn surface(cx: &App) -> Option<crate::in_window::Surface> {
         #[cfg(test)]
         if let Some(surface) = cx.try_global::<crate::in_window::TestSurface>() {
             return Some(surface.0.clone());
@@ -2206,12 +2209,12 @@ impl AppRoot {
             cx.try_global::<crate::in_window::InWindowGlobal>()?
                 .0
                 .as_ref()?
-                .surface
+                .surface()
                 .clone(),
         )
     }
 
-    fn video(&self, cx: &App) -> Option<video::VideoSurface> {
+    fn video(&self, cx: &App) -> Option<crate::in_window::Surface> {
         let surface = Self::surface(cx)?;
         let loaded = self
             .services
