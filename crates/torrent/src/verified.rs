@@ -149,6 +149,23 @@ impl Stamp {
     }
 }
 
+/// Flushes the file at `path` to disk.
+#[cfg(unix)]
+fn sync_file(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+/// Flushes the file at `path` to disk. `FlushFileBuffers` needs a
+/// handle open for writing on Windows; opening one changes nothing in
+/// the file, its times included.
+#[cfg(not(unix))]
+fn sync_file(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()
+}
+
 /// Opens `path` for its attributes only, the link itself if it is one,
 /// never in the way of the engine's own handles.
 #[cfg(not(unix))]
@@ -240,7 +257,7 @@ pub(crate) fn record(
             return None;
         }
         // What is synced cannot be lost to a power cut after the stamp.
-        File::open(&path).and_then(|f| f.sync_all()).ok()?;
+        sync_file(&path).ok()?;
         let s = Stamp::of(&path)?;
         let _ = writeln!(
             text,

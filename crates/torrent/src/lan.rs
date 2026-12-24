@@ -260,6 +260,7 @@ mod tests {
         assert!(!blocked("2002:c000:201::1".parse().expect("ip")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn file_urls_escape_the_path() {
         assert_eq!(
