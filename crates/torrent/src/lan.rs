@@ -106,7 +106,10 @@ fn embedded(v4: Ipv4Addr, end: bool) -> [Ipv6Addr; 3] {
 
 /// Every range, as librqbit's blocklist text.
 pub(crate) fn blocklist() -> String {
-    let mut out = format!("# Local and private networks ({}).\n", domain::product::NAME);
+    let mut out = format!(
+        "# Local and private networks ({}).\n",
+        domain::product::NAME
+    );
     for (first, last) in V4 {
         let _ = writeln!(out, "lan:{first}-{last}");
     }
