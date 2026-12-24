@@ -517,3 +517,40 @@ fn an_extra_read_as_episodes_is_not_regular() {
         PlayChoice::NeedsChoice(NeedsChoice::NotRegular)
     );
 }
+
+/// Play on episode 3 of a single-season show of 26 ("Example Show"),
+/// with the releases `(title, seeders)`.
+fn pick_single_season(items: &[(&str, u32)]) -> Result<String, NeedsChoice> {
+    let chain = fake_chain(&[(1, Some(26), true)]);
+    let on = Episodes::new(SEASON_1, Some(MediaFormat::Tv), Some(26), Some(&chain));
+    let work = AnimeWork::new(&titles("Example Show"), on.clone());
+    let feed = FeedId::parse("feed").unwrap();
+    let mut r = AnimeResults::default();
+    for (title, seeders) in items {
+        let mut item = release("x", title, 1);
+        item.item.seeders = Some(*seeders);
+        r.found.push(score(&feed, item, &work));
+        r.chosen.push(0);
+    }
+    match pick_for_play(&r, &on, ep(3), &PlayPrefs::default(), None) {
+        PlayChoice::Pick(p) => Ok(r.found[p.index].release.item.title.clone()),
+        PlayChoice::NeedsChoice(why) => Err(why),
+    }
+}
+
+#[test]
+fn an_unnumbered_season_pack_is_never_played_on_its_own() {
+    // The pack is a strong match, but only a likely one: Play opens the
+    // list rather than guess.
+    let pack = "[Example Subs] Example Show (BD 1080p)";
+    assert_eq!(
+        pick_single_season(&[(pack, 41)]),
+        Err(NeedsChoice::NotExact)
+    );
+    // An exact episode beside it is played, though it has fewer seeders.
+    let single = "[Example Subs] Example Show - 03 [1080p]";
+    assert_eq!(
+        pick_single_season(&[(pack, 41), (single, 6)]),
+        Ok(single.to_owned())
+    );
+}

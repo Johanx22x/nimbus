@@ -1143,3 +1143,29 @@ fn seeders_are_coloured_by_health(cx: &mut TestAppContext) {
         assert!(text.ends_with("Anime Feed"));
     });
 }
+
+#[gpui::test]
+fn an_unnumbered_season_pack_shows_as_a_batch_of_the_season(cx: &mut TestAppContext) {
+    globals(cx, "en");
+    let feeds = Feeds::new();
+    anime_feed(
+        &feeds,
+        &[
+            ("[Example Subs] Example Anime (BD 1080p)", 41),
+            ("[Example Subs] Example Anime - 05 [1080p]", 2),
+        ],
+    );
+    let mut b = backend(&feeds, None, Arc::default());
+    b.chain = Some(Arc::new(|_| Some(fake_chain(&[(1, Some(26), true)]))));
+    let mut p = open_with(request(SEASON_1), b, 1280.0, cx);
+    let groups = p.groups();
+    let shown: Vec<String> = p.view.update(p.cx, |v, cx| {
+        groups
+            .iter()
+            .map(|g| group_text(g, &v.on, cx).to_string())
+            .collect()
+    });
+    assert_eq!(shown, ["Season 1 · Episodes 1–26", "Episode 5"]);
+    assert!(p.drawn("find-ep-batch-0") && !p.drawn("find-ep-batch-1"));
+    assert!(!p.drawn("find-ep-weak"), "no weak match left");
+}

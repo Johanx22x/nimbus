@@ -17,11 +17,19 @@
 //!   `Example Anime II - 03`). When the work's own title says that same
 //!   season, the words name the page's entry: its season on the chain is
 //!   taken instead.
-//! - **The episodes** come from [`match_release`] against the page's
+//! - **The episodes** come from [`match_listed`] against the page's
 //!   entry and its chain (ADR 0023). A release that cannot be placed, or
 //!   whose every reading lies on other entries (a sequel's episodes on a
 //!   first season's page), is at best a weak match: it shows under "Show
 //!   N weak matches", with its raw numbers.
+//! - **Unnumbered packs.** A release with no episode number and no
+//!   batch marker (`Example Show (BD 1080p)`) is placed as a whole
+//!   season by [`match_listed`], with the item's size, when its tags or
+//!   size say it holds several episodes and the season is certain (ADR
+//!   0023, 2026-12-23). It is a likely match, and inside its group it
+//!   ranks after the releases whose names give their numbers.
+//! - **Disc volumes** (`Volume 1-3`) hold unknown episodes: a weak match
+//!   with no numbers, shown as a batch.
 //! - **Ambiguous** matches keep their readings, best first. One is
 //!   chosen until the user picks another ([`AnimeResults::choose`]):
 //!   for a split cour (a season numbered on past its entry, or a part)
@@ -43,7 +51,7 @@ use domain::episode::{EpisodeNumber, EpisodeRange, PlaybackPosition, Season};
 use parser::{
     anime::{self, AnimeRelease, AudioTracks, BitDepth, Resolution, Source, Subtitles, VideoCodec},
     episode_match::{
-        Confidence, Counts, Coverage, EpisodeMatch, Reason, Status, counts, match_release,
+        Confidence, Counts, Coverage, EpisodeMatch, Listing, Reason, Status, counts, match_listed,
     },
     episodes,
     languages::{self, Lang},
@@ -192,11 +200,18 @@ impl AnimeFound {
     }
 
     /// Whether the name says it is a batch: a `Batch` or `Complete`
-    /// marker. A group of more than one episode is a batch anyway
-    /// ([`EpisodeGroup::batch`]).
+    /// marker, or disc volumes. A group of more than one episode is a
+    /// batch anyway ([`EpisodeGroup::batch`]).
     #[must_use]
     pub fn batch(&self) -> bool {
-        self.name.batch || self.name.complete
+        self.name.batch || self.name.complete || self.name.volumes.is_some()
+    }
+
+    /// Whether its episodes were inferred: an unnumbered release read as
+    /// a whole-season pack ([`Reason::UnnumberedPack`]).
+    #[must_use]
+    pub fn inferred(&self) -> bool {
+        self.episodes.reasons().contains(&Reason::UnnumberedPack)
     }
 }
 
@@ -206,7 +221,10 @@ impl AnimeFound {
 pub fn score(feed: &FeedId, release: Release, work: &AnimeWork) -> AnimeFound {
     let name = anime::parse(&release.item.title);
     let title = work.work.score_anime(&name);
-    let episodes = place(&name, &title, &work.episodes);
+    let listing = Listing {
+        size: release.item.size,
+    };
+    let episodes = place(&name, &title, &work.episodes, listing);
     let target = work.episodes.target.id;
     let on_target = episodes.readings().iter().any(|r| touches(r, target));
     let strength = match title.strength {
@@ -258,14 +276,19 @@ fn preselect(m: &EpisodeMatch<RemoteId>, on: &Episodes) -> usize {
 
 /// The episode match of `name`, with the season its title's words say
 /// when its name says none.
-fn place(name: &AnimeRelease, title: &AnimeMatch, on: &Episodes) -> EpisodeMatch<RemoteId> {
+fn place(
+    name: &AnimeRelease,
+    title: &AnimeMatch,
+    on: &Episodes,
+    listing: Listing,
+) -> EpisodeMatch<RemoteId> {
     // A hint read from the name is already its season: only one from the
     // title's words is new.
     let hint = title
         .season_hint()
         .filter(|h| h.source == HintSource::Title);
     let Some(hint) = hint else {
-        return match_release(name, &on.target, &on.chain);
+        return match_listed(name, &on.target, &on.chain, listing);
     };
     let names_page = title
         .work
@@ -282,7 +305,7 @@ fn place(name: &AnimeRelease, title: &AnimeMatch, on: &Episodes) -> EpisodeMatch
         end,
         confidence: parser::manga::Confidence::Low,
     });
-    match_release(&hinted, &on.target, &on.chain)
+    match_listed(&hinted, &on.target, &on.chain, listing)
 }
 
 /// Whether `coverage` holds anything of entry `id`.
@@ -523,7 +546,8 @@ impl AnimeResults {
     /// weak matches only `with_weak`, dropped ones never. Strong groups
     /// come first, then in chain and episode order (a single episode
     /// before a range from it), raw numbers last; inside a group, strong
-    /// releases first, then by confidence, score and seeders.
+    /// releases first, then by confidence, a name with numbers before an
+    /// inferred pack, then score and seeders.
     #[must_use]
     pub fn groups(
         &self,
@@ -607,14 +631,16 @@ impl AnimeResults {
             .count()
     }
 
-    fn rank(&self, ix: usize) -> (u8, Confidence) {
+    /// Strength, then confidence, then numbers the name gives before a
+    /// pack inferred from a name with none.
+    fn rank(&self, ix: usize) -> (u8, Confidence, bool) {
         let f = &self.found[ix];
         let strength = match f.strength {
             Strength::Strong => 2,
             Strength::Weak => 1,
             Strength::Dropped => 0,
         };
-        (strength, f.episodes.confidence())
+        (strength, f.episodes.confidence(), !f.inferred())
     }
 }
 

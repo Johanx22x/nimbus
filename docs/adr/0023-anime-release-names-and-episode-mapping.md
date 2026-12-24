@@ -118,3 +118,55 @@ relations, so `Title - 27` may be episode 3 of the second season's entry.
   next entries (a season the tracker keeps as two cours), as an
   ambiguous match when both fit and no match when neither does; the
   user picks ([ADR 0021](0021-release-names-and-matching.md)).
+
+## 2026-12-23: unnumbered season packs and disc volumes
+
+**Context.** A whole-season disc pack is often named with no number
+and no batch marker (`[Group] Example Show (BD 1080p)`). It was read as
+`Reason::NoNumber` and shown only as a weak match, with no numbers, so a
+narrowed list ("Play episode N") hid it entirely. Names with disc
+volumes (`Example Show - Volume 1-3 (BD 720p)`) were read as episodes 1
+to 3, and the title kept `- Volume`.
+
+**Decision.**
+
+- `episode_match::match_listed` matches a release a feed lists, with
+  what the feed says of it (`Listing`: its size). It reads a name with no
+  episode number, no batch or complete marker and no kind word (film,
+  OVA, special, SP, recap, creditless opening or ending, preview,
+  trailer: those are already extras or not episodes) as a whole-season
+  pack, `Reason::UnnumberedPack`, when all of these hold: the page's
+  entry is a series; the name gives no part above 1; the name's season
+  is placed on a usable chain, or the name gives none and the chain's
+  only season is the page's entry; every season covered has a known
+  count above one; and the name has a source, resolution or codec tag,
+  or the size reaches 150 MB (0.6 × 250 MB, a lean 1080p episode) per
+  episode covered.
+- `match_release` keeps the old reading. It is the one for names of
+  files inside a release, where a tagged unnumbered name is one file.
+- The pack is likely at best, never exact, so one-click Play (ADR 0030)
+  never picks it on its own. Inside a group it ranks after the releases
+  whose names give their numbers, at the same confidence.
+- A disc volume (`Vol 2`, `Vol. 1 - 3`, `Volume 1-3`, `Vols 4-6`) ends
+  the title and is kept in `AnimeRelease::volumes`; its numbers are
+  never episodes. `Reason::Volumes` matches nothing, so it is a weak
+  match shown as a batch with no numbers.
+
+**Alternatives rejected.**
+
+- *Any unnumbered strong title is the whole entry.* A film or special
+  named without its kind word on a series page would become the season.
+- *A pack on a longer chain without a season word, as the page's entry.*
+  A whole-series pack of several seasons would show as one.
+- *The size decides whenever it is known.* Lean encodes (720p HEVC
+  packs near 100 MB an episode) would drop out; tags are the stronger
+  sign, so either is enough.
+- *A new confidence between ambiguous and likely.* Every screen and
+  Play's filter would need it; the tie-break inside a group gives the
+  ranking asked for.
+- *Volumes as the whole season.* Volume 1-3 is a part of it, and the
+  episodes per volume are unknown.
+
+**What would reopen it.** Unnumbered packs that are single episodes or
+films in the maintainer's local tests; volume names whose episodes the
+user wants placed.
