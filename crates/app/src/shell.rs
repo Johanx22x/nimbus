@@ -194,7 +194,7 @@ fn start_log_file(sink: &LogSink) {
     match logfile::open(&dir, logfile::KEEP) {
         Ok(file) => {
             let _ = sink.attach(file, logfile::MAX_BYTES);
-            tracing::info!("{} {}", product::NAME, env!("CARGO_PKG_VERSION"));
+            tracing::info!("{}", crate::cli::version_line());
         }
         Err(err) => tracing::warn!("no log file in {}: {err}", dir.display()),
     }
@@ -226,12 +226,16 @@ where
 /// another instance took over.
 pub fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(text) = crate::cli::answer(&args) {
+        print!("{text}");
+        return ExitCode::SUCCESS;
+    }
     let log_file = LogSink::default();
     init_logging(log_file.clone());
     start(args, &log_file)
 }
 
-/// [`run`] with the log set up.
+/// [`run`] past the flags that print and exit, with the log set up.
 fn start(args: Vec<String>, log_file: &LogSink) -> ExitCode {
     let request = parse_args(args);
     // Before any thread starts: creating the platform takes the activation

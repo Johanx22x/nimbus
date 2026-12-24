@@ -18,6 +18,7 @@
 //!   [`theme::Theme`].
 
 pub mod account;
+pub mod cli;
 pub mod desktop;
 pub mod feeds;
 pub mod i18n;
