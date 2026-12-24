@@ -3,13 +3,16 @@ SPDX-FileCopyrightText: 2026 The Nimbus contributors
 SPDX-License-Identifier: GPL-3.0-or-later
 -->
 
-# ADR-0037: The mini player sits in a band of its own
+# ADR-0037: The mini player floats, its video above GPUI's surface
 
 - **Status:** Accepted: the maintainer's decision, 2026-12-23, under the
-  owner's M4 delegation. The owner reviews it with the pull request.
+  owner's M4 delegation. It replaces this ADR's first decision of the
+  same day, a band between the page and the bar. The owner reviews it
+  with the pull request.
 - **Date:** 2026-12-23
 - **Type:** Two-way door. The layout is one module
-  (`crates/app/src/ui/mini_player.rs`) and a few lines of the root.
+  (`crates/app/src/ui/mini_player.rs`) and a few lines of the root; the
+  stacking is one request of the `video` crate.
 
 ## Context
 
@@ -18,84 +21,98 @@ content column, so the user cannot browse. The mini player shrinks it
 to a box at the bottom right of the column, about 360 px wide at 16:9,
 that stays while the user moves between pages.
 
-The video is a subsurface below GPUI's surface. It shows only where
-GPUI paints nothing at all: the hole. GPUI 0.3 can leave a hole only
+The video is a subsurface below GPUI's surface, and it shows only through
+a hole: where GPUI paints nothing at all. GPUI 0.3 can leave a hole only
 where nothing is painted, and has no way to clear what an element
-painted earlier. The root already paints its own background around the
-hole. But a page under a floating box would paint its cards and text
-into the hole and cover the video.
+painted earlier. A page under a floating box paints its cards and text
+into the hole and covers the video.
 
 ## Criteria
 
 These were set before the options were compared.
 
 1. The video is never covered by a page, on any page.
-2. ADR 0035's rules hold: one hole, the transparent window only while
-   a frame shows, `place(Rect::default())` when the area is not drawn,
-   and every geometry change through the sync hold.
-3. No change to the `video` crate or to GPUI.
-4. The page stays usable: nothing of it is hidden for good behind the
-   box.
+2. The page keeps all its room: the box floats over it.
+3. No frame shows the page over the video where the box is, nor the
+   video through the page, entering or leaving the box.
+4. ADR 0035's safety rules hold: `unsafe` only in `video/src/ffi.rs`, no
+   request that can be a fatal protocol error, the state's lock before
+   the Wayland lock, the readiness check and the watchdog unchanged.
+5. No GPUI patch.
 
 ## Alternatives
 
 - **Do nothing.** The column stays the video's while it plays. This is
   what the owner reported as a bug.
-- **A box floating over the page, with the hole cut there.** The page
-  paints into the hole and covers the video. Fails criterion 1.
-- **A floating box, with the page clipped out of it.** GPUI's content
-  masks are rectangles, and a rectangle less a box is not one. Drawing
-  the page twice under two masks is not possible: an element is
-  painted once a frame. Fails criterion 1, or needs a GPUI patch
-  (criterion 3).
-- **The subsurface above GPUI's surface while in the box.** No hole is
-  needed and the box can float. But the box's buttons, drawn by GPUI,
-  would then be under the video, and the crate's placement, the
-  transparency rule and the watchdog's reasoning all assume the
-  subsurface is below. Fails criteria 2 and 3.
-- **A band of its own** (chosen). In mini mode the content column is the
-  page, then a band as tall as the box and its margins, then the Now
-  playing bar. The box is at the band's right, and the page is laid out
-  above the band, so nothing of the page is under it.
+- **A box over the page, below GPUI's surface, with a hole there.** The
+  page paints into the hole. Fails criterion 1.
+- **The same, with the page clipped out of the box.** GPUI's content
+  masks are rectangles, a rectangle less a box is not one, and an element
+  is painted once a frame. Fails criterion 1, or 5.
+- **A band of its own between the page and the bar**, the box at its
+  right, the subsurface below as in the full view. It met criteria 1, 3,
+  4 and 5, and was this ADR's first decision. But the page lost the
+  band's 234 px of height on every page and the band's left was empty.
+  Fails criterion 2; the owner wants a box to browse with.
+- **The subsurface above GPUI's surface while in the box** (chosen).
 
 ## Decision
 
-- The mode is `MiniPlayer` in the root: full or mini, while video plays
+- **The stacking.** `video::Stack` is `Below` or `Above`, and
+  `VideoSurface::place_stacked(rect, stack, scale)` places the video
+  with it; `place` is `Below`.
+  - A change of stacking is a geometry change for the machine: one
+    batch, in sync mode when a frame is on screen, the stacking before
+    the position. `place_above` and `place_below` are pending state that
+    the compositor applies with GPUI's next commit, as the position.
+  - The app calls it while drawing the frame that cuts the full view's
+    hole or stops cutting it, so both change in the compositor's one
+    commit of GPUI's surface.
+  - The sibling is always GPUI's surface, the parent, which the protocol
+    allows: never `bad_surface`. No `unsafe` code and no new lock.
+- **In the box.** No hole and no transparent window: the video covers the
+  page where it sits, and GPUI's black is under it. GPUI draws the box's
+  card around the video: a light shadow, and a strip of buttons under
+  the video (Play or Pause, Expand, Close), never over it. The
+  subsurface's input region is empty since ADR 0035, so a click on the
+  video reaches GPUI's card and expands.
+- **The mode.** `MiniPlayer` in the root: full or mini, while video plays
   in the window. The bar's button (the one left of Stop) toggles it.
   Asking for a page (sidebar, search, Back, Forward) while the video is
-  full moves it to the box. Clicking the box or Expand gives the column
-  back to the video, and Close stops playing. When no video plays in the
-  window, the mode goes back to full, so the next one starts full.
-- The box is the same video area as the full view, only smaller. So the
-  subsurface is placed at the box with `VideoSurface::place`, a change of
-  size is a sync hold, and GPUI cuts the one hole there. The box paints
-  no background of its own: the area paints its black around the hole.
-- The box keeps 360 px wide while the column has room for it and its
-  16 px margins. Narrower, it shrinks, down to 240 px, and it is never
-  taller than 40 % of the window. Under 600 px of window width it is a
-  strip as wide as the column, just above the bar.
-- Play or pause, Expand and Close show while the pointer is over the
-  box.
+  full moves it to the box. When no video plays in the window the mode
+  goes back to full, so the next one starts full.
+- **Size.** The box keeps 360 px wide while the column has room for it
+  and its 16 px margins. Narrower, it shrinks, down to 240 px, and the
+  video is never taller than 40 % of the window. Under 600 px of window
+  width it is a strip as wide as the column, just above the bar.
 - With mpv in its own window, or with no helper, there is no mini mode.
-  The button then stays mpv's small-window toggle, which works there,
-  rather than being hidden.
+  The button stays mpv's small-window toggle there.
 - The undo line moves to the top of the column while the box shows, as
   it does for the mini reader.
 
 ## Consequences
 
-- In mini mode the page is shorter by the band's height (234 px with the
-  default box) and the band's left is empty background.
-- The end-to-end test `qa_mini_player_shrinks_resizes_and_expands`
-  (`crates/app/tests/in_window_qa.rs`) checks in the headless compositor
-  that the video fills the box and nothing of it shows outside. It also
-  checks that the page, the band and the bar are GPUI's own pixels, and
-  that each resize and each change of mode is a sync hold that never
+- ADR 0035's "placed below it" now holds in the full view only, and its
+  transparency rule reads "while a frame shows in the full view's hole".
+- In the box the video is above everything GPUI draws: a dialog, the
+  palette or a tooltip that reaches the box's corner is under the video
+  there.
+- The end-to-end test `qa_mini_player_floats_resizes_and_expands`
+  (`crates/app/tests/in_window_qa.rs`) runs in the headless compositor
+  at scales 1 and 1.25. It checks that the video fills the box, that
+  none of it is outside, and that the page shows beside and above the
+  box. It checks the strip of buttons under it and the bar. It
+  classifies every capture while entering and leaving the box, 14 of
+  them at delays from 0 to 90 ms, as one view or the other, whole. A
+  click on the video, through the compositor's virtual pointer,
+  expands. Every change of size or stacking is a sync hold that never
   times out.
 
 ## What would reopen it
 
-- GPUI gains a way to clear, or to exclude from, a region of what the
-  page painted. The box could then float over the page.
-- The owner wants a floating box enough to move the subsurface above
-  GPUI's surface in mini mode, with the buttons outside the video.
+- GPUI gains a way to clear a region of what a page painted: the box
+  could then stay below, through a hole, with its buttons over the
+  video.
+- A compositor that does not apply a subsurface's stacking with the
+  parent's commit, as the protocol says. The transition would then show
+  one wrong frame, and the band would be the fallback.
