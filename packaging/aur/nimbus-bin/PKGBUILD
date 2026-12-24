@@ -20,9 +20,9 @@ license=('GPL-3.0-or-later')
 # the app links libxcb and libxkbcommon(-x11) and opens Wayland, Vulkan and
 # fontconfig at run time; the icons go in the hicolor theme. bubblewrap, util-linux (prlimit) and libarchive
 # (bsdtar) sandbox the player and open archives. Arch's mpv carries the
-# epoch 1, which a bare 0.42 would always be below.
+# epoch 1, which a bare 0.41 would always be below.
 depends=(
-    'mpv>=1:0.42'
+    'mpv>=1:0.41'
     'bubblewrap'
     'libarchive'
     'util-linux'
