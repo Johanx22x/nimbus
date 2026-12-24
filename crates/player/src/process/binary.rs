@@ -253,7 +253,7 @@ fn look_up(search_path: &OsStr) -> Option<PathBuf> {
 }
 
 /// The checks on a canonical path and its folder.
-fn check_binary(path: &Path) -> Result<(), FindError> {
+pub(crate) fn check_binary(path: &Path) -> Result<(), FindError> {
     let me = rustix::process::getuid().as_raw();
     let meta = std::fs::metadata(path).map_err(|_| FindError::NotFound)?;
     if !meta.is_file() {

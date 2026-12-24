@@ -776,7 +776,7 @@ fn slow_the_contract_holds_on_mpv() {
     contract(&mpv);
     // The two screenshots went to the screenshot folder, named by our
     // template, never by the file.
-    let shots: Vec<String> = std::fs::read_dir(mpv.rig.shots.path())
+    let shots: Vec<String> = std::fs::read_dir(mpv.rig.shot_folder())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
