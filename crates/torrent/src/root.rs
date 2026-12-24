@@ -151,7 +151,7 @@ impl Root {
             fs::create_dir_all(parent)
                 .map_err(|e| EngineError::Io("create the download folder", e.kind()))?;
         }
-        match DirBuilder::new().mode(0o700).create(path) {
+        match platform::fs::create_private_dir(path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(EngineError::Io("create the engine folder", e.kind())),
@@ -161,7 +161,7 @@ impl Root {
             .map_err(|e| EngineError::Io("resolve the engine folder", e.kind()))?;
         let root = Self { path };
         let state = root.state_dir();
-        match DirBuilder::new().mode(0o700).create(&state) {
+        match platform::fs::create_private_dir(&state) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(EngineError::Io("create the state folder", e.kind())),
@@ -210,9 +210,9 @@ impl Root {
                 "a download's folder is not a folder",
             ));
         }
-        if !platform::fs::owned_by_me(&meta)
-            || platform::fs::mode(&meta).is_some_and(|mode| mode & 0o077 != 0)
-        {
+        let access = platform::fs::access(&folder, &meta)
+            .map_err(|e| EngineError::Io("open the download's folder", e.kind()))?;
+        if !access.owned_by_me || access.open_to_others {
             return Err(EngineError::UnsafeRoot(
                 "a download's folder is not ours or open to others",
             ));
@@ -247,22 +247,9 @@ impl Root {
     }
 
     /// Bytes free for us on the root's file system.
-    #[cfg(unix)]
     pub fn free_bytes(&self) -> Result<u64, EngineError> {
-        let stat = rustix::fs::statvfs(&self.path)
-            .map_err(|e| EngineError::Io("read the free space", io::Error::from(e).kind()))?;
-        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
-    }
-
-    /// Bytes free for us on the root's file system. Not yet on Windows
-    /// (`GetDiskFreeSpaceExW`), so every download there fails its space
-    /// check.
-    #[cfg(not(unix))]
-    pub fn free_bytes(&self) -> Result<u64, EngineError> {
-        Err(EngineError::Io(
-            "read the free space",
-            io::ErrorKind::Unsupported,
-        ))
+        platform::fs::free_bytes(&self.path)
+            .map_err(|e| EngineError::Io("read the free space", e.kind()))
     }
 
     /// Refuses to go on unless `needed` bytes plus
@@ -428,9 +415,7 @@ impl Root {
     /// another folder does not settle the move there.
     fn write_move(&self, hash: InfoHash, to: RootKind, dest: &Root) -> Result<(), EngineError> {
         let mut text = format!("{MOVE_HEADER}\n{to}\n");
-        for byte in dest.path.as_os_str().as_encoded_bytes() {
-            let _ = write!(text, "{byte:02x}");
-        }
+        text.push_str(&path_hex(&dest.path));
         text.push('\n');
         write_atomic(&self.state_dir(), &self.move_journal(hash), text.as_bytes())
     }
@@ -445,15 +430,11 @@ impl Root {
             return None;
         }
         let to = RootKind::from_name(lines.next()?)?;
-        let hex = lines.next()?.as_bytes();
-        if hex.is_empty() || hex.len() % 2 != 0 || lines.next().is_some() {
+        let hex = lines.next()?;
+        if hex.is_empty() || lines.next().is_some() {
             return None;
         }
-        let path = hex
-            .chunks(2)
-            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-            .collect::<Option<Vec<u8>>>()?;
-        Some((to, path_from_bytes(path)?))
+        Some((to, path_from_hex(hex)?))
     }
 
     /// Drops the journal of a move of `hash` out of this root.
@@ -919,12 +900,15 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Not yet on Windows, where `std::fs::rename` replaces what is there:
-/// moving a download to another root fails until a rename that never
-/// replaces exists.
+/// Renames `from` to `to`, refusing to replace anything there, an empty
+/// folder included: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`
+/// (`std::fs::rename` asks for the replace). Within one volume only;
+/// across two it fails with [`io::ErrorKind::CrossesDevices`], and the
+/// move copies. A folder with a file open in it cannot be renamed on
+/// Windows: the move then fails, and the torrent stays where it was.
 #[cfg(not(unix))]
-fn rename_noreplace(_from: &Path, _to: &Path) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    platform::fs::rename_noreplace(from, to)
 }
 
 /// Settles a move [`relocate`] committed but did not finish, as the next
@@ -996,12 +980,9 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), EngineError> {
 }
 
 /// Copies one file, synced, and returns the SHA-256 of what was read.
-#[cfg(unix)]
+/// The source is opened without following a link in its place.
 fn copy_file(from: &Path, to: &Path) -> io::Result<[u8; 32]> {
-    let mut source = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
-        .open(from)?;
+    let mut source = open_no_follow(from)?;
     let mut target = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1021,30 +1002,76 @@ fn copy_file(from: &Path, to: &Path) -> io::Result<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
-/// Not yet on Windows: the source must be opened without following a
-/// link in its place, which std cannot say there.
-#[cfg(not(unix))]
-fn copy_file(_from: &Path, _to: &Path) -> io::Result<[u8; 32]> {
-    Err(io::ErrorKind::Unsupported.into())
+/// Opens a file to read, refusing a link in its place (`O_NOFOLLOW`).
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> io::Result<File> {
+    use platform::fs::OpenOptionsExt as _;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+        .open(path)
 }
 
-/// A path from the bytes [`std::ffi::OsStr::as_encoded_bytes`] gave.
+/// Opens a file to read, refusing a link in its place
+/// ([`platform::fs::open_no_follow`]).
+#[cfg(not(unix))]
+fn open_no_follow(path: &Path) -> io::Result<File> {
+    platform::fs::open_no_follow(path)
+}
+
+/// A path as the journal of a move writes it: on Unix its bytes, two
+/// hex digits each, so any name reads back.
 #[cfg(unix)]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "the same signature as on Windows, where it can fail"
-)]
-fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+fn path_hex(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut out = String::new();
+    for byte in path.as_os_str().as_bytes() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// A path as the journal of a move writes it: on Windows its UTF-16
+/// units, four hex digits each, so a name that is not valid Unicode (a
+/// lone surrogate) reads back too.
+#[cfg(not(unix))]
+fn path_hex(path: &Path) -> String {
+    use std::os::windows::ffi::OsStrExt as _;
+    let mut out = String::new();
+    for unit in path.as_os_str().encode_wide() {
+        let _ = write!(out, "{unit:04x}");
+    }
+    out
+}
+
+/// The path [`path_hex`] wrote; `None` for anything else.
+#[cfg(unix)]
+fn path_from_hex(hex: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt as _;
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = hex
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
     Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 
-/// A path from the bytes [`std::ffi::OsStr::as_encoded_bytes`] gave.
-/// On Windows only UTF-8 ones read back: rebuilding any other needs
-/// `unsafe`, and a journal that does not read back is ignored.
+/// The path [`path_hex`] wrote; `None` for anything else.
 #[cfg(not(unix))]
-fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
-    String::from_utf8(bytes).ok().map(PathBuf::from)
+fn path_from_hex(hex: &str) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+    if !hex.len().is_multiple_of(4) {
+        return None;
+    }
+    let units = hex
+        .as_bytes()
+        .chunks(4)
+        .map(|unit| u16::from_str_radix(std::str::from_utf8(unit).ok()?, 16).ok())
+        .collect::<Option<Vec<u16>>>()?;
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&units)))
 }
 
 /// The SHA-256 of a file, read back from the disk.
@@ -1200,10 +1227,12 @@ fn check_private_dir(path: &Path) -> Result<(), EngineError> {
     if !meta.file_type().is_dir() {
         return Err(EngineError::UnsafeRoot("not a folder, or a symbolic link"));
     }
-    if !platform::fs::owned_by_me(&meta) {
+    let access = platform::fs::access(path, &meta)
+        .map_err(|e| EngineError::Io("open the engine folder", e.kind()))?;
+    if !access.owned_by_me {
         return Err(EngineError::UnsafeRoot("owned by another user"));
     }
-    if platform::fs::mode(&meta).is_some_and(|mode| mode & 0o077 != 0) {
+    if access.open_to_others {
         return Err(EngineError::UnsafeRoot("open to other users"));
     }
     Ok(())
@@ -1239,12 +1268,21 @@ fn write_atomic(dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), EngineErr
     Ok(())
 }
 
-// The tests check modes, owners and links: Unix only.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
 
+    /// Whether `path` is ours and closed to others, as the roots' checks
+    /// read it.
+    fn private(path: &Path) -> bool {
+        let access =
+            platform::fs::access(path, &fs::symlink_metadata(path).expect("stat")).expect("access");
+        access.owned_by_me && !access.open_to_others
+    }
+
+    #[cfg(unix)]
     #[test]
     fn an_open_root_is_refused() {
         let temp = tempfile::tempdir().expect("temp dir");
@@ -1257,6 +1295,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_root_is_refused() {
         let temp = tempfile::tempdir().expect("temp dir");
@@ -1274,12 +1313,14 @@ mod tests {
     fn a_new_root_is_private() {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = Root::open(&temp.path().join("downloads/.engine")).expect("root");
-        let mode = fs::metadata(root.path()).expect("stat").mode();
-        assert_eq!(mode & 0o777, 0o700);
-        let state = fs::metadata(root.path().join(STATE_DIR))
-            .expect("stat")
-            .mode();
-        assert_eq!(state & 0o777, 0o700);
+        assert!(private(root.path()));
+        assert!(private(&root.path().join(STATE_DIR)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let mode = fs::metadata(root.path()).expect("stat").mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
         // Opening it again accepts it.
         Root::open(root.path()).expect("reopen");
     }
@@ -1395,6 +1436,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn roots(base: &Path, manga: &str, anime: Option<&str>, cache: Option<&str>) -> Roots {
         Roots {
             manga: Some(base.join(manga)),
@@ -1403,8 +1445,10 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn overlapping_roots_are_refused_before_anything_is_made() {
+        use std::os::unix::fs::MetadataExt as _;
         let temp = tempfile::tempdir().expect("temp dir");
         let base = temp.path();
         let inside = CACHE_IN_LIBRARY;
@@ -1573,7 +1617,7 @@ mod tests {
                     folder.join("extras"),
                     folder.join("extras/notes.txt"),
                 ] {
-                    assert_eq!(fs::metadata(path).expect("stat").mode() & 0o077, 0);
+                    assert!(private(&path), "{path:?}");
                 }
             }
             // Moving it again where it is refuses to overwrite.
@@ -1587,6 +1631,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_copy_that_cannot_finish_leaves_the_torrent_where_it_was() {
         let temp = tempfile::tempdir().expect("temp dir");
@@ -1761,9 +1806,9 @@ mod tests {
 
     /// A rename the root it goes to refuses leaves the torrent where it
     /// was, the error the file system's.
+    #[cfg(unix)]
     #[test]
     fn a_refused_rename_leaves_the_torrent_where_it_was() {
-        use std::os::unix::fs::PermissionsExt as _;
         let temp = tempfile::tempdir().expect("temp dir");
         let (set, saved) = cached(temp.path());
         let (cache, anime) = (
@@ -1838,6 +1883,7 @@ mod tests {
         assert!(!loaded[0].1.folder_ok);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_sweep_keeps_only_the_torrents_named() {
         let temp = tempfile::tempdir().expect("temp dir");
@@ -1878,6 +1924,25 @@ mod tests {
 
     /// The tags in files written before the rename (ADR 0036): changing
     /// one makes every existing file unreadable.
+    /// A journal names its folder by its UTF-16 units on Windows, so a
+    /// name that is not valid Unicode reads back as it was.
+    #[cfg(windows)]
+    #[test]
+    fn a_journal_keeps_a_name_that_is_not_unicode() {
+        use std::os::windows::ffi::OsStringExt as _;
+        let odd = PathBuf::from(std::ffi::OsString::from_wide(&[
+            u16::from(b'C'),
+            u16::from(b':'),
+            u16::from(b'\\'),
+            0xd800,
+            u16::from(b'x'),
+        ]));
+        assert!(odd.to_str().is_none());
+        assert_eq!(path_from_hex(&path_hex(&odd)), Some(odd));
+        assert_eq!(path_from_hex("004"), None);
+        assert_eq!(path_from_hex("00zz"), None);
+    }
+
     #[test]
     fn the_format_tags_keep_the_former_name() {
         assert_eq!(STATE_HEADER, "teno-engine-state 2"); // Format tag: keeps the former name (ADR 0036).

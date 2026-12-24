@@ -126,7 +126,11 @@ pub(crate) fn blocklist() -> String {
 /// A `file://` URL for `path`, every byte outside the unreserved set and
 /// `/` percent-encoded, as librqbit's URL parser reads it back.
 #[cfg(unix)]
-pub(crate) fn file_url(path: &Path) -> String {
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as on Windows, where it can fail"
+)]
+pub(crate) fn file_url(path: &Path) -> Option<String> {
     use std::os::unix::ffi::OsStrExt as _;
     let mut out = String::from("file://");
     for &b in path.as_os_str().as_bytes() {
@@ -136,15 +140,18 @@ pub(crate) fn file_url(path: &Path) -> String {
             let _ = write!(out, "%{b:02X}");
         }
     }
-    out
+    Some(out)
 }
 
-/// Not yet on Windows: a drive path needs `file:///C:/...`, and whether
-/// librqbit reads that back is unchecked. Until then the engine cannot
-/// start there with its LAN blocklist, and it never starts without it.
+/// A `file://` URL for `path`, as librqbit reads it back: `url`'s own
+/// `from_file_path`, the inverse of the `to_file_path` librqbit calls.
+/// A drive path (plain or `\\?\C:\`) gives `file:///C:/...`, a share
+/// (plain or `\\?\UNC\`) `file://server/share/...`. `None` for any
+/// other path, or one that is not valid Unicode: the engine then does not
+/// start, since it never starts without its blocklist.
 #[cfg(not(unix))]
-pub(crate) fn file_url(_path: &Path) -> String {
-    unimplemented!("file URLs for the LAN blocklist on Windows")
+pub(crate) fn file_url(path: &Path) -> Option<String> {
+    url::Url::from_file_path(path).ok().map(String::from)
 }
 
 #[cfg(test)]
@@ -256,8 +263,44 @@ mod tests {
     #[test]
     fn file_urls_escape_the_path() {
         assert_eq!(
-            file_url(Path::new("/home/a b/.engine/.state/x%")),
-            "file:///home/a%20b/.engine/.state/x%25"
+            file_url(Path::new("/home/a b/.engine/.state/x%")).as_deref(),
+            Some("file:///home/a%20b/.engine/.state/x%25")
         );
+    }
+
+    /// Drive and share paths, plain and verbatim, give URLs that read
+    /// back, through the parse and `to_file_path` librqbit makes, as the
+    /// same file.
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_urls_read_back() {
+        for (path, url, back) in [
+            (
+                r"C:\Users\a b\.engine\.state\x%",
+                "file:///C:/Users/a%20b/.engine/.state/x%25",
+                r"C:\Users\a b\.engine\.state\x%",
+            ),
+            (
+                r"\\?\C:\Users\a\.state\blocklist",
+                "file:///C:/Users/a/.state/blocklist",
+                r"C:\Users\a\.state\blocklist",
+            ),
+            (
+                r"\\server\share\.state\blocklist",
+                "file://server/share/.state/blocklist",
+                r"\\server\share\.state\blocklist",
+            ),
+            (
+                r"\\?\UNC\server\share\.state\blocklist",
+                "file://server/share/.state/blocklist",
+                r"\\server\share\.state\blocklist",
+            ),
+        ] {
+            let made = file_url(Path::new(path)).expect(path);
+            assert_eq!(made, url);
+            let parsed = url::Url::parse(&made).expect("parse");
+            assert_eq!(parsed.to_file_path().expect("path"), Path::new(back));
+        }
+        assert_eq!(file_url(Path::new("relative")), None);
     }
 }
