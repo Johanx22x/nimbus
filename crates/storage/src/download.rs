@@ -555,18 +555,17 @@ impl Store {
                 update,
                 target,
             } = queue;
-            let target = match target {
-                Some(target) => target,
-                None => {
-                    let work: Option<i64> = tx.query_row(
-                        "SELECT work_id FROM downloads WHERE id = ?1",
-                        [id.raw()],
-                        |r| r.get(0),
-                    )?;
-                    OutboxTarget::Work(WorkId::from_raw(work.ok_or_else(|| {
-                        Error::Invalid(format!("{id} is for no work: the update needs a target"))
-                    })?))
-                }
+            let target = if let Some(target) = target {
+                target
+            } else {
+                let work: Option<i64> = tx.query_row(
+                    "SELECT work_id FROM downloads WHERE id = ?1",
+                    [id.raw()],
+                    |r| r.get(0),
+                )?;
+                OutboxTarget::Work(WorkId::from_raw(work.ok_or_else(|| {
+                    Error::Invalid(format!("{id} is for no work: the update needs a target"))
+                })?))
             };
             let owner = tag_for(tx, &tracker, owner)?;
             let queued = enqueue_target_in(

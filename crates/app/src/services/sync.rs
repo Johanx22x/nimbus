@@ -2032,7 +2032,7 @@ pub fn record_playback(
 /// the engine (ADR 0026), and, when it is watched and the tracker `key`
 /// should hear of it, queues the update in the same transaction (ADR
 /// 0024): for the local work linked to its entry if there is one, else
-/// for the entry by the tracker's id. See [`stream_update_for`]. Returns
+/// for the entry by the tracker's id. Returns
 /// whether an update was queued.
 ///
 /// # Errors
