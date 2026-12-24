@@ -1904,3 +1904,229 @@ fn qa_plays_in_a_hurry_leave_one_helper() {
         none_left(Duration::from_secs(5), "after quitting")
     });
 }
+
+// --- The mini player ------------------------------------------------
+
+/// The mini player's box, in physical px (x0, y0, x1, y1): the band's
+/// bottom right, above the bar, or the whole band for a strip.
+fn mini_box(shared: &Shared) -> Result<support::Box4, String> {
+    let at = shared
+        .placement
+        .lock()
+        .unwrap()
+        .ok_or("the box was never laid out")?;
+    let (w, h) = shared.viewport();
+    #[expect(clippy::cast_precision_loss)]
+    let panel = shared.panel.load(Ordering::SeqCst) as f32;
+    let right = w - at.margin;
+    let bottom = h - support::BAR - at.margin;
+    let left = if at.strip { panel } else { right - at.width };
+    let scale = shared.scale();
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let px = |v: f32| (v * scale).round() as usize;
+    Ok((px(left), px(bottom - at.height), px(right), px(bottom)))
+}
+
+/// The video fills the box, nothing of it shows outside, and around it
+/// are GPUI's own pixels: the page, the band's background, the bar.
+fn video_in_box(shared: &Shared, when: &str) -> Result<(), String> {
+    let mut last = String::new();
+    for _ in 0..10 {
+        match capture().and_then(|c| check_box(shared, &c)) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = format!("{when}: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(last)
+}
+
+fn check_box(shared: &Shared, c: &support::Capture) -> Result<(), String> {
+    let (x0, y0, x1, y1) = mini_box(shared)?;
+    quadrants(c)?;
+    let (red, _) = support::find(c, [255, 0, 0]).ok_or("no red")?;
+    let (white, _) = support::find(c, [255, 255, 255]).ok_or("no white")?;
+    // The picture is the box, fitted: within a few pixels of its edges.
+    let near = |a: usize, b: usize| a.abs_diff(b) <= 4;
+    eprintln!(
+        "the video at {:?}, the box at {:?}",
+        (red.0, red.1, white.2, white.3),
+        (x0, y0, x1, y1)
+    );
+    if !(near(red.0, x0) && near(red.1, y0) && near(white.2, x1) && near(white.3, y1)) {
+        return Err(format!(
+            "the video is at {:?}, the box at {:?}",
+            (red.0, red.1, white.2, white.3),
+            (x0, y0, x1, y1)
+        ));
+    }
+    // Outside the box (and a pixel of overlap), none of the video, and
+    // GPUI's colours where they belong.
+    let at = |x: usize, y: usize| {
+        let i = (y * c.width + x) * 3;
+        [c.rgb[i], c.rgb[i + 1], c.rgb[i + 2]]
+    };
+    let rgb = |v: u32| {
+        let [_, r, g, b] = v.to_be_bytes();
+        [r, g, b]
+    };
+    let like = |p: [u8; 3], want: [u8; 3]| (0..3).all(|k| p[k].abs_diff(want[k]) <= 6);
+    let video = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
+    let mut leaks = 0;
+    for y in 0..c.height {
+        for x in 0..c.width {
+            let inside = x + 2 >= x0 && x < x1 + 2 && y + 2 >= y0 && y < y1 + 2;
+            if !inside && video.iter().any(|&v| like(at(x, y), v)) {
+                leaks += 1;
+            }
+        }
+    }
+    if leaks > 0 {
+        return Err(format!("{leaks} pixels of video outside the box"));
+    }
+    let scale = shared.scale();
+    let (width, height) = shared.viewport();
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let px = |v: f32| (v * scale).round() as usize;
+    #[expect(clippy::cast_precision_loss)]
+    let panel = shared.panel.load(Ordering::SeqCst) as f32;
+    let margin = shared.placement.lock().unwrap().map_or(0.0, |p| p.margin);
+    // The band starts a margin above the box.
+    let page_bottom = y0 - px(margin);
+    let checks = [
+        // The page, above the band, right and left, high and low.
+        (px(panel + 10.0), page_bottom / 2, support::PAGE, "the page"),
+        (px(width - 10.0), page_bottom / 2, support::PAGE, "the page"),
+        (px(panel + 10.0), page_bottom - 3, support::PAGE, "the page"),
+        (px(width - 10.0), page_bottom - 3, support::PAGE, "the page"),
+        // The bar.
+        (
+            px(width - 10.0),
+            px(height - support::BAR / 2.0),
+            support::BAR_COLOUR,
+            "the bar",
+        ),
+    ];
+    for (x, y, want, what) in checks {
+        if !like(at(x, y), rgb(want)) {
+            return Err(format!("{what} at ({x}, {y}) is {:?}", at(x, y)));
+        }
+    }
+    // Beside a box (not a strip), the band's own background.
+    if x0 > px(panel + 20.0) {
+        let (x, y) = (px(panel + 10.0), usize::midpoint(y0, y1));
+        if !like(at(x, y), rgb(support::BACKGROUND)) {
+            return Err(format!("the band at ({x}, {y}) is {:?}", at(x, y)));
+        }
+    }
+    Ok(())
+}
+
+/// Each geometry change since `before` went through the sync hold, and
+/// none waited out the hold's limit.
+fn held(surface: &video::VideoSurface, before: video::Stats, changes: u64) -> Result<(), String> {
+    let now = surface.stats();
+    eprintln!("after the geometry changes: {now:?}");
+    if now.placed < before.placed + changes {
+        return Err(format!(
+            "{} geometry changes for {changes}",
+            now.placed - before.placed
+        ));
+    }
+    if now.holds + now.sync_skipped < before.holds + before.sync_skipped + changes {
+        return Err(format!(
+            "{} holds ({} skipped) for {changes} changes",
+            now.holds - before.holds,
+            now.sync_skipped - before.sync_skipped
+        ));
+    }
+    if now.hold_timeouts != 0 {
+        return Err(format!("{} holds timed out", now.hold_timeouts));
+    }
+    if let Some(e) = surface.protocol_error() {
+        return Err(format!("protocol error: {e}"));
+    }
+    Ok(())
+}
+
+/// The video goes into the mini player's box over a page and comes
+/// back; the panel beside it, and then the window, are resized while it
+/// is in the box. The video is always in the box, nothing of it outside,
+/// and every change goes through the sync hold.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+fn qa_mini_player_shrinks_resizes_and_expands() {
+    support::guard();
+    let setup = |cx: &mut gpui::App| {
+        cx.set_global(app::theme::Theme::shelf_dark("sans-serif".into()));
+        cx.set_global(app::i18n::I18n::new("en"));
+    };
+    let outcome = support::run_window_with(PANEL, setup, |shared| {
+        let rig = Rig::new(
+            shared,
+            |work| {
+                quad(work, "Example Show - 01.mkv", &ClipSpec::default());
+            },
+            false,
+            false,
+        )?;
+        rig.play(shared, 0)?;
+        std::thread::sleep(Duration::from_millis(500));
+        video_in_place(shared, PANEL, "full, at first")?;
+        let surface = shared.in_window()?.surface;
+
+        // Into the box.
+        let before = surface.stats();
+        shared.mini.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(600));
+        video_in_box(shared, "in the box")?;
+        held(&surface, before, 1)?;
+
+        // The panel beside it grows and shrinks: the box keeps its corner
+        // and its size.
+        let before = surface.stats();
+        for panel in [420, PANEL, 420] {
+            shared.panel.store(panel, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(400));
+            video_in_box(shared, &format!("beside a panel of {panel}"))?;
+        }
+        shared.panel.store(PANEL, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(400));
+        video_in_box(shared, "the panel back")?;
+        let at = shared.placement.lock().unwrap().ok_or("no box")?;
+        if at.strip || (at.width - app::ui::mini_player::WIDTH).abs() > 0.5 {
+            return Err(format!("the box changed size: {at:?}"));
+        }
+        held(&surface, before, 0)?;
+
+        // The window narrows under the strip width, and widens back.
+        let wide = shared.viewport();
+        let before = surface.stats();
+        support::niri(&["action", "set-column-width", "560"])?;
+        wait_for("the narrow window", || shared.viewport().0 < 600.0)?;
+        std::thread::sleep(Duration::from_millis(600));
+        let at = shared.placement.lock().unwrap().ok_or("no strip")?;
+        if !at.strip {
+            return Err(format!("a narrow window has a box: {at:?}"));
+        }
+        video_in_box(shared, "a strip in a narrow window")?;
+        support::niri(&["action", "set-column-width", "100%"])?;
+        wait_for("the wide window", || shared.viewport() == wide)?;
+        std::thread::sleep(Duration::from_millis(600));
+        video_in_box(shared, "the window wide again")?;
+        held(&surface, before, 2)?;
+
+        // Back to the full view.
+        let before = surface.stats();
+        shared.mini.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(600));
+        video_in_place(shared, PANEL, "expanded")?;
+        held(&surface, before, 1)?;
+        no_protocol_error(shared)?;
+        rig.finish()?;
+        none_left(Duration::from_secs(5), "after quitting")
+    });
+    if let Err(e) = outcome {
+        panic!("{e}");
+    }
+}

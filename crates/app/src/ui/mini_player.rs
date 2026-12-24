@@ -248,7 +248,8 @@ pub fn band(
                 d.w(px(at.width))
             }
         })
-        .bg(gpui::black())
+        // No background: the area paints its black around the hole, and
+        // anything painted under the hole would cover the video.
         .cursor_pointer()
         .role(gpui::Role::Button)
         .aria_label(cx.t("mini-player-expand"))
