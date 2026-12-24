@@ -35,6 +35,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | libc | MIT OR Apache-2.0 | Opening folder pages without following links or blocking | in use (`reader`) |
 | oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak), ADR 0006; feed API keys, ADR 0018, which the app keeps through `tracker::secret` | in use (`tracker`) |
 | futures-lite | Apache-2.0 OR MIT | Runs oo7's async calls to completion | in use (`tracker`) |
+| keyring-core, windows-native-keyring-store | MIT OR Apache-2.0 | Token and feed-key storage on Windows: the Credential Manager behind `tracker::secret`'s item store (`crates/tracker/src/secret/credentials.rs`). Their dependencies byteorder, log and regex were already in the tree | in use (`tracker`, Windows only) |
 | ureq | MIT OR Apache-2.0 | Blocking HTTPS client for the tracker API, cover images and feeds | in use (`tracker`, `fetch`, `sources`) |
 | url | MIT OR Apache-2.0 | Validating feed URL templates and feed links, in the fetcher and in the app's feed editor (already in the tree through ureq) | in use (`sources`, app) |
 | icu_normalizer | Unicode-3.0 | NFKC normalisation, so torrent paths that a file system would merge (case, NFC and NFD, compatibility forms) are refused as collisions; release titles compared with a work's titles (ADR 0021). Already in the tree through url's IDNA support; also NFC for the names placement gives library files (ADR 0020) | in use (`torrent`, `parser`, `app`) |

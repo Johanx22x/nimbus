@@ -40,6 +40,12 @@ zeroize = "1"
 oo7 = { version = "0.7.3", default-features = false, features = ["async-std", "native_crypto"] }
 futures-lite = "2"
 
+# The Windows Credential Manager (src/secret/credentials.rs), through
+# the keyring project's store for it; its search reads our items back.
+[target.'cfg(windows)'.dependencies]
+keyring-core = "1.1"
+windows-native-keyring-store = "1.1"
+
 [dev-dependencies]
 # Already in the lock file through the parser and reader crates.
 proptest = "1.12.0"
