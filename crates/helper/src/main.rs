@@ -1,19 +1,19 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The player helper (ADR 0031, ADR 0034): Teno starts it sandboxed, it
-//! runs libmpv headless on one GPU and hands every frame to Teno as
+//! The player helper (ADR 0031, ADR 0034): Nimbus starts it sandboxed, it
+//! runs libmpv headless on one GPU and hands every frame to Nimbus as
 //! dmabufs over the frame protocol (ADR 0032).
 //!
 //! It is the only program that links `render`, and so libmpv, libEGL
 //! and libgbm: the media is demuxed, decoded and rendered here, never in
 //! the process that holds the tracker token (`scripts/link-policy.sh`
-//! checks that Teno's app never depends on `render`).
+//! checks that Nimbus's app never depends on `render`).
 //!
 //! - **Sockets** (`fds.rs`): the JSON IPC on standard input, the frame
 //!   socket on standard output.
 //! - **Core thread** (`core.rs`, the main thread): owns the [`Mpv`] and
-//!   its events. Teno drives mpv over the IPC exactly as M3 does, with
+//!   its events. Nimbus drives mpv over the IPC exactly as M3 does, with
 //!   the same flags (`args.rs`).
 //! - **Render thread** (`renderer.rs`, `session.rs`): EGL, the render
 //!   context and the pool; frames out, releases in.
@@ -21,14 +21,14 @@
 //! The helper exits when either socket closes: the IPC socket's end
 //! shuts the core down, the frame socket's end ends the render thread,
 //! and each stops the other. Its exit status says why (`Exit`). It
-//! prints the reason to standard error, which is `/dev/null` under Teno
+//! prints the reason to standard error, which is `/dev/null` under Nimbus
 //! and only shows when it is run by hand.
 //!
-//! **The A/V sync readout.** With `TENO_DEBUG_AVSYNC=1` in its
+//! **The A/V sync readout.** With `NIMBUS_DEBUG_AVSYNC=1` in its
 //! environment, the render thread prints each full A/V sync window to
 //! standard error: the count, the span, the median, p10 and p90 of
 //! presented minus target, and the `audio-delay` applied (`pacing.rs`,
-//! `Window`). Teno passes that one variable through the sandbox, and
+//! `Window`). Nimbus passes that one variable through the sandbox, and
 //! then reads the helper's standard error into its own log
 //! (`player::process`). It is a debug aid for the real desktop (S5e,
 //! "Checking it on the real desktop"): the harness's presentation
@@ -52,11 +52,11 @@ use frame::channel::{Channel, HelperEnd};
 use render::{ConfigPolicy, Mpv, OptionSet};
 use rustix::event::{EventfdFlags, eventfd};
 
-/// The exit statuses, for Teno's logs.
+/// The exit statuses, for Nimbus's logs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Exit {
-    /// A socket closed or Teno asked: the normal end.
+    /// A socket closed or Nimbus asked: the normal end.
     Done = 0,
     /// The command line was refused.
     Args = 2,
@@ -118,7 +118,7 @@ fn run() -> Exit {
                 stop: stop_for_render,
                 delay,
                 waker: waker.clone(),
-                debug_avsync: std::env::var_os("TENO_DEBUG_AVSYNC").is_some_and(|v| v == "1"),
+                debug_avsync: std::env::var_os("NIMBUS_DEBUG_AVSYNC").is_some_and(|v| v == "1"),
             });
             ended.store(true, Ordering::Release);
             waker.wake();

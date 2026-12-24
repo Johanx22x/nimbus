@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Strict parsing of an OAuth implicit-grant redirect to our URI scheme,

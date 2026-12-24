@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Resized artwork kept on disk, so a cover drawn last time is read back
@@ -48,11 +48,11 @@ use std::{
 use sha2::{Digest as _, Sha256};
 
 /// The first bytes of every thumbnail file written now.
-pub const MAGIC: &[u8; 8] = b"TENOTHB2";
+pub const MAGIC: &[u8; 8] = b"TENOTHB2"; // Format tag: keeps the former name (ADR 0036).
 
 /// The first bytes of a thumbnail file of the first format, without a
 /// colour.
-pub const MAGIC_V1: &[u8; 8] = b"TENOTHB1";
+pub const MAGIC_V1: &[u8; 8] = b"TENOTHB1"; // Format tag: keeps the former name (ADR 0036).
 
 /// The bytes before the version: the magic and, from the second format
 /// on, the colour.
@@ -539,7 +539,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ThumbStore::open(dir.path(), DEFAULT_BUDGET).unwrap();
         store.put("a", "v1", &opaque(8, 8)).unwrap();
-        fs::write(dir.path().join(name("a")), b"TENOTHB1\x05v1").unwrap();
+        fs::write(
+            dir.path().join(name("a")),
+            [&MAGIC_V1[..], b"\x05v1"].concat(),
+        )
+        .unwrap();
         assert_eq!(store.get("a"), None);
         assert!(!dir.path().join(name("a")).exists());
 
@@ -640,5 +644,13 @@ mod tests {
         assert_eq!(store.used_bytes(), 0);
         assert_eq!(fs::read_dir(dir.path().join("t")).unwrap().count(), 0);
         store.remove("never-there");
+    }
+
+    /// The tags in files written before the rename (ADR 0036): changing
+    /// one makes every existing file unreadable.
+    #[test]
+    fn the_format_tags_keep_the_former_name() {
+        assert_eq!(MAGIC, b"TENOTHB2"); // Format tag: keeps the former name (ADR 0036).
+        assert_eq!(MAGIC_V1, b"TENOTHB1"); // Format tag: keeps the former name (ADR 0036).
     }
 }

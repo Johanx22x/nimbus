@@ -1,9 +1,9 @@
-# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-FileCopyrightText: 2026 The Nimbus contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 [package]
 name = "helper"
-description = "The player helper: a sandboxed process that runs libmpv headless and hands its frames to Teno (ADR 0031, ADR 0034)."
+description = "The player helper: a sandboxed process that runs libmpv headless and hands its frames to Nimbus (ADR 0031, ADR 0034)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,7 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-# A binary only. Teno starts it (`player::process::HelperProcess`); it is
+# A binary only. Nimbus starts it (`player::process::HelperProcess`); it is
 # the one program that links `render`, and so libmpv, libEGL and libgbm.
 
 [dependencies]
@@ -27,7 +27,7 @@ rustix = { version = "1", default-features = false, features = ["event", "net", 
 # The player's events, waited on with a deadline.
 async-channel = "2.5"
 domain = { path = "../domain" }
-# The end-to-end test drives the helper as Teno does.
+# The end-to-end test drives the helper as Nimbus does.
 player = { path = "../player" }
 render = { path = "../render", features = ["readback"] }
 tempfile = "3.27"

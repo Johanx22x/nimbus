@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-FileCopyrightText: 2026 The Nimbus contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Spike S2: can mpv render video inside a GPUI 0.3.0 window on Wayland?

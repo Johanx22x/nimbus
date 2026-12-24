@@ -76,8 +76,8 @@ jobs:
       - run: cargo test --doc -p render --locked
       # The built app names neither libmpv nor libgbm (ADR 0034); the
       # cargo graph is checked in the fmt job.
-      - run: cargo build -p app --bin teno --locked
-      - run: scripts/link-policy.sh --binary target/debug/teno
+      - run: cargo build -p app --bin nimbus --locked
+      - run: scripts/link-policy.sh --binary target/debug/nimbus
 
   docs:
     runs-on: ubuntu-24.04

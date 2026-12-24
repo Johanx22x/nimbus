@@ -1,30 +1,30 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The render thread's side of the frame protocol, as a state machine
-//! with no I/O: messages from Teno and what the pool and the GPU did go
+//! with no I/O: messages from Nimbus and what the pool and the GPU did go
 //! in, [`Action`]s come out, and the render loop (`renderer.rs`) carries
 //! them out.
 //!
-//! The order Teno follows (ADR 0032): hello, then the formats and a
+//! The order Nimbus follows (ADR 0032): hello, then the formats and a
 //! size in either order; the helper builds its pool when it has both and
 //! acknowledges the size with a pool reset; frames follow, each sent only
 //! once its fence has signalled, because the protocol has no fence fd
-//! (the helper waits for the GPU, not Teno). One frame is in flight at a
+//! (the helper waits for the GPU, not Nimbus). One frame is in flight at a
 //! time: the next is rendered after this one is sent. Each frame carries
-//! its target display time, and Teno reports when it was shown, for A/V
+//! its target display time, and Nimbus reports when it was shown, for A/V
 //! sync (`pacing.rs`).
 //!
-//! Teno is trusted here (it is the helper that is not), but a message out
+//! Nimbus is trusted here (it is the helper that is not), but a message out
 //! of order still ends the session rather than being guessed at.
 
 use std::collections::BTreeMap;
 
-/// A message from Teno, in the frame crate's terms but without its
+/// A message from Nimbus, in the frame crate's terms but without its
 /// types (`wire.rs` converts), so that this machine is tested alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Incoming {
-    /// The versions Teno speaks.
+    /// The versions Nimbus speaks.
     Hello {
         /// Oldest.
         min: u16,
@@ -33,7 +33,7 @@ pub enum Incoming {
     },
     /// Render at this size.
     SetSize {
-        /// Teno's counter, echoed in the pool reset.
+        /// Nimbus's counter, echoed in the pool reset.
         serial: u32,
         /// Width in pixels.
         width: u32,
@@ -42,7 +42,7 @@ pub enum Incoming {
     },
     /// The (fourcc, modifier) pairs to allocate in.
     Formats(Vec<(u32, u64)>),
-    /// Teno no longer reads a slot. `sequence` names the frame (protocol
+    /// Nimbus no longer reads a slot. `sequence` names the frame (protocol
     /// version 1 carries it); without it, the last frame sent in the
     /// slot.
     Released {
@@ -65,7 +65,7 @@ pub enum Incoming {
     },
 }
 
-/// Why the helper reports an error to Teno (the frame crate's closed
+/// Why the helper reports an error to Nimbus (the frame crate's closed
 /// list).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -73,13 +73,13 @@ pub enum Failure {
     Allocation,
     /// Rendering failed.
     Render,
-    /// No pair Teno offered can be rendered.
+    /// No pair Nimbus offered can be rendered.
     NoUsableFormat,
-    /// A protocol error on Teno's side.
+    /// A protocol error on Nimbus's side.
     Internal,
 }
 
-/// A message to Teno that is not a frame.
+/// A message to Nimbus that is not a frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outgoing {
     /// The answer to the hello.
@@ -114,7 +114,7 @@ pub enum Action {
         width: u32,
         /// Height.
         height: u32,
-        /// The pairs, in Teno's order.
+        /// The pairs, in Nimbus's order.
         formats: Vec<(u32, u64)>,
     },
     /// Give the slot back to the pool, for the frame `sequence`.
@@ -146,7 +146,7 @@ pub enum Action {
     Exit,
 }
 
-/// Teno broke the protocol's order; the session ends.
+/// Nimbus broke the protocol's order; the session ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Violation {
     /// Anything before the hello.
@@ -221,7 +221,7 @@ impl Session {
         self.phase == Phase::Ended
     }
 
-    /// A message from Teno.
+    /// A message from Nimbus.
     ///
     /// # Errors
     /// [`Violation`] when it breaks the order; the caller ends the
@@ -287,7 +287,7 @@ impl Session {
         }
     }
 
-    /// Teno let go of a slot. Unknown slots and releases with nothing
+    /// Nimbus let go of a slot. Unknown slots and releases with nothing
     /// sent (a release that crossed a pool reset) are ignored: the pool
     /// has already forgotten those buffers.
     fn released(&mut self, slot: u32, sequence: Option<u64>) -> Vec<Action> {
@@ -360,7 +360,7 @@ impl Session {
         }]
     }
 
-    /// Rendering failed: tell Teno. The loop gives the slot back itself.
+    /// Rendering failed: tell Nimbus. The loop gives the slot back itself.
     pub fn render_failed(&mut self, detail: u32) -> Vec<Action> {
         self.in_flight = None;
         vec![Action::Send(Outgoing::Error {

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The engine contract, run against the in-memory fake and the librqbit
@@ -1485,7 +1485,7 @@ fn the_cache_is_swept_and_moves_are_settled_on_start(kind: Kind) {
     }
     fs::write(
         cache.join(".state").join(format!("{moving}.move")),
-        format!("teno-engine-move 2\nanime\n{folder}\n"),
+        format!("teno-engine-move 2\nanime\n{folder}\n"), // Format tag: keeps the former name (ADR 0036).
     )
     .expect("journal");
     let engine = open_roots(kind, &roots, false);

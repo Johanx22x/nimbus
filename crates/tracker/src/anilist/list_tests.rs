@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! List-structure writes against a small fake of the tracker that keeps
@@ -799,7 +799,7 @@ fn owner_list_write_check() {
 
     let mut r = [0u8; 4];
     getrandom::fill(&mut r).unwrap();
-    let name = format!("teno-check-{:08x}", u32::from_le_bytes(r));
+    let name = format!("nimbus-check-{:08x}", u32::from_le_bytes(r));
     let renamed = format!("{name}-renamed");
     let kind = MediaKind::Manga;
     let ops = [

@@ -1,9 +1,9 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! User-added feeds (RSS and Torznab) that return releases.
 //!
-//! Teno ships no sources (ADR 0004): users add feed URL templates, and
+//! Nimbus ships no sources (ADR 0004): users add feed URL templates, and
 //! this crate turns what those feeds return into neutral release items.
 //!
 //! - [`feed`] parses RSS 2.0, Atom 1.0 and Torznab documents into

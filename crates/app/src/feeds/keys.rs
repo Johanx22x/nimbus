@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Feed API keys: one Secret Service item per feed (ADR 0018).
@@ -304,7 +304,9 @@ impl FeedKeys {
         let Some(b) = &self.backend else {
             return Ok(());
         };
-        let r = b.delete(&item).map_err(KeyError::Unavailable);
+        // Under the former app id too, while the keyring may hold it.
+        let r =
+            tracker::secret::delete_with_former(b.as_ref(), &item).map_err(KeyError::Unavailable);
         if r.is_ok() && self.memory.is_empty() {
             self.status = StoreStatus::Persistent;
         }
@@ -355,7 +357,8 @@ pub(crate) mod tests {
         // Saving again replaces; a rename updates the label.
         k.set(&id(1), "Renamed", &key());
         assert_eq!(fake.stored().len(), 2);
-        assert!(fake.labels().iter().any(|l| l == "Teno feed key: Renamed"));
+        let renamed = format!("{} feed key: Renamed", domain::product::NAME);
+        assert!(fake.labels().contains(&renamed));
         k.delete(&id(1)).unwrap();
         assert_eq!(k.get(&id(1), "Renamed").unwrap(), None);
         assert_eq!(
@@ -378,7 +381,10 @@ pub(crate) mod tests {
         assert_eq!(fake.attributes(), vec![expect]);
         let real = feed_item(domain::product::APP_ID, &id(7), "My indexer");
         assert_eq!(real.attrs()[0], ("application", domain::product::APP_ID));
-        assert_eq!(real.label(), "Teno feed key: My indexer");
+        assert_eq!(
+            real.label(),
+            format!("{} feed key: My indexer", domain::product::NAME)
+        );
     }
 
     #[test]

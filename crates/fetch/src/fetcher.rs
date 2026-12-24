@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The policy: redirects, limits, revalidation, offline, and one download
@@ -112,7 +112,7 @@ enum Downloaded {
 
 impl Fetcher {
     /// Opens the cache under `cache_dir`, creating it (0700) if needed.
-    /// The app passes `$XDG_CACHE_HOME/teno/images`.
+    /// The app passes `$XDG_CACHE_HOME/nimbus/images`.
     ///
     /// # Errors
     ///

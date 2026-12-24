@@ -1,9 +1,9 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Which buffer format and modifier the pool renders into.
 //!
-//! The caller (in the end Teno, from the compositor's
+//! The caller (in the end Nimbus, from the compositor's
 //! `zwp_linux_dmabuf_feedback_v1`) supplies an ordered allow-list of
 //! format and modifier pairs. S5a found that a buffer is only usable on
 //! the GPU that rendered it unless it is LINEAR, and that NVIDIA cannot
@@ -31,7 +31,7 @@
 //! - *Always LINEAR*: impossible on NVIDIA, and ~50 % more GPU time on
 //!   the Intel iGPU (S5a).
 //! - *Implicit modifiers* (`DRM_FORMAT_MOD_INVALID`): the frame message
-//!   must carry the exact layout so that Teno can validate it before
+//!   must carry the exact layout so that Nimbus can validate it before
 //!   importing; an implicit layout cannot be validated, so the allow-list
 //!   drops it.
 

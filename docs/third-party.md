@@ -1,11 +1,11 @@
 <!--
-SPDX-FileCopyrightText: 2026 The Teno contributors
+SPDX-FileCopyrightText: 2026 The Nimbus contributors
 SPDX-License-Identifier: GPL-3.0-or-later
 -->
 
 # Third-party register
 
-Everything in Teno is the work of its contributors, except what this page
+Everything in Nimbus is the work of its contributors, except what this page
 lists. Rust dependencies are also checked by `cargo deny` (`deny.toml`);
 release builds bundle the licence notices that their licences require.
 
@@ -56,7 +56,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | zbus | MIT | Single instance and link handoff over D-Bus (`org.freedesktop.Application`); reduce-motion preference from the Settings portal | in use (app) |
 | fluent-bundle, unic-langid | Apache-2.0 OR MIT | UI strings (Fluent) and language tags | in use (app) |
 | async-channel | Apache-2.0 OR MIT | Hands D-Bus, socket and worker events to the UI thread; the engine's stats stream; the player's events | in use (app, `torrent`, `player`; `helper` tests) |
-| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`); the engine root's, the mpv binary's and the player run folder's owner checks (`getuid`); mpv's core file limit set to 0 (`prlimit`); placing and deleting library files without following links (`openat`, `renameat2`, `FICLONE`, `unlinkat`) and the free space (`statvfs`); a memfd in the player's sandbox tests (`memfd_create`); the player helper's socketpair and fd passing (`SOCK_SEQPACKET`, `SCM_RIGHTS`) and the received buffers' checks (`fstatfs`, `lseek`); in the helper, its sockets' type checks (`SO_TYPE`), moving the frame socket off stdout (`dup2`), and the eventfds and `poll` of its render thread and of Teno's frame session, with a dmabuf's readiness (`POLLIN`) | in use (app, `reader`, `torrent`, `player`, `frame`, `helper`) |
+| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`); the engine root's, the mpv binary's and the player run folder's owner checks (`getuid`); mpv's core file limit set to 0 (`prlimit`); placing and deleting library files without following links (`openat`, `renameat2`, `FICLONE`, `unlinkat`) and the free space (`statvfs`); a memfd in the player's sandbox tests (`memfd_create`); the player helper's socketpair and fd passing (`SOCK_SEQPACKET`, `SCM_RIGHTS`) and the received buffers' checks (`fstatfs`, `lseek`); in the helper, its sockets' type checks (`SO_TYPE`), moving the frame socket off stdout (`dup2`), and the eventfds and `poll` of its render thread and of Nimbus's frame session, with a dmabuf's readiness (`POLLIN`) | in use (app, `reader`, `torrent`, `player`, `frame`, `helper`) |
 | jiff | Unlicense OR MIT | Local days and times on Home: today, the seven days of "This week", airing times in the system time zone (already in the tree through GPUI); feed dates (RFC 2822, RFC 3339) | in use (app, `sources`) |
 | landlock | MIT OR Apache-2.0 | The player's sandbox (ADR 0031): Landlock rules for the thread that starts mpv, through a safe API. Its dependency enumflags2 (MIT OR Apache-2.0) was already in the tree through zbus | in use (`player`) |
 | libmpv | GPL-2.0-or-later (distribution build) | The player helper renders video with it, headless, into dmabufs (ADR 0031, ADR 0033): its core and its OpenGL render API, linked from the system by the `render` crate only, which only the `helper` binary uses, never by the app process (`scripts/link-policy.sh`, ADR 0034). That crate also links the system's libEGL (glvnd) and libgbm (Mesa), as GPUI links the system's font and window libraries | in use (`render`) |
@@ -97,29 +97,29 @@ versions once they are added.
 
 | Component | Version | Licence | Where | Change |
 |---|---|---|---|---|
-| librqbit-tracker-comms | 9.1.0 (upstream commit `4309d387`) | Apache-2.0 | `vendor/librqbit-tracker-comms/`, through `[patch.crates-io]` in `Cargo.toml` and `fuzz/Cargo.toml` | HTTP announces and UDP tracker addresses go through hooks Teno installs (`crates/torrent/src/trackers.rs`), so our own client with a timeout, a size cap, no redirects, no proxy and no LAN targets does the requests (ADR 0029) |
-| librqbit | 9.1.0 (upstream commit `4309d387`) | Apache-2.0 | `vendor/librqbit/`, through `[patch.crates-io]` in `Cargo.toml` and `fuzz/Cargo.toml` | The initial piece check can take the bitfield Teno recorded once the torrent was complete and checks against its files at start (`crates/torrent/src/verified.rs`) instead of hashing every piece again on each start; upstream's sample check of a supplied bitfield still runs (M3 plan, PR 12) |
-| hayro-syntax | 0.10.0 (upstream commit `3edadef1`) | Apache-2.0 OR MIT | `vendor/hayro-syntax/`, through `[patch.crates-io]` in `Cargo.toml` and `fuzz/Cargo.toml` | The page-tree walk that runs while a PDF opens is held to page, node and kid limits Teno passes (`crates/reader/src/pdf/mod.rs`), so shared arrays of kids cannot make a small file list millions of pages (ADR 0027) |
+| librqbit-tracker-comms | 9.1.0 (upstream commit `4309d387`) | Apache-2.0 | `vendor/librqbit-tracker-comms/`, through `[patch.crates-io]` in `Cargo.toml` and `fuzz/Cargo.toml` | HTTP announces and UDP tracker addresses go through hooks Nimbus installs (`crates/torrent/src/trackers.rs`), so our own client with a timeout, a size cap, no redirects, no proxy and no LAN targets does the requests (ADR 0029) |
+| librqbit | 9.1.0 (upstream commit `4309d387`) | Apache-2.0 | `vendor/librqbit/`, through `[patch.crates-io]` in `Cargo.toml` and `fuzz/Cargo.toml` | The initial piece check can take the bitfield Nimbus recorded once the torrent was complete and checks against its files at start (`crates/torrent/src/verified.rs`) instead of hashing every piece again on each start; upstream's sample check of a supplied bitfield still runs (M3 plan, PR 12) |
+| hayro-syntax | 0.10.0 (upstream commit `3edadef1`) | Apache-2.0 OR MIT | `vendor/hayro-syntax/`, through `[patch.crates-io]` in `Cargo.toml` and `fuzz/Cargo.toml` | The page-tree walk that runs while a PDF opens is held to page, node and kid limits Nimbus passes (`crates/reader/src/pdf/mod.rs`), so shared arrays of kids cannot make a small file list millions of pages (ADR 0027) |
 
 Copied from the crates.io package, which ships no licence file or
 headers; its manifest says Apache-2.0. `REUSE.toml` annotates the folder
 (`The rqbit authors` and ours for the changes, under the same licence),
 and the text is in `LICENSES/Apache-2.0.txt`. Every change, what was left
 out of the copy, and how to redo it on an upgrade are in
-`vendor/librqbit-tracker-comms/TENO-PATCH.md`; each changed file says at
+`vendor/librqbit-tracker-comms/LOCAL-PATCH.md`; each changed file says at
 its top that it was modified.
 
 librqbit itself is the same: the crates.io package with no licence file
 or headers, annotated in `REUSE.toml` the same way. Its change, what was
 left out of the copy (the web UI and upstream's binary test torrents)
-and the upgrade procedure are in `vendor/librqbit/TENO-PATCH.md`.
+and the upgrade procedure are in `vendor/librqbit/LOCAL-PATCH.md`.
 
 hayro-syntax ships `LICENSE-APACHE` and `LICENSE-MIT`, kept in its
 folder, and a header in one file only; `REUSE.toml` annotates the folder
 (`The Hayro Authors`, the kurbo authors for `src/transform.rs`, and ours
 for the changes, under the same licences), and the texts are also in
 `LICENSES/`. Its changes, the upgrade procedure and what was left out
-are in `vendor/hayro-syntax/TENO-PATCH.md`.
+are in `vendor/hayro-syntax/LOCAL-PATCH.md`.
 
 ## Icons
 
@@ -179,7 +179,7 @@ crate's two are checked by hand here.
 |---|---|---|---|
 | mpv | GPL-2.0-or-later | Video playback (ADR 0022). An external program the user installs: found on `PATH`, or the path chosen in Settings → Player, and never bundled or linked. Started as a separate process (0.42.0 or later) and driven over JSON IPC on an inherited socket, its standard input, so no file-descriptor passing crate is needed. The `player` crate's tests also run it, with no window or sound, when it is installed | in use (`player`) |
 | prlimit (util-linux) | GPL-2.0-or-later | Starts mpv with no core file inside bubblewrap; used when present at `/usr/bin/prlimit` or `/bin/prlimit` | in use (`player`) |
-| bsdtar (libarchive) | BSD-2-Clause (a few files under other permissive terms, as the distribution package lists: BSD-4-Clause-UC, Apache-2.0 OR CC0-1.0 OR OpenSSL) | Optional. Reads downloaded RAR (4 and 5), 7z and tar archives in a separate process and writes their entries as a tar stream, from which Teno writes a CBZ itself (ADR 0028). Found only in system folders, never bundled; without it those files stay unreadable. libarchive's RAR reader is its own code, not the official RAR decompressor, whose licence is not GPL-compatible | in use (app, placement) |
+| bsdtar (libarchive) | BSD-2-Clause (a few files under other permissive terms, as the distribution package lists: BSD-4-Clause-UC, Apache-2.0 OR CC0-1.0 OR OpenSSL) | Optional. Reads downloaded RAR (4 and 5), 7z and tar archives in a separate process and writes their entries as a tar stream, from which Nimbus writes a CBZ itself (ADR 0028). Found only in system folders, never bundled; without it those files stay unreadable. libarchive's RAR reader is its own code, not the official RAR decompressor, whose licence is not GPL-compatible | in use (app, placement) |
 | bubblewrap (`bwrap`) | LGPL-2.1-or-later | Optional. Runs `bsdtar` with no network, no home and only the archive visible, when it is installed and works (ADR 0028). The player's sandbox on Linux 6.12 to 7.0 (ADR 0031): found only at `/usr/bin/bwrap` or `/bin/bwrap`, checked as mpv's binary is, never bundled; without it on such a kernel, video does not play | in use (app, placement, `player`) |
 | ffmpeg | LGPL-2.1-or-later or GPL, by build | Generates the test media of the `player` crate's tests at test time; never used by the app. Tests that need it are skipped when it is not installed | in use (`player` tests) |
 
@@ -189,4 +189,4 @@ crate's two are checked by hand here.
 |---|---|---|---|
 | AniList | AniList API terms of use: free for non-commercial use; no hoarding or mass collection; no use within competing list or tracker services; a product name containing "AniList" must say it is unofficial | First tracker adapter: user login, lists, metadata, progress | in use (`tracker`, M1) |
 
-Teno is not affiliated with or endorsed by any service listed here.
+Nimbus is not affiliated with or endorsed by any service listed here.

@@ -1,19 +1,19 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Teno's state for one helper session: which slots the compositor
+//! Nimbus's state for one helper session: which slots the compositor
 //! holds, which size is current, and how often the helper is refused.
 //!
 //! [`validate`](mod@crate::validate) judges one frame on its own; this type judges it
 //! against what came before, so that the helper cannot:
 //!
 //! - send a frame for a slot whose buffer the compositor still holds
-//!   (it would be drawing into a buffer on screen, and Teno would hold
+//!   (it would be drawing into a buffer on screen, and Nimbus would hold
 //!   two imports of one slot);
 //! - have more imports in flight than its pool has slots;
-//! - acknowledge a size Teno did not ask for, or an older one: Teno
+//! - acknowledge a size Nimbus did not ask for, or an older one: Nimbus
 //!   sends one [`ToHelper::SetSize`] at a time and keeps only the
-//!   latest size wanted until the helper's [`ToTeno::PoolReset`]
+//!   latest size wanted until the helper's [`ToApp::PoolReset`]
 //!   answers it, so the only serial accepted is the last one sent;
 //! - swap the buffer behind a slot: the first frame of a slot after a
 //!   pool reset pins the slot to its dmabuf's identity, and another
@@ -21,16 +21,16 @@
 //! - replay a frame: each frame's sequence must be above the slot's
 //!   previous one in the pool, and a release frees a slot only for the
 //!   sequence of the frame it holds, so a late duplicate frees nothing;
-//! - flood Teno with frames it must refuse: more than
+//! - flood Nimbus with frames it must refuse: more than
 //!   [`MAX_REJECTS`] rejects within [`REJECT_WINDOW`] end the session.
 //!
-//! It also keeps Teno's own reports straight: one
+//! It also keeps Nimbus's own reports straight: one
 //! [`ToHelper::FramePresented`] per accepted frame of the current pool
 //! ([`Session::presented`]).
 //!
 //! Pure: the caller passes the time in.
 //!
-//! [`ToTeno::PoolReset`]: crate::ToTeno::PoolReset
+//! [`ToApp::PoolReset`]: crate::ToApp::PoolReset
 
 use std::time::{Duration, Instant};
 
@@ -47,7 +47,7 @@ pub const REJECT_WINDOW: Duration = Duration::from_secs(1);
 const SLOTS: usize = MAX_SLOTS as usize;
 
 /// Why the session must end. Every variant means the helper is broken
-/// or hostile (or, for [`SessionError::NotHeld`], that Teno is).
+/// or hostile (or, for [`SessionError::NotHeld`], that Nimbus is).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionError {
     /// A pool size outside 1..=[`MAX_SLOTS`].
@@ -58,12 +58,12 @@ pub enum SessionError {
     UnexpectedSerial {
         /// The serial the helper sent.
         got: u32,
-        /// The serial Teno waits for, if any.
+        /// The serial Nimbus waits for, if any.
         expected: Option<u32>,
     },
     /// Too many rejects too fast.
     TooManyRejects,
-    /// Teno released a slot the compositor did not hold.
+    /// Nimbus released a slot the compositor did not hold.
     NotHeld(u32),
 }
 
@@ -129,7 +129,7 @@ impl Session {
         })
     }
 
-    /// Teno wants frames of `size` from now on. Returns the message to
+    /// Nimbus wants frames of `size` from now on. Returns the message to
     /// send, or `None` while an earlier request is unanswered: the size
     /// is then sent when the helper answers ([`Session::pool_reset`]).
     pub fn set_size(&mut self, size: Size) -> Option<ToHelper> {
@@ -150,7 +150,7 @@ impl Session {
     /// The helper reallocated its pool for the size request `serial`.
     /// Every slot is free and unpinned again, and frames from now on
     /// belong to this serial. Returns the queued size request to send
-    /// next, if Teno asked for another size meanwhile.
+    /// next, if Nimbus asked for another size meanwhile.
     ///
     /// # Errors
     ///
@@ -281,7 +281,7 @@ impl Session {
     /// # Errors
     ///
     /// [`SessionError::NotHeld`] for a frame the session never accepted:
-    /// a bug in Teno's importer.
+    /// a bug in Nimbus's importer.
     pub fn release(
         &mut self,
         serial: u32,
@@ -555,7 +555,7 @@ mod tests {
             }))
         );
         assert_eq!(send(&mut s, 0, 1, now), Ok(0));
-        // Releasing a slot that is not held is Teno's bug.
+        // Releasing a slot that is not held is Nimbus's bug.
         assert_eq!(rel(&mut s, serial, 1), Err(SessionError::NotHeld(1)));
         assert_eq!(rel(&mut s, serial, 7), Err(SessionError::NotHeld(7)));
     }
@@ -764,7 +764,7 @@ mod tests {
             }))
         );
         // A second release of 11 is stale too, and a sequence the slot
-        // never had is Teno's bug.
+        // never had is Nimbus's bug.
         assert_eq!(s.release(serial, 0, 11), Ok(None));
         assert_eq!(s.release(serial, 0, 12), Err(SessionError::NotHeld(0)));
         // A new pool starts the sequences again.

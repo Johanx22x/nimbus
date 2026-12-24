@@ -1,10 +1,10 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The real [`Engine`], on librqbit 9.1.0 (spike S3, docs/spikes/s3.md).
 //!
 //! librqbit runs on a tokio runtime of its own, on two worker threads
-//! named `teno-engine`, so it never shares a thread with the UI. Every
+//! named `nimbus-engine`, so it never shares a thread with the UI. Every
 //! call into it runs as a task on that runtime: a librqbit panic (spike
 //! S3 found one on a zero piece length) ends that task, not the app, and
 //! comes back as [`EngineError::Panicked`].
@@ -19,7 +19,7 @@
 //!   pieces of a complete torrent are recorded with what their files
 //!   looked like, and the next start hands them to librqbit when the
 //!   files are unchanged, through our patch of it (`src/verified.rs`,
-//!   `vendor/librqbit/TENO-PATCH.md`);
+//!   `vendor/librqbit/LOCAL-PATCH.md`);
 //! - local service discovery off; `UPnP` only with a listener and the
 //!   setting on; no listener unless [`Listen::On`];
 //! - private torrents (BEP 27) as librqbit reads them: no DHT, local
@@ -264,7 +264,7 @@ impl Session {
         let roots = RootSet::open(&config.roots)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("teno-engine")
+            .thread_name("nimbus-engine")
             .enable_all()
             .build()
             .map_err(|e| EngineError::Io("start the engine runtime", e.kind()))?;

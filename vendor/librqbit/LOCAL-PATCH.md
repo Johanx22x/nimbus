@@ -1,11 +1,11 @@
-# librqbit 9.1.0, as patched for Teno
+# librqbit 9.1.0, as patched for Nimbus
 
 This folder is `librqbit` 9.1.0 as published on crates.io (upstream
 commit `4309d38769ef93f6ee4f01a1ab147009a197fa8f`, path `crates/librqbit`,
 per the registry's `.cargo_vcs_info.json`), Apache-2.0, with the changes
 below. Both workspaces use it through `[patch.crates-io]` (`Cargo.toml`,
 `fuzz/Cargo.toml`). Why: the M3 plan's PR 12, measured in
-`crates/torrent/tests/engine_start.rs`. Teno's side:
+`crates/torrent/tests/engine_start.rs`. Nimbus's side:
 `crates/torrent/src/verified.rs`.
 
 ## Why
@@ -27,7 +27,7 @@ trait is private.
 
 ## Changes
 
-1. **New file `src/teno_bitfields.rs`**: the public `VerifiedBitfields`
+1. **New file `src/verified_bitfields.rs`**: the public `VerifiedBitfields`
    trait (`take(info_hash) -> Option<Vec<u8>>`, the bitfield as bytes,
    most significant bit first) and a crate-private `BitVFactory` over it.
    Its `load` asks the trait for the torrent's info hash; `clear` does
@@ -49,7 +49,7 @@ trait is private.
    as Apache-2.0 section 4(b) asks.
 6. **`Cargo.toml`**: a `[package.metadata.cargo-machete]` table ignoring
    the dependencies upstream lists and cargo-machete finds no use of in
-   the features Teno builds (`async-stream`, `byteorder`, `hex`, `home`,
+   the features Nimbus builds (`async-stream`, `byteorder`, `hex`, `home`,
    `serde_derive`, `socket2`, `uuid`). No dependency changed.
 7. **Left out of, or changed in, the copy** (the first vendoring commit):
    the registry's `Cargo.lock`, `.cargo-ok`, `.cargo_vcs_info.json` and
@@ -76,7 +76,7 @@ trait is private.
    denylist before committing.
 3. Re-apply changes 1 to 6 in a second commit, and update the version and
    commit above. Keep the diff to those changes.
-4. Read `torrent_state/initializing.rs` again: Teno relies on the
+4. Read `torrent_state/initializing.rs` again: Nimbus relies on the
    bitfield being asked for once per initial check, by info hash, before
    any piece is trusted, and on `ensure_file_length` running only after
    it.

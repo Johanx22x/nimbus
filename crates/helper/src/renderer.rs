@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The render thread: it owns EGL, the render context and the pool, and
@@ -6,10 +6,10 @@
 //!
 //! One `poll` waits on everything the thread reacts to:
 //!
-//! - the frame socket (a message from Teno, or its end);
+//! - the frame socket (a message from Nimbus, or its end);
 //! - the update signal (mpv has a frame, or wants a redraw);
 //! - the fence of the frame in flight (the GPU is done with it, so it
-//!   may go to Teno: the protocol has no fence fd);
+//!   may go to Nimbus: the protocol has no fence fd);
 //! - the stop signal (the core shut down).
 //!
 //! The thread never waits on the core (`render.h`, advanced control): it
@@ -22,7 +22,7 @@
 //! (`docs/spikes/s5e.md`).
 //!
 //! Each frame goes out with its target time on `CLOCK_MONOTONIC`, and
-//! Teno's reports of when frames were shown feed the A/V sync
+//! Nimbus's reports of when frames were shown feed the A/V sync
 //! (`pacing.rs`): the delay it asks for goes to the core thread, which
 //! sets it.
 
@@ -48,18 +48,18 @@ pub const POOL_SLOTS: u8 = 4;
 /// Why the render thread ended.
 #[derive(Debug)]
 pub enum End {
-    /// Teno closed the frame socket or asked for shutdown, or the core
+    /// Nimbus closed the frame socket or asked for shutdown, or the core
     /// stopped: the normal ends.
     Done,
-    /// The GPU could not be set up; Teno was told.
+    /// The GPU could not be set up; Nimbus was told.
     Setup(Error),
-    /// The socket failed, or Teno broke the protocol.
+    /// The socket failed, or Nimbus broke the protocol.
     Session(String),
 }
 
 /// What the render thread is given.
 pub struct Inputs<'a> {
-    /// The render node Teno granted.
+    /// The render node Nimbus granted.
     pub node: &'a Path,
     /// The core, for the render context.
     pub core: Core,
@@ -72,7 +72,7 @@ pub struct Inputs<'a> {
     /// Wakes the core thread to set it.
     pub waker: Waker,
     /// Print each full A/V sync window to standard error
-    /// (`TENO_DEBUG_AVSYNC=1`, `main.rs`).
+    /// (`NIMBUS_DEBUG_AVSYNC=1`, `main.rs`).
     pub debug_avsync: bool,
 }
 
@@ -92,7 +92,7 @@ fn to_monotonic(target_ns: Option<i64>, offset_ns: i64) -> u64 {
         .unwrap_or(0)
 }
 
-/// A frame's `pts_ns` for Teno: its target on `CLOCK_MONOTONIC`, or 0
+/// A frame's `pts_ns` for Nimbus: its target on `CLOCK_MONOTONIC`, or 0
 /// for a redraw. mpv gives a redraw no target (`vo.c` sets its pts to
 /// 0); one that had any would be a time already past, and the A/V sync
 /// would take its lateness for the compositor's.
@@ -154,7 +154,7 @@ impl Gpu {
     }
 
     fn build(&mut self, width: u32, height: u32, formats: &[(u32, u64)]) -> Result<(), Failure> {
-        // The old buffers go first: Teno's imports keep their memory
+        // The old buffers go first: Nimbus's imports keep their memory
         // alive, the pool's own references need not.
         self.pool = None;
         let config = PoolConfig::new(width, height, POOL_SLOTS).map_err(|_| Failure::Allocation)?;
@@ -173,7 +173,7 @@ impl Gpu {
     }
 
     /// Renders mpv's next frame into a free slot. `None` when every slot
-    /// is with Teno.
+    /// is with Nimbus.
     fn render(&mut self) -> Option<Result<Rendered, Error>> {
         let pool = self.pool.as_mut()?;
         let slot = pool.acquire()?;
@@ -314,7 +314,7 @@ pub fn run(inputs: Inputs<'_>) -> End {
     }
 }
 
-/// Every message from Teno waiting on the socket, through the session.
+/// Every message from Nimbus waiting on the socket, through the session.
 /// The socket blocks, so each one after the first is read only once
 /// `poll` says there is one: a loop iteration takes them all, rather
 /// than one between two frames while the reports pile up.
@@ -470,7 +470,7 @@ fn apply(
             Action::Release { slot, sequence } => {
                 if let Some(pool) = gpu.pool.as_mut() {
                     // A release the pool refuses (stale, or for a frame
-                    // never sent) changes nothing: Teno only loses a slot.
+                    // never sent) changes nothing: Nimbus only loses a slot.
                     let _ = pool.release(pool.generation(), SlotId(slot), Sequence(sequence));
                 }
             }
@@ -511,7 +511,7 @@ fn apply(
 mod tests {
     use super::*;
     use crate::pacing::{MIN_SAMPLES, WINDOW};
-    use frame::channel::{TenoEnd, pair};
+    use frame::channel::{AppEnd, pair};
     use frame::{Fate, ToHelper};
     use render::{Mpv, MpvOption, OptionSet};
     use std::time::{Duration, Instant};
@@ -585,20 +585,20 @@ mod tests {
         );
     }
 
-    fn incoming(teno: &TenoEnd, messages: &[ToHelper]) {
+    fn incoming(app: &AppEnd, messages: &[ToHelper]) {
         for m in messages {
-            teno.send(m).unwrap();
+            app.send(m).unwrap();
         }
     }
 
     #[test]
     fn every_waiting_message_is_read_in_one_go() {
         let (a, b) = pair().unwrap();
-        let teno = TenoEnd::new(a).unwrap();
+        let app = AppEnd::new(a).unwrap();
         let helper = HelperEnd::new(b);
         let mut session = Session::new((frame::wire::VERSION, frame::wire::VERSION), 4);
         incoming(
-            &teno,
+            &app,
             &[ToHelper::Hello {
                 min_version: frame::wire::VERSION,
                 max_version: frame::wire::VERSION,
@@ -619,7 +619,7 @@ mod tests {
             },
         };
         incoming(
-            &teno,
+            &app,
             &[
                 size,
                 ToHelper::Formats(frame::FormatList::new(1, vec![]).unwrap()),
@@ -628,13 +628,13 @@ mod tests {
         let actions = receive(&helper, &mut session).unwrap();
         assert!(matches!(actions.as_slice(), [Action::BuildPool { .. }]));
         let _ = session.pool_built(Ok(()));
-        incoming(&teno, &[report(1), report(2), report(3)]);
+        incoming(&app, &[report(1), report(2), report(3)]);
         let actions = receive(&helper, &mut session).unwrap();
         assert_eq!(actions.len(), 3, "{actions:?}");
         // Then the socket is empty: the next read would block.
         assert!(!readable_now(&helper));
         // Shutdown stops the reading there.
-        incoming(&teno, &[ToHelper::Shutdown, report(4)]);
+        incoming(&app, &[ToHelper::Shutdown, report(4)]);
         assert_eq!(receive(&helper, &mut session).unwrap(), [Action::Exit]);
     }
 }

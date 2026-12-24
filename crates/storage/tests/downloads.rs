@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Downloads and their files, with fictional torrents only.
@@ -506,7 +506,7 @@ fn a_removed_download_can_be_added_again_before_it_is_purged() {
     assert_eq!(removed.state, DownloadState::Removed);
     assert!(removed.delete_library_copy);
     assert!(s.download_files(old).unwrap()[0].placed.is_some());
-    // Its placed path is still Teno's until then.
+    // Its placed path is still Nimbus's until then.
     s.download_set_files(again.id, two_files()).unwrap();
     assert!(matches!(
         s.download_intend_placement(
@@ -527,7 +527,7 @@ fn a_removed_download_can_be_added_again_before_it_is_purged() {
 }
 
 #[test]
-fn the_folders_teno_created_are_recorded() {
+fn the_folders_the_app_created_are_recorded() {
     let fx = Fixture::new();
     let s = &fx.store;
     let root = Path::new("/srv/Manga");

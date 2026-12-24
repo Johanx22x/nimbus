@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-FileCopyrightText: 2026 The Nimbus contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 [package]
@@ -14,7 +14,7 @@ publish.workspace = true
 [dependencies]
 directories = "6.0.0"
 domain = { path = "../domain" }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["backup", "bundled"] }
 rusqlite_migration = "2.9.0"
 
 [dev-dependencies]

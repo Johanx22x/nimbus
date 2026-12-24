@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The desktop application: the GPUI shell, its screens and the desktop
@@ -25,6 +25,7 @@ pub mod images;
 pub mod in_window;
 pub mod licences;
 pub mod links;
+pub mod migrate;
 pub mod nav;
 pub mod prefs;
 pub mod reader_view;

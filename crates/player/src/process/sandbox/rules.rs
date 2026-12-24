@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! What mpv may reach, worked out from the launch and the media: a list
@@ -260,7 +260,7 @@ impl Session {
     /// shared root (`/tmp`, `/home`) nor in the system's or the
     /// kernel's folders, is not the home folder or one above it, and is
     /// not in or above the runtime, configuration, data or cache folders
-    /// (Teno's database and settings are there), in any spelling.
+    /// (Nimbus's database and settings are there), in any spelling.
     pub(crate) fn folder_is_safe(&self, folder: &Path) -> bool {
         if !folder.is_absolute()
             || folder

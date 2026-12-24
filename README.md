@@ -1,9 +1,9 @@
 <!--
-SPDX-FileCopyrightText: 2026 The Teno contributors
+SPDX-FileCopyrightText: 2026 The Nimbus contributors
 SPDX-License-Identifier: GPL-3.0-or-later
 -->
 
-# Teno
+# Nimbus
 
 A native desktop app to watch anime and read manga from your own library,
 with BitTorrent support and progress synced to your tracker account.
@@ -35,7 +35,7 @@ with BitTorrent support and progress synced to your tracker account.
 
 - **Feeds you add** (RSS, Atom, Torznab) and **Find volumes** on a
   manga's page; picked torrents download into your library and seed for
-  a while. Teno ships no feeds. See
+  a while. Nimbus ships no feeds. See
   [docs/user/feeds-and-downloads.md](docs/user/feeds-and-downloads.md).
 - **PDF volumes** in the library and the reader. See
   [docs/user/pdf-volumes.md](docs/user/pdf-volumes.md).
@@ -51,7 +51,7 @@ with BitTorrent support and progress synced to your tracker account.
 
 ## Planned
 
-- The player inside Teno's own window, in M4, if spike S2 passes.
+- The player inside Nimbus's own window, in M4, if spike S2 passes.
 
 The full roadmap is in [docs/process.md](docs/process.md#roadmap).
 
@@ -65,7 +65,7 @@ The full roadmap is in [docs/process.md](docs/process.md#roadmap).
 
 ## Intended use
 
-Teno is a tool: a media library, a player, a reader and a BitTorrent client.
+Nimbus is a tool: a media library, a player, a reader and a BitTorrent client.
 It ships **no content and no content sources**. Users add the sources they
 choose and are responsible for having the right to access the content they
 use with it. The project does not provide, link to or endorse any source of
@@ -88,7 +88,7 @@ under the Developer Certificate of Origin: sign off every commit with
 
 ## Licence
 
-Teno is free software, licensed under the
+Nimbus is free software, licensed under the
 [GNU General Public License v3.0 or later](LICENSE).
 Third-party components and services are listed in
 [docs/third-party.md](docs/third-party.md).

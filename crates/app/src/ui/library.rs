@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The library screen, design direction A "Shelf": the media switch
@@ -38,14 +38,17 @@ use crate::{
     theme::Theme,
 };
 
-/// Swatch colours of the user's own lists, by position.
+/// Swatch colours of the user's own lists, by position: coral, violet,
+/// green, amber, pink and lime. Each is set apart from the others and
+/// from the accent by lightness, not hue alone, and none is a blue that
+/// would read as the accent (a test checks).
 const SWATCHES: [u32; 6] = [
-    0x00f2_a541,
-    0x009c_c9f5,
-    0x00c9_a0f0,
-    0x007b_d3a8,
-    0x00f2_8b82,
-    0x00a0_c4ff,
+    0x00e7_6056,
+    0x00b3_81ed,
+    0x0072_ca9e,
+    0x00f4_c47c,
+    0x00f8_cfe3,
+    0x00de_efbd,
 ];
 
 /// The swatch of the list at `index`.
@@ -989,7 +992,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn custom_list_names_are_shown_without_hidden_characters(cx: &mut TestAppContext) {
         init(cx);
-        // Made on the tracker's site, so never checked by Teno.
+        // Made on the tracker's site, so never checked by Nimbus.
         let raw = "\u{202e}Weekend\u{200b} reads\u{3164}";
         let mut snap = remote();
         snap.entries[2].custom_lists = vec![raw.into()];
@@ -1442,5 +1445,24 @@ pub(crate) mod tests {
         });
         assert_eq!(now, key, "the same work");
         assert_eq!(at, 0);
+    }
+
+    #[test]
+    fn the_list_swatches_are_apart_by_lightness_and_read() {
+        use crate::theme::{Theme, contrast, lightness};
+        let c = Theme::shelf_dark("sans-serif".into()).colors;
+        let all: Vec<_> = (0..SWATCHES.len()).map(swatch).collect();
+        for (i, a) in all.iter().enumerate() {
+            let ratio = contrast(*a, c.background);
+            assert!(ratio >= 4.5, "swatch {i}: {ratio:.2}");
+            for (name, accent) in [("accent", c.accent), ("accent_hover", c.accent_hover)] {
+                let gap = (lightness(*a) - lightness(accent)).abs();
+                assert!(gap >= 3.0, "swatch {i} vs {name}: ΔL* {gap:.1}");
+            }
+            for (j, b) in all.iter().enumerate().skip(i + 1) {
+                let gap = (lightness(*a) - lightness(*b)).abs();
+                assert!(gap >= 4.0, "swatches {i} and {j}: ΔL* {gap:.1}");
+            }
+        }
     }
 }

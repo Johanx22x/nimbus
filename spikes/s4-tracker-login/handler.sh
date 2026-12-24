@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-FileCopyrightText: 2026 The Nimbus contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Registers or removes the spike's handler for teno:// URIs, for the
@@ -24,7 +24,7 @@ install)
     [[ "$bin" != *[[:space:]\"\'\\]* ]] || { echo "binary path has spaces or quotes" >&2; exit 1; }
     mkdir -p "$apps"
     cat >"$desktop" <<EOF
-# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-FileCopyrightText: 2026 The Nimbus contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 [Desktop Entry]
 Type=Application

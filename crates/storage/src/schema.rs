@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The schema, as versioned migrations.
@@ -342,7 +342,7 @@ CREATE TABLE entry_conflicts (
 ///   before it deletes anything. Once placed, a file's record no longer
 ///   changes and stays until its download is removed.
 /// - The folder may hold the user's own files, so a placed path is the
-///   only record of what Teno put there: no two files of the same kind,
+///   only record of what Nimbus put there: no two files of the same kind,
 ///   of any download, removed ones included, hold the same intended or
 ///   placed path. Paths are compared as exact bytes: Linux file names are
 ///   case-sensitive. On a case-insensitive file system two records could
@@ -361,7 +361,7 @@ CREATE TABLE entry_conflicts (
 /// - `auto_link_off` lists the works the user unlinked from a tracker, so
 ///   sync's title matching does not link them to that tracker again. Any
 ///   new link of the work to that tracker clears it.
-/// - `download_folders` lists the work folders Teno created itself in a
+/// - `download_folders` lists the work folders Nimbus created itself in a
 ///   managed folder (`root`, absolute; recorded right after creating one,
 ///   never for one that was already there), so removal may delete a work
 ///   folder only if it is listed and empty. Paths are unique per kind

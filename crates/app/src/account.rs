@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Signing in to the tracker and out again (ADR 0006).
@@ -7,7 +7,7 @@
 //!    goes into the tracker's authorize URL, and opens that URL in the
 //!    browser. GPUI opens it with `xdg-open`, or the `OpenURI` portal when
 //!    that fails.
-//! 2. The browser hands the `teno://auth` link to the running instance,
+//! 2. The browser hands the `nimbus://auth` link to the running instance,
 //!    which puts it in the [`LinkInbox`]. The account takes it from there
 //!    and checks it against the pending login: shape, deadline and state.
 //!    The PIN fallback takes a pasted code, or the whole link, instead.
@@ -233,7 +233,7 @@ impl Account {
         }
     }
 
-    /// Handles a `teno://auth` link from the instance handoff.
+    /// Handles a `nimbus://auth` link from the instance handoff.
     pub fn receive_link(&mut self, uri: &str, cx: &mut Context<Self>) {
         let Some(pending) = &mut self.pending else {
             self.problem = Some(Problem::NotPending);

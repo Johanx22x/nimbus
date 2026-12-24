@@ -1,9 +1,9 @@
-# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-FileCopyrightText: 2026 The Nimbus contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 [package]
 name = "frame"
-description = "The frame protocol between Teno and the player helper, and the checks on what the helper sends (ADR 0032)."
+description = "The frame protocol between Nimbus and the player helper, and the checks on what the helper sends (ADR 0032)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

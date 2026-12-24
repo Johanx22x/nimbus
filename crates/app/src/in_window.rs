@@ -1,8 +1,8 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Video in the window (M4, ADR 0035): the main window's video
-//! subsurface, the player helper beside Teno's executable, and the GPU
+//! subsurface, the player helper beside Nimbus's executable, and the GPU
 //! they share. When any of the three is missing, video plays in mpv's
 //! own window, as in M3.
 
@@ -13,7 +13,7 @@ use player::process::{
     Gpu, HelperGrants, HelperLaunch, HelperOptions, LaunchOptions, MpvBinary, Sound,
 };
 
-/// The helper's file name, beside Teno's executable (ADR 0034).
+/// The helper's file name, beside Nimbus's executable (ADR 0034).
 pub const HELPER: &str = "helper";
 
 /// What playing in the window needs, found once the main window opens.
@@ -209,13 +209,16 @@ mod tests {
     #[test]
     fn the_helper_is_looked_for_beside_the_executable() {
         let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("teno");
+        let exe = dir.path().join(domain::product::BINARY);
         assert_eq!(helper_beside(&exe), None);
         std::fs::write(dir.path().join(super::HELPER), b"").unwrap();
         assert_eq!(helper_beside(&exe), Some(dir.path().join(super::HELPER)));
         // A folder by that name is not a helper.
         let other = tempfile::tempdir().unwrap();
         std::fs::create_dir(other.path().join(super::HELPER)).unwrap();
-        assert_eq!(helper_beside(&other.path().join("teno")), None);
+        assert_eq!(
+            helper_beside(&other.path().join(domain::product::BINARY)),
+            None
+        );
     }
 }

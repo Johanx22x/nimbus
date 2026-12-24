@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-FileCopyrightText: 2026 The Nimbus contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Dependency policy, checked in CI on every pull request (docs/process.md).
@@ -20,7 +20,7 @@ yanked = "deny"
 # Each ignored advisory says why it cannot reach us and when to look again.
 ignore = [
     # ringbuf 0.4.8, pulled in by librqbit-utp. The double free is in
-    # Consumer::skip/clear on non-Copy items; Teno never enables uTP and the
+    # Consumer::skip/clear on non-Copy items; Nimbus never enables uTP and the
     # buffers only hold u8. Approved by the maintainer on 2026-12-22.
     # Review when librqbit moves to a fixed ringbuf, or by 2027-03-31.
     { id = "RUSTSEC-2026-0293", reason = "unreachable: uTP is off and the buffers hold u8; review by 2027-03-31" },

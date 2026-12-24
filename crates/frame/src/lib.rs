@@ -1,11 +1,11 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The frame protocol between Teno and the player helper (ADR 0032).
+//! The frame protocol between Nimbus and the player helper (ADR 0032).
 //!
 //! The helper is a sandboxed process that runs libmpv headless, renders
-//! each video frame into a dmabuf and hands it to Teno over a
-//! `SOCK_SEQPACKET` socketpair (ADR 0031, docs/spikes/s5d.md). Teno
+//! each video frame into a dmabuf and hands it to Nimbus over a
+//! `SOCK_SEQPACKET` socketpair (ADR 0031, docs/spikes/s5d.md). Nimbus
 //! attaches the buffer to a Wayland subsurface **on its own Wayland
 //! connection**, the one GPUI draws the whole window on.
 //!
@@ -13,24 +13,24 @@
 //!
 //! The helper parses hostile media: demuxers, decoders and subtitle
 //! renderers run there so that they do not run in the process that
-//! holds the tracker token and the feed keys. So Teno must assume the
+//! holds the tracker token and the feed keys. So Nimbus must assume the
 //! helper has been taken over and sends whatever it likes: any bytes,
 //! any number of fds of any kind, any rate.
 //!
 //! Secrets are not what is at stake here; the sandbox keeps them out of
 //! reach. Availability is. `linux-dmabuf-v1` lets the compositor answer
 //! bad buffer parameters with a **fatal protocol error**, which closes
-//! the whole connection, and GPUI's window and Teno with it. S5d
+//! the whole connection, and GPUI's window and Nimbus with it. S5d
 //! measured that every such error the helper could cause is fatal on
 //! niri, even with the asynchronous `create`. So nothing the helper
-//! says reaches a Wayland request until Teno has checked it:
+//! says reaches a Wayland request until Nimbus has checked it:
 //!
 //! - [`wire`] parses messages strictly: fixed sizes, little-endian,
 //!   every reserved byte zero, no trailing bytes, unknown versions and
 //!   kinds rejected. A message has exactly one meaning, and what it
 //!   cannot express (plane indices, per-plane modifiers, protocol flags,
 //!   a second `create`) the helper cannot get wrong.
-//! - [`validate`](mod@validate) decides, from the parsed frame, facts Teno gathers
+//! - [`validate`](mod@validate) decides, from the parsed frame, facts Nimbus gathers
 //!   about the fds itself and the compositor's feedback, whether the
 //!   buffer is one the compositor can take without a protocol error. Its
 //!   output, [`ValidatedFrame`], cannot be built any other way, so the
@@ -40,7 +40,7 @@
 //!   compositor holds, the size serial, the buffer pinned to each slot,
 //!   and a cap on how often the helper is refused.
 //! - [`channel`] moves the bytes and fds, and gathers the facts about
-//!   each fd. Teno's end never blocks: a helper that stops reading ends
+//!   each fd. Nimbus's end never blocks: a helper that stops reading ends
 //!   the session. Truncated data or fds end it too, every received fd
 //!   is close-on-exec from the start, and a message must bring exactly
 //!   the fds it carries.
@@ -70,5 +70,5 @@ pub use validate::{
     validate,
 };
 pub use wire::{
-    ErrorCode, Fate, FormatList, FormatPair, FrameReady, ParseError, Plane, Size, ToHelper, ToTeno,
+    ErrorCode, Fate, FormatList, FormatPair, FrameReady, ParseError, Plane, Size, ToApp, ToHelper,
 };

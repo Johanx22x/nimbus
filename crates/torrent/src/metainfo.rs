@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Validation of .torrent files and of the metadata a magnet link fetches.
@@ -201,7 +201,7 @@ impl Metainfo {
         Self::parse_torrent(bytes, limits, true)
     }
 
-    /// Validates a .torrent Teno wrote itself with [`Metainfo::to_torrent`]
+    /// Validates a .torrent Nimbus wrote itself with [`Metainfo::to_torrent`]
     /// (the engine's saved copy, the database's) from metainfo it had
     /// already validated, under [`Metainfo::SAVED_LIMITS`].
     ///

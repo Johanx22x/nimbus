@@ -6886,7 +6886,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "teno-fuzz"
+name = "nimbus-fuzz"
 version = "0.0.0"
 dependencies = [
  "app",

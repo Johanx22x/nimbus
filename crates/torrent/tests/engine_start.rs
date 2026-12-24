@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! What a restart costs with large torrents on disk (M3 plan, PR 12): the
@@ -11,7 +11,7 @@
 //!     -- --ignored --nocapture
 //! ```
 //!
-//! `TENO_BENCH_TORRENTS` (default 10) and `TENO_BENCH_MIB` (default 750,
+//! `NIMBUS_BENCH_TORRENTS` (default 10) and `NIMBUS_BENCH_MIB` (default 750,
 //! per torrent) set the size. Each torrent is one generated, fictional
 //! episode with 1 MiB pieces. The cold run first drops the files from the
 //! page cache (`posix_fadvise(DONTNEED)`, no root needed); the warm run
@@ -135,8 +135,8 @@ fn time_start(root: &Path, hashes: &[InfoHash], selected: u64) -> Timing {
 #[test]
 #[ignore = "writes gigabytes; run by hand with --release"]
 fn restart_check_cost() {
-    let count = env_or("TENO_BENCH_TORRENTS", 10);
-    let mib = env_or("TENO_BENCH_MIB", 750);
+    let count = env_or("NIMBUS_BENCH_TORRENTS", 10);
+    let mib = env_or("NIMBUS_BENCH_MIB", 750);
     let temp = tempfile::tempdir().expect("temp");
     let root = temp.path().join("engine");
     let staging = temp.path().join("staging");

@@ -1,12 +1,12 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Magnet links (BEP 9, BEP 53 for v2): the one parser every crate uses.
 //!
-//! Only what Teno needs is kept: the info hashes, a display name and the
+//! Only what Nimbus needs is kept: the info hashes, a display name and the
 //! trackers. Every other parameter is dropped, including those that make
 //! the engine contact a host the user did not choose (`ws` web seeds,
-//! `xs` and `as` sources, `x.pe` peers) and `so`, since Teno selects files
+//! `xs` and `as` sources, `x.pe` peers) and `so`, since Nimbus selects files
 //! itself. Keys compare without ASCII case, and a numbered key (`xt.1`,
 //! `tr.2`) means the same as the plain one.
 

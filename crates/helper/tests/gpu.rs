@@ -1,7 +1,7 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The helper end to end, as Teno drives it: started by `HelperPlayer`
+//! The helper end to end, as Nimbus drives it: started by `HelperPlayer`
 //! under the real sandbox (`Sandbox::Auto`), it plays a generated clip
 //! and its frames come through the frame crate's session and checks;
 //! some are read back on the GPU and compared with the clip. Then the
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use domain::media::Container;
 use frame::validate::AB24;
-use frame::{Feedback, FormatPair, Size, ToTeno, Tranche, ValidatedFrame};
+use frame::{Feedback, FormatPair, Size, ToApp, Tranche, ValidatedFrame};
 use player::process::{Access, Gpu, HelperGrants, HelperLaunch, HelperMpv, HelperOptions, Sandbox};
 use player::{
     FrameRelease, FrameSink, HelperPlayer, Location, Media, Player, PlayerEvent, VideoOutput,
@@ -238,7 +238,7 @@ fn read_back(display: &Display, frame: &ValidatedFrame<OwnedFd>) -> Vec<u8> {
 
 #[test]
 #[ignore = "needs an NVIDIA GPU, ffmpeg and libmpv"]
-fn gpu_the_helper_plays_in_the_sandbox_and_its_frames_pass_tenos_checks() {
+fn gpu_the_helper_plays_in_the_sandbox_and_its_frames_pass_the_apps_checks() {
     let node = node();
     let root = tempfile::tempdir().unwrap();
     let clip = media(root.path());
@@ -361,7 +361,7 @@ fn gpu_the_helper_exits_when_its_frame_socket_closes() {
     // It answered the hello: its GPU and its core are up.
     assert_eq!(
         greeted.hello(),
-        &ToTeno::Hello {
+        &ToApp::Hello {
             version: frame::wire::VERSION,
             pool_slots: 4
         }

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! A fake `/dev`, `/sys` and `/proc` with an NVIDIA GPU (`renderD128`,
@@ -24,7 +24,7 @@ pub(crate) struct Tree {
 impl Tree {
     pub(crate) fn new() -> Self {
         let dir = tempfile::Builder::new()
-            .prefix("teno-gpu-")
+            .prefix("nimbus-gpu-")
             .tempdir()
             .unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();

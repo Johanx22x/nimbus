@@ -1,5 +1,5 @@
-// Modified for Teno: the page-tree walk is bounded (`PageLimits`,
-// `Pdf::new_with_limits`, two `LoadPdfError` variants). See TENO-PATCH.md.
+// Modified for Nimbus: the page-tree walk is bounded (`PageLimits`,
+// `Pdf::new_with_limits`, two `LoadPdfError` variants). See LOCAL-PATCH.md.
 
 use crate::PdfData;
 use crate::object::Object;

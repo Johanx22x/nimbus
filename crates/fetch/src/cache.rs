@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The disk side: one file per image, named by the SHA-256 of its
@@ -40,7 +40,7 @@ use crate::{
 
 const INDEX: &str = "index";
 const LOCK: &str = "lock";
-const INDEX_HEADER: &str = "teno-image-index 2";
+const INDEX_HEADER: &str = "teno-image-index 2"; // Format tag: keeps the former name (ADR 0036).
 const TMP_PREFIX: &str = ".tmp-";
 /// Validators longer than this are not stored.
 const MAX_VALIDATOR: usize = 256;
@@ -623,5 +623,12 @@ mod tests {
         drop(cache);
         let cache = Cache::open(dir.path()).unwrap();
         assert_eq!(cache.entry(&a).unwrap().accessed, 777);
+    }
+
+    /// The tags in files written before the rename (ADR 0036): changing
+    /// one makes every existing file unreadable.
+    #[test]
+    fn the_format_tags_keep_the_former_name() {
+        assert_eq!(INDEX_HEADER, "teno-image-index 2"); // Format tag: keeps the former name (ADR 0036).
     }
 }

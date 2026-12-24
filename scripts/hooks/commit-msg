@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-FileCopyrightText: 2026 The Nimbus contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Blocks a commit message that matches the local content denylist, and one
@@ -14,7 +14,13 @@ if ! grep -q '^Signed-off-by: ' "$msg"; then
     exit 1
 fi
 
-list="${XDG_CONFIG_HOME:-$HOME/.config}/teno-dev/denylist"
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+list="$config/nimbus-dev/denylist"
+# The folder's name before the rename (ADR 0036), until it is moved.
+if [[ ! -e "$list" && -e "$config/teno-dev/denylist" ]]; then
+    echo "commit-msg: reading the denylist from teno-dev; move the folder to nimbus-dev" >&2
+    list="$config/teno-dev/denylist"
+fi
 [[ -s "$list" ]] || exit 0
 
 patterns=$(mktemp)

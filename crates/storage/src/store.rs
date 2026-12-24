@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The store: opening the database, the writer thread and the read pool.
@@ -124,7 +124,7 @@ impl std::fmt::Debug for Store {
 
 impl Store {
     /// Where the database lives by default: `library.sqlite3` in the app's
-    /// data directory (on Linux, `$XDG_DATA_HOME/teno`).
+    /// data directory (on Linux, `$XDG_DATA_HOME/nimbus`).
     ///
     /// # Errors
     ///

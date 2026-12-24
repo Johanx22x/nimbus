@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! `MpvPlayer` against a stub mpv, for faults the real one cannot be made
@@ -23,7 +23,7 @@ const PYTHON: &str = "/usr/bin/python3";
 
 /// The stub. The first process it runs as (no `faulted` marker in its
 /// folder yet) floods and dies when it is asked to set the volume:
-/// it never answers, writes more events than Teno queues, leaves a child
+/// it never answers, writes more events than Nimbus queues, leaves a child
 /// holding the socket for half a second so the stream ends only after
 /// it has exited, and exits. Every later process behaves.
 const STUB: &str = r#"

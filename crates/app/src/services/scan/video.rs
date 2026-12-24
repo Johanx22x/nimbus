@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Video files in the library scanner (M3 plan, scope 14).
@@ -772,7 +772,7 @@ fn attach(list: &mut [Episode], found: Vec<Found>, role: CompanionRole, skipped:
             Ok(true) => {}
             Ok(false) => {
                 tracing::info!(
-                    "skipped {}: not a {} file Teno records",
+                    "skipped {}: not a {} file the app records",
                     companion.path.display(),
                     role.as_str()
                 );

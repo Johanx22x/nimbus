@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Placement on a temporary downloads folder and database, with books
@@ -348,7 +348,7 @@ fn readable_books_are_placed_scanned_and_linked() {
         fx.engine_folder(id).join("notes.txt").exists(),
         "left in the engine copy"
     );
-    // The folder was created, so it is recorded as Teno's.
+    // The folder was created, so it is recorded as Nimbus's.
     assert_eq!(
         fx.store
             .download_folders_created(MediaKind::Manga, &fx.manga())
@@ -454,6 +454,32 @@ fn a_copy_renamed_before_a_crash_is_confirmed_and_its_leftovers_go() {
         !part.exists(),
         "the temporary file of a copy cut short goes"
     );
+}
+
+#[test]
+fn a_leftover_under_the_former_name_goes_too() {
+    let fx = Fx::new();
+    fx.disk.clones.store(false, Ordering::SeqCst);
+    let id = fx.add(
+        5,
+        Some("Example Manga"),
+        None,
+        &[("v01.cbz", Content::Cbz(2))],
+    );
+    fs::create_dir(fx.manga().join("Example Manga")).unwrap();
+    let intent = Path::new("Example Manga/Example Manga v01.cbz");
+    fx.store.download_intend_placement(id, 0, intent).unwrap();
+    // Left by a crash before the rename (ADR 0036).
+    let folder = fx.manga().join("Example Manga");
+    let former = folder.join(part_name_of(domain::product::FORMER_BINARY, id, 0));
+    fs::write(&former, b"half a copy").unwrap();
+    // Another file's, not this one's.
+    let other = folder.join(part_name_of(domain::product::FORMER_BINARY, id, 1));
+    fs::write(&other, b"keep").unwrap();
+    fx.placement.place(id).unwrap();
+    assert_eq!(fx.files(id)[0].placed.as_ref().unwrap().path, intent);
+    assert!(!former.exists());
+    assert!(other.exists());
 }
 
 #[test]
@@ -893,7 +919,7 @@ fn removal_deletes_only_what_is_still_as_placed() {
 }
 
 #[test]
-fn removal_deletes_an_emptied_folder_teno_created() {
+fn removal_deletes_an_emptied_folder_the_app_created() {
     let fx = Fx::new();
     let id = fx.add(
         19,

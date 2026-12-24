@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The verified-pieces record (`crates/torrent/src/verified.rs`) from
@@ -41,7 +41,7 @@ static FIXTURE: LazyLock<Fixture> = LazyLock::new(|| {
     bytes.extend(vec![7u8; PIECES * 20]);
     bytes.extend_from_slice(b"ee");
     let metainfo = Metainfo::from_torrent(&bytes).expect("valid");
-    let folder = std::env::temp_dir().join(format!("teno-fuzz-verified-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("nimbus-fuzz-verified-{}", std::process::id()));
     std::fs::create_dir_all(&folder).expect("folder");
     std::fs::write(folder.join("Example 01.ass"), vec![1u8; SUBS]).expect("write");
     std::fs::write(folder.join("Example 01.mkv"), vec![2u8; VIDEO]).expect("write");

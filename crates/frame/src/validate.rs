@@ -1,17 +1,17 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The validator: whether a frame from the helper may reach the
 //! compositor.
 //!
-//! Teno imports the helper's dmabufs with `linux-dmabuf-v1` on GPUI's
+//! Nimbus imports the helper's dmabufs with `linux-dmabuf-v1` on GPUI's
 //! own Wayland connection, where a bad parameter can be a fatal protocol
-//! error that ends the connection, and Teno with it. [`validate`] takes
-//! the parsed [`FrameReady`], facts Teno gathered about each fd itself
+//! error that ends the connection, and Nimbus with it. [`validate`] takes
+//! the parsed [`FrameReady`], facts Nimbus gathered about each fd itself
 //! ([`FdFacts`]: the filesystem magic, the size from `lseek(SEEK_END)`,
 //! the exporter and the file's identity), the compositor's [`Feedback`]
 //! and the [`Request`]
-//! Teno made, and accepts only what every check in the protocol and in
+//! Nimbus made, and accepts only what every check in the protocol and in
 //! smithay (niri's implementation) lets through, more strictly where the
 //! two differ. The rules, in order, as S5d measured them
 //! (docs/spikes/s5d.md):
@@ -24,7 +24,7 @@
 //! 5. The modifier is on the allow-list ([`layout`]), which also fixes
 //!    its padded footprint.
 //! 6. The pair is advertised in a tranche of the main device.
-//! 7. The size is 1..=[`MAX_DIMENSION`] each way and the one Teno asked
+//! 7. The size is 1..=[`MAX_DIMENSION`] each way and the one Nimbus asked
 //!    for.
 //! 8. For each plane: a dmabuf exported by the driver of the
 //!    compositor's main device ([`exporter_for_driver`]), with a known
@@ -73,7 +73,7 @@ const VENDOR_NVIDIA: u64 = 0x03;
 /// buffers a GPU driver exports, from the name of the kernel driver
 /// bound to the device (`/sys/dev/char/<major>:<minor>/device/driver`).
 /// `None` for a driver not measured yet: frames are then refused, and
-/// Teno falls back to the separate-window player.
+/// Nimbus falls back to the separate-window player.
 ///
 /// Measured on 2026-12-23, kernel 7.3.8:
 /// - `nvidia` (620.85.02): GBM buffers on its render node say `drm`, the
@@ -120,7 +120,7 @@ pub const AR30: u32 = fourcc(*b"AR30");
 /// `DRM_FORMAT_XRGB2101010`.
 pub const XR30: u32 = fourcc(*b"XR30");
 
-/// The formats Teno accepts: one plane, 4 bytes a pixel. That is all the
+/// The formats Nimbus accepts: one plane, 4 bytes a pixel. That is all the
 /// helper renders (S5a: `AB24` and `AB30`).
 pub const FORMATS: [u32; 8] = [AB24, XB24, AR24, XR24, AB30, XB30, AR30, XR30];
 const BYTES_PER_PIXEL: u64 = 4;
@@ -203,7 +203,7 @@ pub struct FileId {
     pub ino: u64,
 }
 
-/// What Teno learned about one received fd, by itself
+/// What Nimbus learned about one received fd, by itself
 /// ([`crate::channel::fd_facts`]): never what the helper claims. Only
 /// the channel builds these (and tests, with the `testing` feature).
 ///
@@ -277,7 +277,7 @@ impl FdFacts {
 }
 
 /// One received fd and its facts. `F` is the fd itself (`OwnedFd` in
-/// Teno; anything in tests): the validator never looks at it, it only
+/// Nimbus; anything in tests): the validator never looks at it, it only
 /// hands it on inside the [`ValidatedFrame`], so the fd imported is the
 /// fd checked. Only the channel builds these (and tests, with the
 /// `testing` feature).
@@ -303,7 +303,7 @@ impl<F> ReceivedFd<F> {
         &self.fd
     }
 
-    /// What Teno learned about it.
+    /// What Nimbus learned about it.
     #[must_use]
     pub fn facts(&self) -> &FdFacts {
         &self.facts
@@ -320,7 +320,7 @@ pub struct Tranche {
     pub pairs: Vec<FormatPair>,
 }
 
-/// The compositor's dmabuf feedback for the video surface, as Teno last
+/// The compositor's dmabuf feedback for the video surface, as Nimbus last
 /// received it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Feedback {
@@ -351,7 +351,7 @@ impl Feedback {
 
 impl FormatList {
     /// What to tell the helper it may allocate in: the main device's
-    /// pairs, in the compositor's order, that are also on Teno's
+    /// pairs, in the compositor's order, that are also on Nimbus's
     /// allow-list, without repeats and at most [`MAX_FORMATS`] of them.
     /// Exactly the pairs [`validate`] accepts.
     #[must_use]
@@ -379,7 +379,7 @@ impl FormatList {
     }
 }
 
-/// What Teno asked the helper for, which the frame must match.
+/// What Nimbus asked the helper for, which the frame must match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
     /// The size of the last [`ToHelper::SetSize`](crate::ToHelper) the
@@ -395,7 +395,7 @@ pub struct Request {
 }
 
 /// Why a frame was not accepted. The frame is dropped (its fds closed);
-/// Teno tells the helper the slot is free and counts the failure.
+/// Nimbus tells the helper the slot is free and counts the failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reject {
     /// The bound interface is older than v4 (no feedback).
@@ -426,7 +426,7 @@ pub enum Reject {
     NotAdvertised(FormatPair),
     /// A width or height of 0 or above [`MAX_DIMENSION`].
     Dimensions(Size),
-    /// Not the size Teno asked for.
+    /// Not the size Nimbus asked for.
     UnexpectedSize(Size),
     /// The fd is not a dmabuf.
     NotDmabuf {
@@ -650,7 +650,7 @@ fn round_up(v: u64, align: u64) -> u64 {
 }
 
 /// Checks one frame. `fds` are the fds that came with it, in order, with
-/// the facts Teno gathered; `control_truncated` is `MSG_CTRUNC`.
+/// the facts Nimbus gathered; `control_truncated` is `MSG_CTRUNC`.
 ///
 /// # Errors
 ///
@@ -1056,7 +1056,7 @@ mod tests {
 
     #[test]
     fn not_advertised() {
-        // Allowed by Teno but not in the feedback (S5d a13: niri would
+        // Allowed by Nimbus but not in the feedback (S5d a13: niri would
         // import it, a stricter compositor would not).
         let mut f = nv_4k();
         f.modifier = I915_X_TILED;
@@ -1103,7 +1103,7 @@ mod tests {
     #[test]
     fn unexpected_size() {
         // S5d a3: a 4K buffer claimed as 1080p; fine for the compositor,
-        // wrong for the viewport Teno set up.
+        // wrong for the viewport Nimbus set up.
         let hd = Size {
             width: 1920,
             height: 1080,

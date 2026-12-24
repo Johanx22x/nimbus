@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Settings → Player, saved as `[player]` (M3 plan, "Configuration"):
@@ -56,7 +56,7 @@ pub const QUALITIES: [Resolution; 3] = [Resolution::P2160, Resolution::P1080, Re
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VideoPlace {
-    /// Inside Teno's window, drawn by the sandboxed helper; saved as
+    /// Inside Nimbus's window, drawn by the sandboxed helper; saved as
     /// `"in-window"`.
     InWindow,
     /// mpv in a window of its own (the M3 player); saved as

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! End-to-end QA of video in the window (M4, ADR 0035), flow by flow,
@@ -765,7 +765,7 @@ fn swarm(
     })
 }
 
-/// A cached episode streams from the engine through Teno's local stream
+/// A cached episode streams from the engine through Nimbus's local stream
 /// server while its pieces still arrive; the helper reaches the server
 /// only by the port the sandbox grants (Landlock's TCP rule), so a
 /// stream on another server's port needs a new helper.
@@ -1266,7 +1266,7 @@ fn qa_a_killed_helper_and_play_again() {
 
 // --- 8. Quitting while playing ----------------------------------------
 
-/// The app quits while it plays, as Teno does: the subsurface is shut
+/// The app quits while it plays, as Nimbus does: the subsurface is shut
 /// down and the player told to quit when the app quits, and the process
 /// then exits without waiting for anything. It must exit within a few
 /// seconds and leave no helper, bubblewrap or mpv behind, and the
@@ -1533,7 +1533,7 @@ fn qa_audio_goes_to_pipewire() {
 // --- 10. A long run ---------------------------------------------------
 
 /// Ten minutes of 1080p60 in the window: frames keep coming at the
-/// clip's rate, and neither Teno's nor the helper's descriptors or
+/// clip's rate, and neither Nimbus's nor the helper's descriptors or
 /// memory grow. `QA_LONG_SECS` shortens it.
 #[test]
 #[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper; ten minutes"]
@@ -1583,14 +1583,14 @@ fn qa_long_run_1080p60() {
         let started = Instant::now();
         let mut samples = vec![start];
         eprintln!(
-            "t=0: teno fds {} rss {} KiB, helper fds {} rss {} KiB",
+            "t=0: app fds {} rss {} KiB, helper fds {} rss {} KiB",
             start.0, start.1, start.2, start.3
         );
         while started.elapsed() < Duration::from_secs(secs) {
             std::thread::sleep(Duration::from_secs(30).min(Duration::from_secs(secs)));
             let s = sample();
             eprintln!(
-                "t={:>3}: teno fds {} rss {} KiB, helper fds {} rss {} KiB, shown {}, not ready {}, held {}",
+                "t={:>3}: app fds {} rss {} KiB, helper fds {} rss {} KiB, shown {}, not ready {}, held {}",
                 started.elapsed().as_secs(),
                 s.0,
                 s.1,
@@ -1618,7 +1618,7 @@ fn qa_long_run_1080p60() {
         }
         if end.0 > start.0 + 8 || end.2 > start.2 + 8 {
             return Err(format!(
-                "descriptors grew: teno {} -> {}, helper {} -> {}",
+                "descriptors grew: app {} -> {}, helper {} -> {}",
                 start.0, end.0, start.2, end.2
             ));
         }
@@ -1626,7 +1626,7 @@ fn qa_long_run_1080p60() {
         let grew = |a: u64, b: u64| b > a + (a * 15 / 100).max(64 * 1024);
         if grew(start.1, end.1) || grew(start.3, end.3) {
             return Err(format!(
-                "memory grew: teno {} -> {} KiB, helper {} -> {} KiB",
+                "memory grew: app {} -> {} KiB, helper {} -> {} KiB",
                 start.1, end.1, start.3, end.3
             ));
         }

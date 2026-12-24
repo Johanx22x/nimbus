@@ -1,16 +1,16 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The core thread: it owns the [`Mpv`] and its events.
 //!
-//! Teno drives the core over the JSON IPC socket (standard input, which
+//! Nimbus drives the core over the JSON IPC socket (standard input, which
 //! libmpv reads as `input-ipc-client=fd://0`), so this thread has little
 //! to do but wait. What it watches for is the end:
 //!
-//! - **The IPC socket closes** (Teno quit or crashed): libmpv shuts the
+//! - **The IPC socket closes** (Nimbus quit or crashed): libmpv shuts the
 //!   core down and sends `MPV_EVENT_SHUTDOWN` (S5f finding 5). The render
 //!   thread is told to stop, and the helper exits.
-//! - **The render thread ends** (the frame socket closed, Teno sent
+//! - **The render thread ends** (the frame socket closed, Nimbus sent
 //!   shutdown, or rendering failed for good): it wakes this thread,
 //!   which stops waiting.
 //!

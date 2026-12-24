@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::{
@@ -35,7 +35,7 @@ impl Rig {
     }
 
     fn cache_dir(&self) -> PathBuf {
-        self.dir.path().join("teno").join("images")
+        self.dir.path().join(domain::product::BINARY).join("images")
     }
 
     fn fetcher(&self) -> Fetcher {

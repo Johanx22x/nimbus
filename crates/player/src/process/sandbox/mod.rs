@@ -1,11 +1,11 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The sandbox mpv runs in (ADR 0031).
 //!
 //! mpv parses hostile media. Running as the user, a compromised mpv
-//! could ask the Secret Service on the session bus for Teno's tracker
-//! token, read Teno's database and settings, or drive the compositor
+//! could ask the Secret Service on the session bus for Nimbus's tracker
+//! token, read Nimbus's database and settings, or drive the compositor
 //! through its socket. In the sandbox it reaches only:
 //!
 //! - the system's programs, libraries and their data, read only;
@@ -13,7 +13,7 @@
 //!   its tracks, and the video, audio and subtitle files beside it when
 //!   their folder is a safe one (`rules::Session::folder_is_safe`); the
 //!   font files of the torrent's fonts folder on the same terms;
-//! - its run folder, and a screenshot folder of Teno's own;
+//! - its run folder, and a screenshot folder of Nimbus's own;
 //! - the GPU devices, `/proc` and `/sys`, read only;
 //! - the Wayland socket (X11 only without one), the `PipeWire` and
 //!   `PulseAudio` sockets, and no other UNIX socket: not the session or
@@ -21,7 +21,7 @@
 //! - TCP connections to the stream server's port only, and no UDP where
 //!   the kernel can tell;
 //! - no signals or abstract sockets outside the sandbox, and no
-//!   `ptrace` of Teno.
+//!   `ptrace` of Nimbus.
 //!
 //! Two mechanisms, chosen by [`Sandbox::Auto`]:
 //!
@@ -35,7 +35,7 @@
 //! Neither available: mpv is not started ([`SandboxError`]).
 //!
 //! The same two mechanisms hold the M4 helper, which renders headless
-//! and hands frames to Teno, under a narrower profile
+//! and hands frames to Nimbus, under a narrower profile
 //! ([`HelperGrants`], `rules::Profile`): one GPU's devices, no display
 //! socket of any kind, at most the `PipeWire` socket, no screenshot
 //! folder and nothing of the user's own folders.
@@ -77,7 +77,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 #[non_exhaustive]
 pub enum Sandbox {
     /// Landlock where the kernel can do it all, else bubblewrap; with
-    /// neither, mpv is not started. What Teno uses.
+    /// neither, mpv is not started. What Nimbus uses.
     #[default]
     Auto,
     /// Landlock alone, or not started.
@@ -86,7 +86,7 @@ pub enum Sandbox {
     Bubblewrap,
     /// No sandbox: mpv with the user's rights and full file access, as
     /// before ADR 0031. For tests of the process layer on machines
-    /// without a sandbox; Teno never starts mpv this way.
+    /// without a sandbox; Nimbus never starts mpv this way.
     Off,
 }
 
@@ -142,7 +142,7 @@ pub fn mechanism(choice: Sandbox) -> Result<Option<Mechanism>, SandboxError> {
     Ok(Some(found))
 }
 
-/// The sandbox tests of mpv run in: `TENO_TEST_SANDBOX` (`landlock`,
+/// The sandbox tests of mpv run in: `NIMBUS_TEST_SANDBOX` (`landlock`,
 /// `bubblewrap` or `off`) when set, for running a suite under one
 /// mechanism by hand; else the one this machine has, or none, said on
 /// standard error, so the checks of mpv itself still run where no
@@ -151,7 +151,7 @@ pub fn mechanism(choice: Sandbox) -> Result<Option<Mechanism>, SandboxError> {
 #[doc(hidden)]
 #[must_use]
 pub fn for_tests() -> Sandbox {
-    match std::env::var("TENO_TEST_SANDBOX").as_deref() {
+    match std::env::var("NIMBUS_TEST_SANDBOX").as_deref() {
         Ok("landlock") => return Sandbox::Landlock,
         Ok("bubblewrap") => return Sandbox::Bubblewrap,
         Ok("off") => return Sandbox::Off,
@@ -407,9 +407,9 @@ impl Granted {
     }
 }
 
-/// The folder mpv's screenshots go to: one of Teno's own, which Teno
+/// The folder mpv's screenshots go to: one of Nimbus's own, which Nimbus
 /// makes and mpv may write in (ADR 0031). It is `chosen` when that is
-/// named after the product (the default, `~/Pictures/Teno`), else a
+/// named after the product (the default, `~/Pictures/Nimbus`), else a
 /// folder so named inside it, so mpv never writes among the user's
 /// other files.
 #[must_use]
@@ -451,7 +451,7 @@ pub(crate) fn gpu_devices() -> Vec<PathBuf> {
 
 /// Keeps the thread that started mpv in bubblewrap alive until it is
 /// dropped: bubblewrap's `--die-with-parent` follows that thread, so
-/// mpv is killed with bubblewrap, and with Teno. The thread shares only
+/// mpv is killed with bubblewrap, and with Nimbus. The thread shares only
 /// the network rules with mpv, and bubblewrap's PID namespace hides it.
 pub(crate) struct Holder {
     _release: mpsc::Sender<()>,
@@ -461,7 +461,7 @@ pub(crate) struct Holder {
 /// says.
 ///
 /// - [`Domain::Full`] (Landlock alone): the thread ends, and is joined,
-///   before this returns. A thread of Teno's inside mpv's domain would
+///   before this returns. A thread of Nimbus's inside mpv's domain would
 ///   be in reach of mpv: its `/proc/<pid>/task/<tid>/` (environment,
 ///   descriptors) and `tgkill` on it, which Landlock allows within a
 ///   domain. No [`Holder`]: nothing follows the thread; mpv ends when
@@ -494,7 +494,7 @@ pub(crate) fn spawn(
         .recv()
         .map_err(|_| io::Error::other("the sandbox thread ended"))?;
     if !hold && thread.join().is_err() {
-        // Never leave an mpv running that Teno no longer tracks.
+        // Never leave an mpv running that Nimbus no longer tracks.
         if let Ok(mut child) = child {
             let _ = child.kill();
             let _ = child.wait();

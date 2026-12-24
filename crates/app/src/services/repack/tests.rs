@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Repacking, on archives built here at run time. No free tool writes
@@ -1044,7 +1044,7 @@ fn a_pax_size_overrides_the_header_size() {
 fn the_sandbox_is_used_where_bubblewrap_works() {
     let Some(tool) = bsdtar() else { return };
     assert!(!tool.is_sandboxed());
-    // Bubblewrap itself, without Teno: if this runs, so must the check.
+    // Bubblewrap itself, without Nimbus: if this runs, so must the check.
     let works = Command::new("/usr/bin/bwrap")
         .args(["--unshare-all", "--ro-bind", "/", "/", "/usr/bin/true"])
         .stdin(Stdio::null())

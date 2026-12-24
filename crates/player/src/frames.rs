@@ -1,7 +1,7 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Teno's side of the frame socket: the helper's frames, checked, handed
+//! Nimbus's side of the frame socket: the helper's frames, checked, handed
 //! to a [`FrameSink`].
 //!
 //! The sink is where the frames go. For now that is a trait: the Wayland
@@ -26,11 +26,11 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::time::Instant;
 
-use frame::channel::{Channel, ChannelError, TenoEnd};
+use frame::channel::{AppEnd, Channel, ChannelError};
 use frame::session::SessionError;
 use frame::wire::VERSION;
 use frame::{
-    ErrorCode, Fate, Feedback, FormatList, FrameReady, ReceivedFd, Session, Size, ToHelper, ToTeno,
+    ErrorCode, Fate, Feedback, FormatList, FrameReady, ReceivedFd, Session, Size, ToApp, ToHelper,
     ValidatedFrame,
 };
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
@@ -105,7 +105,7 @@ pub fn is_readable(frame: &ValidatedFrame<OwnedFd>) -> bool {
 pub enum SessionEnd {
     /// The socket closed: the helper exited, or was stopped.
     Closed,
-    /// The helper's hello was not one Teno speaks, or came out of
+    /// The helper's hello was not one Nimbus speaks, or came out of
     /// order.
     Protocol,
     /// The socket failed, or a message did not parse.
@@ -117,11 +117,11 @@ pub enum SessionEnd {
     Helper(ErrorCode),
     /// The helper did not answer the hello in time.
     NoAnswer,
-    /// Teno stopped it ([`Stopper::stop`]).
+    /// Nimbus stopped it ([`Stopper::stop`]).
     Stopped,
 }
 
-/// Ends a [`run`] from another thread, whatever the helper does: Teno
+/// Ends a [`run`] from another thread, whatever the helper does: Nimbus
 /// never waits on the peer to close the socket (a fork of the helper
 /// may hold it open).
 #[derive(Clone, Debug)]
@@ -164,7 +164,7 @@ pub(crate) enum Step<F> {
     Notice(FrameNotice),
 }
 
-/// The frame protocol on Teno's side, with no I/O.
+/// The frame protocol on Nimbus's side, with no I/O.
 #[derive(Debug)]
 pub(crate) struct Driver {
     feedback: Feedback,
@@ -216,18 +216,18 @@ impl Driver {
     )]
     pub(crate) fn receive<F>(
         &mut self,
-        message: ToTeno,
+        message: ToApp,
         fds: Vec<ReceivedFd<F>>,
         now: Instant,
     ) -> Vec<Step<F>> {
         if self.ended {
             return Vec::new();
         }
-        if let ToTeno::Error { code, .. } = message {
+        if let ToApp::Error { code, .. } = message {
             return self.end(SessionEnd::Helper(code));
         }
         let Some(session) = self.session.as_mut() else {
-            let ToTeno::Hello {
+            let ToApp::Hello {
                 version,
                 pool_slots,
             } = message
@@ -250,8 +250,8 @@ impl Driver {
             return steps;
         };
         match message {
-            ToTeno::Hello { .. } => self.end(SessionEnd::Protocol),
-            ToTeno::PoolReset { serial } => match session.pool_reset(serial) {
+            ToApp::Hello { .. } => self.end(SessionEnd::Protocol),
+            ToApp::PoolReset { serial } => match session.pool_reset(serial) {
                 Ok(next) => {
                     let mut steps = vec![Step::Reset];
                     steps.extend(next.map(Step::Send));
@@ -259,8 +259,8 @@ impl Driver {
                 }
                 Err(e) => self.end(SessionEnd::Session(e)),
             },
-            ToTeno::FrameReady(frame) => self.frame(&frame, fds, now),
-            ToTeno::Error { .. } => unreachable!("handled above"),
+            ToApp::FrameReady(frame) => self.frame(&frame, fds, now),
+            ToApp::Error { .. } => unreachable!("handled above"),
         }
     }
 
@@ -532,18 +532,18 @@ impl Drop for FrameRelease {
     }
 }
 
-/// Teno's end of a helper's frame socket once the helper has answered
+/// Nimbus's end of a helper's frame socket once the helper has answered
 /// the hello.
 pub struct Greeted {
-    end: TenoEnd,
-    hello: ToTeno,
+    end: AppEnd,
+    hello: ToApp,
     stop: Stopper,
 }
 
 impl Greeted {
     /// The helper's hello.
     #[must_use]
-    pub fn hello(&self) -> &ToTeno {
+    pub fn hello(&self) -> &ToApp {
         &self.hello
     }
 
@@ -565,20 +565,20 @@ impl std::fmt::Debug for Greeted {
 /// Sends the hello on `socket` and waits up to `timeout` for the
 /// helper's. The helper answers only once its render context exists,
 /// and libmpv refuses a file that comes before (`vo=libmpv`: "No render
-/// context set"), so Teno loads nothing until this returns.
+/// context set"), so Nimbus loads nothing until this returns.
 ///
 /// # Errors
 /// [`SessionEnd`]: no answer in time ([`SessionEnd::NoAnswer`]), an
 /// error from the helper, or anything but a hello.
 pub fn greet(socket: OwnedFd, timeout: std::time::Duration) -> Result<Greeted, SessionEnd> {
-    let end = TenoEnd::new(Channel::from_fd(socket)).map_err(|_| SessionEnd::Channel)?;
+    let end = AppEnd::new(Channel::from_fd(socket)).map_err(|_| SessionEnd::Channel)?;
     let stop = Stopper::new()?;
     end.send(&Driver::start()).map_err(|e| channel_end(&e))?;
     let deadline = Instant::now() + timeout;
     loop {
         match end.recv().map_err(|e| channel_end(&e))? {
-            Some((hello @ ToTeno::Hello { .. }, _)) => return Ok(Greeted { end, hello, stop }),
-            Some((ToTeno::Error { code, .. }, _)) => return Err(SessionEnd::Helper(code)),
+            Some((hello @ ToApp::Hello { .. }, _)) => return Ok(Greeted { end, hello, stop }),
+            Some((ToApp::Error { code, .. }, _)) => return Err(SessionEnd::Helper(code)),
             Some(_) => return Err(SessionEnd::Protocol),
             None => {}
         }

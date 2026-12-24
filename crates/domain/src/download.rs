@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Downloads: a torrent the user picked from one of their feeds, the
@@ -741,7 +741,7 @@ pub struct DownloadFile {
     /// the two leaves a record to reconcile on the next start (ADR 0020).
     pub intent: Option<PathBuf>,
     /// Where it was placed and what it was then; only when
-    /// [`FileStatus::Placed`]. This is the only record of what Teno put in
+    /// [`FileStatus::Placed`]. This is the only record of what Nimbus put in
     /// a folder that may also hold the user's own files: removal deletes
     /// nothing else.
     pub placed: Option<PlacedFile>,

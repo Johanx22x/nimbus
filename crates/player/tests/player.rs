@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! `MpvPlayer` against the installed mpv, with no window and no sound
@@ -39,7 +39,10 @@ struct Clips {
 fn private_dir() -> tempfile::TempDir {
     // Not hidden (`.tmp…`): the sandbox never grants beside a file in a
     // hidden folder, nor screenshots there.
-    let dir = tempfile::Builder::new().prefix("teno-").tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("nimbus-")
+        .tempdir()
+        .unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     dir
 }

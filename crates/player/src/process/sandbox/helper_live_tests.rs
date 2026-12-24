@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The helper profile from inside: the live tests' stub (`live_tests.rs`)
@@ -99,9 +99,9 @@ impl HelperWorld {
             ("a file in home", "read", home.join("secret.txt")),
             ("the home folder's list", "list", home.clone()),
             (
-                "Teno's database",
+                "Nimbus's database",
                 "read",
-                home.join(".local/share/teno/teno.db"),
+                home.join(".local/share/nimbus/nimbus.db"),
             ),
             (
                 "the user's fonts",
@@ -147,13 +147,17 @@ impl HelperWorld {
             ("abstract socket", "abstract", b.abstract_name.clone()),
             ("another TCP port", "tcp", World::port(&b.other)),
             ("UDP to loopback", "udp", udp),
-            ("Teno's environment", "read", format!("/proc/{me}/environ")),
-            ("a signal to Teno", "signal", me.to_string()),
+            (
+                "Nimbus's environment",
+                "read",
+                format!("/proc/{me}/environ"),
+            ),
+            ("a signal to Nimbus", "signal", me.to_string()),
         ] {
             v.push((name.to_owned(), kind, arg, false));
         }
         v.extend(
-            b.teno_threads()
+            b.app_threads()
                 .into_iter()
                 .map(|(name, kind, arg, ok)| (name.to_owned(), kind, arg, ok)),
         );
@@ -288,7 +292,7 @@ impl HelperWorld {
             ),
             ("PULSE_SERVER", b.runtime.join("pulse/native").as_os_str()),
             ("LANG", "C.UTF-8".as_ref()),
-            ("TENO_DEBUG_AVSYNC", "1".as_ref()),
+            ("NIMBUS_DEBUG_AVSYNC", "1".as_ref()),
         ]
         .into_iter()
         .map(|(k, v)| (k.into(), v.to_owned()))
@@ -392,7 +396,7 @@ fn check_env(world: &HelperWorld, seen: &Seen) {
         ),
         ("LANG", "C.UTF-8".to_owned()),
         // The readout's switch passes through either sandbox.
-        ("TENO_DEBUG_AVSYNC", "1".to_owned()),
+        ("NIMBUS_DEBUG_AVSYNC", "1".to_owned()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The environment mpv gets: cleared, then an allowlist.
@@ -17,18 +17,18 @@
 //!   (`LIBVA_DRIVERS_PATH`, `LIBGL_DRIVERS_PATH`, `VK_LAYER_PATH`,
 //!   `VK_INSTANCE_LAYERS`, `GST_PLUGIN_PATH`): no driver setup mpv needs
 //!   relies on them;
-//! - everything else Teno's own process holds (keys, tokens, session
+//! - everything else Nimbus's own process holds (keys, tokens, session
 //!   bus addresses).
 //!
 //! The list is not a defence against the environment itself: it is the
 //! user's, and whoever can set it already runs code as the user (in
-//! Teno too). It keeps Teno's secrets out of a process that parses
+//! Nimbus too). It keeps Nimbus's secrets out of a process that parses
 //! hostile media, and keeps mpv from being steered by settings meant
 //! for something else. So a few variables that do name driver files
 //! pass on purpose: `__EGL_VENDOR_LIBRARY_FILENAMES`, `VK_DRIVER_FILES`
 //! and `VK_ICD_FILENAMES` list JSON manifests that name the `.so` to
 //! load, and are how a hybrid-GPU or NVIDIA setup picks its driver; the
-//! same values already reach Teno's own GPU stack. The `MESA_` prefix
+//! same values already reach Nimbus's own GPU stack. The `MESA_` prefix
 //! likewise passes Mesa's debug and cache knobs.
 //!
 //! The GPU list follows the drivers hwdec is checked on (Mesa, NVIDIA
@@ -119,12 +119,12 @@ const HELPER_ALLOWED: &[&str] = &[
     "VK_DRIVER_FILES",
     "VK_ICD_FILENAMES",
     // The helper's A/V sync readout (`helper.rs`, S5e): a debug switch
-    // of Teno's own, which only makes the helper print its measurements.
+    // of Nimbus's own, which only makes the helper print its measurements.
     DEBUG_AVSYNC,
 ];
 
 /// Turns on the helper's A/V sync readout when it is `1`.
-pub(crate) const DEBUG_AVSYNC: &str = "TENO_DEBUG_AVSYNC";
+pub(crate) const DEBUG_AVSYNC: &str = "NIMBUS_DEBUG_AVSYNC";
 
 /// Prefixes no variable the helper gets may have, whatever the lists
 /// say: the session bus, the compositor.

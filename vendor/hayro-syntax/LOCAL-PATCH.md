@@ -1,4 +1,4 @@
-# hayro-syntax 0.10.0, as patched for Teno
+# hayro-syntax 0.10.0, as patched for Nimbus
 
 This folder is `hayro-syntax` 0.10.0 as published on crates.io
 (upstream commit `3edadef18b22fa36c9e836306beac99282fa1ff7`, path
@@ -7,7 +7,7 @@ files `LICENSE-APACHE` and `LICENSE-MIT`, kept as shipped), with the
 changes below. Both workspaces use it through `[patch.crates-io]`
 (`Cargo.toml`, `fuzz/Cargo.toml`); hayro and hayro-interpret take it by
 its crates.io name, so `cargo tree -i hayro-syntax` shows this path as
-the only copy. Why: ADR 0027, "Implementation note". Teno's side:
+the only copy. Why: ADR 0027, "Implementation note". Nimbus's side:
 `crates/reader/src/pdf/mod.rs` (`PdfSource::from_bytes`).
 
 ## Why
@@ -55,7 +55,7 @@ object of the file (bounded by the file's size), and an object stream is
 still held decoded while the file is open (bounded by the reader's
 stream guard).
 
-Teno passes `PdfLimits::max_pages` as `max_pages` and keeps the default
+Nimbus passes `PdfLimits::max_pages` as `max_pages` and keeps the default
 node and kid limits; `TooManyPages` becomes `ReaderError::TooManyPages`
 (count one past the limit) and `PageTreeTooLarge` becomes
 `ReaderError::MalformedPdf`.
@@ -63,7 +63,7 @@ node and kid limits; `TooManyPages` becomes `ReaderError::TooManyPages`
 **Left out of the copy**: the registry's `Cargo.lock` and `.cargo-ok`.
 The crate's own tests are not run from here (the folder is excluded from
 the workspace, and they read PDFs from upstream's repository, which the
-crate does not ship). Teno's tests are in `crates/reader/tests/pdf.rs`.
+crate does not ship). Nimbus's tests are in `crates/reader/tests/pdf.rs`.
 
 ## Upgrading hayro
 

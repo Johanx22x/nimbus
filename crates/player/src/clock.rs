@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Real played time, and when an episode counts as watched (ADR 0024).
@@ -15,7 +15,7 @@
 //!   5%. A timestamp jump, or a position mpv reports on its own, adds at
 //!   most what that bound allows;
 //! - **sought time**: the forward distance of seeks the user asked for
-//!   through Teno ([`WatchClock::user_seek`]). Seeks made in mpv's own
+//!   through Nimbus ([`WatchClock::user_seek`]). Seeks made in mpv's own
 //!   window are not known to be the user's and add nothing.
 //!
 //! An episode is watched when its duration is at least
@@ -120,7 +120,7 @@ impl WatchClock {
 
     /// Played time this file already had in earlier sessions, as
     /// [`WatchProgress::played`] reported then: a resumed episode does
-    /// not start over. Only Teno's own earlier count belongs here, never
+    /// not start over. Only Nimbus's own earlier count belongs here, never
     /// a saved position.
     #[must_use]
     pub fn with_credit(mut self, played: Duration) -> Self {
@@ -167,7 +167,7 @@ impl WatchClock {
         true
     }
 
-    /// The user asked for a seek to `to` (through Teno's controls). The
+    /// The user asked for a seek to `to` (through Nimbus's controls). The
     /// forward distance from the current position counts as sought; a
     /// seek back counts nothing. The jump itself is never played time.
     pub fn user_seek(&mut self, to: MediaTime) {

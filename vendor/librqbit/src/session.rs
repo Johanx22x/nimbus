@@ -1,4 +1,4 @@
-// Modified by the Teno contributors: the verified_bitfields option (TENO-PATCH.md).
+// Modified by the Nimbus contributors: the verified_bitfields option (LOCAL-PATCH.md).
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -488,7 +488,7 @@ pub struct SessionOptions {
     /// peer extended handshakes. Defaults to "rqbit X.Y.Z".
     pub client_name_and_version: Option<String>,
 
-    /// Added by the Teno contributors (TENO-PATCH.md): where the initial
+    /// Added by the Nimbus contributors (LOCAL-PATCH.md): where the initial
     /// check gets a fast-resume bitfield, instead of a persistence store.
     /// Cannot be combined with `fastresume`.
     pub verified_bitfields: Option<Arc<dyn crate::VerifiedBitfields>>,
@@ -703,12 +703,12 @@ impl Session {
             let (persistence, bitv_factory) = persistence_factory(&opts, spawner.clone())
                 .await
                 .context("error initializing session persistence store")?;
-            // Added by the Teno contributors (TENO-PATCH.md).
+            // Added by the Nimbus contributors (LOCAL-PATCH.md).
             let bitv_factory: Arc<dyn BitVFactory> = match &opts.verified_bitfields {
                 Some(_) if opts.fastresume => {
                     bail!("verified_bitfields and fastresume cannot be combined")
                 }
-                Some(source) => Arc::new(crate::teno_bitfields::VerifiedBitVFactory(
+                Some(source) => Arc::new(crate::verified_bitfields::VerifiedBitVFactory(
                     source.clone(),
                 )),
                 None => bitv_factory,

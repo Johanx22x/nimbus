@@ -1,9 +1,9 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The video in Teno's window (M4, ADR 0035): the player helper's frames
+//! The video in Nimbus's window (M4, ADR 0035): the player helper's frames
 //! on a Wayland subsurface under GPUI's window, imported by the
-//! compositor and never touched by Teno's CPU or GPU.
+//! compositor and never touched by Nimbus's CPU or GPU.
 //!
 //! - [`VideoSurface`]: the subsurface, from the window's raw handles.
 //!   The window draws a hole where the video goes and tells it where
@@ -32,7 +32,7 @@ pub const ASPECT: (u32, u32) = (16, 9);
 /// The narrowest and widest buffers asked for, in pixels.
 pub const BUFFER_WIDTHS: (u32, u32) = (640, 3840);
 
-/// Why the subsurface could not be made. Teno then plays in mpv's own
+/// Why the subsurface could not be made. Nimbus then plays in mpv's own
 /// window.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]

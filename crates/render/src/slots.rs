@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Which of the pool's buffers may be rendered into.
@@ -10,7 +10,7 @@
 //!                         \--abandon--> Free
 //! ```
 //!
-//! *Presented* means the consumer (Teno, then the compositor) may still be
+//! *Presented* means the consumer (Nimbus, then the compositor) may still be
 //! reading the buffer; only the consumer's release frees it. Without
 //! explicit sync on niri, `wl_buffer.release` is that signal (plan,
 //! option 2b). Only a slot in *Rendering* may be rendered into

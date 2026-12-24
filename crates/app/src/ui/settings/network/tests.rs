@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Settings → Network and downloads on the in-memory engine: values go
@@ -901,7 +901,7 @@ fn folders_the_system_empties_are_refused() {
         ("/home/someone/mem", true),
         ("/home/someone/memory", false),
         ("/var/tmp", true),
-        ("/var/tmp/teno", true),
+        ("/var/tmp/nimbus", true),
         ("/var/tmpx", false),
     ] {
         assert_eq!(volatile.contains(Path::new(path)), gone, "{path}");

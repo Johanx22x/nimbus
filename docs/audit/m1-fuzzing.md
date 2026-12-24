@@ -1,5 +1,5 @@
 <!--
-SPDX-FileCopyrightText: 2026 The Teno contributors
+SPDX-FileCopyrightText: 2026 The Nimbus contributors
 SPDX-License-Identifier: GPL-3.0-or-later
 -->
 
@@ -82,7 +82,7 @@ already has full power.
 
 | # | Severity | Finding | Why it is left |
 |---|---|---|---|
-| F1 | low, suspected | When a launcher ignores `DBusActivatable` and runs the `Exec` line, the login link and its token sit in `/proc/<pid>/cmdline` until the handoff finishes. The `Exec` line is `teno %U`, read by `parse_args` in `crates/app/src/shell.rs`. | The browser picks the launcher, so the code cannot close this. The window is the time from start to handoff. To be recorded in ADR 0006's consequences, and checked by hand with `xdg-open` under each compositor. |
+| F1 | low, suspected | When a launcher ignores `DBusActivatable` and runs the `Exec` line, the login link and its token sit in `/proc/<pid>/cmdline` until the handoff finishes. The `Exec` line is `nimbus %U`, read by `parse_args` in `crates/app/src/shell.rs`. | The browser picks the launcher, so the code cannot close this. The window is the time from start to handoff. To be recorded in ADR 0006's consequences, and checked by hand with `xdg-open` under each compositor. |
 | — | info, verified | `ImageUrl`'s `Deserialize` takes the host from the string. It does not check against the adapter's hosts (`crates/tracker/src/image.rs`). | Harmless today, because the fetcher checks its own allowlist on every call. The baseline's "on the adapter's hosts" holds at parse time only. |
 | I2 | info | The activation token and the `ActivateAction` name from the socket or D-Bus have no length cap of their own. | The caller is the same user, and the message caps (64 KiB, the bus limit) bound them. |
 | I3 | info | A same-user process without a sandbox could own the bus name first and receive login links. | Inherent to D-Bus activation. |

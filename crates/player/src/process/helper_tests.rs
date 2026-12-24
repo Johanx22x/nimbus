@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The helper's environment, without starting anything.
@@ -47,7 +47,7 @@ fn the_helper_gets_its_own_folders_and_nothing_of_the_session() {
             "/usr/share/vulkan/icd.d/nvidia_icd.json",
         ),
     ]);
-    let dirs = Dirs::in_run_dir(Path::new("/run/user/1000/teno/player/r"));
+    let dirs = Dirs::in_run_dir(Path::new("/run/user/1000/nimbus/player/r"));
     let got = environment(&given, &dirs, Some(Path::new("/run/user/1000/pipewire-0")));
     let want = vars(&[
         ("LANG", "C.UTF-8"),
@@ -62,12 +62,12 @@ fn the_helper_gets_its_own_folders_and_nothing_of_the_session() {
             "VK_ICD_FILENAMES",
             "/usr/share/vulkan/icd.d/nvidia_icd.json",
         ),
-        ("HOME", "/run/user/1000/teno/player/r"),
-        ("XDG_RUNTIME_DIR", "/run/user/1000/teno/player/r/runtime"),
-        ("XDG_CACHE_HOME", "/run/user/1000/teno/player/r/cache"),
+        ("HOME", "/run/user/1000/nimbus/player/r"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000/nimbus/player/r/runtime"),
+        ("XDG_CACHE_HOME", "/run/user/1000/nimbus/player/r/cache"),
         (
             "__GL_SHADER_DISK_CACHE_PATH",
-            "/run/user/1000/teno/player/r/cache",
+            "/run/user/1000/nimbus/player/r/cache",
         ),
         ("PIPEWIRE_REMOTE", "/run/user/1000/pipewire-0"),
     ]);
@@ -82,20 +82,20 @@ fn the_helper_gets_its_own_folders_and_nothing_of_the_session() {
 
 #[test]
 fn the_avsync_readout_switch_reaches_the_helper_and_turns_on_its_stderr() {
-    let dirs = Dirs::in_run_dir(Path::new("/run/user/1000/teno/player/r"));
-    let given = vars(&[("TENO_DEBUG_AVSYNC", "1"), ("TENO_OTHER", "1")]);
+    let dirs = Dirs::in_run_dir(Path::new("/run/user/1000/nimbus/player/r"));
+    let given = vars(&[("NIMBUS_DEBUG_AVSYNC", "1"), ("NIMBUS_OTHER", "1")]);
     let got = environment(&given, &dirs, None);
     assert!(
         got.iter()
-            .any(|(k, v)| k == "TENO_DEBUG_AVSYNC" && v == "1")
+            .any(|(k, v)| k == "NIMBUS_DEBUG_AVSYNC" && v == "1")
     );
-    assert!(!got.iter().any(|(k, _)| k == "TENO_OTHER"));
+    assert!(!got.iter().any(|(k, _)| k == "NIMBUS_OTHER"));
     // Only `1` turns the stderr pipe on.
     assert!(debug_avsync(&given));
     for off in [
         &[][..],
-        &[("TENO_DEBUG_AVSYNC", "0")],
-        &[("TENO_DEBUG_AVSYNC", "yes")],
+        &[("NIMBUS_DEBUG_AVSYNC", "0")],
+        &[("NIMBUS_DEBUG_AVSYNC", "yes")],
     ] {
         assert!(!debug_avsync(&vars(off)), "{off:?}");
     }
@@ -158,7 +158,7 @@ fn options(tree: &crate::process::sandbox::fake::Tree, runtime: &Path) -> super:
 fn script(body: &str) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::Builder::new()
-        .prefix("teno-helper-")
+        .prefix("nimbus-helper-")
         .tempdir()
         .unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
@@ -263,7 +263,7 @@ fn a_helper_that_never_says_hello_is_not_used() {
 }
 
 /// A fork of the helper that keeps the frame socket (its stdout) must
-/// die with it, or Teno's frame session would wait on it for ever (ADR
+/// die with it, or Nimbus's frame session would wait on it for ever (ADR
 /// 0034). `body` forks a `sleep` and then waits or exits.
 fn a_fork_dies_with_the_helper(body: &str, shut_down: bool) {
     use rustix::event::{PollFd, PollFlags, poll};
@@ -355,7 +355,7 @@ impl Rig {
     fn new(body: &str, fallback: Option<crate::process::MpvBinary>) -> Self {
         let tree = crate::process::sandbox::fake::Tree::new();
         let dir = tempfile::Builder::new()
-            .prefix("teno-helper-")
+            .prefix("nimbus-helper-")
             .tempdir()
             .unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();

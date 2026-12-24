@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Property tests for the parsers and the validator, from spike S5d.
@@ -23,7 +23,7 @@ use frame::validate::{
 use frame::wire::{MAX_FORMATS, MAX_MESSAGE_LEN, MAX_PLANES, VERSION};
 use frame::{
     ErrorCode, Fate, FdFacts, Feedback, FileId, FormatList, FormatPair, FrameReady, Plane,
-    ReceivedFd, Request, Size, ToHelper, ToTeno, Tranche, ValidatedFrame, validate,
+    ReceivedFd, Request, Size, ToApp, ToHelper, Tranche, ValidatedFrame, validate,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
@@ -332,14 +332,14 @@ fn to_helper() -> impl Strategy<Value = ToHelper> {
     ]
 }
 
-fn to_teno() -> impl Strategy<Value = ToTeno> {
+fn to_app() -> impl Strategy<Value = ToApp> {
     prop_oneof![
-        (1u16..=u16::MAX, 1u32..=4).prop_map(|(version, pool_slots)| ToTeno::Hello {
+        (1u16..=u16::MAX, 1u32..=4).prop_map(|(version, pool_slots)| ToApp::Hello {
             version,
             pool_slots
         }),
-        frame_ready().prop_map(ToTeno::FrameReady),
-        any::<u32>().prop_map(|serial| ToTeno::PoolReset { serial }),
+        frame_ready().prop_map(ToApp::FrameReady),
+        any::<u32>().prop_map(|serial| ToApp::PoolReset { serial }),
         (
             prop::sample::select(vec![
                 ErrorCode::Allocation,
@@ -350,7 +350,7 @@ fn to_teno() -> impl Strategy<Value = ToTeno> {
             ]),
             any::<u32>()
         )
-            .prop_map(|(code, detail)| ToTeno::Error { code, detail }),
+            .prop_map(|(code, detail)| ToApp::Error { code, detail }),
     ]
 }
 
@@ -359,7 +359,7 @@ proptest! {
     fn parsers_never_panic_on_random_bytes(
         bytes in prop::collection::vec(any::<u8>(), 0..=MAX_MESSAGE_LEN + 1),
     ) {
-        let _ = ToTeno::parse(&bytes);
+        let _ = ToApp::parse(&bytes);
         let _ = ToHelper::parse(&bytes);
     }
 
@@ -375,7 +375,7 @@ proptest! {
         b.extend_from_slice(&u32::try_from(16 + body.len()).unwrap().to_le_bytes());
         b.extend_from_slice(&[0; 4]);
         b.extend_from_slice(&body);
-        if let Ok(m) = ToTeno::parse(&b) {
+        if let Ok(m) = ToApp::parse(&b) {
             prop_assert_eq!(m.encode(), b.clone());
         }
         if let Ok(m) = ToHelper::parse(&b) {
@@ -384,17 +384,17 @@ proptest! {
     }
 
     #[test]
-    fn to_teno_round_trips_and_has_one_meaning(
-        msg in to_teno(),
+    fn to_app_round_trips_and_has_one_meaning(
+        msg in to_app(),
         flips in prop::collection::vec((0..96usize, any::<u8>()), 0..4),
     ) {
         let mut b = msg.encode();
-        prop_assert_eq!(ToTeno::parse(&b), Ok(msg));
+        prop_assert_eq!(ToApp::parse(&b), Ok(msg));
         for (at, x) in flips {
             let at = at % b.len();
             b[at] ^= x;
         }
-        if let Ok(m) = ToTeno::parse(&b) {
+        if let Ok(m) = ToApp::parse(&b) {
             prop_assert_eq!(m.encode(), one_meaning(b));
         }
     }
@@ -648,7 +648,7 @@ fn near_valid_inputs_reach_the_plane_checks() {
     );
 }
 
-/// What Teno tells the helper it may use is accepted when the helper
+/// What Nimbus tells the helper it may use is accepted when the helper
 /// uses it with a sane layout: the list and the validator agree.
 #[test]
 fn every_listed_pair_is_accepted_with_a_fitting_buffer() {

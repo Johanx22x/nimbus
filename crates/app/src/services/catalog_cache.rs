@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! What the catalogue keeps on disk between runs (ADR 0014): the kinds of
@@ -409,13 +409,16 @@ pub struct DiskCache {
 /// screen's first frame: decoding them would hold the frame up.
 pub const PEEK_INLINE_MAX: u64 = 64 * 1024;
 
+/// Salts the owner digest. Changing it would orphan every cached row.
+const OWNER_SALT: &str = "teno-catalog-owner:"; // Format tag: keeps the former name (ADR 0036).
+
 /// The owner a row read under `tag` is written for: a digest of the
 /// account, or none for an anonymous read. Rows of an account are
 /// dropped when it signs out or another signs in.
 #[must_use]
 pub fn owner_of(tag: ReadTag) -> Option<String> {
     let viewer = tag.viewer?;
-    let digest = Sha256::digest(format!("teno-catalog-owner:{}", viewer.0).as_bytes());
+    let digest = Sha256::digest(format!("{OWNER_SALT}{}", viewer.0).as_bytes());
     Some(digest.iter().take(16).fold(String::new(), |mut s, b| {
         use std::fmt::Write as _;
         let _ = write!(s, "{b:02x}");
@@ -797,5 +800,12 @@ mod tests {
             canonical_json(&a),
             r#"{"a":null,"b":{"x":[{"p":2,"q":1}],"y":1}}"#
         );
+    }
+
+    /// The salt of the owner digest (ADR 0036): changing it drops every
+    /// cached row of a signed-in account.
+    #[test]
+    fn the_owner_salt_keeps_the_former_name() {
+        assert_eq!(OWNER_SALT, "teno-catalog-owner:"); // Format tag: keeps the former name (ADR 0036).
     }
 }

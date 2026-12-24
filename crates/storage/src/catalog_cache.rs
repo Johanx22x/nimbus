@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! A disk cache of the tracker's public catalogue answers, apart from the
@@ -119,7 +119,7 @@ pub struct CatalogCache {
 
 impl CatalogCache {
     /// The cache folder by default: `catalog` in the app's cache
-    /// directory (on Linux, `$XDG_CACHE_HOME/teno/catalog`).
+    /// directory (on Linux, `$XDG_CACHE_HOME/nimbus/catalog`).
     ///
     /// # Errors
     ///

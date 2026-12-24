@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The worker thread behind [`super::MpvPlayer`]: the process, the
@@ -148,7 +148,7 @@ impl Process {
         match self {
             Self::Window(p) => p.shutdown(),
             Self::Helper { helper, frames } => {
-                // The session first: Teno's end closes, so the helper's
+                // The session first: Nimbus's end closes, so the helper's
                 // render thread ends and the helper exits sooner.
                 drop(frames);
                 helper.shutdown()
@@ -807,7 +807,7 @@ mod tests {
 
     /// A frame session past the hello, and the helper's end of it.
     fn greeted() -> (crate::frames::Greeted, frame::channel::HelperEnd) {
-        let (teno, helper) = rustix::net::socketpair(
+        let (app, helper) = rustix::net::socketpair(
             rustix::net::AddressFamily::UNIX,
             rustix::net::SocketType::SEQPACKET,
             rustix::net::SocketFlags::CLOEXEC,
@@ -817,14 +817,14 @@ mod tests {
         let helper = frame::channel::HelperEnd::new(frame::channel::Channel::from_fd(helper));
         helper
             .send(
-                &frame::ToTeno::Hello {
+                &frame::ToApp::Hello {
                     version: frame::wire::VERSION,
                     pool_slots: 4,
                 },
                 &[],
             )
             .unwrap();
-        let greeted = crate::frames::greet(teno, Duration::from_secs(5)).unwrap();
+        let greeted = crate::frames::greet(app, Duration::from_secs(5)).unwrap();
         (greeted, helper)
     }
 

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! UI strings, in Fluent files under `crates/app/locales/`.
@@ -351,6 +351,10 @@ mod tests {
             assert!(
                 !messages.contains(product::NAME),
                 "{code}: write {{ -app-name }} instead of the product name"
+            );
+            assert!(
+                !messages.contains(product::FORMER_NAME),
+                "{code}: pass the former name as an argument"
             );
         }
         let text = I18n::new("es").message("window-title", None);

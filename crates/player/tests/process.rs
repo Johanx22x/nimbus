@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The process layer against the installed mpv, with no window and no
@@ -35,7 +35,10 @@ fn installed() -> Option<MpvBinary> {
 fn private_dir() -> tempfile::TempDir {
     // Not hidden (`.tmp…`): the sandbox never grants beside a file in a
     // hidden folder, nor screenshots there.
-    let dir = tempfile::Builder::new().prefix("teno-").tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("nimbus-")
+        .tempdir()
+        .unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     dir
 }
@@ -117,7 +120,7 @@ fn real_mpv_starts_locked_down_and_stops_cleanly() {
         ("http_proxy", "http://proxy.example.test:3128"),
         ("PATH", "/nonexistent/bin"),
         ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus"),
-        ("TENO_TOKEN", "example-secret"),
+        ("NIMBUS_TOKEN", "example-secret"),
     ]);
     let options = LaunchOptions::new(runtime.path(), shots.path())
         .output(Output::Headless)

@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Requests to add built-in sources, indexes or scrapers are closed: Teno ships no sources (ADR 0004).
+        Requests to add built-in sources, indexes or scrapers are closed: Nimbus ships no sources (ADR 0004).
   - type: textarea
     id: problem
     attributes:

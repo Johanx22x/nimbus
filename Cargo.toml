@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-FileCopyrightText: 2026 The Nimbus contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 [workspace]
@@ -14,19 +14,19 @@ version = "0.0.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/Johanx22x/teno"
+repository = "https://github.com/Johanx22x/nimbus"
 # No crate is published: the product name lives in one place (ADR 0003),
 # and unpublished crates keep renaming cheap.
 publish = false
 
-# librqbit's HTTP tracker client, patched so that Teno's own client, with
+# librqbit's HTTP tracker client, patched so that Nimbus's own client, with
 # a timeout, a size cap, no redirects and no LAN targets, does the
-# requests (ADR 0029, vendor/librqbit-tracker-comms/TENO-PATCH.md).
+# requests (ADR 0029, vendor/librqbit-tracker-comms/LOCAL-PATCH.md).
 # librqbit itself, patched so that the engine can take the piece bitfield
-# Teno verified and saved, instead of checking every piece again on each
-# start (vendor/librqbit/TENO-PATCH.md, crates/torrent/src/verified.rs).
+# Nimbus verified and saved, instead of checking every piece again on each
+# start (vendor/librqbit/LOCAL-PATCH.md, crates/torrent/src/verified.rs).
 # hayro-syntax, the PDF parser, patched so that its page-tree walk is
-# bounded (ADR 0027, vendor/hayro-syntax/TENO-PATCH.md).
+# bounded (ADR 0027, vendor/hayro-syntax/LOCAL-PATCH.md).
 [patch.crates-io]
 librqbit = { path = "vendor/librqbit" }
 librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }

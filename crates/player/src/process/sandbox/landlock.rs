@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The rules as a Landlock domain on the calling thread.
@@ -6,7 +6,7 @@
 //! Landlock domains and `no_new_privs` belong to a thread, and a process
 //! started from that thread inherits both, through `exec` and for good.
 //! So the launcher restricts a thread of its own, starts mpv from it,
-//! and lets the thread end before mpv gets any media: Teno's other
+//! and lets the thread end before mpv gets any media: Nimbus's other
 //! threads are never restricted, and no code runs between `fork` and
 //! `exec` (which would need `unsafe`, `pre_exec`).
 

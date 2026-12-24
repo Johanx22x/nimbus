@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Placement: a complete download's readable files put into the
@@ -8,7 +8,7 @@
 //!
 //! The downloads folder may hold the user's own files, so placement
 //! only ever creates, and removal only ever deletes, what the database
-//! records as Teno's:
+//! records as Nimbus's:
 //!
 //! - **Checked first.** A `.cbz`, `.zip`, `.epub` or `.pdf` is opened with
 //!   the reader's [`BookLimits`] (its directory or page tree read and its
@@ -628,7 +628,7 @@ impl Placement {
         match rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(0o755)) {
             Ok(()) => {
                 // Recorded right after: a crash in between leaves at worst
-                // an empty folder Teno will not remove.
+                // an empty folder Nimbus will not remove.
                 self.store.download_folder_created(kind, root, rel, now())?;
                 rustix::fs::fsync(parent).map_err(errno("sync the downloads folder"))?;
             }
@@ -1257,10 +1257,16 @@ fn file_name(path: &Path) -> String {
 /// The temporary name a copy of file `index` of `id` is written under,
 /// hidden from the scanner, and ours by its name alone.
 fn part_name(id: DownloadId, index: u32) -> String {
-    format!(".teno-{}-{index}.part", id.raw())
+    part_name_of(domain::product::BINARY, id, index)
 }
 
-/// Deletes a copy's temporary file a crash left next to `intent`.
+fn part_name_of(binary: &str, id: DownloadId, index: u32) -> String {
+    format!(".{binary}-{}-{index}.part", id.raw())
+}
+
+/// Deletes a copy's temporary file a crash left next to `intent`, under
+/// the current name or the former one (ADR 0036): a crash before the
+/// rename left the latter.
 fn remove_part(root: &Path, intent: &Path, id: DownloadId, index: u32) {
     let Some(parent) = intent.parent() else {
         return;
@@ -1268,7 +1274,10 @@ fn remove_part(root: &Path, intent: &Path, id: DownloadId, index: u32) {
     let Ok(dir) = open_rel_dir(root, parent) else {
         return;
     };
-    let _ = rustix::fs::unlinkat(&dir, part_name(id, index).as_str(), AtFlags::empty());
+    for binary in [domain::product::BINARY, domain::product::FORMER_BINARY] {
+        let name = part_name_of(binary, id, index);
+        let _ = rustix::fs::unlinkat(&dir, name.as_str(), AtFlags::empty());
+    }
 }
 
 /// Whether a book opens with the reader's limits and has pages.
@@ -1339,7 +1348,7 @@ fn open_rel_dir(root: &Path, rel: &Path) -> Result<OwnedFd, Errno> {
 }
 
 /// Deletes the file at `rel` from `root` if `ours` says, from the file
-/// itself, that it is still Teno's. No link is followed on the way, nor
+/// itself, that it is still Nimbus's. No link is followed on the way, nor
 /// at the file, and the name is unlinked only if it still holds the file
 /// that was checked. Whether it was deleted; `false` when there is no
 /// such file, or it is not ours.

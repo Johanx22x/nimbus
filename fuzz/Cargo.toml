@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-FileCopyrightText: 2026 The Nimbus contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Fuzz targets for the code that reads untrusted input. Built by
@@ -7,7 +7,7 @@
 # How to run them: CONTRIBUTING.md, "Fuzzing".
 
 [package]
-name = "teno-fuzz"
+name = "nimbus-fuzz"
 version = "0.0.0"
 edition = "2024"
 license = "GPL-3.0-or-later"

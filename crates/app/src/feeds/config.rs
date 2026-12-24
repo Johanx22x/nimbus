@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The feeds file: `feeds.toml` in the config directory (ADR 0018).
@@ -934,7 +934,7 @@ mod tests {
     #[test]
     fn feeds_round_trip_through_a_private_file() {
         let dir = tempfile::tempdir().unwrap();
-        let folder = dir.path().join("config").join("teno");
+        let folder = dir.path().join("config").join(domain::product::BINARY);
         let path = folder.join("feeds.toml");
         let mut store = FeedsStore::load(path.clone());
         assert_eq!(store.state(), &FileState::Missing);

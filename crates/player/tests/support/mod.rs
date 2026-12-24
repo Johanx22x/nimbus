@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! What the contract and hostile media tests share: generated media, an
@@ -29,7 +29,10 @@ pub const WAIT: Duration = Duration::from_secs(10);
 pub fn private_dir() -> tempfile::TempDir {
     // Not hidden (`.tmp…`): the sandbox never grants beside a file in a
     // hidden folder, nor screenshots there.
-    let dir = tempfile::Builder::new().prefix("teno-").tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("nimbus-")
+        .tempdir()
+        .unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     dir
 }
@@ -207,7 +210,7 @@ impl MpvRig {
         }
     }
 
-    /// Where mpv's screenshots go: Teno's own folder in `shots`.
+    /// Where mpv's screenshots go: Nimbus's own folder in `shots`.
     pub fn shot_folder(&self) -> PathBuf {
         player::process::sandbox::screenshot_folder(self.shots.path())
     }

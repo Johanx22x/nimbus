@@ -1,10 +1,10 @@
-# librqbit-tracker-comms 9.1.0, as patched for Teno
+# librqbit-tracker-comms 9.1.0, as patched for Nimbus
 
 This folder is `librqbit-tracker-comms` 9.1.0 as published on crates.io
 (upstream commit `4309d38769ef93f6ee4f01a1ab147009a197fa8f`, path
 `crates/tracker_comms`, per `.cargo_vcs_info.json`), Apache-2.0, with the
 changes below. Both workspaces use it through `[patch.crates-io]`
-(`Cargo.toml`, `fuzz/Cargo.toml`). Why: ADR 0029. Teno's side of the
+(`Cargo.toml`, `fuzz/Cargo.toml`). Why: ADR 0029. Nimbus's side of the
 hooks: `crates/torrent/src/trackers.rs`.
 
 ## Why
@@ -19,7 +19,7 @@ engine send requests into the user's LAN or hang an announce forever.
 
 ## Changes
 
-1. **New file `src/teno_hooks.rs`**: the `TrackerHooks` trait
+1. **New file `src/app_hooks.rs`**: the `TrackerHooks` trait
    (`announce(peer_id, url)`, `udp_target_allowed(peer_id, addr)`), a
    process-wide `OnceLock` holding the installed hooks,
    `install_tracker_hooks`, and the crate-private `hooks()`, which fails
@@ -71,8 +71,8 @@ contacted: the patch fails closed.
    commit above. Keep the diff to those changes.
 4. Check what else in the new librqbit uses its own reqwest client
    (`grep -rn reqwest` in the librqbit crate): in 9.1.0 only
-   `torrent_from_url` (`http` .torrent URLs, which Teno never passes) and
-   the blocklist loader (a `file://` URL in Teno). A new use must be
+   `torrent_from_url` (`http` .torrent URLs, which Nimbus never passes) and
+   the blocklist loader (a `file://` URL in Nimbus). A new use must be
    looked at in the security review.
 5. Run the gates; `crates/torrent/src/trackers.rs` and the swarm test
    `slow_a_magnet_link_finds_its_seeder_through_an_http_tracker` cover the

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-FileCopyrightText: 2026 The Nimbus contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # English UI strings. Every id here must exist in every other locale (a test
@@ -1465,3 +1465,6 @@ mpv-needed-close = Close
 mpv-needed-settings = Open player settings
 now-playing-keep-ask = Keep this episode in your library?
 now-playing-keep-no = No
+migrate-former-running = { $former } is still running. Close { $former }, then start { -app-name } again.
+migrate-failed = { -app-name } could not move your data from { $former }: { $error }. Nothing was deleted. Start { -app-name } again to retry.
+migrate-another-start = Another { -app-name } is still moving your data from { $former }. Start { -app-name } again in a moment.

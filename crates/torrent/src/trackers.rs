@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Tracker traffic under our rules (ADR 0029).
@@ -543,7 +543,7 @@ mod tests {
     /// this same test binary with them set.
     #[test]
     fn proxy_variables_are_ignored() {
-        if let Ok(target) = std::env::var("TENO_TEST_TRACKER_URL") {
+        if let Ok(target) = std::env::var("NIMBUS_TEST_TRACKER_URL") {
             // A client with reqwest's defaults goes through the proxy:
             // the variables are in effect.
             let plain = reqwest::Client::builder().build().expect("client");
@@ -567,7 +567,7 @@ mod tests {
         let proxy_url = format!("http://{proxy}");
         let output = std::process::Command::new(std::env::current_exe().expect("exe"))
             .args(["--exact", "trackers::tests::proxy_variables_are_ignored"])
-            .env("TENO_TEST_TRACKER_URL", format!("http://{addr}/a"))
+            .env("NIMBUS_TEST_TRACKER_URL", format!("http://{addr}/a"))
             .env("HTTP_PROXY", &proxy_url)
             .env("http_proxy", &proxy_url)
             .env("ALL_PROXY", &proxy_url)

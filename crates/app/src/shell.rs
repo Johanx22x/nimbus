@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Start-up: single instance, settings, globals, key bindings and the main
@@ -167,7 +167,7 @@ fn no_wire_trace() -> tracing_subscriber::filter::FilterFn<impl Fn(&tracing::Met
 /// information, by default), never the HTTP wire traces nor anything
 /// the download engine logs. The player helper's own lines
 /// (`player::helper`) show by default too: there are none unless
-/// `TENO_DEBUG_AVSYNC=1` asks for its A/V sync readout.
+/// `NIMBUS_DEBUG_AVSYNC=1` asks for its A/V sync readout.
 fn init_logging() {
     use tracing_subscriber::util::SubscriberInitExt as _;
     subscriber(
@@ -229,6 +229,11 @@ pub fn run() -> ExitCode {
         socket = primary.serves_socket(),
         "running instance"
     );
+
+    // Before anything opens the settings, library, caches or keyring.
+    if !migrated() {
+        return ExitCode::FAILURE;
+    }
 
     let Ok(writer) = writer_lock() else {
         return ExitCode::FAILURE;
@@ -495,6 +500,20 @@ const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The pause between tries for the writer lock.
 const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Moves the data of the former name (ADR 0036). Only the primary
+/// instance runs it. `false` when the app must not start: the message is
+/// on the terminal and in the log.
+fn migrated() -> bool {
+    match crate::migrate::at_start() {
+        crate::migrate::Start::Continue => true,
+        crate::migrate::Start::Refuse(why) => {
+            tracing::error!("{why}");
+            eprintln!("{}: {why}", product::BINARY);
+            false
+        }
+    }
+}
 
 /// Takes the library's writer lock: one writer at a time. The instance
 /// check normally hands a second launch over; when it could not (no bus

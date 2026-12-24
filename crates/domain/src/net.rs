@@ -1,10 +1,10 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Whether a host is this machine or the local network.
 //!
 //! One answer for every crate: trackers named in a torrent or a magnet
-//! link must not make Teno announce to the user's LAN, and plain `http`
+//! link must not make Nimbus announce to the user's LAN, and plain `http`
 //! is only acceptable on it.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

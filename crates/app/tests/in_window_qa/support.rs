@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! What the in-window QA tests share: the GPUI window with the video
@@ -144,7 +144,7 @@ pub fn runtime_dir(root: &Path) -> PathBuf {
 }
 
 pub fn helper() -> PathBuf {
-    if let Some(path) = std::env::var_os("TENO_TEST_HELPER") {
+    if let Some(path) = std::env::var_os("NIMBUS_TEST_HELPER") {
         return PathBuf::from(path);
     }
     let exe = std::env::current_exe().unwrap();

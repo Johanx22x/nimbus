@@ -1,10 +1,10 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The messages: versioned, fixed size per kind, little-endian.
 //!
 //! Each message is the data of one `sendmsg` on the `SOCK_SEQPACKET`
-//! socketpair. Only [`ToTeno::FrameReady`] carries fds (`SCM_RIGHTS`,
+//! socketpair. Only [`ToApp::FrameReady`] carries fds (`SCM_RIGHTS`,
 //! one per plane, in plane order); every other message carries none.
 //!
 //! Every message starts with the same 16-byte header:
@@ -21,7 +21,7 @@
 //! The bodies, after the header (offsets from the start of the message):
 //!
 //! ```text
-//! Teno -> helper
+//! Nimbus -> helper
 //!   0x0001 Hello          24   16 min_version u16, 18 max_version u16, 20 reserved u32
 //!   0x0002 SetSize        32   16 serial, 20 width, 24 height, 28 reserved (u32 each)
 //!   0x0003 Formats      2080   16 main_device u64, 24 count u32, 28 reserved u32,
@@ -30,7 +30,7 @@
 //!   0x0005 Shutdown       16   (header only)
 //!   0x0006 FramePresented 48   16 slot u32, 20 fate u32, 24 sequence u64,
 //!                              32 time_ns u64, 40 reserved u32, 44 serial u32
-//! helper -> Teno
+//! helper -> Nimbus
 //!   0x0101 Hello          24   16 version u16, 18 reserved u16, 20 pool_slots u32
 //!   0x0102 FrameReady    104   16 slot, 20 width, 24 height, 28 fourcc (u32 each),
 //!                              32 modifier u64, 40 n_planes u32, 44 reserved u32,
@@ -53,11 +53,11 @@
 //! a hello parses whatever version its header says, and the peer that
 //! reads it judges the versions in its body. Any other message of
 //! another version is [`ParseError::UnsupportedVersion`].
-//! Teno says which versions it speaks; the helper answers with the one
+//! Nimbus says which versions it speaks; the helper answers with the one
 //! it picked ([`choose_version`]), and both use it from then on. Only
 //! version 2 exists: it added [`ToHelper::FramePresented`] and gave
 //! [`FrameReady::pts_ns`] a value (spike S5e). Version 1 is not spoken:
-//! Teno and the helper are built from one tree.
+//! Nimbus and the helper are built from one tree.
 
 /// Magic bytes at the start of every message.
 pub const MAGIC: [u8; 4] = *b"TNFP";
@@ -69,7 +69,7 @@ pub const HEADER_LEN: usize = 16;
 pub const MAX_PLANES: usize = 4;
 /// Most buffers the helper's pool may have.
 pub const MAX_SLOTS: u32 = 4;
-/// Most format and modifier pairs one [`FormatList`] carries. Teno's
+/// Most format and modifier pairs one [`FormatList`] carries. Nimbus's
 /// allow-list is 8 formats, and niri on NVIDIA advertises 13 usable
 /// modifiers for each: 104 pairs.
 pub const MAX_FORMATS: usize = 128;
@@ -95,7 +95,7 @@ mod kind {
     pub const FRAME_RELEASED: u16 = 0x0004;
     pub const SHUTDOWN: u16 = 0x0005;
     pub const FRAME_PRESENTED: u16 = 0x0006;
-    pub const TENO_HELLO: u16 = 0x0101;
+    pub const APP_HELLO: u16 = 0x0101;
     pub const FRAME_READY: u16 = 0x0102;
     pub const POOL_RESET: u16 = 0x0103;
     pub const ERROR: u16 = 0x0104;
@@ -129,7 +129,7 @@ pub struct FormatPair {
 }
 
 /// The pairs the helper may allocate in, best first, and the device to
-/// allocate on: the compositor's feedback intersected with Teno's
+/// allocate on: the compositor's feedback intersected with Nimbus's
 /// allow-list (built by [`FormatList::from_feedback`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormatList {
@@ -175,21 +175,21 @@ impl FormatList {
     }
 }
 
-/// A message Teno sends to the helper.
+/// A message Nimbus sends to the helper.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToHelper {
-    /// The first message: the versions Teno speaks, `min..=max`.
+    /// The first message: the versions Nimbus speaks, `min..=max`.
     Hello {
-        /// Oldest version Teno speaks, at least 1.
+        /// Oldest version Nimbus speaks, at least 1.
         min_version: u16,
-        /// Newest version Teno speaks, at least `min_version`.
+        /// Newest version Nimbus speaks, at least `min_version`.
         max_version: u16,
     },
     /// Render at this size from now on. The helper answers with
-    /// [`ToTeno::PoolReset`] carrying the same serial once every frame
+    /// [`ToApp::PoolReset`] carrying the same serial once every frame
     /// it sends after it has this size.
     SetSize {
-        /// Teno's counter for size requests.
+        /// Nimbus's counter for size requests.
         serial: u32,
         /// The size wanted, in buffer pixels.
         size: Size,
@@ -209,12 +209,12 @@ pub enum ToHelper {
     },
     /// Stop: release everything and exit.
     Shutdown,
-    /// What became of a frame on screen: one per frame Teno accepted,
+    /// What became of a frame on screen: one per frame Nimbus accepted,
     /// once known. The helper uses it for A/V sync (spike S5e); a frame
     /// of an older pool is ignored there.
     FramePresented {
         /// The size serial of the frame's pool, from its
-        /// [`ToTeno::PoolReset`].
+        /// [`ToApp::PoolReset`].
         serial: u32,
         /// The pool slot.
         slot: u32,
@@ -225,7 +225,7 @@ pub enum ToHelper {
     },
 }
 
-/// What became of a frame Teno accepted ([`ToHelper::FramePresented`]).
+/// What became of a frame Nimbus accepted ([`ToHelper::FramePresented`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fate {
     /// The compositor showed it (`wp_presentation_feedback.presented`).
@@ -233,14 +233,14 @@ pub enum Fate {
         /// When it was shown, in nanoseconds on `CLOCK_MONOTONIC`.
         ///
         /// The refresh period is not sent: nothing in the helper uses it
-        /// yet (display-sync modes would), and the less Teno tells it
+        /// yet (display-sync modes would), and the less Nimbus tells it
         /// about the output the better.
         time_ns: u64,
     },
     /// The compositor dropped it (`discarded`): another commit replaced
     /// it before it was shown.
     Discarded,
-    /// Teno never committed it (stale, not ready, unmapped), or never
+    /// Nimbus never committed it (stale, not ready, unmapped), or never
     /// learnt its fate.
     NotShown,
 }
@@ -284,7 +284,7 @@ impl ErrorCode {
     }
 }
 
-/// "This slot's buffer holds a finished frame", with everything Teno
+/// "This slot's buffer holds a finished frame", with everything Nimbus
 /// needs to import it. The plane fds come with the message.
 ///
 /// Every value here comes from the untrusted helper: only
@@ -312,15 +312,15 @@ pub struct FrameReady {
     /// unknown. For pacing (S5e); untrusted, so only ever a hint.
     pub duration_ns: u64,
     /// The frame's number in its pool, increasing from frame to frame
-    /// (so also for each slot); Teno echoes it in
+    /// (so also for each slot); Nimbus echoes it in
     /// [`ToHelper::FrameReleased`]. Starts again with each pool.
     pub sequence: u64,
 }
 
-/// A message the helper sends to Teno.
+/// A message the helper sends to Nimbus.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ToTeno {
-    /// The answer to Teno's hello: the version picked, and the pool size.
+pub enum ToApp {
+    /// The answer to Nimbus's hello: the version picked, and the pool size.
     Hello {
         /// The version both sides use from now on.
         version: u16,
@@ -331,7 +331,7 @@ pub enum ToTeno {
     FrameReady(FrameReady),
     /// The helper dropped its buffers and reallocated them for the
     /// [`ToHelper::SetSize`] with this serial: every slot is new, and
-    /// Teno must forget the imports it holds.
+    /// Nimbus must forget the imports it holds.
     PoolReset {
         /// The serial of the size request this answers.
         serial: u32,
@@ -341,7 +341,7 @@ pub enum ToTeno {
         /// What kind of failure.
         code: ErrorCode,
         /// A number for the logs (an errno, a libmpv error code); no
-        /// meaning to Teno.
+        /// meaning to Nimbus.
         detail: u32,
     },
 }
@@ -398,7 +398,7 @@ impl std::fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// The version to use, given the range Teno speaks: the newest one both
+/// The version to use, given the range Nimbus speaks: the newest one both
 /// sides know, or `None` if there is none (the helper then exits).
 #[must_use]
 pub fn choose_version(min_version: u16, max_version: u16) -> Option<u16> {
@@ -680,23 +680,23 @@ impl ToHelper {
     }
 }
 
-impl ToTeno {
+impl ToApp {
     /// The message's bytes. Plane entries past `n_planes` are written as
     /// zero whatever they hold.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         match self {
-            ToTeno::Hello {
+            ToApp::Hello {
                 version,
                 pool_slots,
             } => {
-                let mut w = Writer::new(kind::TENO_HELLO, HELLO_LEN);
+                let mut w = Writer::new(kind::APP_HELLO, HELLO_LEN);
                 w.u16(*version);
                 w.zeros(2);
                 w.u32(*pool_slots);
                 w.finish()
             }
-            ToTeno::FrameReady(f) => {
+            ToApp::FrameReady(f) => {
                 let mut w = Writer::new(kind::FRAME_READY, FRAME_READY_LEN);
                 w.u32(f.slot);
                 w.u32(f.size.width);
@@ -716,13 +716,13 @@ impl ToTeno {
                 w.u64(f.sequence);
                 w.finish()
             }
-            ToTeno::PoolReset { serial } => {
+            ToApp::PoolReset { serial } => {
                 let mut w = Writer::new(kind::POOL_RESET, POOL_RESET_LEN);
                 w.u32(*serial);
                 w.zeros(4);
                 w.finish()
             }
-            ToTeno::Error { code, detail } => {
+            ToApp::Error { code, detail } => {
                 let mut w = Writer::new(kind::ERROR, ERROR_LEN);
                 w.u32(*code as u32);
                 w.u32(*detail);
@@ -736,17 +736,17 @@ impl ToTeno {
     /// # Errors
     ///
     /// A [`ParseError`] for anything that is not a well-formed message
-    /// of this version going to Teno.
-    pub fn parse(bytes: &[u8]) -> Result<ToTeno, ParseError> {
-        let (kind, mut r) = header(bytes, kind::TENO_HELLO, |k| match k {
-            kind::TENO_HELLO => Some(HELLO_LEN),
+    /// of this version going to Nimbus.
+    pub fn parse(bytes: &[u8]) -> Result<ToApp, ParseError> {
+        let (kind, mut r) = header(bytes, kind::APP_HELLO, |k| match k {
+            kind::APP_HELLO => Some(HELLO_LEN),
             kind::FRAME_READY => Some(FRAME_READY_LEN),
             kind::POOL_RESET => Some(POOL_RESET_LEN),
             kind::ERROR => Some(ERROR_LEN),
             _ => None,
         })?;
         Ok(match kind {
-            kind::TENO_HELLO => {
+            kind::APP_HELLO => {
                 let version = r.u16();
                 r.zeros(2)?;
                 let pool_slots = r.u32();
@@ -756,7 +756,7 @@ impl ToTeno {
                 if pool_slots == 0 || pool_slots > MAX_SLOTS {
                     return Err(ParseError::PoolSlots(pool_slots));
                 }
-                ToTeno::Hello {
+                ToApp::Hello {
                     version,
                     pool_slots,
                 }
@@ -781,7 +781,7 @@ impl ToTeno {
                     p.stride = r.u32();
                 }
                 r.zeros((MAX_PLANES - used) * 8)?;
-                ToTeno::FrameReady(FrameReady {
+                ToApp::FrameReady(FrameReady {
                     slot,
                     size,
                     fourcc,
@@ -796,12 +796,12 @@ impl ToTeno {
             kind::POOL_RESET => {
                 let serial = r.u32();
                 r.zeros(4)?;
-                ToTeno::PoolReset { serial }
+                ToApp::PoolReset { serial }
             }
             _ => {
                 let raw = r.u32();
                 let code = ErrorCode::from_u32(raw).ok_or(ParseError::UnknownErrorCode(raw))?;
-                ToTeno::Error {
+                ToApp::Error {
                     code,
                     detail: r.u32(),
                 }
@@ -814,7 +814,7 @@ impl ToTeno {
     #[must_use]
     pub fn fd_count(&self) -> usize {
         match self {
-            ToTeno::FrameReady(f) => usize::try_from(f.n_planes).unwrap_or(usize::MAX),
+            ToApp::FrameReady(f) => usize::try_from(f.n_planes).unwrap_or(usize::MAX),
             _ => 0,
         }
     }
@@ -895,15 +895,15 @@ mod tests {
         ]
     }
 
-    fn all_to_teno() -> Vec<ToTeno> {
+    fn all_to_app() -> Vec<ToApp> {
         vec![
-            ToTeno::Hello {
+            ToApp::Hello {
                 version: 1,
                 pool_slots: 4,
             },
-            ToTeno::FrameReady(frame()),
-            ToTeno::PoolReset { serial: 9 },
-            ToTeno::Error {
+            ToApp::FrameReady(frame()),
+            ToApp::PoolReset { serial: 9 },
+            ToApp::Error {
                 code: ErrorCode::NoUsableFormat,
                 detail: 22,
             },
@@ -919,10 +919,10 @@ mod tests {
             assert_eq!(ToHelper::parse(&b), Ok(m));
         }
         let sizes = [24, 104, 24, 24];
-        for (m, size) in all_to_teno().into_iter().zip(sizes) {
+        for (m, size) in all_to_app().into_iter().zip(sizes) {
             let b = m.encode();
             assert_eq!(b.len(), size, "{m:?}");
-            assert_eq!(ToTeno::parse(&b), Ok(m));
+            assert_eq!(ToApp::parse(&b), Ok(m));
         }
         for code in [
             ErrorCode::Allocation,
@@ -931,14 +931,14 @@ mod tests {
             ErrorCode::NoUsableFormat,
             ErrorCode::Internal,
         ] {
-            let m = ToTeno::Error { code, detail: 0 };
-            assert_eq!(ToTeno::parse(&m.encode()), Ok(m));
+            let m = ToApp::Error { code, detail: 0 };
+            assert_eq!(ToApp::parse(&m.encode()), Ok(m));
         }
     }
 
     #[test]
     fn the_frame_layout_is_the_documented_one() {
-        let b = ToTeno::FrameReady(frame()).encode();
+        let b = ToApp::FrameReady(frame()).encode();
         let mut want = Vec::new();
         want.extend_from_slice(b"TNFP");
         want.extend_from_slice(&[2, 0, 0x02, 0x01, 104, 0, 0, 0, 0, 0, 0, 0]);
@@ -1016,7 +1016,7 @@ mod tests {
             &ToHelper::Shutdown.encode()[6..],
             [5, 0, 16, 0, 0, 0, 0, 0, 0, 0]
         );
-        let hello = ToTeno::Hello {
+        let hello = ToApp::Hello {
             version: 2,
             pool_slots: 3,
         };
@@ -1024,12 +1024,12 @@ mod tests {
             &hello.encode()[6..],
             [1, 1, 24, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]
         );
-        let reset = ToTeno::PoolReset { serial: 7 }.encode();
+        let reset = ToApp::PoolReset { serial: 7 }.encode();
         assert_eq!(
             &reset[6..],
             [3, 1, 24, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]
         );
-        let err = ToTeno::Error {
+        let err = ToApp::Error {
             code: ErrorCode::Media,
             detail: 0x0102,
         };
@@ -1078,7 +1078,7 @@ mod tests {
             offset: 1,
             stride: 2,
         };
-        let b = ToTeno::FrameReady(f).encode();
+        let b = ToApp::FrameReady(f).encode();
         assert!(b[56..80].iter().all(|&x| x == 0));
         let mut all = frame();
         all.n_planes = 4;
@@ -1086,19 +1086,19 @@ mod tests {
             offset: 8,
             stride: 64,
         }; MAX_PLANES];
-        let m = ToTeno::FrameReady(all);
-        assert_eq!(ToTeno::parse(&m.encode()), Ok(m));
+        let m = ToApp::FrameReady(all);
+        assert_eq!(ToApp::parse(&m.encode()), Ok(m));
     }
 
     fn frame_bytes() -> Vec<u8> {
-        ToTeno::FrameReady(frame()).encode()
+        ToApp::FrameReady(frame()).encode()
     }
 
     #[test]
     fn too_short() {
         for n in [0, 1, HEADER_LEN - 1] {
             assert_eq!(
-                ToTeno::parse(&frame_bytes()[..n]),
+                ToApp::parse(&frame_bytes()[..n]),
                 Err(ParseError::TooShort(n))
             );
             assert_eq!(
@@ -1113,7 +1113,7 @@ mod tests {
         for at in 0..4 {
             let mut b = frame_bytes();
             b[at] ^= 0x20;
-            assert_eq!(ToTeno::parse(&b), Err(ParseError::BadMagic));
+            assert_eq!(ToApp::parse(&b), Err(ParseError::BadMagic));
         }
     }
 
@@ -1121,11 +1121,11 @@ mod tests {
     fn unsupported_version() {
         let mut b = frame_bytes();
         b[4] = 1;
-        assert_eq!(ToTeno::parse(&b), Err(ParseError::UnsupportedVersion(1)));
+        assert_eq!(ToApp::parse(&b), Err(ParseError::UnsupportedVersion(1)));
         b[4] = 3;
-        assert_eq!(ToTeno::parse(&b), Err(ParseError::UnsupportedVersion(3)));
+        assert_eq!(ToApp::parse(&b), Err(ParseError::UnsupportedVersion(3)));
         b[4] = 0;
-        assert_eq!(ToTeno::parse(&b), Err(ParseError::UnsupportedVersion(0)));
+        assert_eq!(ToApp::parse(&b), Err(ParseError::UnsupportedVersion(0)));
         let mut b = ToHelper::Shutdown.encode();
         b[5] = 1;
         assert_eq!(
@@ -1139,13 +1139,13 @@ mod tests {
         // Peers of other versions read each other's hello, and judge
         // the versions in its body.
         for v in [0u16, 1, 3, u16::MAX] {
-            let hello = ToTeno::Hello {
+            let hello = ToApp::Hello {
                 version: 1,
                 pool_slots: 2,
             };
             let mut b = hello.encode();
             b[4..6].copy_from_slice(&v.to_le_bytes());
-            assert_eq!(ToTeno::parse(&b), Ok(hello), "{v}");
+            assert_eq!(ToApp::parse(&b), Ok(hello), "{v}");
             let hello = ToHelper::Hello {
                 min_version: 1,
                 max_version: 3,
@@ -1155,7 +1155,7 @@ mod tests {
             assert_eq!(ToHelper::parse(&b), Ok(hello), "{v}");
         }
         // Only its own direction's hello.
-        let mut b = ToTeno::Hello {
+        let mut b = ToApp::Hello {
             version: 1,
             pool_slots: 2,
         }
@@ -1167,7 +1167,7 @@ mod tests {
     #[test]
     fn unknown_kind_and_the_wrong_direction() {
         // Every message is rejected by the other direction's parser.
-        for m in all_to_teno() {
+        for m in all_to_app() {
             let b = m.encode();
             assert!(
                 matches!(ToHelper::parse(&b), Err(ParseError::UnknownKind(_))),
@@ -1177,15 +1177,15 @@ mod tests {
         for m in all_to_helper() {
             let b = m.encode();
             assert!(
-                matches!(ToTeno::parse(&b), Err(ParseError::UnknownKind(_))),
+                matches!(ToApp::parse(&b), Err(ParseError::UnknownKind(_))),
                 "{m:?}"
             );
         }
         let mut b = frame_bytes();
         b[6] = 0x05;
-        assert_eq!(ToTeno::parse(&b), Err(ParseError::UnknownKind(0x0105)));
+        assert_eq!(ToApp::parse(&b), Err(ParseError::UnknownKind(0x0105)));
         b[6] = 0x00;
-        assert_eq!(ToTeno::parse(&b), Err(ParseError::UnknownKind(0x0100)));
+        assert_eq!(ToApp::parse(&b), Err(ParseError::UnknownKind(0x0100)));
         let mut b = ToHelper::Shutdown.encode();
         b[6] = 0x07;
         assert_eq!(ToHelper::parse(&b), Err(ParseError::UnknownKind(7)));
@@ -1197,11 +1197,11 @@ mod tests {
     fn bad_length_field() {
         let mut b = frame_bytes();
         b[8] = 95;
-        assert_eq!(ToTeno::parse(&b), Err(ParseError::BadLengthField(95)));
+        assert_eq!(ToApp::parse(&b), Err(ParseError::BadLengthField(95)));
         let mut b = frame_bytes();
         b[11] = 1;
         assert_eq!(
-            ToTeno::parse(&b),
+            ToApp::parse(&b),
             Err(ParseError::BadLengthField(0x0100_0068))
         );
     }
@@ -1211,7 +1211,7 @@ mod tests {
         let mut b = frame_bytes();
         b.push(0);
         assert_eq!(
-            ToTeno::parse(&b),
+            ToApp::parse(&b),
             Err(ParseError::WrongSize {
                 expected: 104,
                 got: 105
@@ -1219,7 +1219,7 @@ mod tests {
         );
         b.truncate(103);
         assert_eq!(
-            ToTeno::parse(&b),
+            ToApp::parse(&b),
             Err(ParseError::WrongSize {
                 expected: 104,
                 got: 103
@@ -1313,9 +1313,9 @@ mod tests {
                 .encode(),
                 (32..44).collect(),
             ),
-            (ToTeno::PoolReset { serial: 0 }.encode(), (20..24).collect()),
+            (ToApp::PoolReset { serial: 0 }.encode(), (20..24).collect()),
             (
-                ToTeno::Hello {
+                ToApp::Hello {
                     version: 1,
                     pool_slots: 1,
                 }
@@ -1327,9 +1327,9 @@ mod tests {
             for at in offsets {
                 let mut b = good.clone();
                 b[at] = 0x80;
-                // Helper-to-Teno kinds are 0x01xx.
+                // Helper-to-Nimbus kinds are 0x01xx.
                 let got = if b[7] == 0x01 {
-                    ToTeno::parse(&b).map(|_| ())
+                    ToApp::parse(&b).map(|_| ())
                 } else {
                     ToHelper::parse(&b).map(|_| ())
                 };
@@ -1355,26 +1355,26 @@ mod tests {
 
     #[test]
     fn bad_version_and_pool_slots() {
-        let b = ToTeno::Hello {
+        let b = ToApp::Hello {
             version: 0,
             pool_slots: 4,
         }
         .encode();
-        assert_eq!(ToTeno::parse(&b), Err(ParseError::BadVersion(0)));
+        assert_eq!(ToApp::parse(&b), Err(ParseError::BadVersion(0)));
         for slots in [0, MAX_SLOTS + 1, u32::MAX] {
-            let b = ToTeno::Hello {
+            let b = ToApp::Hello {
                 version: 1,
                 pool_slots: slots,
             }
             .encode();
-            assert_eq!(ToTeno::parse(&b), Err(ParseError::PoolSlots(slots)));
+            assert_eq!(ToApp::parse(&b), Err(ParseError::PoolSlots(slots)));
         }
         for slots in 1..=MAX_SLOTS {
-            let m = ToTeno::Hello {
+            let m = ToApp::Hello {
                 version: 1,
                 pool_slots: slots,
             };
-            assert_eq!(ToTeno::parse(&m.encode()), Ok(m));
+            assert_eq!(ToApp::parse(&m.encode()), Ok(m));
         }
     }
 
@@ -1398,8 +1398,8 @@ mod tests {
         for n in [0, 5, u32::MAX] {
             let mut f = frame();
             f.n_planes = n;
-            let b = ToTeno::FrameReady(f).encode();
-            assert_eq!(ToTeno::parse(&b), Err(ParseError::PlaneCount(n)));
+            let b = ToApp::FrameReady(f).encode();
+            assert_eq!(ToApp::parse(&b), Err(ParseError::PlaneCount(n)));
         }
     }
 
@@ -1427,14 +1427,14 @@ mod tests {
 
     #[test]
     fn unknown_error_code() {
-        let mut b = ToTeno::Error {
+        let mut b = ToApp::Error {
             code: ErrorCode::Internal,
             detail: 0,
         }
         .encode();
         for code in [0u32, 6, u32::MAX] {
             b[16..20].copy_from_slice(&code.to_le_bytes());
-            assert_eq!(ToTeno::parse(&b), Err(ParseError::UnknownErrorCode(code)));
+            assert_eq!(ToApp::parse(&b), Err(ParseError::UnknownErrorCode(code)));
         }
     }
 
@@ -1459,10 +1459,10 @@ mod tests {
 
     #[test]
     fn fd_counts() {
-        assert_eq!(ToTeno::FrameReady(frame()).fd_count(), 1);
-        for m in all_to_teno()
+        assert_eq!(ToApp::FrameReady(frame()).fd_count(), 1);
+        for m in all_to_app()
             .into_iter()
-            .filter(|m| !matches!(m, ToTeno::FrameReady(_)))
+            .filter(|m| !matches!(m, ToApp::FrameReady(_)))
         {
             assert_eq!(m.fd_count(), 0, "{m:?}");
         }

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The installed mpv in each sandbox this machine has, by hand (ADR
@@ -14,7 +14,7 @@
 //! The probes that prove what the sandbox denies are in
 //! `src/process/sandbox/live_tests.rs` and run every time; the rest of
 //! the real-mpv suites run in the sandbox this machine has, or in one
-//! chosen with `TENO_TEST_SANDBOX=landlock` or `bubblewrap`.
+//! chosen with `NIMBUS_TEST_SANDBOX=landlock` or `bubblewrap`.
 
 mod support;
 

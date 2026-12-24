@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Moving messages and fds: a `SOCK_SEQPACKET` socketpair with
@@ -17,7 +17,7 @@
 //!   sent, so nothing that follows can be trusted to line up. A few extra
 //!   fds that do fit fail the count check below.
 //! - Received fds are close-on-exec from the moment they exist
-//!   (`MSG_CMSG_CLOEXEC`), so no process Teno starts later inherits a
+//!   (`MSG_CMSG_CLOEXEC`), so no process Nimbus starts later inherits a
 //!   helper buffer, and each becomes an `OwnedFd` at once, so every
 //!   error path closes them.
 //! - A message must come with exactly the fds it carries (one per plane
@@ -25,7 +25,7 @@
 //!   [`ChannelError::UnexpectedFds`].
 //!
 //! Sends use `MSG_NOSIGNAL`: a helper that died is an error to handle,
-//! not a `SIGPIPE` for Teno. Teno's end is non-blocking: a receive with
+//! not a `SIGPIPE` for Nimbus. Nimbus's end is non-blocking: a receive with
 //! nothing waiting is `None`, and a send that would block means the
 //! helper stopped reading, which ends the session
 //! ([`ChannelError::PeerNotReading`]).
@@ -50,7 +50,7 @@ use rustix::net::{
 };
 
 use crate::validate::{FdFacts, FileId, ReceivedFd, exporter_for_driver};
-use crate::wire::{MAX_MESSAGE_LEN, MAX_PLANES, ParseError, ToHelper, ToTeno};
+use crate::wire::{MAX_MESSAGE_LEN, MAX_PLANES, ParseError, ToApp, ToHelper};
 
 /// Why a send or a receive failed. Every variant means the session is
 /// over.
@@ -78,7 +78,7 @@ pub enum ChannelError {
     },
     /// The send went out short (never expected on `SOCK_SEQPACKET`).
     ShortSend(usize),
-    /// Teno's send would block: the helper is not reading.
+    /// Nimbus's send would block: the helper is not reading.
     PeerNotReading,
     /// A system call failed.
     Io(Errno),
@@ -127,13 +127,13 @@ pub struct Received {
 }
 
 /// One end of the socketpair, with no notion of direction: raw bytes
-/// and fds. [`TenoEnd`] and [`HelperEnd`] add the messages.
+/// and fds. [`AppEnd`] and [`HelperEnd`] add the messages.
 #[derive(Debug)]
 pub struct Channel {
     fd: OwnedFd,
 }
 
-/// A connected pair, both ends close-on-exec. Teno keeps one end; the
+/// A connected pair, both ends close-on-exec. Nimbus keeps one end; the
 /// other is handed to the helper when it is started (the launcher clears
 /// close-on-exec on that one fd only).
 ///
@@ -252,7 +252,7 @@ impl AsFd for Channel {
 /// dmabuf `/dmabuf:<name>` (`dmabuffs_dname`).
 pub const DMABUF_LINK_PREFIX: &str = "/dmabuf:";
 
-/// What Teno learns about a received fd, by itself.
+/// What Nimbus learns about a received fd, by itself.
 ///
 /// First the fd's `/proc/self/fd` link: unless it names a dmabuf, nothing
 /// else is asked and the facts are empty (the validator refuses them).
@@ -267,7 +267,7 @@ pub const DMABUF_LINK_PREFIX: &str = "/dmabuf:";
 /// - the identity from `fstat`;
 /// - the exporter (`exp_name`) from `/proc/self/fdinfo`.
 ///
-/// A failed call leaves its fact empty. The fd is Teno's own, so what it
+/// A failed call leaves its fact empty. The fd is Nimbus's own, so what it
 /// refers to cannot change between the checks.
 #[must_use]
 pub fn fd_facts(fd: BorrowedFd<'_>) -> FdFacts {
@@ -344,22 +344,22 @@ fn main_exporter_in(sysfs: &Path, main_device: u64) -> Option<String> {
 }
 
 /// A message from the helper and the fds that came with it.
-pub type Incoming = (ToTeno, Vec<ReceivedFd<OwnedFd>>);
+pub type Incoming = (ToApp, Vec<ReceivedFd<OwnedFd>>);
 
-/// Teno's end: sends [`ToHelper`], receives [`ToTeno`]. Non-blocking, so
-/// that a helper that stops reading or writing can never stall Teno.
+/// Nimbus's end: sends [`ToHelper`], receives [`ToApp`]. Non-blocking, so
+/// that a helper that stops reading or writing can never stall Nimbus.
 #[derive(Debug)]
-pub struct TenoEnd(Channel);
+pub struct AppEnd(Channel);
 
-impl TenoEnd {
-    /// Teno's end of a [`pair`], made non-blocking.
+impl AppEnd {
+    /// Nimbus's end of a [`pair`], made non-blocking.
     ///
     /// # Errors
     ///
     /// The `ioctl(FIONBIO)` error.
-    pub fn new(channel: Channel) -> Result<TenoEnd, ChannelError> {
+    pub fn new(channel: Channel) -> Result<AppEnd, ChannelError> {
         ioctl_fionbio(&channel.fd, true)?;
-        Ok(TenoEnd(channel))
+        Ok(AppEnd(channel))
     }
 
     /// Sends one message (none of them carries fds).
@@ -387,7 +387,7 @@ impl TenoEnd {
             Err(ChannelError::Io(Errno::AGAIN)) => return Ok(None),
             other => other?,
         };
-        let msg = ToTeno::parse(&bytes)?;
+        let msg = ToApp::parse(&bytes)?;
         let expected = msg.fd_count();
         if fds.len() != expected {
             return Err(ChannelError::UnexpectedFds {
@@ -406,13 +406,13 @@ impl TenoEnd {
     }
 }
 
-impl AsFd for TenoEnd {
+impl AsFd for AppEnd {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }
 }
 
-/// The helper's end: sends [`ToTeno`], receives [`ToHelper`].
+/// The helper's end: sends [`ToApp`], receives [`ToHelper`].
 #[derive(Debug)]
 pub struct HelperEnd(Channel);
 
@@ -430,7 +430,7 @@ impl HelperEnd {
     ///
     /// [`ChannelError::UnexpectedFds`] for the wrong number of fds, else
     /// see [`Channel::send_raw`].
-    pub fn send(&self, msg: &ToTeno, fds: &[BorrowedFd<'_>]) -> Result<(), ChannelError> {
+    pub fn send(&self, msg: &ToApp, fds: &[BorrowedFd<'_>]) -> Result<(), ChannelError> {
         let expected = msg.fd_count();
         if fds.len() != expected {
             return Err(ChannelError::UnexpectedFds {
@@ -445,7 +445,7 @@ impl HelperEnd {
     ///
     /// # Errors
     ///
-    /// Any [`ChannelError`]; Teno never sends fds, so any fd is
+    /// Any [`ChannelError`]; Nimbus never sends fds, so any fd is
     /// [`ChannelError::UnexpectedFds`].
     pub fn recv(&self) -> Result<ToHelper, ChannelError> {
         let Received { bytes, fds } = self.0.recv_raw()?;

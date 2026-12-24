@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The channel over a real socketpair, with memfds standing in for
@@ -8,12 +8,12 @@
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::time::Duration;
 
-use frame::channel::{self, ChannelError, HelperEnd, TenoEnd, fd_facts};
+use frame::channel::{self, AppEnd, ChannelError, HelperEnd, fd_facts};
 use frame::validate::{AB24, DMA_BUF_MAGIC, MOD_LINEAR};
 use frame::wire::{MAX_MESSAGE_LEN, MAX_PLANES};
 use frame::{
     ErrorCode, FdFacts, Feedback, FileId, FormatPair, FrameReady, ParseError, Plane, ReceivedFd,
-    Reject, Request, Size, ToHelper, ToTeno, Tranche, validate,
+    Reject, Request, Size, ToApp, ToHelper, Tranche, validate,
 };
 use rustix::fs::{MemfdFlags, fstat, ftruncate, memfd_create};
 use rustix::io::{FdFlags, fcntl_getfd};
@@ -33,18 +33,18 @@ fn pair() -> (channel::Channel, channel::Channel) {
     (a, b)
 }
 
-fn ends() -> (TenoEnd, HelperEnd) {
+fn ends() -> (AppEnd, HelperEnd) {
     let (a, b) = pair();
-    (teno_end(a), HelperEnd::new(b))
+    (app_end(a), HelperEnd::new(b))
 }
 
-fn teno_end(c: channel::Channel) -> TenoEnd {
-    TenoEnd::new(c).expect("non-blocking")
+fn app_end(c: channel::Channel) -> AppEnd {
+    AppEnd::new(c).expect("non-blocking")
 }
 
 /// The next message, which the test already sent.
-fn recv(teno: &TenoEnd) -> Result<(ToTeno, Vec<ReceivedFd<OwnedFd>>), ChannelError> {
-    teno.recv().map(|m| m.expect("a message is waiting"))
+fn recv(app: &AppEnd) -> Result<(ToApp, Vec<ReceivedFd<OwnedFd>>), ChannelError> {
+    app.recv().map(|m| m.expect("a message is waiting"))
 }
 
 /// Fds open in this process (nextest runs each test in its own).
@@ -106,7 +106,7 @@ fn same_file(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> bool {
 
 #[test]
 fn every_message_crosses_both_ways() {
-    let (teno, helper) = ends();
+    let (app, helper) = ends();
     for m in [
         ToHelper::Hello {
             min_version: 1,
@@ -123,46 +123,46 @@ fn every_message_crosses_both_ways() {
         },
         ToHelper::Shutdown,
     ] {
-        teno.send(&m).unwrap();
+        app.send(&m).unwrap();
         assert_eq!(helper.recv(), Ok(m));
     }
     for m in [
-        ToTeno::Hello {
+        ToApp::Hello {
             version: 1,
             pool_slots: 2,
         },
-        ToTeno::PoolReset { serial: 1 },
-        ToTeno::Error {
+        ToApp::PoolReset { serial: 1 },
+        ToApp::Error {
             code: ErrorCode::Render,
             detail: 5,
         },
     ] {
         helper.send(&m, &[]).unwrap();
-        let (got, fds) = recv(&teno).unwrap();
+        let (got, fds) = recv(&app).unwrap();
         assert_eq!(got, m);
         assert!(fds.is_empty());
     }
 }
 
 #[test]
-fn a_frame_brings_its_fd_close_on_exec_with_facts_teno_gathered() {
-    let (teno, helper) = ends();
+fn a_frame_brings_its_fd_close_on_exec_with_facts_the_app_gathered() {
+    let (app, helper) = ends();
     let buffer = memfd(4096);
     helper
-        .send(&ToTeno::FrameReady(frame()), &[buffer.as_fd()])
+        .send(&ToApp::FrameReady(frame()), &[buffer.as_fd()])
         .unwrap();
-    let (msg, fds) = recv(&teno).unwrap();
-    assert_eq!(msg, ToTeno::FrameReady(frame()));
+    let (msg, fds) = recv(&app).unwrap();
+    assert_eq!(msg, ToApp::FrameReady(frame()));
     assert_eq!(fds.len(), 1);
     let got = &fds[0];
     assert!(same_file(got.fd().as_fd(), buffer.as_fd()));
-    // A new fd in Teno's table, close-on-exec from the start.
+    // A new fd in Nimbus's table, close-on-exec from the start.
     assert!(fcntl_getfd(got.fd()).unwrap().contains(FdFlags::CLOEXEC));
     // Its link says memfd, not dmabuf: nothing else was asked.
     assert_eq!(*got.facts(), FdFacts::for_tests(0, None, None, None));
 
     // A memfd is not a dmabuf: the validator refuses it.
-    let ToTeno::FrameReady(f) = msg else {
+    let ToApp::FrameReady(f) = msg else {
         unreachable!()
     };
     let req = Request {
@@ -176,13 +176,13 @@ fn a_frame_brings_its_fd_close_on_exec_with_facts_teno_gathered() {
 
 #[test]
 fn the_validated_frame_carries_the_fd_that_was_checked() {
-    let (teno, helper) = ends();
+    let (app, helper) = ends();
     let buffer = memfd(4096);
     helper
-        .send(&ToTeno::FrameReady(frame()), &[buffer.as_fd()])
+        .send(&ToApp::FrameReady(frame()), &[buffer.as_fd()])
         .unwrap();
-    let (msg, fds) = recv(&teno).unwrap();
-    let ToTeno::FrameReady(f) = msg else {
+    let (msg, fds) = recv(&app).unwrap();
+    let ToApp::FrameReady(f) = msg else {
         unreachable!()
     };
     // Pretend the memfd is a dmabuf of the main device.
@@ -220,15 +220,15 @@ fn only_a_dmabuf_link_gets_measured() {
 }
 
 #[test]
-fn a_helper_that_never_reads_ends_the_session_and_never_blocks_teno() {
-    let (teno, helper) = ends();
+fn a_helper_that_never_reads_ends_the_session_and_never_blocks_the_app() {
+    let (app, helper) = ends();
     let (done, finished) = std::sync::mpsc::channel();
     // Without a non-blocking end this thread would block for good; the
     // test waits for it with a deadline instead.
     let sender = std::thread::spawn(move || {
         let mut sent = 0u32;
         let r = loop {
-            match teno.send(&ToHelper::FrameReleased {
+            match app.send(&ToHelper::FrameReleased {
                 slot: 0,
                 sequence: 1,
             }) {
@@ -243,7 +243,7 @@ fn a_helper_that_never_reads_ends_the_session_and_never_blocks_teno() {
     });
     let (sent, r) = finished
         .recv_timeout(Duration::from_secs(10))
-        .expect("Teno's send blocked");
+        .expect("Nimbus's send blocked");
     sender.join().unwrap();
     assert_eq!(r, ChannelError::PeerNotReading);
     assert!(sent > 0, "the socket took nothing at all");
@@ -252,43 +252,43 @@ fn a_helper_that_never_reads_ends_the_session_and_never_blocks_teno() {
 
 #[test]
 fn nothing_waiting_is_none_not_a_wait() {
-    let (teno, helper) = ends();
-    assert_eq!(teno.recv().unwrap().map(|(m, _)| m), None);
-    helper.send(&ToTeno::PoolReset { serial: 1 }, &[]).unwrap();
+    let (app, helper) = ends();
+    assert_eq!(app.recv().unwrap().map(|(m, _)| m), None);
+    helper.send(&ToApp::PoolReset { serial: 1 }, &[]).unwrap();
     assert_eq!(
-        teno.recv().unwrap().map(|(m, _)| m),
-        Some(ToTeno::PoolReset { serial: 1 })
+        app.recv().unwrap().map(|(m, _)| m),
+        Some(ToApp::PoolReset { serial: 1 })
     );
-    assert_eq!(teno.recv().unwrap().map(|(m, _)| m), None);
+    assert_eq!(app.recv().unwrap().map(|(m, _)| m), None);
 }
 
 #[test]
 fn received_fds_are_closed_on_every_error_path() {
     let (a, b) = pair();
-    let teno = teno_end(a);
+    let app = app_end(a);
     let fds: Vec<OwnedFd> = (0..16).map(|_| memfd(1)).collect();
     let all: Vec<BorrowedFd<'_>> = fds.iter().map(AsFd::as_fd).collect();
     let before = open_fds();
     let cases: Vec<(Vec<u8>, usize)> = vec![
         // Truncated fds, wrong count for a frame, fds on a message with
         // none, a parse error, a truncated message.
-        (ToTeno::FrameReady(frame()).encode(), 16),
-        (ToTeno::FrameReady(frame()).encode(), 3),
-        (ToTeno::PoolReset { serial: 1 }.encode(), 2),
+        (ToApp::FrameReady(frame()).encode(), 16),
+        (ToApp::FrameReady(frame()).encode(), 3),
+        (ToApp::PoolReset { serial: 1 }.encode(), 2),
         (b"garbage".to_vec(), 2),
         (vec![0u8; MAX_MESSAGE_LEN + 2], 2),
     ];
     for (bytes, n) in cases {
         b.send_raw(&bytes, &all[..n]).unwrap();
-        assert!(teno.recv().is_err());
+        assert!(app.recv().is_err());
         assert_eq!(open_fds(), before, "fds leaked after {n} fds");
     }
     // A rejected frame closes its fds too.
-    b.send_raw(&ToTeno::FrameReady(frame()).encode(), &all[..1])
+    b.send_raw(&ToApp::FrameReady(frame()).encode(), &all[..1])
         .unwrap();
-    let (msg, got) = recv(&teno).unwrap();
+    let (msg, got) = recv(&app).unwrap();
     assert_eq!(open_fds(), before + 1);
-    let ToTeno::FrameReady(f) = msg else {
+    let ToApp::FrameReady(f) = msg else {
         unreachable!()
     };
     let req = Request {
@@ -331,10 +331,10 @@ fn live_dmabuf() {
     for want in expect.split(',') {
         let (exporter, size) = want.split_once(':').unwrap();
         let size: u64 = size.parse().unwrap();
-        // Blocking here (the peer sends when it is ready); TenoEnd's own
+        // Blocking here (the peer sends when it is ready); AppEnd's own
         // non-blocking receive is tested above.
         let received = channel.recv_raw().unwrap();
-        assert_eq!(ToTeno::parse(&received.bytes).map(|m| m.fd_count()), Ok(1));
+        assert_eq!(ToApp::parse(&received.bytes).map(|m| m.fd_count()), Ok(1));
         let fd = &received.fds[0];
         let link = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap();
         eprintln!("{want}: link {}", link.display());
@@ -349,14 +349,14 @@ fn live_dmabuf() {
 
 #[test]
 fn more_fds_than_any_message_carries_end_the_session() {
-    let (teno, helper) = ends();
+    let (app, helper) = ends();
     let fds: Vec<OwnedFd> = (0..=MAX_PLANES).map(|_| memfd(1)).collect();
     let borrowed: Vec<BorrowedFd<'_>> = fds.iter().map(AsFd::as_fd).collect();
     let mut f = frame();
     f.n_planes = 4;
     // The helper's end refuses to send it...
     assert_eq!(
-        helper.send(&ToTeno::FrameReady(f), &borrowed),
+        helper.send(&ToApp::FrameReady(f), &borrowed),
         Err(ChannelError::UnexpectedFds {
             expected: 4,
             got: 5
@@ -366,11 +366,11 @@ fn more_fds_than_any_message_carries_end_the_session() {
     // may still fit the control buffer's alignment slack, and then the
     // count is wrong for the message...
     let (a, b) = pair();
-    let teno2 = teno_end(a);
-    b.send_raw(&ToTeno::FrameReady(f).encode(), &borrowed)
+    let app2 = app_end(a);
+    b.send_raw(&ToApp::FrameReady(f).encode(), &borrowed)
         .unwrap();
     assert_eq!(
-        recv(&teno2).unwrap_err(),
+        recv(&app2).unwrap_err(),
         ChannelError::UnexpectedFds {
             expected: 4,
             got: 5
@@ -379,24 +379,24 @@ fn more_fds_than_any_message_carries_end_the_session() {
     // ...and sixteen do not fit: the kernel truncates them (MSG_CTRUNC).
     let many: Vec<OwnedFd> = (0..16).map(|_| memfd(1)).collect();
     let many: Vec<BorrowedFd<'_>> = many.iter().map(AsFd::as_fd).collect();
-    b.send_raw(&ToTeno::FrameReady(f).encode(), &many).unwrap();
+    b.send_raw(&ToApp::FrameReady(f).encode(), &many).unwrap();
     assert_eq!(
-        recv(&teno2).unwrap_err(),
+        recv(&app2).unwrap_err(),
         ChannelError::Truncated {
             data: false,
             control: true
         }
     );
-    drop(teno);
+    drop(app);
 }
 
 #[test]
 fn a_message_longer_than_any_ends_the_session() {
     let (a, b) = pair();
-    let teno = teno_end(a);
+    let app = app_end(a);
     b.send_raw(&vec![0u8; MAX_MESSAGE_LEN + 2], &[]).unwrap();
     assert_eq!(
-        recv(&teno).unwrap_err(),
+        recv(&app).unwrap_err(),
         ChannelError::Truncated {
             data: true,
             control: false
@@ -406,7 +406,7 @@ fn a_message_longer_than_any_ends_the_session() {
     // fails to parse.
     b.send_raw(&vec![0u8; MAX_MESSAGE_LEN + 1], &[]).unwrap();
     assert_eq!(
-        recv(&teno).unwrap_err(),
+        recv(&app).unwrap_err(),
         ChannelError::Parse(ParseError::BadMagic)
     );
 }
@@ -414,28 +414,28 @@ fn a_message_longer_than_any_ends_the_session() {
 #[test]
 fn fds_on_a_message_without_fds_end_the_session() {
     let (a, b) = pair();
-    let teno = teno_end(a);
+    let app = app_end(a);
     let stray = memfd(1);
-    b.send_raw(&ToTeno::PoolReset { serial: 1 }.encode(), &[stray.as_fd()])
+    b.send_raw(&ToApp::PoolReset { serial: 1 }.encode(), &[stray.as_fd()])
         .unwrap();
     assert_eq!(
-        recv(&teno).unwrap_err(),
+        recv(&app).unwrap_err(),
         ChannelError::UnexpectedFds {
             expected: 0,
             got: 1
         }
     );
     // A frame with fewer fds than planes, too.
-    b.send_raw(&ToTeno::FrameReady(frame()).encode(), &[])
+    b.send_raw(&ToApp::FrameReady(frame()).encode(), &[])
         .unwrap();
     assert_eq!(
-        recv(&teno).unwrap_err(),
+        recv(&app).unwrap_err(),
         ChannelError::UnexpectedFds {
             expected: 1,
             got: 0
         }
     );
-    // And the helper takes no fds from Teno.
+    // And the helper takes no fds from Nimbus.
     let (c, d) = pair();
     let helper = HelperEnd::new(d);
     c.send_raw(&ToHelper::Shutdown.encode(), &[stray.as_fd()])
@@ -449,7 +449,7 @@ fn fds_on_a_message_without_fds_end_the_session() {
     );
     // The helper's end refuses to attach fds to other messages.
     assert_eq!(
-        helper.send(&ToTeno::PoolReset { serial: 1 }, &[stray.as_fd()]),
+        helper.send(&ToApp::PoolReset { serial: 1 }, &[stray.as_fd()]),
         Err(ChannelError::UnexpectedFds {
             expected: 0,
             got: 1
@@ -460,15 +460,15 @@ fn fds_on_a_message_without_fds_end_the_session() {
 #[test]
 fn garbage_and_a_reflected_message_do_not_parse() {
     let (a, b) = pair();
-    let teno = teno_end(a);
+    let app = app_end(a);
     b.send_raw(b"hello", &[]).unwrap();
     assert_eq!(
-        recv(&teno).unwrap_err(),
+        recv(&app).unwrap_err(),
         ChannelError::Parse(ParseError::TooShort(5))
     );
     b.send_raw(&ToHelper::Shutdown.encode(), &[]).unwrap();
     assert_eq!(
-        recv(&teno).unwrap_err(),
+        recv(&app).unwrap_err(),
         ChannelError::Parse(ParseError::UnknownKind(5))
     );
 }
@@ -499,12 +499,12 @@ fn errors_say_what_went_wrong() {
 
 #[test]
 fn a_closed_peer_is_an_error_not_a_signal() {
-    let (teno, helper) = ends();
+    let (app, helper) = ends();
     drop(helper);
-    assert_eq!(recv(&teno).unwrap_err(), ChannelError::Closed);
+    assert_eq!(recv(&app).unwrap_err(), ChannelError::Closed);
     // MSG_NOSIGNAL: EPIPE, and this test process is still alive.
     assert_eq!(
-        teno.send(&ToHelper::Shutdown),
+        app.send(&ToHelper::Shutdown),
         Err(ChannelError::Io(rustix::io::Errno::PIPE))
     );
 }

@@ -1,14 +1,14 @@
 <!--
-SPDX-FileCopyrightText: 2026 The Teno contributors
+SPDX-FileCopyrightText: 2026 The Nimbus contributors
 SPDX-License-Identifier: GPL-3.0-or-later
 -->
 
 # Playing and streaming episodes
 
-Teno plays anime episodes in mpv, in a window of its own, and shows a
+Nimbus plays anime episodes in mpv, in a window of its own, and shows a
 **Now playing** bar at the bottom of its own window to control it. It
 plays episodes from your library folders, and streams episodes over
-BitTorrent from feeds that you add. Teno ships no feeds, suggests none
+BitTorrent from feeds that you add. Nimbus ships no feeds, suggests none
 and has no built-in sources (ADR 0004). You choose where releases come
 from, and you are responsible for having the right to watch what you
 pick.
@@ -17,10 +17,10 @@ pick.
 
 ## Install mpv
 
-Teno does not include a video player. Install mpv 0.42.0 or newer from
-your distribution. Teno looks for `mpv` on your `PATH` when it starts.
+Nimbus does not include a video player. Install mpv 0.42.0 or newer from
+your distribution. Nimbus looks for `mpv` on your `PATH` when it starts.
 If it finds none it can use, it looks again when you press **Play** or
-open **Settings → Player**, so an mpv installed while Teno is open is
+open **Settings → Player**, so an mpv installed while Nimbus is open is
 found without a restart.
 
 **Settings → Player** shows the mpv it found and its version, or why it
@@ -30,7 +30,7 @@ cannot use it:
   program with **Choose…**.
 - **too old**: the version found is older than 0.42.0.
 - **Can't be used**: the program is not mpv, other users can change it
-  or its folder, or it runs with another user's rights. Teno refuses
+  or its folder, or it runs with another user's rights. Nimbus refuses
   such a program, because it would start it with your files and your
   streams. It also shows when `mpv --version` did not answer within
   10 seconds, as on a very busy computer.
@@ -42,12 +42,12 @@ Without a usable mpv, **Play** opens a notice, **mpv is needed to play
 video**, with **Check again** and a button to the player settings. The
 notice closes by itself once mpv is found.
 
-Teno starts mpv the first time you play something, and reuses the same
+Nimbus starts mpv the first time you play something, and reuses the same
 window for the next episodes. Closing mpv's window stops playback.
 
 mpv runs in a sandbox. It can read the episode, the video, audio and
 subtitle files beside it, the system's files and your fonts. It can
-reach the display, the sound server and Teno's stream. It cannot reach
+reach the display, the sound server and Nimbus's stream. It cannot reach
 your other files, your accounts or other programs.
 
 Some changes open a new mpv window:
@@ -55,14 +55,14 @@ Some changes open a new mpv window:
 - an episode that arrived in the folder after mpv started;
 - switching between a stream and a file on disk.
 
-Screenshots go to a folder of Teno's own: the screenshot folder itself
-when it is named `Teno` (as the default is), else a `Teno` folder inside
-it. Teno makes that folder if it does not exist yet, because mpv cannot
+Screenshots go to a folder of Nimbus's own: the screenshot folder itself
+when it is named `Nimbus` (as the default is), else a `Nimbus` folder inside
+it. Nimbus makes that folder if it does not exist yet, because mpv cannot
 make it from inside the sandbox.
 
 The sandbox needs Linux 7.1 or newer, or bubblewrap (`bwrap`, already
 installed with GNOME and Flatpak) on Linux 6.12 or newer. Without
-either, Teno does not start mpv: Settings → Player shows **No sandbox** with what is needed, and
+either, Nimbus does not start mpv: Settings → Player shows **No sandbox** with what is needed, and
 **Play** opens a notice that leads there. On Ubuntu 24.04, bubblewrap
 needs the AppArmor profile `bwrap-userns-restrict` enabled first.
 
@@ -70,10 +70,10 @@ needs the AppArmor profile `bwrap-userns-restrict` enabled first.
 
 | Setting | Default | What it does |
 |---|---|---|
-| mpv | Found on `PATH` | The mpv program Teno starts |
+| mpv | Found on `PATH` | The mpv program Nimbus starts |
 | Hardware decoding | On | Lets mpv decode video on the graphics card where it knows that to be safe |
-| Use my mpv configuration | Off | Lets mpv read your own `mpv.conf` and `input.conf`. mpv scripts never run, and Teno's own safety options still apply on top of your file |
-| Screenshot folder | `~/Pictures/Teno` | Where mpv's screenshot key saves: in a `Teno` folder inside it, unless it is named `Teno` |
+| Use my mpv configuration | Off | Lets mpv read your own `mpv.conf` and `input.conf`. mpv scripts never run, and Nimbus's own safety options still apply on top of your file |
+| Screenshot folder | `~/Pictures/Nimbus` | Where mpv's screenshot key saves: in a `Nimbus` folder inside it, unless it is named `Nimbus` |
 | **Choosing releases** | | How **Play** picks a release on its own (below) |
 | Subtitles | Follows the app's language | Subtitle languages, most wanted first |
 | Quality | 1080p | The resolution preferred |
@@ -96,13 +96,13 @@ for each work.
 
 ## Play an episode on disk
 
-Teno finds episodes in your library folders and in the anime folder:
+Nimbus finds episodes in your library folders and in the anime folder:
 Matroska (`.mkv`), WebM and MP4 files whose contents really are that
 format. A folder of video files is one work, and each file one
 episode, numbered from its name. Subtitle files (`.ass`, `.ssa`,
 `.srt`, `.vtt`) and audio files (`.mka`) beside a video, under the same
 name, are added to it as extra tracks. Other files are not played.
-Teno only reads your files; it never moves, renames or deletes them.
+Nimbus only reads your files; it never moves, renames or deletes them.
 
 On the work's page, open **Episodes** and choose **Play** on an
 episode's row, or **Play episode N** or **Continue episode N** at the
@@ -113,13 +113,13 @@ top of the page.
 To stream or download episodes, first add a feed and mark it **Anime**
 in **Settings → Feeds** (see [Feeds and downloads](feeds-and-downloads.md)).
 
-On an anime's page, choose **Find episodes**. Teno searches the feeds
+On an anime's page, choose **Find episodes**. Nimbus searches the feeds
 marked Anime with the work's main title; you can pick another of its
 titles, or type an episode number to narrow the list. Results are
 grouped by the episodes they cover (one episode, a range, or a batch),
 with what you have of them already (**New**, on disk, **Watched**) and
 chips for what the release name says, such as `1080p`, `Sub ES` or
-`Dual audio`. A match Teno is not sure of is marked **Likely** or
+`Dual audio`. A match Nimbus is not sure of is marked **Likely** or
 **Ambiguous**.
 
 Every row has two actions:
@@ -146,7 +146,7 @@ check:
   match;
 - it is a regular episode (not a special, OVA or film, unless the work
   itself is one);
-- its file is a format Teno plays;
+- its file is a format Nimbus plays;
 - it has at least **Minimum seeders**;
 - it has one of your subtitle languages, if you listed any.
 
@@ -174,7 +174,7 @@ torrent see your IP address, as for any download.
 ## The stream cache
 
 An episode you play without downloading stays in the stream cache, a
-folder for Teno only (`~/.cache/teno/stream`), outside your library. It
+folder for Nimbus only (`~/.cache/nimbus/stream`), outside your library. It
 is not scanned and not shown in your library folders.
 
 - **Keep**, in the Now playing bar and on the **Downloads** screen,
@@ -183,15 +183,15 @@ is not scanned and not shown in your library folders.
 - A cached episode plays again from the cache, even offline.
 - Cached episodes seed like downloads, by the limits in **Settings →
   Network and downloads**.
-- The cache holds at most 20 GiB. When it is over that, Teno removes
+- The cache holds at most 20 GiB. When it is over that, Nimbus removes
   watched episodes first, then those played longest ago, and never the
   one playing. Removing an episode stops its seeding and deletes its
   files.
 - An episode you stopped halfway stays partly downloaded and is
   fetched only when you play it again.
 
-To change the size, close Teno and set `cap_gib` (from 1 to 4096) under
-`[stream_cache]` in `~/.config/teno/settings.toml`:
+To change the size, close Nimbus and set `cap_gib` (from 1 to 4096) under
+`[stream_cache]` in `~/.config/nimbus/settings.toml`:
 
 ```toml
 [stream_cache]
@@ -212,14 +212,14 @@ window**, and **Stop**.
   your library, the bar counts down 5 seconds (**Next: Episode N**),
   with **Play now** and **Cancel**. Turn this off with **Play the next
   episode**.
-- **Small window** shows the video at half its size. Teno never changes your
+- **Small window** shows the video at half its size. Nimbus never changes your
   compositor's settings. To keep the player in a corner, add a window
-  rule for the app id `teno-player` yourself, for example in niri's
+  rule for the app id `nimbus-player` yourself, for example in niri's
   configuration:
 
   ```kdl
   window-rule {
-      match app-id="^teno-player$"
+      match app-id="^nimbus-player$"
       open-floating true
       default-floating-position x=32 y=32 relative-to="bottom-right"
   }
@@ -239,7 +239,7 @@ conflict asks you. An episode watched from the stream cache counts on
 your list once it is in your library (**Keep**). A work that is not on
 your list syncs nothing.
 
-## What Teno never does
+## What Nimbus never does
 
 - Ship, suggest or name a feed, site or release group.
 - Play a file that is not Matroska, WebM or MP4.
