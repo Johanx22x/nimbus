@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::{Action, HOLD_LIMIT, Machine, Rect, WATCHDOG};
+use super::{Action, HOLD_LIMIT, Machine, Rect, Stack, WATCHDOG};
 
 /// Frames are numbers; odd ones never poll readable.
 #[expect(
@@ -329,4 +329,67 @@ fn the_frame_a_show_commits_is_the_one_whose_presentation_is_reported() {
     assert_eq!(m.released(1), vec![Action::Release(6)]);
     assert_eq!(m.shown_mut(1), None);
     assert_eq!(m.shown_mut(super::POOL), None);
+}
+
+#[test]
+fn a_change_of_stack_goes_with_the_geometry_in_one_hold() {
+    let (mut m, now) = showing(2);
+    let corner = Rect {
+        x: 900,
+        y: 400,
+        width: 360,
+        height: 202,
+    };
+    // Above, in the corner: one batch, in sync mode, the stacking before
+    // the position, both applied with GPUI's next commit.
+    let actions = m.place_stacked(corner, Stack::Above, now, &readable);
+    assert_eq!(
+        actions,
+        vec![
+            Action::SetSync,
+            Action::Stack(Stack::Above),
+            Action::Place(corner),
+            Action::AppliedFeedback(2)
+        ]
+    );
+    assert_eq!(m.frame(0, 4, true), vec![Action::Release(4)], "held");
+    assert_eq!(m.applied(2), vec![Action::SetDesync]);
+    // The same again is nothing; the same rect below is a change.
+    nothing(&m.place_stacked(corner, Stack::Above, now, &readable));
+    let back = m.place(corner, now, &readable);
+    assert_eq!(
+        back,
+        vec![
+            Action::SetSync,
+            Action::Stack(Stack::Below),
+            Action::Place(corner),
+            Action::AppliedFeedback(3)
+        ]
+    );
+    let stats = m.stats();
+    assert_eq!((stats.placed, stats.restacked, stats.holds), (3, 2, 2));
+}
+
+#[test]
+fn a_stack_change_rides_a_hold_and_an_unmapped_surface_needs_none() {
+    let (mut m, now) = showing(2);
+    let _ = m.place(Rect { width: 700, ..AREA }, now, &readable);
+    // During the hold: no second sync, the stacking still goes out.
+    let actions = m.place_stacked(AREA, Stack::Above, now, &readable);
+    assert_eq!(
+        actions,
+        vec![
+            Action::Stack(Stack::Above),
+            Action::Place(AREA),
+            Action::AppliedFeedback(3)
+        ]
+    );
+    // Not mapped: no hold, the stacking and the unmapping commit.
+    let mut fresh = Machine::<u32>::default();
+    let _ = fresh.begin();
+    let gone = Rect { width: 0, ..AREA };
+    assert_eq!(
+        fresh.place_stacked(gone, Stack::Above, now, &readable),
+        vec![Action::Stack(Stack::Above), Action::Hide { x: 10, y: 20 }]
+    );
 }
