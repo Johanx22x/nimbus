@@ -191,15 +191,16 @@ fn url_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b)
 }
 
-/// How `loadfile` places the file in the playlist.
+/// How `loadfile` places the file in the playlist. No mode adds the
+/// `play` flag: `append+play` needs mpv 0.42, newer than
+/// [`crate::process::MIN_VERSION`], and the older `append-play` is
+/// deprecated there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadMode {
     /// Stop what plays and play this (`replace`).
     Replace,
     /// Add it at the end (`append`).
     Append,
-    /// Add it at the end, and play it if nothing plays (`append+play`).
-    AppendPlay,
 }
 
 /// A demuxer mpv may be told to use for one file.
@@ -851,7 +852,6 @@ fn load_file(name: Value, target: &Target, mode: LoadMode, options: &FileOptions
     let mode = match mode {
         LoadMode::Replace => "replace",
         LoadMode::Append => "append",
-        LoadMode::AppendPlay => "append+play",
     };
     // `loadfile <url> <flags> <index> <options>`; -1 is "no index"
     // (mpv 0.38 and later).
