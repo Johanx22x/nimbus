@@ -196,6 +196,8 @@ pub enum Property {
     MediaTitle,
     /// `metadata`: the file's tags.
     Metadata,
+    /// `hwdec-current`: the hardware decoder in use, `no` for software.
+    HwdecCurrent,
     /// An option, read back as a scalar.
     Option(OptionName),
 }
@@ -224,6 +226,7 @@ impl Property {
             Self::ChapterList => "chapter-list",
             Self::MediaTitle => "media-title",
             Self::Metadata => "metadata",
+            Self::HwdecCurrent => "hwdec-current",
             Self::Option(name) => name.as_str(),
         }
     }
@@ -250,9 +253,21 @@ impl Property {
             Self::ChapterList => PropertyValue::Chapters(ChapterList::decode(v)?),
             Self::MediaTitle => PropertyValue::Text(clean(v.as_str()?, MAX_TEXT_BYTES)),
             Self::Metadata => PropertyValue::Metadata(Metadata::decode(v)?),
+            Self::HwdecCurrent => PropertyValue::Text(Some(hwdec_name(v.as_str()?)?)),
             Self::Option(_) => PropertyValue::Scalar(Scalar::decode(v)?),
         })
     }
+}
+
+/// A decoder name as mpv spells them (`nvdec`, `vaapi-copy`, `no`):
+/// lowercase ASCII, digits and dashes, at most 32 bytes. Anything else
+/// is refused rather than cleaned, since it is not one.
+fn hwdec_name(s: &str) -> Option<String> {
+    let ok = !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    ok.then(|| s.to_owned())
 }
 
 fn in_range(v: &Value, min: f64, max: f64) -> Option<f64> {

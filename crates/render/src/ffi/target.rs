@@ -277,7 +277,7 @@ impl RenderTarget {
     }
 
     /// A dmabuf imported as a texture and framebuffer of this context.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "readback"))]
     pub(crate) fn import(
         ctx: &Context,
         layout: BufferLayout,
@@ -393,7 +393,7 @@ impl RenderTarget {
     }
 
     /// The whole framebuffer as tightly packed RGBA8, row 0 first.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "readback"))]
     pub(crate) fn read_rgba(&self) -> Result<Vec<u8>, Error> {
         let c = &self.ctx;
         c.make_current()?;
@@ -421,6 +421,22 @@ impl RenderTarget {
         c.gl_error("glReadPixels")?;
         Ok(px)
     }
+}
+
+/// Imports `fds` as a buffer of `layout` on `context` and reads it back
+/// as tightly packed RGBA8, row 0 first: what a consumer of the frames
+/// sees, for the helper's end-to-end test. Not in the helper binary
+/// itself (the `readback` feature is for tests).
+///
+/// # Errors
+/// The import or the read fails.
+#[cfg(feature = "readback")]
+pub fn read_back(
+    context: &Context,
+    layout: BufferLayout,
+    fds: Vec<OwnedFd>,
+) -> Result<Vec<u8>, Error> {
+    RenderTarget::import(context, layout, fds)?.read_rgba()
 }
 
 impl Drop for RenderTarget {

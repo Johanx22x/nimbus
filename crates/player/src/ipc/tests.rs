@@ -755,11 +755,23 @@ fn a_loadfile_reply_carries_the_new_entry() {
 
 #[test]
 fn a_reply_without_data_to_a_get_is_unavailable() {
-    let input = "{\"request_id\":1,\"error\":\"success\"}\n";
-    let (client, event_loop) = connect(Cursor::new(input.as_bytes().to_vec()), io::sink());
-    let shared = client.clone();
+    use std::io::BufRead;
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let (client, event_loop) = connect(ours.try_clone().unwrap(), ours);
     let reader = thread::spawn(move || event_loop.run(|_| {}));
-    let got = shared.get(Property::MediaTitle, WAIT);
+    // mpv's side answers only once the request has come: a reply read
+    // before the request is sent matches nothing.
+    let mpv = thread::spawn(move || {
+        let mut request = String::new();
+        io::BufReader::new(&theirs).read_line(&mut request).unwrap();
+        assert!(request.contains("\"request_id\":1"), "{request}");
+        (&theirs)
+            .write_all(b"{\"request_id\":1,\"error\":\"success\"}\n")
+            .unwrap();
+        theirs
+    });
+    let got = client.get(Property::MediaTitle, WAIT);
+    drop(mpv.join().unwrap());
     reader.join().unwrap();
     assert!(matches!(
         got,
@@ -1090,6 +1102,40 @@ fn times_are_range_checked() {
             .map(f64::is_sign_positive),
         Some(true)
     );
+}
+
+#[test]
+fn the_decoder_name_is_one_word_of_mpvs_spelling() {
+    use PropertyValue as V;
+    let name = |s: &str| Some(V::Text(Some(s.to_owned())));
+    assert_eq!(
+        value_of(Property::HwdecCurrent, r#""nvdec""#),
+        name("nvdec")
+    );
+    assert_eq!(
+        value_of(Property::HwdecCurrent, r#""vaapi-copy""#),
+        name("vaapi-copy")
+    );
+    assert_eq!(value_of(Property::HwdecCurrent, r#""no""#), name("no"));
+    for bad in [
+        r#""""#,
+        r#""NVDEC""#,
+        r#""nv dec""#,
+        r#""nvdec\n""#,
+        r#""aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa""#,
+        "true",
+        "1",
+    ] {
+        assert_eq!(value_of(Property::HwdecCurrent, bad), None, "{bad}");
+    }
+    assert_eq!(
+        value_of(
+            Property::HwdecCurrent,
+            r#""aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa""#
+        ),
+        name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    assert_eq!(Property::HwdecCurrent.name(), "hwdec-current");
 }
 
 #[test]
@@ -1524,6 +1570,7 @@ fn every_hostile_line_as_a_reply_to_each_property_is_contained() {
         Property::ChapterList,
         Property::MediaTitle,
         Property::Metadata,
+        Property::HwdecCurrent,
         Property::Option(OptionName::new("options/vo")),
     ];
     let data = [

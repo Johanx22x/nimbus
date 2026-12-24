@@ -5,7 +5,7 @@
 //! commands, and publishing. What the state means is [`Mirror`]'s.
 
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,11 +18,14 @@ use crate::clock::WatchClock;
 use crate::contract::{
     Control, EndReason, ExternalTrack, Failure, LoadId, Location, Media, PlayerEvent, Snapshot,
 };
+use crate::frames::{FrameNotice, FrameSink, Stopper};
 use crate::ipc::{
     self, AddFlag, Command, Demuxers, Event, FileOptions, FontsDir, HrSeek, LoadMode, Property,
     PropertyValue, SeekPrecision, SeekTarget, Setting, Target, TargetError,
 };
-use crate::process::{Access, Exit, LaunchOptions, MpvBinary, MpvProcess, Notice};
+use crate::process::{
+    Access, Exit, HelperLaunch, HelperMpv, LaunchOptions, MpvBinary, MpvProcess, Notice, SpawnError,
+};
 
 /// How long a reply from mpv may take.
 const REPLY: Duration = Duration::from_secs(5);
@@ -49,8 +52,113 @@ const OBSERVED: [Property; 14] = [
     Property::MediaTitle,
 ];
 
+/// How the worker starts its player.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per player, made once and never moved"
+)]
+pub(crate) enum Launch {
+    /// mpv in its own window (M3).
+    Window {
+        binary: MpvBinary,
+        options: LaunchOptions,
+    },
+    /// The helper (M4), its frames to a new sink for each process; the
+    /// window player when the helper cannot be started.
+    Helper {
+        helper: HelperLaunch,
+        sink: Box<dyn FnMut() -> Box<dyn FrameSink> + Send>,
+        fallback: Option<(MpvBinary, LaunchOptions)>,
+    },
+}
+
+/// The process the worker drives: both speak the same IPC.
+enum Process {
+    Window(MpvProcess),
+    Helper { helper: HelperMpv, frames: Frames },
+}
+
+/// A helper's frame session thread and what it reports. Dropping it
+/// stops the thread and waits for it, whatever the helper does: a fork
+/// of the helper holding the socket open cannot keep it running (ADR
+/// 0034).
+struct Frames {
+    stop: Stopper,
+    thread: Option<thread::JoinHandle<()>>,
+    /// At most two notices a session (the format, the end), so this
+    /// channel needs no bound, and none is lost to a full inbox.
+    notices: mpsc::Receiver<FrameNotice>,
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        self.stop.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Whether the helper is tried for the next process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelperState {
+    /// It is tried.
+    Usable,
+    /// It failed in a way that may pass (a timeout, out of fds): tried
+    /// again once `at` has passed.
+    Retry { at: Instant, failures: u32 },
+    /// It failed in a way that repeats ([`SpawnError::repeats`]): the
+    /// window player for the rest of this player's life.
+    Lost,
+}
+
+/// How long the helper is left alone after `failures` failures in a
+/// row that may pass: 2, 4, 8 ... seconds, at most a minute.
+pub(super) fn backoff(failures: u32) -> Duration {
+    Duration::from_secs(1u64 << failures.clamp(1, 6)).min(Duration::from_secs(60))
+}
+
+impl Process {
+    fn client(&self) -> &ipc::Client {
+        match self {
+            Self::Window(p) => p.client(),
+            Self::Helper { helper, .. } => helper.client(),
+        }
+    }
+
+    fn exit(&self) -> Option<Exit> {
+        match self {
+            Self::Window(p) => p.exit(),
+            Self::Helper { helper, .. } => helper.exit(),
+        }
+    }
+
+    fn is_window(&self) -> bool {
+        matches!(self, Self::Window(_))
+    }
+
+    fn covers(&self, access: &Access) -> bool {
+        match self {
+            Self::Window(p) => p.covers(access),
+            Self::Helper { helper, .. } => helper.covers(access),
+        }
+    }
+
+    fn shutdown(self) -> Exit {
+        match self {
+            Self::Window(p) => p.shutdown(),
+            Self::Helper { helper, frames } => {
+                // The session first: Teno's end closes, so the helper's
+                // render thread ends and the helper exits sooner.
+                drop(frames);
+                helper.shutdown()
+            }
+        }
+    }
+}
+
 struct Running {
-    process: MpvProcess,
+    process: Process,
     generation: u64,
 }
 
@@ -63,8 +171,12 @@ struct Prefs {
 }
 
 pub(super) struct Worker {
-    binary: MpvBinary,
-    options: LaunchOptions,
+    launch: Launch,
+    /// Whether the helper is tried; the window player stands in when
+    /// it is not.
+    helper: HelperState,
+    /// The load whose decoder was reported.
+    decoder_for: Option<LoadId>,
     inbox: Receiver<Inbox>,
     notices_to: SyncSender<Inbox>,
     shared: Arc<Shared>,
@@ -78,16 +190,16 @@ pub(super) struct Worker {
 
 impl Worker {
     pub(super) fn new(
-        binary: MpvBinary,
-        options: LaunchOptions,
+        launch: Launch,
         inbox: Receiver<Inbox>,
         notices_to: SyncSender<Inbox>,
         shared: Arc<Shared>,
         events: Sender<PlayerEvent>,
     ) -> Self {
         Self {
-            binary,
-            options,
+            launch,
+            helper: HelperState::Usable,
+            decoder_for: None,
             inbox,
             notices_to,
             shared,
@@ -117,6 +229,7 @@ impl Worker {
                 Ok(item) => self.handle(item),
                 Err(RecvTimeoutError::Timeout) => self.reap_if_gone(),
             }
+            self.frame_notices();
             self.send_out();
             if self.mirror.dirty
                 && self
@@ -148,7 +261,8 @@ impl Worker {
                     }
                 }
             }
-            Inbox::Shutdown => {}
+            // Frame notices are read after every item.
+            Inbox::Frames | Inbox::Shutdown => {}
         }
     }
 
@@ -225,7 +339,11 @@ impl Worker {
     /// has already ended), and a new one started for `access`.
     fn ensure_running(&mut self, access: &Access) -> bool {
         self.reap_if_gone();
-        if let Some(running) = self.mpv.take_if(|m| !m.process.covers(access)) {
+        let retry = self.helper_due();
+        if let Some(running) = self
+            .mpv
+            .take_if(|m| !m.process.covers(access) || (retry && m.process.is_window()))
+        {
             // Its notices carry an old generation and are ignored.
             let _ = running.process.shutdown();
             self.mirror.state.running = false;
@@ -233,12 +351,11 @@ impl Worker {
         if self.mpv.is_some() {
             return true;
         }
-        let options = self.options.clone().access(access.clone());
-        let Ok((process, notices)) = MpvProcess::spawn(&self.binary, &options) else {
-            return false;
-        };
         self.generation += 1;
         let generation = self.generation;
+        let Some((process, notices)) = self.spawn(access) else {
+            return false;
+        };
         let client = process.client();
         let tickets: Result<Vec<_>, _> = OBSERVED
             .iter()
@@ -275,6 +392,130 @@ impl Worker {
         self.mirror.state.running = true;
         self.mirror.dirty = true;
         true
+    }
+
+    /// Starts the player for `access`: the helper, or the window player
+    /// in its place when the helper cannot be started.
+    fn spawn(&mut self, access: &Access) -> Option<(Process, mpsc::Receiver<Notice>)> {
+        let window = |binary: &MpvBinary, options: &LaunchOptions| {
+            let options = options.clone().access(access.clone());
+            MpvProcess::spawn(binary, &options)
+                .ok()
+                .map(|(p, n)| (Process::Window(p), n))
+        };
+        let due = self.helper_due();
+        let failed = match &mut self.launch {
+            Launch::Window { binary, options } => return window(binary, options),
+            Launch::Helper { helper, sink, .. } if due => {
+                match HelperMpv::spawn(helper, access).and_then(|(process, notices, greeted)| {
+                    let frames = frames_thread(greeted, sink(), &self.notices_to)
+                        .map_err(SpawnError::Thread)?;
+                    Ok((process, notices, frames))
+                }) {
+                    Ok((helper, notices, frames)) => {
+                        self.helper = HelperState::Usable;
+                        return Some((Process::Helper { helper, frames }, notices));
+                    }
+                    Err(e) => Some(e),
+                }
+            }
+            Launch::Helper { .. } => None,
+        };
+        if let Some(e) = failed {
+            self.helper_failed(&e);
+        }
+        let Launch::Helper { fallback, .. } = &self.launch else {
+            return None;
+        };
+        let (binary, options) = fallback.as_ref()?;
+        let started = window(binary, options);
+        if started.is_some() {
+            self.mirror
+                .emit(PlayerEvent::Output(crate::contract::VideoOutput::Window));
+        }
+        started
+    }
+
+    /// Whether the helper is to be tried for a new process.
+    fn helper_due(&self) -> bool {
+        match self.helper {
+            HelperState::Usable => matches!(self.launch, Launch::Helper { .. }),
+            HelperState::Retry { at, .. } => Instant::now() >= at,
+            HelperState::Lost => false,
+        }
+    }
+
+    /// The helper did not start: given up on for good when that will
+    /// repeat, else tried again after a backoff.
+    fn helper_failed(&mut self, e: &SpawnError) {
+        tracing::warn!(error = %e, repeats = e.repeats(), "the player helper did not start");
+        self.helper = if e.repeats() {
+            HelperState::Lost
+        } else {
+            let failures = match self.helper {
+                HelperState::Retry { failures, .. } => failures.saturating_add(1),
+                _ => 1,
+            };
+            HelperState::Retry {
+                at: Instant::now() + backoff(failures),
+                failures,
+            }
+        };
+    }
+
+    /// Reads what the running helper's frame session reported.
+    fn frame_notices(&mut self) {
+        let notices: Vec<FrameNotice> = match self.mpv.as_ref().map(|m| &m.process) {
+            Some(Process::Helper { frames, .. }) => frames.notices.try_iter().collect(),
+            _ => return,
+        };
+        for notice in notices {
+            self.frames(notice);
+        }
+    }
+
+    /// What the helper's frame session reported.
+    fn frames(&mut self, notice: FrameNotice) {
+        let Launch::Helper { helper, .. } = &self.launch else {
+            return;
+        };
+        match notice {
+            FrameNotice::Format { fourcc, modifier } => {
+                self.mirror
+                    .emit(PlayerEvent::Output(crate::contract::VideoOutput::Helper {
+                        render_node: helper.render_node().to_path_buf(),
+                        fourcc,
+                        modifier,
+                    }));
+            }
+            FrameNotice::Ended(reason) => {
+                tracing::warn!(?reason, "the player helper's frame session ended");
+                self.mirror.emit(PlayerEvent::FramesEnded { reason });
+            }
+        }
+    }
+
+    /// After the first playback start of a load in the helper, which
+    /// decoder it uses. A helper that does not answer holds the worker
+    /// up to [`REPLY`] once per load: off the UI thread, the same wait
+    /// as any command (accepted, ADR 0034).
+    fn report_decoder(&mut self) {
+        let helper = self
+            .mpv
+            .as_ref()
+            .is_some_and(|m| matches!(m.process, Process::Helper { .. }));
+        let load = self.mirror.load();
+        if !helper || load.is_none() || self.decoder_for == load {
+            return;
+        }
+        let Some(load) = load else { return };
+        self.decoder_for = Some(load);
+        let hwdec = match self.run_command(&Command::Get(Property::HwdecCurrent)) {
+            Ok(Some(PropertyValue::Text(Some(name)))) => (name != "no").then_some(name),
+            // Unknown: reported as software, the case to notice.
+            _ => None,
+        };
+        self.mirror.emit(PlayerEvent::Decoder { load, hwdec });
     }
 
     /// mpv went away on its own.
@@ -381,11 +622,15 @@ impl Worker {
     }
 
     fn event(&mut self, event: Event) {
+        let restart = matches!(event, Event::PlaybackRestart);
         if let Some((load, tracks)) = self.mirror.event(Instant::now(), event) {
             for (sub, track) in tracks {
                 self.add_track(sub, track);
             }
             self.mirror.emit(PlayerEvent::FileLoaded { load });
+        }
+        if restart {
+            self.report_decoder();
         }
     }
 
@@ -488,10 +733,151 @@ fn resolve(location: &Location) -> Result<Target, TargetError> {
     }
 }
 
+/// Starts the thread that runs a helper's frame session into `sink`.
+fn frames_thread(
+    greeted: crate::frames::Greeted,
+    mut sink: Box<dyn FrameSink>,
+    wake: &SyncSender<Inbox>,
+) -> std::io::Result<Frames> {
+    let stop = greeted.stopper();
+    let (to, notices) = mpsc::channel();
+    let wake = wake.clone();
+    let thread = thread::Builder::new()
+        .name("helper-frames".into())
+        .spawn(move || {
+            crate::frames::run(greeted, sink.as_mut(), &|notice| {
+                let _ = to.send(notice);
+                // Only a nudge: the notice itself is kept above, and the
+                // worker reads it at the latest when it next wakes.
+                let _ = wake.try_send(Inbox::Frames);
+            });
+        })?;
+    Ok(Frames {
+        stop,
+        thread: Some(thread),
+        notices,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ipc::MpvError;
+
+    /// A sink that drops what it gets.
+    struct Drop0;
+
+    impl FrameSink for Drop0 {
+        fn feedback(&self) -> frame::Feedback {
+            frame::Feedback::default()
+        }
+        fn size(&self) -> frame::Size {
+            frame::Size {
+                width: 1,
+                height: 1,
+            }
+        }
+        fn frame(
+            &mut self,
+            _: frame::ValidatedFrame<std::os::fd::OwnedFd>,
+            _: crate::frames::FrameRelease,
+        ) {
+        }
+    }
+
+    /// A frame session past the hello, and the helper's end of it.
+    fn greeted() -> (crate::frames::Greeted, frame::channel::HelperEnd) {
+        let (teno, helper) = rustix::net::socketpair(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::SEQPACKET,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let helper = frame::channel::HelperEnd::new(frame::channel::Channel::from_fd(helper));
+        helper
+            .send(
+                &frame::ToTeno::Hello {
+                    version: frame::wire::VERSION,
+                    pool_slots: 4,
+                },
+                &[],
+            )
+            .unwrap();
+        let greeted = crate::frames::greet(teno, Duration::from_secs(5)).unwrap();
+        (greeted, helper)
+    }
+
+    #[test]
+    fn dropping_a_frame_session_never_waits_on_the_helper() {
+        let (greeted, helper) = greeted();
+        let (wake, _inbox) = mpsc::sync_channel(4);
+        let frames = frames_thread(greeted, Box::new(Drop0), &wake).unwrap();
+        // The helper (or a fork of it) keeps its end open and silent.
+        let (done, dropped) = mpsc::channel();
+        thread::spawn(move || {
+            drop(frames);
+            let _ = done.send(());
+        });
+        assert!(
+            dropped.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "the drop waited on the helper"
+        );
+        drop(helper);
+    }
+
+    #[test]
+    fn a_frame_notice_is_kept_when_the_inbox_is_full() {
+        let (greeted, helper) = greeted();
+        let (wake, inbox) = mpsc::sync_channel(1);
+        wake.try_send(Inbox::Stop).unwrap();
+        let frames = frames_thread(greeted, Box::new(Drop0), &wake).unwrap();
+        drop(helper);
+        assert_eq!(
+            frames.notices.recv_timeout(Duration::from_secs(2)).unwrap(),
+            FrameNotice::Ended(crate::frames::SessionEnd::Closed)
+        );
+        // The nudge was dropped, the notice was not.
+        assert!(matches!(inbox.try_recv(), Ok(Inbox::Stop)));
+        assert!(inbox.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_backoff_doubles_up_to_a_minute() {
+        let got: Vec<u64> = (1..=8).map(|n| backoff(n).as_secs()).collect();
+        assert_eq!(got, [2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(backoff(0), backoff(1));
+        assert_eq!(backoff(u32::MAX), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn only_failures_that_repeat_lose_the_helper() {
+        use crate::frames::SessionEnd;
+        let io = || std::io::Error::from_raw_os_error(24);
+        let repeats = [
+            SpawnError::BadFolder("render node"),
+            SpawnError::Binary(crate::process::FindError::NotFound),
+            SpawnError::FlagNotApplied("ytdl"),
+            SpawnError::Frames(SessionEnd::Closed),
+            SpawnError::Frames(SessionEnd::Protocol),
+            SpawnError::Frames(SessionEnd::Helper(frame::ErrorCode::Render)),
+        ];
+        for e in &repeats {
+            assert!(e.repeats(), "{e:?}");
+        }
+        let passes = [
+            SpawnError::RunDir(io()),
+            SpawnError::Socket(io()),
+            SpawnError::Spawn(io()),
+            SpawnError::Thread(io()),
+            SpawnError::NoAnswer(ipc::Error::Timeout),
+            SpawnError::Frames(SessionEnd::NoAnswer),
+            SpawnError::Frames(SessionEnd::Channel),
+        ];
+        for e in &passes {
+            assert!(!e.repeats(), "{e:?}");
+        }
+    }
 
     #[test]
     fn ipc_errors_map_to_failures() {

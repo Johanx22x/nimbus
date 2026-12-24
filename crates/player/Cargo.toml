@@ -13,6 +13,8 @@ publish.workspace = true
 
 [dependencies]
 domain = { path = "../domain" }
+# The helper's frame protocol and the checks on its frames (ADR 0032).
+frame = { path = "../frame" }
 # The event channel: readable from async tasks on any executor and
 # from plain threads. Already in the tree (app, torrent).
 async-channel = "2.5"
@@ -25,11 +27,16 @@ getrandom = "0.3"
 landlock = "0.4.8"
 # This user's uid, for the ownership checks on the mpv binary and the
 # run folder. Already in the tree.
-rustix = { version = "1", default-features = false, features = ["process", "std"] }
+# The helper's frame socket, a `SOCK_SEQPACKET` pair, and its session
+# thread's poll and wake-up eventfd, also.
+rustix = { version = "1", default-features = false, features = ["event", "net", "process", "std"] }
 serde_json = "1"
 thiserror = "2.0.21"
+tracing = "0.1"
 
 [dev-dependencies]
+# Facts for received fds in the frame session's tests.
+frame = { path = "../frame", features = ["testing"] }
 proptest = "1.12.0"
 # A memfd in the sandbox tests, for mpv to try to reach.
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }

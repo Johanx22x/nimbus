@@ -1,0 +1,138 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The player helper (ADR 0031, ADR 0034): Teno starts it sandboxed, it
+//! runs libmpv headless on one GPU and hands every frame to Teno as
+//! dmabufs over the frame protocol (ADR 0032).
+//!
+//! It is the only program that links `render`, and so libmpv, libEGL
+//! and libgbm: the media is demuxed, decoded and rendered here, never in
+//! the process that holds the tracker token (`scripts/link-policy.sh`
+//! checks that Teno's app never depends on `render`).
+//!
+//! - **Sockets** (`fds.rs`): the JSON IPC on standard input, the frame
+//!   socket on standard output.
+//! - **Core thread** (`core.rs`, the main thread): owns the [`Mpv`] and
+//!   its events. Teno drives mpv over the IPC exactly as M3 does, with
+//!   the same flags (`args.rs`).
+//! - **Render thread** (`renderer.rs`, `session.rs`): EGL, the render
+//!   context and the pool; frames out, releases in.
+//!
+//! The helper exits when either socket closes: the IPC socket's end
+//! shuts the core down, the frame socket's end ends the render thread,
+//! and each stops the other. Its exit status says why (`Exit`). It
+//! prints the reason to standard error, which is `/dev/null` under Teno
+//! and only shows when it is run by hand.
+
+mod args;
+mod core;
+mod fds;
+mod renderer;
+mod session;
+mod wire;
+
+use std::os::fd::OwnedFd;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+
+use frame::channel::{Channel, HelperEnd};
+use render::{ConfigPolicy, Mpv, OptionSet};
+use rustix::event::{EventfdFlags, eventfd};
+
+/// The exit statuses, for Teno's logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Exit {
+    /// A socket closed or Teno asked: the normal end.
+    Done = 0,
+    /// The command line was refused.
+    Args = 2,
+    /// The sockets were not the ones expected.
+    Sockets = 3,
+    /// libmpv refused an option or did not start.
+    Mpv = 4,
+    /// The GPU could not be set up.
+    Gpu = 5,
+    /// The frame session failed.
+    Session = 6,
+    /// A thread could not start, or panicked.
+    Thread = 7,
+}
+
+fn main() -> ExitCode {
+    ExitCode::from(run() as u8)
+}
+
+fn run() -> Exit {
+    let Ok(args) = args::parse(std::env::args_os().skip(1)) else {
+        return Exit::Args;
+    };
+    let frames = match fds::take_sockets() {
+        Ok(frames) => frames,
+        Err(e) => {
+            eprintln!("helper: {e}");
+            return Exit::Sockets;
+        }
+    };
+    let Ok(options) = OptionSet::for_helper(
+        args.flags.iter().map(String::as_str),
+        &ConfigPolicy::Isolated,
+    ) else {
+        return Exit::Mpv;
+    };
+    let Ok(mut mpv) = Mpv::new(&options) else {
+        return Exit::Mpv;
+    };
+    let Ok(stop) = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK) else {
+        return Exit::Thread;
+    };
+    let Ok(stop_for_render) = stop.try_clone() else {
+        return Exit::Thread;
+    };
+    let ended = Arc::new(AtomicBool::new(false));
+    let render = {
+        let core = mpv.core();
+        let waker = mpv.waker();
+        let ended = Arc::clone(&ended);
+        let node = args.render_node.clone();
+        thread::Builder::new().name("render".into()).spawn(move || {
+            let end = renderer::run(renderer::Inputs {
+                node: &node,
+                core,
+                channel: HelperEnd::new(Channel::from_fd(frames)),
+                stop: stop_for_render,
+            });
+            ended.store(true, Ordering::Release);
+            waker.wake();
+            end
+        })
+    };
+    let Ok(render) = render else {
+        return Exit::Thread;
+    };
+    let stop_reason = core::run(&mut mpv, &ended);
+    if stop_reason == core::Stop::CoreShutdown {
+        signal(&stop);
+    }
+    // The render context is freed on its thread before the core goes.
+    let end = render.join();
+    drop(mpv);
+    match end {
+        Ok(renderer::End::Done) => Exit::Done,
+        Ok(renderer::End::Setup(e)) => {
+            eprintln!("helper: the GPU could not be set up: {e}");
+            Exit::Gpu
+        }
+        Ok(renderer::End::Session(why)) => {
+            eprintln!("helper: the frame session failed: {why}");
+            Exit::Session
+        }
+        Err(_) => Exit::Thread,
+    }
+}
+
+fn signal(stop: &OwnedFd) {
+    let _ = rustix::io::write(stop, &1u64.to_ne_bytes());
+}

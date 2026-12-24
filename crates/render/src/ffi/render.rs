@@ -42,7 +42,7 @@ use std::time::Duration;
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec};
 
 use super::egl::{Context, ContextInner};
-use super::mpv::{Handle, Mpv, mpv_error};
+use super::mpv::{Core, Handle, mpv_error};
 use super::sys::{self, Ptr};
 use super::target::RenderTarget;
 use crate::Error;
@@ -181,7 +181,7 @@ impl RenderContext {
     /// # Errors
     /// The context cannot be made current, or mpv refuses (an OpenGL it
     /// does not support, or a second render context on one core).
-    pub fn new(mpv: &Mpv, context: &Context, params: RenderParams) -> Result<Self, Error> {
+    pub fn new(mpv: &Core, context: &Context, params: RenderParams) -> Result<Self, Error> {
         context.make_current()?;
         let signal = UpdateSignal::new()?;
         let mut init = sys::mpv_opengl_init_params {

@@ -7,8 +7,8 @@
 //! helper profile, which grants one GPU and at most the sound server.
 //!
 //! As with mpv: the binary passes the same checks, the command is an
-//! argument list, the socket is its standard input, the environment is
-//! cleared, and it gets a run folder that is removed when it is done.
+//! argument list, the IPC socket is its standard input, the environment
+//! is cleared, and it gets a run folder that is removed when it is done.
 //! Unlike mpv:
 //!
 //! - **Environment**: locale and GPU driver selection only
@@ -18,13 +18,13 @@
 //!   realtime module, S5c finding 7) finds a bus there; caches
 //!   (fontconfig's, NVIDIA's shaders) go to another; `PIPEWIRE_REMOTE`
 //!   names the granted socket.
-//! - **No protocol here**: the socket is handed to the caller as it is.
-//!
-//! Not here yet: the helper must report the decoder actually in use
-//! (`hwdec-current`) at start-up, because a missing grant shows up as a
-//! silent fall back to software decoding (S5c finding 5). That check
-//! belongs in the helper binary's start-up report, and Teno should show
-//! the fall back.
+//! - **Two sockets** (ADR 0034): the JSON IPC, a stream socket, on its
+//!   standard input, which libmpv reads as `input-ipc-client=fd://0` as
+//!   M3's mpv does; and the frame socket, a `SOCK_SEQPACKET` (ADR 0032),
+//!   on its standard output. Both are standard streams because those are
+//!   the descriptors `std` hands a child without `unsafe` code.
+//! - **No protocol here**: the sockets are handed to the caller as they
+//!   are (`HelperMpv` speaks both).
 
 use std::ffi::OsString;
 use std::io;
@@ -32,10 +32,10 @@ use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Arc;
 
 use super::binary::check_binary;
 use super::run_dir::RunDir;
@@ -105,6 +105,11 @@ impl HelperOptions {
         self
     }
 
+    /// What the helper is granted.
+    pub(crate) fn grants(&self) -> &HelperGrants {
+        &self.grants
+    }
+
     /// The helper's arguments.
     #[must_use]
     pub fn args(mut self, args: impl IntoIterator<Item = impl Into<OsString>>) -> Self {
@@ -117,7 +122,10 @@ impl HelperOptions {
 /// [`HelperProcess::shutdown`] does.
 pub struct HelperProcess {
     socket: UnixStream,
-    reaper: Reaper,
+    frames: Option<OwnedFd>,
+    /// What the sandbox grants; `None` without one.
+    granted: Option<sandbox::Granted>,
+    reaper: Arc<Reaper>,
     pid: u32,
     // Released after the process is gone (bubblewrap dies with it).
     holder: Option<sandbox::Holder>,
@@ -142,6 +150,17 @@ impl HelperProcess {
     /// [`SpawnError`]; [`SpawnError::Binary`] when `program` fails its
     /// checks.
     pub fn spawn(program: &Path, options: &HelperOptions) -> Result<Self, SpawnError> {
+        Self::spawn_with(program, options, |_| options.args.clone())
+    }
+
+    /// [`HelperProcess::spawn`] with the arguments made from the run
+    /// folder (mpv's flags name folders in it), in place of
+    /// [`HelperOptions::args`].
+    pub(crate) fn spawn_with(
+        program: &Path,
+        options: &HelperOptions,
+        args: impl FnOnce(&RunDir) -> Vec<OsString>,
+    ) -> Result<Self, SpawnError> {
         let program = std::fs::canonicalize(program)
             .map_err(|_| SpawnError::Binary(super::FindError::NotFound))?;
         check_binary(&program).map_err(SpawnError::Binary)?;
@@ -157,23 +176,34 @@ impl HelperProcess {
             .flatten();
         let environment = environment(&options.environment, &dirs, sound.as_deref());
 
+        let args = args(&run_dir);
         let (ours, theirs) = UnixStream::pair().map_err(SpawnError::Socket)?;
+        let (frames, their_frames) = rustix::net::socketpair(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::SEQPACKET,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .map_err(|e| SpawnError::Socket(e.into()))?;
         let mut command = match &mechanism {
             Some(Mechanism::Bubblewrap(bwrap)) => Process::new(bwrap),
             _ => Process::new(&program),
         };
+        // A process group of its own, killed with it: a fork it makes
+        // cannot keep the frame socket open after it (ADR 0034).
         command
+            .process_group(0)
             .env_clear()
             .envs(environment)
             .current_dir(run_dir.path())
             .stdin(Stdio::from(OwnedFd::from(theirs)))
-            .stdout(Stdio::null())
+            .stdout(Stdio::from(their_frames))
             .stderr(Stdio::null());
         let spawned = match &mechanism {
             None => {
-                let spawned = command.args(&options.args).spawn();
+                let spawned = command.args(&args).spawn();
                 drop(command);
-                spawned.map(|c| (c, None))
+                (None, spawned.map(|c| (c, None)))
             }
             Some(mechanism) => {
                 let granted = sandbox::Granted::new(session.clone(), &options.access);
@@ -197,31 +227,46 @@ impl HelperProcess {
                     }
                     Mechanism::Landlock => sandbox::Domain::Full,
                 };
-                command.args(&options.args);
-                sandbox::spawn(command, rules, domain)
+                command.args(&args);
+                (Some(granted), sandbox::spawn(command, rules, domain))
             }
         };
+        let (granted, spawned) = spawned;
         let (child, holder) = spawned.map_err(SpawnError::Spawn)?;
         let pid = child.id();
         let _ = no_core_dumps(pid);
         Ok(Self {
             socket: ours,
-            reaper: Reaper {
-                child: Mutex::new(child),
-                exit: OnceLock::new(),
-                killed: AtomicBool::new(false),
-                wrapped: matches!(mechanism, Some(Mechanism::Bubblewrap(_))),
-            },
+            frames: Some(frames),
+            granted,
+            reaper: Arc::new(Reaper::new(
+                child,
+                matches!(mechanism, Some(Mechanism::Bubblewrap(_))),
+                true,
+            )),
             pid,
             holder,
             run_dir: Some(run_dir),
         })
     }
 
-    /// Teno's end of the helper's socket.
+    /// Teno's end of the helper's IPC socket (its standard input).
     #[must_use]
     pub fn socket(&self) -> &UnixStream {
         &self.socket
+    }
+
+    /// Teno's end of the frame socket (the helper's standard output), a
+    /// close-on-exec `SOCK_SEQPACKET`; `None` once taken.
+    pub fn take_frames(&mut self) -> Option<OwnedFd> {
+        self.frames.take()
+    }
+
+    /// Whether the sandbox it runs in already grants what `access`
+    /// needs; always without a sandbox.
+    #[must_use]
+    pub(crate) fn covers(&self, access: &Access) -> bool {
+        self.granted.as_ref().is_none_or(|g| g.covers(access))
     }
 
     /// The process id, for diagnostics only.
@@ -249,8 +294,16 @@ impl HelperProcess {
         self.stop()
     }
 
-    fn stop(&mut self) -> Exit {
+    /// The process's reaper, for a thread that waits on its end.
+    pub(crate) fn reaper(&self) -> Arc<Reaper> {
+        Arc::clone(&self.reaper)
+    }
+
+    pub(crate) fn stop(&mut self) -> Exit {
+        // Either socket's end stops the helper; the frame socket may be
+        // with its reader thread, so the IPC socket is the one closed.
         let _ = self.socket.shutdown(Shutdown::Both);
+        self.frames = None;
         let exit = self.reaper.reap(QUIT_GRACE);
         self.holder = None;
         self.run_dir = None;

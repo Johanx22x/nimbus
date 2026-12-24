@@ -16,6 +16,12 @@
 mod mirror;
 mod worker;
 
+/// The worker's backoff after `failures` helper starts that may pass.
+#[cfg(test)]
+pub(crate) fn backoff_for_tests(failures: u32) -> Duration {
+    worker::backoff(failures)
+}
+
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
@@ -26,7 +32,8 @@ use std::time::Duration;
 use async_channel::Receiver;
 
 use crate::contract::{Control, LoadId, Media, Player, PlayerError, PlayerEvent, Snapshot};
-use crate::process::{LaunchOptions, MpvBinary, Notice};
+use crate::frames::FrameSink;
+use crate::process::{HelperLaunch, LaunchOptions, MpvBinary, Notice};
 
 /// The state is published at most this often: four times a second.
 pub const PUBLISH_EVERY: Duration = Duration::from_millis(250);
@@ -46,6 +53,9 @@ enum Inbox {
     Quit,
     /// A notice from the process of this generation.
     Notice(u64, Notice),
+    /// The running helper's frame session has a notice (only a nudge:
+    /// the notices themselves are kept with the process).
+    Frames,
     Shutdown,
 }
 
@@ -80,6 +90,10 @@ impl MpvPlayer {
     ///
     /// When the worker thread cannot be started.
     pub fn new(binary: MpvBinary, options: LaunchOptions) -> io::Result<Self> {
+        Self::start(worker::Launch::Window { binary, options })
+    }
+
+    fn start(launch: worker::Launch) -> io::Result<Self> {
         let (inbox, rx) = sync_channel(INBOX);
         let (events_tx, events) = async_channel::bounded(EVENTS);
         let shared = Arc::new(Shared {
@@ -87,14 +101,7 @@ impl MpvPlayer {
             dropped: AtomicU64::new(0),
             closing: AtomicBool::new(false),
         });
-        let worker = worker::Worker::new(
-            binary,
-            options,
-            rx,
-            inbox.clone(),
-            shared.clone(),
-            events_tx,
-        );
+        let worker = worker::Worker::new(launch, rx, inbox.clone(), shared.clone(), events_tx);
         let handle = thread::Builder::new()
             .name("mpv-player".into())
             .spawn(move || worker.run())?;
@@ -179,5 +186,78 @@ impl Player for MpvPlayer {
 
     fn events(&self) -> Receiver<PlayerEvent> {
         self.events.clone()
+    }
+}
+
+/// The [`Player`] on the player helper (M4, ADR 0034): the same worker
+/// and JSON IPC as [`MpvPlayer`], with the helper in place of mpv's
+/// window. Its frames go to a [`FrameSink`], a new one for each helper
+/// process. When the helper cannot be started, the window player is
+/// started in its place, and stays for this player's life; the change
+/// comes as [`PlayerEvent::Output`].
+pub struct HelperPlayer(MpvPlayer);
+
+impl std::fmt::Debug for HelperPlayer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HelperPlayer").finish_non_exhaustive()
+    }
+}
+
+impl HelperPlayer {
+    /// A player on the helper `helper`, whose frames go to the sinks
+    /// `sink` makes; `fallback` is the window player to start when the
+    /// helper cannot be (`None`: the load fails instead). Only the
+    /// worker thread starts now.
+    ///
+    /// # Errors
+    /// When the worker thread cannot be started.
+    pub fn new(
+        helper: HelperLaunch,
+        sink: impl FnMut() -> Box<dyn FrameSink> + Send + 'static,
+        fallback: Option<(MpvBinary, LaunchOptions)>,
+    ) -> io::Result<Self> {
+        MpvPlayer::start(worker::Launch::Helper {
+            helper,
+            sink: Box::new(sink),
+            fallback,
+        })
+        .map(Self)
+    }
+
+    /// Events dropped because the consumer did not keep up.
+    #[must_use]
+    pub fn dropped_events(&self) -> u64 {
+        self.0.dropped_events()
+    }
+
+    /// As [`MpvPlayer::shutdown`].
+    pub fn shutdown(self) {
+        self.0.shutdown();
+    }
+}
+
+impl Player for HelperPlayer {
+    fn open(&self, media: Media) -> Result<LoadId, PlayerError> {
+        self.0.open(media)
+    }
+
+    fn control(&self, control: Control) -> Result<(), PlayerError> {
+        self.0.control(control)
+    }
+
+    fn stop(&self) -> Result<(), PlayerError> {
+        self.0.stop()
+    }
+
+    fn quit(&self) -> Result<(), PlayerError> {
+        self.0.quit()
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        self.0.snapshot()
+    }
+
+    fn events(&self) -> Receiver<PlayerEvent> {
+        self.0.events()
     }
 }
