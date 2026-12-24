@@ -32,6 +32,8 @@ pub const PAGE: u32 = 0x0033_6699;
 pub const BAR_COLOUR: u32 = 0x0066_3399;
 /// The bar's height, logical px, in the mini player's layout.
 pub const BAR: f32 = 80.0;
+/// The overlay over the box.
+pub const OVERLAY: u32 = 0x0000_8040;
 
 /// What the script thread and the window share.
 #[derive(Default)]
@@ -54,6 +56,8 @@ pub struct Shared {
     pub placement: Mutex<Option<Placement>>,
     /// The box's expand action ran (a click on the video).
     pub clicked: AtomicBool,
+    /// An overlay, as the palette, over the box's top left corner.
+    pub overlay: AtomicBool,
 }
 
 impl Shared {
@@ -122,6 +126,27 @@ impl Render for View {
             // As the app's root: the window opaque, the page in all its
             // room, the box floating over it, and the bar.
             window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+            app::ui::mini_player::new_frame(cx);
+            // Over the box's top left corner, as the palette or a menu,
+            // and drawn after it: it says so as it is laid out.
+            let overlay = self.shared.overlay.load(Ordering::SeqCst).then(|| {
+                // In the column, which starts after the panel.
+                let left = f32::from(viewport.width) - panel - at.margin - at.width - 60.0;
+                let top = f32::from(viewport.height)
+                    - BAR
+                    - at.margin
+                    - app::ui::mini_player::CONTROLS
+                    - at.height
+                    - 60.0;
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(160.0))
+                    .h(px(120.0))
+                    .bg(rgb(OVERLAY))
+                    .child(app::ui::mini_player::over_video())
+            });
             div()
                 .flex_1()
                 .h_full()
@@ -136,6 +161,7 @@ impl Render for View {
                         .child(card(at, self.surface.clone(), false, actions, cx)),
                 )
                 .child(div().h(px(BAR)).flex_none().bg(rgb(BAR_COLOUR)))
+                .children(overlay)
         } else {
             window.set_background_appearance(WindowBackgroundAppearance::Transparent);
             div()

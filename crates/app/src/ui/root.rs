@@ -1805,6 +1805,7 @@ impl AppRoot {
 
 impl Render for AppRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::mini_player::new_frame(cx);
         self.move_focus(window, cx);
         let theme = Theme::get(cx).clone();
         if Prefs::settings(cx).first_run.is_some() {

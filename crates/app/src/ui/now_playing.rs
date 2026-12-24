@@ -153,6 +153,7 @@ impl NowPlayingBar {
                 cx,
             )
             .compact()
+            .over_video()
         });
         let subtitles = cx.new(|cx| {
             Select::new(
@@ -163,6 +164,7 @@ impl NowPlayingBar {
                 cx,
             )
             .compact()
+            .over_video()
         });
         let subscriptions = vec![
             cx.observe(&services, |this, _, cx| {

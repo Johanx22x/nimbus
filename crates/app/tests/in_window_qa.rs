@@ -2020,6 +2020,42 @@ fn check_box(shared: &Shared, c: &support::Capture) -> Result<(), String> {
     Ok(())
 }
 
+/// An overlay over the box: none of the video anywhere, the overlay drawn
+/// over the box's corner, and the rest of the box GPUI's black.
+fn check_overlaid(shared: &Shared, c: &support::Capture) -> Result<(), String> {
+    let (x0, y0, x1, y1) = mini_box(shared)?;
+    for (v, colour) in VIDEO.iter().enumerate() {
+        let n = support::count(c, *colour);
+        if n > 0 {
+            return Err(format!(
+                "{n} pixels of the video's colour {v} under the overlay"
+            ));
+        }
+    }
+    let scale = shared.scale();
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let px = |v: f32| (v * scale).round() as usize;
+    // The overlay reaches 100 px into the box from its top left corner;
+    // the box's bottom right is its black card.
+    let (inside, card) = (
+        (x0 + px(20.0), y0 + px(20.0)),
+        (x1 - px(10.0), y1 - px(10.0)),
+    );
+    if !like(pixel(c, inside.0, inside.1), rgb(support::OVERLAY)) {
+        return Err(format!(
+            "the overlay over the box at {inside:?} is {:?}",
+            pixel(c, inside.0, inside.1)
+        ));
+    }
+    if !like(pixel(c, card.0, card.1), [0, 0, 0]) {
+        return Err(format!(
+            "the box's card at {card:?} is {:?}",
+            pixel(c, card.0, card.1)
+        ));
+    }
+    Ok(())
+}
+
 /// The full view, as before the box: the video at the area's size and
 /// none of the page.
 fn check_full(shared: &Shared, c: &support::Capture) -> Result<(), String> {
@@ -2247,6 +2283,16 @@ fn qa_mini_player_floats_resizes_and_expands() {
         }
         held(&surface, before, 14)?;
         settles(shared, "in the box after the flips", check_box)?;
+
+        // An overlay over the box's corner, as the palette: the video goes,
+        // the overlay draws over the box's black card, and the video comes
+        // back when it closes.
+        let before = surface.stats();
+        shared.overlay.store(true, Ordering::SeqCst);
+        settles(shared, "under an overlay", check_overlaid)?;
+        shared.overlay.store(false, Ordering::SeqCst);
+        settles(shared, "the overlay closed", check_box)?;
+        held(&surface, before, 0)?;
 
         // The panel beside it grows and shrinks: the box keeps its corner
         // and its size.

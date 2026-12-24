@@ -318,7 +318,9 @@ impl Render for TextTip {
             .bg(theme.colors.surface)
             .text_size(theme.text.small)
             .text_color(theme.colors.text)
+            .relative()
             .child(self.0.clone())
+            .child(super::mini_player::over_video())
     }
 }
 
