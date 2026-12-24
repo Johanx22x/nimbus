@@ -1880,7 +1880,7 @@ impl Render for AppRoot {
 impl AppRoot {
     /// The screen, or the video area while a file plays in the window,
     /// and whether it is the video area. The window is transparent only
-    /// then.
+    /// while a frame shows there (ADR 0035).
     fn screen_or_video(
         &mut self,
         window: &mut Window,
@@ -1889,7 +1889,11 @@ impl AppRoot {
         let video = self.video(cx);
         let in_window = video.is_some();
         self.video_hole.clear();
-        window.set_background_appearance(if in_window {
+        if !in_window && let Some(surface) = Self::surface(cx) {
+            super::video_area::not_drawn(&surface, window.scale_factor());
+        }
+        let showing = video.as_ref().is_some_and(video::VideoSurface::showing);
+        window.set_background_appearance(if showing {
             gpui::WindowBackgroundAppearance::Transparent
         } else {
             gpui::WindowBackgroundAppearance::Opaque
@@ -1935,13 +1939,19 @@ impl AppRoot {
 
     /// The subsurface the video area shows, while a file plays in the
     /// window: a helper session is on and a file is loaded.
+    /// The window's video subsurface, if it has one.
+    fn surface(cx: &App) -> Option<video::VideoSurface> {
+        Some(
+            cx.try_global::<crate::in_window::InWindowGlobal>()?
+                .0
+                .as_ref()?
+                .surface
+                .clone(),
+        )
+    }
+
     fn video(&self, cx: &App) -> Option<video::VideoSurface> {
-        let surface = cx
-            .try_global::<crate::in_window::InWindowGlobal>()?
-            .0
-            .as_ref()?
-            .surface
-            .clone();
+        let surface = Self::surface(cx)?;
         let loaded = self
             .services
             .read(cx)

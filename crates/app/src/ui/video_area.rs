@@ -8,10 +8,15 @@
 //! centred in it (`video::fit`). Once a frame is on the subsurface, that
 //! rectangle is a hole: nothing of GPUI's is painted there, the root's
 //! background included ([`Hole`]), and the window is transparent, so
-//! the subsurface below shows through. Until then it is black too.
+//! the subsurface below shows through. Until then it is black too, and
+//! the window opaque. GPUI draws again when a frame starts or stops
+//! showing (`crate::in_window::keep_in_step`), so the area needs no
+//! animation frames.
 //!
 //! Each frame the area is drawn, it tells the subsurface where it is
 //! (`place`) and that GPUI is drawing (`painted`, the watchdog's clock).
+//! When a session is on but the area is not drawn, the root hides the
+//! subsurface ([`not_drawn`]).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -49,11 +54,6 @@ pub fn video_area(surface: video::VideoSurface, hole: Hole) -> impl IntoElement 
             surface.painted();
             surface.place(fitted, window.scale_factor());
             let showing = surface.showing();
-            if !showing {
-                // The first frame comes from another thread: look again
-                // next frame.
-                window.request_animation_frame();
-            }
             let fitted = to_bounds(fitted);
             hole.set((showing && fitted.size.width > px(0.0)).then_some(fitted));
             showing.then_some(fitted)
@@ -63,6 +63,14 @@ pub fn video_area(surface: video::VideoSurface, hole: Hole) -> impl IntoElement 
         },
     )
     .size_full()
+}
+
+/// A session is on but no area is drawn this frame: the subsurface is
+/// unmapped, so no video shows over a screen that is not the player's.
+pub fn not_drawn(surface: &video::VideoSurface, scale: f32) {
+    if surface.live() {
+        surface.place(video::Rect::default(), scale);
+    }
 }
 
 /// Paints `bounds` in `colour`, all but `hole`.
@@ -136,7 +144,29 @@ fn to_bounds(rect: video::Rect) -> Bounds<Pixels> {
 mod tests {
     use gpui::{Bounds, point, px, size};
 
-    use super::{around, whole_pixels};
+    use super::{around, not_drawn, whole_pixels};
+
+    #[test]
+    fn a_live_session_not_drawn_is_hidden() {
+        let surface = video::VideoSurface::without_wayland();
+        not_drawn(&surface, 1.0);
+        assert_eq!(surface.stats().placed, 0, "no session: nothing to hide");
+        let _sink = surface.sink();
+        surface.place(
+            video::Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 360,
+            },
+            1.0,
+        );
+        assert_eq!(surface.stats().placed, 1);
+        not_drawn(&surface, 1.0);
+        assert_eq!(surface.stats().placed, 2, "hidden");
+        not_drawn(&surface, 1.0);
+        assert_eq!(surface.stats().placed, 2, "already hidden");
+    }
 
     fn b(x: f32, y: f32, w: f32, h: f32) -> Bounds<gpui::Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))

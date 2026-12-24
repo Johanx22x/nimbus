@@ -30,12 +30,12 @@ use player::process::HelperKill;
 use player::{FrameRelease, FrameSink, is_readable};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer::{self, WlBuffer},
+    wl_callback::{self, WlCallback},
     wl_compositor::WlCompositor,
     wl_region::WlRegion,
-    wl_registry::WlRegistry,
+    wl_registry::{self, WlRegistry},
     wl_subcompositor::WlSubcompositor,
     wl_subsurface::WlSubsurface,
     wl_surface::WlSurface,
@@ -111,19 +111,212 @@ struct Ctl {
     kill: Option<HelperKill>,
     /// The size for the next session's buffers.
     size: Size,
+    /// `mapped` and `live` as GPUI was last told ([`VideoSurface::changes`]).
+    told: (bool, bool),
+    changed: async_channel::Sender<()>,
 }
 
-struct Inner {
+pub(crate) struct Inner {
     ctl: Mutex<Ctl>,
     feedback: Feedback,
     render_node: PathBuf,
     stop: AtomicBool,
+    /// The event thread has ended.
+    stopped: AtomicBool,
+    /// Shut down: by [`VideoSurface::shutdown`] or the panic hook.
+    shut_down: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
+    changes: async_channel::Receiver<()>,
 }
 
 impl Inner {
+    fn new(wl: Option<Wl>, feedback: Feedback, render_node: PathBuf) -> Arc<Self> {
+        let (tell, told) = async_channel::bounded(1);
+        Arc::new(Self {
+            ctl: Mutex::new(Ctl {
+                machine: Machine::default(),
+                wl,
+                session: 0,
+                kill: None,
+                size: buffer_size(1280),
+                told: (false, false),
+                changed: tell,
+            }),
+            feedback,
+            render_node,
+            stop: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            shut_down: AtomicBool::new(false),
+            thread: Mutex::new(None),
+            changes: told,
+        })
+    }
+
     fn lock(&self) -> MutexGuard<'_, Ctl> {
         self.ctl.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Joins the event thread and drops every Wayland object and the
+    /// connection, as [`VideoSurface::shutdown`] says.
+    fn shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let thread = inner_thread(self).take();
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+        let mut ctl = self.lock();
+        let actions = ctl.machine.end();
+        run(&mut ctl, actions);
+        ctl.kill = None;
+        if let Some(wl) = ctl.wl.take() {
+            wl.destroy();
+        }
+        // Under the lock: no sink starts a session after this.
+        self.shut_down.store(true, Ordering::SeqCst);
+    }
+
+    /// The panic hook's shutdown, on the thread that panicked, which may
+    /// hold the lock: nothing here may wait for long. The event thread
+    /// stops within a tick unless it waits for that lock, and the
+    /// Wayland objects go only if the lock can be had.
+    pub(crate) fn shutdown_in_panic(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let until = Instant::now() + PANIC_WAIT;
+        while !self.stopped.load(Ordering::SeqCst) && inner_thread_running(self) {
+            if Instant::now() >= until {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        loop {
+            let locked = match self.ctl.try_lock() {
+                Ok(ctl) => Some(ctl),
+                Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            if let Some(mut ctl) = locked {
+                let _ = ctl.machine.end();
+                ctl.kill = None;
+                if let Some(wl) = ctl.wl.take() {
+                    wl.destroy();
+                }
+                self.shut_down.store(true, Ordering::SeqCst);
+                return;
+            }
+            if Instant::now() >= until {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// The globals the subsurface needs.
+struct Globals {
+    compositor: WlCompositor,
+    subcompositor: WlSubcompositor,
+    viewporter: WpViewporter,
+    presentation: WpPresentation,
+    dmabuf: ZwpLinuxDmabufV1,
+}
+
+impl Globals {
+    /// Binds them all, or none: each is checked before any is bound.
+    fn bind(
+        globals: &[(u32, String, u32)],
+        registry: &WlRegistry,
+        qh: &QueueHandle<State>,
+    ) -> Result<Self, AttachError> {
+        let find = |interface: &'static str, low: u32, high: u32, missing: &'static str| {
+            globals
+                .iter()
+                .find(|g| g.1 == interface && g.2 >= low)
+                .map(|g| (g.0, g.2.min(high)))
+                .ok_or(AttachError::Missing(missing))
+        };
+        let compositor = find("wl_compositor", 4, 6, "wl_compositor")?;
+        let subcompositor = find("wl_subcompositor", 1, 1, "wl_subcompositor")?;
+        let viewporter = find("wp_viewporter", 1, 1, "wp_viewporter")?;
+        let presentation = find("wp_presentation", 1, 2, "wp_presentation")?;
+        // Version 4 at least: per-surface feedback (ADR 0032).
+        let dmabuf = find("zwp_linux_dmabuf_v1", 4, 5, "zwp_linux_dmabuf_v1 version 4")?;
+        Ok(Self {
+            compositor: registry.bind(compositor.0, compositor.1, qh, ()),
+            subcompositor: registry.bind(subcompositor.0, subcompositor.1, qh, ()),
+            viewporter: registry.bind(viewporter.0, viewporter.1, qh, ()),
+            presentation: registry.bind(presentation.0, presentation.1, qh, ()),
+            dmabuf: registry.bind(dmabuf.0, dmabuf.1, qh, ()),
+        })
+    }
+}
+
+/// The longest the panic hook waits for the event thread and the lock.
+const PANIC_WAIT: Duration = Duration::from_millis(500);
+
+fn inner_thread(inner: &Inner) -> MutexGuard<'_, Option<JoinHandle<()>>> {
+    inner.thread.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether an event thread was started (and so `stopped` will be set).
+fn inner_thread_running(inner: &Inner) -> bool {
+    inner
+        .thread
+        .try_lock()
+        .map_or(true, |t| t.as_ref().is_some_and(|t| !t.is_finished()))
+}
+
+impl Wl {
+    /// Destroys every object made on GPUI's display and flushes; the
+    /// connection goes when this is dropped.
+    fn destroy(self) {
+        for buffer in self.buffers.iter().flatten() {
+            buffer.destroy();
+        }
+        self.viewport.destroy();
+        self.subsurface.destroy();
+        self.surface.destroy();
+        self.dmabuf.destroy();
+        let _ = self.conn.flush();
+    }
+}
+
+/// One round trip, waiting no later than `deadline`: a compositor that
+/// does not answer cannot hold GPUI's thread.
+fn bounded_roundtrip(
+    conn: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    deadline: Instant,
+) -> Result<(), AttachError> {
+    let done = Arc::new(AtomicBool::new(false));
+    let _callback = conn.display().sync(&queue.handle(), Arc::clone(&done));
+    loop {
+        queue
+            .dispatch_pending(state)
+            .map_err(|_| AttachError::Connection)?;
+        if done.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        queue.flush().map_err(|_| AttachError::Connection)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(AttachError::Timeout);
+        }
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        let fd = guard.connection_fd();
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        let wait = Timespec {
+            tv_sec: 0,
+            tv_nsec: i64::from(left.min(Duration::from_millis(50)).subsec_nanos()),
+        };
+        match poll(&mut fds, Some(&wait)) {
+            Ok(n) if n > 0 => {
+                guard.read().map_err(|_| AttachError::Connection)?;
+            }
+            _ => drop(guard),
+        }
     }
 }
 
@@ -156,6 +349,8 @@ struct Collect {
 struct State {
     inner: Option<Arc<Inner>>,
     collect: Collect,
+    /// The registry's globals: name, interface, version.
+    globals: Vec<(u32, String, u32)>,
 }
 
 impl VideoSurface {
@@ -174,26 +369,23 @@ impl VideoSurface {
     pub fn attach<W: HasWindowHandle + HasDisplayHandle>(window: &W) -> Result<Self, AttachError> {
         let foreign = crate::ffi::borrow(window)?;
         let conn = foreign.conn;
-        let (globals, mut queue) =
-            registry_queue_init::<State>(&conn).map_err(|_| AttachError::Connection)?;
+        let mut queue = conn.new_event_queue::<State>();
         let qh = queue.handle();
-        let missing = |name: &'static str| move |_| AttachError::Missing(name);
-        let compositor: WlCompositor = globals
-            .bind(&qh, 4..=6, ())
-            .map_err(missing("wl_compositor"))?;
-        let subcompositor: WlSubcompositor = globals
-            .bind(&qh, 1..=1, ())
-            .map_err(missing("wl_subcompositor"))?;
-        let viewporter: WpViewporter = globals
-            .bind(&qh, 1..=1, ())
-            .map_err(missing("wp_viewporter"))?;
-        let presentation: WpPresentation = globals
-            .bind(&qh, 1..=2, ())
-            .map_err(missing("wp_presentation"))?;
-        // Version 4 at least: per-surface feedback (ADR 0032).
-        let dmabuf: ZwpLinuxDmabufV1 = globals
-            .bind(&qh, 4..=5, ())
-            .map_err(missing("zwp_linux_dmabuf_v1 version 4"))?;
+        let mut state = State {
+            inner: None,
+            collect: Collect::default(),
+            globals: Vec::new(),
+        };
+        let registry = conn.display().get_registry(&qh, ());
+        let deadline = Instant::now() + FEEDBACK_WAIT;
+        bounded_roundtrip(&conn, &mut queue, &mut state, deadline)?;
+        let Globals {
+            compositor,
+            subcompositor,
+            viewporter,
+            presentation,
+            dmabuf,
+        } = Globals::bind(&state.globals, &registry, &qh)?;
         let parent = foreign.parent;
         let surface = compositor.create_surface(&qh, ());
         let empty = compositor.create_region(&qh, ());
@@ -206,29 +398,6 @@ impl VideoSurface {
         let feedback_object = dmabuf.get_surface_feedback(&surface, &qh, ());
         subcompositor.destroy();
         viewporter.destroy();
-
-        let mut state = State {
-            inner: None,
-            collect: Collect::default(),
-        };
-        let deadline = Instant::now() + FEEDBACK_WAIT;
-        while !state.collect.done {
-            if Instant::now() > deadline {
-                return Err(AttachError::NoFeedback);
-            }
-            queue
-                .roundtrip(&mut state)
-                .map_err(|_| AttachError::Connection)?;
-        }
-        feedback_object.destroy();
-        let main_device = state.collect.main;
-        let feedback = Feedback {
-            interface_version: dmabuf.version(),
-            main_device,
-            main_exporter: frame::channel::main_exporter(main_device),
-            tranches: std::mem::take(&mut state.collect.tranches),
-        };
-        let render_node = render_node(main_device).ok_or(AttachError::NotARenderNode)?;
         let wl = Wl {
             conn: conn.clone(),
             qh,
@@ -242,27 +411,54 @@ impl VideoSurface {
             buffers: Default::default(),
             pool: 0,
         };
-        let inner = Arc::new(Inner {
-            ctl: Mutex::new(Ctl {
-                machine: Machine::default(),
-                wl: Some(wl),
-                session: 0,
-                kill: None,
-                size: buffer_size(1280),
-            }),
-            feedback,
-            render_node,
-            stop: AtomicBool::new(false),
-            thread: Mutex::new(None),
-        });
+        // Every error from here on destroys what was made on GPUI's
+        // surface, so that a failed attach leaves nothing behind.
+        let fail = |wl: Wl, e: AttachError| {
+            feedback_object.destroy();
+            wl.destroy();
+            e
+        };
+        let mut collected = false;
+        while !collected {
+            if let Err(e) = bounded_roundtrip(&conn, &mut queue, &mut state, deadline) {
+                return Err(fail(wl, e));
+            }
+            collected = state.collect.done;
+            if !collected && Instant::now() >= deadline {
+                return Err(fail(wl, AttachError::NoFeedback));
+            }
+        }
+        let main_device = state.collect.main;
+        let Some(render_node) = render_node(Path::new("/sys"), main_device) else {
+            return Err(fail(wl, AttachError::NotARenderNode));
+        };
+        feedback_object.destroy();
+        // The registry has no destructor request; it goes with the
+        // connection.
+        drop(registry);
+        let feedback = Feedback {
+            interface_version: wl.dmabuf.version(),
+            main_device,
+            main_exporter: frame::channel::main_exporter(main_device),
+            tranches: std::mem::take(&mut state.collect.tranches),
+        };
+        let inner = Inner::new(Some(wl), feedback, render_node);
         state.inner = Some(Arc::clone(&inner));
         let _ = conn.flush();
         drop(conn);
         let thread = std::thread::Builder::new()
             .name("video-events".into())
-            .spawn(move || events(queue, state))
-            .map_err(AttachError::Thread)?;
-        *inner.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread);
+            .spawn(move || events(queue, state));
+        let thread = match thread {
+            Ok(thread) => thread,
+            Err(e) => {
+                let surface = Self { inner };
+                surface.shutdown();
+                return Err(AttachError::Thread(e));
+            }
+        };
+        *inner_thread(&inner) = Some(thread);
+        crate::panic::watch(&inner);
         Ok(Self { inner })
     }
 
@@ -281,8 +477,12 @@ impl VideoSurface {
         let mut ctl = self.inner.lock();
         ctl.session += 1;
         ctl.kill = None;
-        let actions = ctl.machine.begin();
-        run(&mut ctl, actions);
+        // Shut down: an inert sink, whose frames go straight back, and
+        // no session.
+        if !self.inner.shut_down.load(Ordering::SeqCst) {
+            let actions = ctl.machine.begin();
+            run(&mut ctl, actions);
+        }
         Box::new(Sink {
             inner: Arc::clone(&self.inner),
             session: ctl.session,
@@ -367,49 +567,92 @@ impl VideoSurface {
     /// drops the connection. Sinks still out take no more frames. Safe
     /// to call more than once.
     pub fn shutdown(&self) {
-        self.inner.stop.store(true, Ordering::SeqCst);
-        let thread = self
-            .inner
-            .thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(thread) = thread {
-            let _ = thread.join();
-        }
-        let mut ctl = self.inner.lock();
-        let actions = ctl.machine.end();
-        run(&mut ctl, actions);
-        ctl.kill = None;
-        if let Some(wl) = ctl.wl.take() {
-            for buffer in wl.buffers.iter().flatten() {
-                buffer.destroy();
-            }
-            wl.viewport.destroy();
-            wl.subsurface.destroy();
-            wl.surface.destroy();
-            wl.dmabuf.destroy();
-            let _ = wl.conn.flush();
-        }
+        self.inner.shutdown();
+    }
+
+    /// Whether the subsurface is shut down, by
+    /// [`VideoSurface::shutdown`] or by a panic on the thread that made
+    /// it (ADR 0035).
+    #[must_use]
+    pub fn is_shut_down(&self) -> bool {
+        self.inner.shut_down.load(Ordering::SeqCst)
+    }
+
+    /// Ready each time a frame starts or stops showing, or a session
+    /// starts or ends: GPUI draws again then, so that the hole is never
+    /// left open over nothing.
+    #[must_use]
+    pub fn changes(&self) -> async_channel::Receiver<()> {
+        self.inner.changes.clone()
+    }
+
+    /// A copy of the newest buffer on screen's first plane, for tests
+    /// that make it unreadable.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn on_screen_dmabuf(&self) -> Option<OwnedFd> {
+        let ctl = self.inner.lock();
+        let held = ctl.machine.on_screen()?;
+        held.frame.planes().first()?.fd().try_clone().ok()
+    }
+
+    /// A surface with no Wayland behind it, for tests: sessions start
+    /// and end, frames go straight back, nothing is shown.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn without_wayland() -> Self {
+        let inner = Inner::new(
+            None,
+            Feedback::default(),
+            PathBuf::from("/dev/dri/renderD128"),
+        );
+        crate::panic::watch(&inner);
+        Self { inner }
     }
 }
 
-/// `/dev/dri/renderD*` for a device number, from sysfs.
-fn render_node(device: u64) -> Option<PathBuf> {
+/// `/dev/dri/renderD*` for a device number, from `sysfs`: the device
+/// itself, or the render node of the same GPU when the compositor names
+/// its primary node (`card*`).
+fn render_node(sysfs: &Path, device: u64) -> Option<PathBuf> {
     let (major, minor) = (rustix::fs::major(device), rustix::fs::minor(device));
-    let uevent = std::fs::read_to_string(format!("/sys/dev/char/{major}:{minor}/uevent")).ok()?;
+    let dev = sysfs.join(format!("dev/char/{major}:{minor}"));
+    let uevent = std::fs::read_to_string(dev.join("uevent")).ok()?;
     let name = uevent.lines().find_map(|l| l.strip_prefix("DEVNAME="))?;
-    let node = Path::new("/dev").join(name);
-    let ok = node.parent() == Some(Path::new("/dev/dri"))
-        && node
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("renderD"));
-    ok.then_some(node)
+    let file = name.strip_prefix("dri/")?;
+    if is_render_name(file) {
+        return Some(Path::new("/dev/dri").join(file));
+    }
+    if !file.starts_with("card") {
+        return None;
+    }
+    let mut renders: Vec<String> = std::fs::read_dir(dev.join("device/drm"))
+        .ok()?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| is_render_name(n))
+        .collect();
+    renders.sort();
+    renders.first().map(|n| Path::new("/dev/dri").join(n))
+}
+
+fn is_render_name(name: &str) -> bool {
+    name.strip_prefix("renderD")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether an event about a buffer of pool `tag.pool` is for the buffers
+/// there are now (`pool`; `None` once shut down).
+fn for_current_pool(pool: Option<u64>, tag: Tag) -> bool {
+    pool == Some(tag.pool)
 }
 
 /// Carries out `actions`, in order.
 fn run(ctl: &mut Ctl, actions: Vec<Action<Held>>) {
+    let now = (ctl.machine.mapped(), ctl.machine.live());
+    if now != ctl.told {
+        ctl.told = now;
+        let _ = ctl.changed.try_send(());
+    }
     if actions.is_empty() {
         return;
     }
@@ -440,7 +683,7 @@ fn run(ctl: &mut Ctl, actions: Vec<Action<Held>>) {
             }
             Action::SetSync => wl.subsurface.set_sync(),
             Action::SetDesync => wl.subsurface.set_desync(),
-            Action::Place { rect, reattach } => {
+            Action::Place(rect) => {
                 wl.subsurface.set_position(rect.x, rect.y);
                 // The destination only, never a source: a source outside
                 // the buffer is the fatal `out_of_buffer`.
@@ -449,10 +692,6 @@ fn run(ctl: &mut Ctl, actions: Vec<Action<Held>>) {
                 region.add(0, 0, rect.width, rect.height);
                 wl.surface.set_opaque_region(Some(&region));
                 region.destroy();
-                if let Some(buffer) = reattach.and_then(|s| wl.buffers[s].as_ref()) {
-                    wl.surface.attach(Some(buffer), 0, 0);
-                    wl.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
-                }
                 wl.surface.commit();
             }
             Action::Hide { x, y } => {
@@ -556,7 +795,8 @@ impl Sink {
     /// The lock, if this sink's session is still the current one.
     fn current(&self) -> Option<MutexGuard<'_, Ctl>> {
         let ctl = self.inner.lock();
-        (ctl.session == self.session && ctl.wl.is_some()).then_some(ctl)
+        let on = ctl.session == self.session && !self.inner.shut_down.load(Ordering::SeqCst);
+        on.then_some(ctl)
     }
 }
 
@@ -609,10 +849,15 @@ impl Drop for Sink {
 }
 
 /// The event thread: our queue, and the machine's timers.
-fn events(mut queue: EventQueue<State>, mut state: State) {
+fn events(queue: EventQueue<State>, state: State) {
     let Some(inner) = state.inner.clone() else {
         return;
     };
+    serve(queue, state, &inner);
+    inner.stopped.store(true, Ordering::SeqCst);
+}
+
+fn serve(mut queue: EventQueue<State>, mut state: State, inner: &Inner) {
     while !inner.stop.load(Ordering::SeqCst) {
         if queue.dispatch_pending(&mut state).is_err() {
             tracing::warn!("the video surface's connection failed");
@@ -729,7 +974,7 @@ impl Dispatch<ZwpLinuxBufferParamsV1, Tag> for State {
             return;
         };
         let mut ctl = inner.lock();
-        let current = ctl.wl.as_ref().is_some_and(|wl| wl.pool == tag.pool);
+        let current = for_current_pool(ctl.wl.as_ref().map(|wl| wl.pool), *tag);
         match event {
             zwp_linux_buffer_params_v1::Event::Created { buffer } => {
                 if !current {
@@ -775,7 +1020,7 @@ impl Dispatch<WlBuffer, BufferTag> for State {
             return;
         };
         let mut ctl = inner.lock();
-        if ctl.wl.as_ref().is_some_and(|wl| wl.pool == tag.pool) {
+        if for_current_pool(ctl.wl.as_ref().map(|wl| wl.pool), tag) {
             let actions = ctl.machine.released(tag.slot);
             run(&mut ctl, actions);
         }
@@ -812,15 +1057,41 @@ impl Dispatch<WpPresentationFeedback, Kind> for State {
     wayland_client::event_created_child!(State, WpPresentationFeedback, []);
 }
 
-impl Dispatch<WlRegistry, GlobalListContents> for State {
+impl Dispatch<WlRegistry, ()> for State {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &WlRegistry,
-        _: <WlRegistry as Proxy>::Event,
-        _: &GlobalListContents,
+        event: wl_registry::Event,
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => state.globals.push((name, interface, version)),
+            wl_registry::Event::GlobalRemove { name } => {
+                state.globals.retain(|g| g.0 != name);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlCallback, Arc<AtomicBool>> for State {
+    fn event(
+        _: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        done: &Arc<AtomicBool>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            done.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -852,3 +1123,6 @@ no_events!(
     WpPresentation,
     ZwpLinuxDmabufV1
 );
+
+#[cfg(test)]
+mod tests;

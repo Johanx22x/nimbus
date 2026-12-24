@@ -31,13 +31,7 @@ fn showing(first: u32) -> (Machine<u32>, Instant) {
     let mut m = Machine::default();
     assert!(m.begin().iter().all(|a| *a == Action::DestroyBuffers));
     let placed = m.place(AREA, now, &readable);
-    assert_eq!(
-        placed,
-        vec![Action::Place {
-            rect: AREA,
-            reattach: None
-        }]
-    );
+    assert_eq!(placed, vec![Action::Place(AREA)]);
     assert_eq!(m.frame(0, first, true), vec![Action::Import(0)]);
     assert_eq!(m.waiting(0), Some(&first));
     assert_eq!(m.created(0, &readable), vec![Action::Show(0)]);
@@ -106,10 +100,7 @@ fn a_geometry_change_holds_frames_until_gpui_presents_it() {
         actions,
         vec![
             Action::SetSync,
-            Action::Place {
-                rect: bigger,
-                reattach: None
-            },
+            Action::Place(bigger),
             Action::AppliedFeedback(2)
         ]
     );
@@ -170,7 +161,7 @@ fn no_sync_mode_while_the_buffer_on_screen_is_not_readable() {
 }
 
 #[test]
-fn an_empty_area_unmaps_and_the_frame_comes_back_with_the_area() {
+fn an_empty_area_unmaps_and_its_frame_goes_back_only_on_release() {
     let (mut m, now) = showing(2);
     let gone = Rect { width: 0, ..AREA };
     let actions = m.place(gone, now, &readable);
@@ -181,18 +172,47 @@ fn an_empty_area_unmaps_and_the_frame_comes_back_with_the_area() {
     assert!(!m.mapped());
     // Nothing shows while there is no area.
     let _ = m.applied(2);
-    assert_eq!(m.frame(0, 4, true), vec![Action::Release(4)]);
+    assert_eq!(m.frame(1, 4, true), vec![Action::Import(1)]);
+    assert_eq!(m.created(1, &readable), vec![Action::Release(4)]);
     assert_eq!(m.stats().unmapped, 1);
-    // Back: the frame still held is attached again.
-    let actions = m.place(AREA, now, &readable);
-    assert_eq!(
-        actions,
-        vec![Action::Place {
-            rect: AREA,
-            reattach: Some(0)
-        }]
-    );
+    // Back: nothing is attached again, so the subsurface stays unmapped
+    // until the next frame.
+    assert_eq!(m.place(AREA, now, &readable), vec![Action::Place(AREA)]);
+    assert!(!m.mapped());
+    // The unmapping commit's release comes late, after the area is back:
+    // frame 2 is on no screen, so it goes back.
+    assert_eq!(m.released(0), vec![Action::Release(2)]);
+    // The next frame maps it, through the readiness check.
+    assert_eq!(m.frame(1, 6, false), vec![Action::Release(6)]);
+    assert!(!m.mapped());
+    assert_eq!(m.frame(1, 8, true), vec![Action::Show(1)]);
     assert!(m.mapped());
+}
+
+#[test]
+fn every_buffer_not_yet_released_must_be_readable() {
+    // Frame 2 (slot 0) is still the compositor's while frame 4 (slot 1)
+    // is the newest.
+    let (mut m, now) = showing(2);
+    assert_eq!(m.frame(1, 4, true), vec![Action::Import(1)]);
+    assert_eq!(m.created(1, &readable), vec![Action::Show(1)]);
+    let old_stalls = |f: &u32| *f != 2;
+    // No sync mode: the older buffer is not readable.
+    let actions = m.place(Rect { width: 700, ..AREA }, now, &old_stalls);
+    assert!(!actions.contains(&Action::SetSync), "{actions:?}");
+    assert_eq!(m.stats().sync_skipped, 1);
+    // And the watchdog counts it too.
+    let _ = m.painted(now);
+    let actions = m.tick(now + WATCHDOG, &old_stalls);
+    assert_eq!(actions.first(), Some(&Action::Kill), "{actions:?}");
+    // Once released, it no longer counts.
+    let (mut m, now) = showing(2);
+    let _ = m.frame(1, 4, true);
+    let _ = m.created(1, &readable);
+    let _ = m.released(0);
+    let actions = m.place(Rect { width: 700, ..AREA }, now, &old_stalls);
+    assert_eq!(actions.first(), Some(&Action::SetSync));
+    assert_eq!(m.stats().holds, 1);
 }
 
 #[test]

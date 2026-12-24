@@ -78,6 +78,10 @@ These were set before the options were compared.
   - `src/surface.rs`, with `VideoSurface` (`attach`, `place`, `painted`,
     `sink`, `shutdown`) and the `FrameSink` it makes for each helper
     session. One event thread runs our queue and the machine's timers.
+    `attach` waits at most 2 s for the compositor's answers, and on
+    every error it destroys what it made on GPUI's surface. A main
+    device named by its primary node (`card*`) is resolved to the same
+    GPU's render node through sysfs.
 - **Lints.** As in render: `unsafe_code = "deny"`, with only
   `src/ffi.rs` allowing it, and `clippy::undocumented_unsafe_blocks` on.
   `scripts/unsafe-policy.sh` allows exactly two places,
@@ -93,6 +97,23 @@ These were set before the options were compared.
   - GPUI's surface is used only from the window's own drawing (`place`,
     `painted`), so the window is alive whenever it is used.
 
+  - **A panic on GPUI's thread.** It unwinds through GPUI, which then
+    disconnects its `wl_display` while our event thread may still be
+    using it. So the crate installs a panic hook, once, chained to the
+    hook before it. On a panic it looks up, through `Weak` references in
+    a static, the subsurfaces made on the panicking thread. It stops each
+    one's event thread and drops its Wayland objects, before the
+    unwinding starts. Panics on other threads, and panics with no
+    subsurface alive, are passed on untouched. The hook never waits for
+    long: up to 500 ms for the event thread and the state's lock.
+    - Residual risk: if the panic happens while GPUI's thread holds the
+      state's lock, the objects cannot be dropped there. The event
+      thread stops once the unwinding frees the lock, which leaves a
+      short race with GPUI's disconnect.
+    - Rejected: `catch_unwind` around GPUI's run loop. GPUI does not
+      return to us, and a panic there would still unwind GPUI's own
+      frames first.
+
   The app has to keep this rule; Rust cannot check it. It is the model
   spike S2 used, and the alternative is no video in the window.
 - **Buffers.**
@@ -102,9 +123,28 @@ These were set before the options were compared.
     letterboxes other shapes inside the buffer.
   - So a resize never stretches the picture and needs no new pool: the
     compositor scales the buffer with the viewport.
+- **The buffers on screen.** A buffer is the compositor's from the
+  commit that attaches it to its release, so every frame committed and
+  not yet released counts as on screen for the readiness rules, not only
+  the newest. When the area goes, the subsurface is unmapped and no
+  buffer is ever attached again. That buffer goes back to the helper at
+  the compositor's release, which follows the unmapping commit; giving it
+  back sooner could let the helper draw into a buffer that is still
+  being read. When the area comes back, the next frame maps the
+  subsurface, through the readiness check.
+  - Rejected: attaching the last buffer again on the way back. The
+    unmapping commit's release can arrive after that attach, which
+    would hand back a buffer that is on screen.
 - **The watchdog.** GPUI's drawing asks for presentation feedback on its
   next commit. The helper is killed when that frame has gone unpresented
-  for 1 s **and** the buffer on screen is not readable.
+  for 1 s **and** a buffer on screen is not readable.
+  - While a session is on, the app also starts this watch every 250 ms
+    from a GPUI timer, without drawing. An idle window therefore still
+    has a watch pending, and a helper whose buffer stalls on screen is
+    found while GPUI is idle, not only while the area is drawn.
+  - Rejected: presentation feedback on our own subsurface. It is
+    legitimately unpresented while the window is hidden or occluded,
+    so it could not tell a stalled helper from a hidden window.
   - A late frame while the buffer is readable (a hidden window, a busy
     compositor) cannot be the helper's doing, so it is left alone.
   - The kill goes through `player::process::HelperKill`, which the
@@ -119,8 +159,16 @@ These were set before the options were compared.
   - While a helper session is live and a file is loaded, the content
     column shows the video area. The area is black, with a hole where
     the video is once a frame is on the subsurface.
-  - The window is transparent only while the area shows, and the root
-    paints its background around the hole, not under it.
+  - When a session is live but the area is not drawn, the app places
+    the subsurface at an empty rectangle, which unmaps it.
+  - The window is transparent only while a frame shows in the area. The
+    root paints its background around the hole, not under it.
+  - GPUI draws again each time a frame starts or stops showing, and each
+    time a session starts or ends, through a channel from the crate.
+    So after a kill the hole closes at once, and no animation frames
+    are needed while the first frame is awaited.
+  - After `shutdown`, `sink()` gives an inert sink whose frames go
+    straight back, and the surface is never live again.
 
 ## Consequences
 
