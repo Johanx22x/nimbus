@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use render::{Event, Mpv};
 
-use crate::pacing::{DelayRequest, audio_delay_value};
+use crate::pacing::DelayRequest;
 
 /// Why the core thread stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,10 +57,8 @@ pub fn run(mpv: &mut Mpv, render_ended: &AtomicBool, delay: &DelayRequest) -> St
         if let Some(stop) = step(event.as_ref(), render_ended.load(Ordering::Acquire)) {
             return stop;
         }
-        if let Some(ns) = delay.take() {
-            // A refused value changes nothing; the next window asks again.
-            let _ = mpv.set_property("audio-delay", &audio_delay_value(ns));
-        }
+        // A refused value is not applied; the next window asks again.
+        delay.apply(|value| mpv.set_property("audio-delay", value));
     }
 }
 
@@ -97,6 +95,7 @@ mod tests {
             mpv.get_property("audio-delay").unwrap().as_deref(),
             Some("0.025300")
         );
+        assert_eq!(delay.applied(), 25_300_000);
     }
 
     #[test]

@@ -89,6 +89,18 @@ fn to_monotonic(target_ns: Option<i64>, offset_ns: i64) -> u64 {
         .unwrap_or(0)
 }
 
+/// A frame's `pts_ns` for Teno: its target on `CLOCK_MONOTONIC`, or 0
+/// for a redraw. mpv gives a redraw no target (`vo.c` sets its pts to
+/// 0); one that had any would be a time already past, and the A/V sync
+/// would take its lateness for the compositor's.
+fn frame_pts(target_ns: Option<i64>, redraw: bool, offset_ns: i64) -> u64 {
+    if redraw {
+        0
+    } else {
+        to_monotonic(target_ns, offset_ns)
+    }
+}
+
 /// The GPU side, made on this thread (an EGL context is current on one
 /// thread). Field order is drop order: the pool and the render context
 /// go before the context they use.
@@ -172,14 +184,18 @@ impl Gpu {
             )?;
             let fence = self.context.fence()?;
             let frame = pool.submit(slot, fence, info)?;
-            Ok((frame.sequence, frame.fence, frame.target_time_ns))
+            Ok((
+                frame.sequence,
+                frame.fence,
+                frame_pts(frame.target_time_ns, frame.redraw, self.offset_ns),
+            ))
         })();
         Some(match result {
-            Ok((sequence, fence, target)) => Ok(Rendered {
+            Ok((sequence, fence, pts_ns)) => Ok(Rendered {
                 slot,
                 sequence,
                 fence,
-                pts_ns: to_monotonic(target, self.offset_ns),
+                pts_ns,
             }),
             Err(e) => {
                 let _ = pool.abandon(slot);
@@ -298,24 +314,52 @@ pub fn run(inputs: Inputs<'_>) -> End {
     }
 }
 
-/// One message from Teno, through the session.
+/// Every message from Teno waiting on the socket, through the session.
+/// The socket blocks, so each one after the first is read only once
+/// `poll` says there is one: a loop iteration takes them all, rather
+/// than one between two frames while the reports pile up.
 fn receive(channel: &HelperEnd, session: &mut Session) -> Result<Vec<Action>, End> {
-    match channel.recv() {
-        Ok(message) => session
-            .receive(wire::incoming(message))
-            .map_err(|violation| {
-                let _ = send(
-                    channel,
-                    &Outgoing::Error {
-                        failure: Failure::Internal,
-                        detail: 0,
-                    },
-                );
-                End::Session(format!("{violation:?}"))
-            }),
-        Err(ChannelError::Closed) => Err(End::Done),
-        Err(ChannelError::Io(Errno::AGAIN | Errno::INTR)) => Ok(Vec::new()),
-        Err(e) => Err(End::Session(e.to_string())),
+    let mut actions = Vec::new();
+    loop {
+        match channel.recv() {
+            Ok(message) => {
+                let more = session
+                    .receive(wire::incoming(message))
+                    .map_err(|violation| {
+                        let _ = send(
+                            channel,
+                            &Outgoing::Error {
+                                failure: Failure::Internal,
+                                detail: 0,
+                            },
+                        );
+                        End::Session(format!("{violation:?}"))
+                    })?;
+                actions.extend(more);
+            }
+            Err(ChannelError::Closed) => return Err(End::Done),
+            Err(ChannelError::Io(Errno::AGAIN | Errno::INTR)) => return Ok(actions),
+            Err(e) => return Err(End::Session(e.to_string())),
+        }
+        if !readable_now(channel) {
+            return Ok(actions);
+        }
+    }
+}
+
+/// Whether a message waits on the socket, without blocking.
+fn readable_now(channel: &HelperEnd) -> bool {
+    let mut fds = [PollFd::new(channel, PollFlags::IN)];
+    let zero = rustix::time::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    loop {
+        match poll(&mut fds, Some(&zero)) {
+            Ok(n) => return n > 0,
+            Err(Errno::INTR) => {}
+            Err(_) => return false,
+        }
     }
 }
 
@@ -370,6 +414,17 @@ struct Pacing {
     waker: Waker,
 }
 
+impl Pacing {
+    /// Frame `sequence` was shown at `time_ns`, or not (`None`): a new
+    /// delay goes to the core thread, which is woken to set it.
+    fn presented(&mut self, sequence: u64, time_ns: Option<u64>) {
+        if let Some(ns) = self.sync.fate(sequence, time_ns, self.delay.applied()) {
+            self.delay.put(ns);
+            self.waker.wake();
+        }
+    }
+}
+
 /// Carries out `actions`, and what building a pool leads to.
 fn apply(
     gpu: &mut Gpu,
@@ -416,18 +471,136 @@ fn apply(
                 let message = wire::frame_ready(slot, sequence, pts_ns, pool.layout())
                     .map_err(|e| End::Session(e.to_owned()))?;
                 let fds: Vec<_> = view.fds.iter().map(AsFd::as_fd).collect();
+                // When it left: before the send and the swap, which are
+                // not the frame's lateness.
+                let at_ns = monotonic_ns();
                 channel.send(&message, &fds).map_err(fail)?;
                 gpu.rc.report_swap();
-                av.sync.sent(sequence, pts_ns, monotonic_ns());
+                av.sync.sent(sequence, pts_ns, at_ns);
             }
-            Action::Presented { sequence, time_ns } => {
-                if let Some(ns) = av.sync.fate(sequence, time_ns) {
-                    av.delay.put(ns);
-                    av.waker.wake();
-                }
-            }
+            Action::Presented { sequence, time_ns } => av.presented(sequence, time_ns),
             Action::Exit => return Err(End::Done),
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pacing::{MIN_SAMPLES, WINDOW};
+    use frame::channel::{TenoEnd, pair};
+    use frame::{Fate, ToHelper};
+    use render::{Mpv, MpvOption, OptionSet};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_target_on_mpvs_clock_becomes_monotonic() {
+        assert_eq!(to_monotonic(Some(1_000), 500), 1_500);
+        assert_eq!(to_monotonic(Some(1_000), -400), 600);
+        // None, before the epoch or past i64: as soon as possible.
+        assert_eq!(to_monotonic(None, 500), 0);
+        assert_eq!(to_monotonic(Some(100), -400), 0);
+        assert_eq!(to_monotonic(Some(i64::MAX), 1), 0);
+        // A redraw has no target, whatever mpv said.
+        assert_eq!(frame_pts(Some(1_000), true, 500), 0);
+        assert_eq!(frame_pts(Some(1_000), false, 500), 1_500);
+        // The clock is in nanoseconds.
+        let now = monotonic_ns();
+        std::thread::sleep(Duration::from_millis(20));
+        let waited = monotonic_ns() - now;
+        assert!((20_000_000..1_000_000_000).contains(&waited), "{waited}");
+    }
+
+    #[test]
+    fn a_full_window_of_reports_reaches_the_core_threads_request() {
+        let mut options = OptionSet::new();
+        options.set(MpvOption::text("vo", "null").unwrap());
+        options.set(MpvOption::text("ao", "null").unwrap());
+        let mut mpv = Mpv::new(&options).unwrap();
+        // Whatever the core says at start-up, so that a wait below
+        // returns early only for the wake-up.
+        while mpv.wait_event(Some(Duration::from_millis(50))).is_some() {}
+        let delay = Arc::new(DelayRequest::default());
+        let mut av = Pacing {
+            sync: AvSync::default(),
+            delay: Arc::clone(&delay),
+            waker: mpv.waker(),
+        };
+        let period = WINDOW / 50;
+        for seq in 1..=MIN_SAMPLES as u64 {
+            let pts = 1_000_000_000 + seq * period;
+            av.sync.sent(seq, pts, pts - 1_000_000);
+            av.presented(seq, Some(pts + 30_000_000));
+            if seq < MIN_SAMPLES as u64 {
+                assert!(!delay.pending(), "{seq}");
+            }
+        }
+        assert_eq!(delay.take(), Some(30_000_000));
+        // The core thread was woken to set it.
+        let waited = Instant::now();
+        let _ = mpv.wait_event(Some(Duration::from_secs(5)));
+        assert!(waited.elapsed() < Duration::from_secs(2), "not woken");
+        // Once mpv has it, the same lateness asks for nothing more.
+        delay.confirm(30_000_000);
+        for seq in 1..=MIN_SAMPLES as u64 {
+            let pts = 10_000_000_000 + seq * period;
+            av.sync.sent(seq, pts, pts - 1_000_000);
+            av.presented(seq, Some(pts + 30_000_000));
+        }
+        assert!(!delay.pending());
+    }
+
+    fn incoming(teno: &TenoEnd, messages: &[ToHelper]) {
+        for m in messages {
+            teno.send(m).unwrap();
+        }
+    }
+
+    #[test]
+    fn every_waiting_message_is_read_in_one_go() {
+        let (a, b) = pair().unwrap();
+        let teno = TenoEnd::new(a).unwrap();
+        let helper = HelperEnd::new(b);
+        let mut session = Session::new((frame::wire::VERSION, frame::wire::VERSION), 4);
+        incoming(
+            &teno,
+            &[ToHelper::Hello {
+                min_version: frame::wire::VERSION,
+                max_version: frame::wire::VERSION,
+            }],
+        );
+        assert_eq!(receive(&helper, &mut session).unwrap().len(), 1);
+        let report = |sequence| ToHelper::FramePresented {
+            serial: 1,
+            slot: 0,
+            sequence,
+            fate: Fate::NotShown,
+        };
+        let size = ToHelper::SetSize {
+            serial: 1,
+            size: frame::Size {
+                width: 8,
+                height: 8,
+            },
+        };
+        incoming(
+            &teno,
+            &[
+                size,
+                ToHelper::Formats(frame::FormatList::new(1, vec![]).unwrap()),
+            ],
+        );
+        let actions = receive(&helper, &mut session).unwrap();
+        assert!(matches!(actions.as_slice(), [Action::BuildPool { .. }]));
+        let _ = session.pool_built(Ok(()));
+        incoming(&teno, &[report(1), report(2), report(3)]);
+        let actions = receive(&helper, &mut session).unwrap();
+        assert_eq!(actions.len(), 3, "{actions:?}");
+        // Then the socket is empty: the next read would block.
+        assert!(!readable_now(&helper));
+        // Shutdown stops the reading there.
+        incoming(&teno, &[ToHelper::Shutdown, report(4)]);
+        assert_eq!(receive(&helper, &mut session).unwrap(), [Action::Exit]);
+    }
 }

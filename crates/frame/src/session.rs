@@ -75,14 +75,20 @@ impl std::fmt::Display for SessionError {
 
 impl std::error::Error for SessionError {}
 
+/// Accepted frames per slot that may wait for their presentation report.
+const UNREPORTED: usize = 4;
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Slot {
     /// The sequence of the frame the compositor holds, if it holds one.
     held: Option<u64>,
     /// The sequence of the slot's latest accepted frame in this pool.
     last: Option<u64>,
-    /// The sequence of the slot's latest frame whose fate was reported.
-    fated: Option<u64>,
+    /// Frames of the slot accepted in this pool whose fate is not
+    /// reported yet, oldest first. A presentation report can come after
+    /// the buffer's release, so more than the frame held may wait; the
+    /// oldest is forgotten when a new frame finds no room.
+    unreported: [Option<u64>; UNREPORTED],
     pinned: Option<FileId>,
 }
 
@@ -228,6 +234,12 @@ impl Session {
         }
         slot.held = Some(v.sequence());
         slot.last = Some(v.sequence());
+        let free = slot.unreported.iter().position(Option::is_none);
+        let at = free.unwrap_or_else(|| {
+            slot.unreported.rotate_left(1);
+            UNREPORTED - 1
+        });
+        slot.unreported[at] = Some(v.sequence());
         Ok(v)
     }
 
@@ -291,10 +303,10 @@ impl Session {
 
     /// What became of an accepted frame on screen: `serial`, `slot` and
     /// `sequence` are the frame's, as for [`Session::release`]. Returns
-    /// the message telling the helper, or `None` (nothing to send) for
-    /// a frame of an earlier pool, one this slot never had, or a second
-    /// report for a frame (or one older than the slot's last report):
-    /// the helper counts on one per frame, in order.
+    /// the message telling the helper, or `None` (nothing to send)
+    /// unless the frame was accepted in this slot in the current pool
+    /// and has had no report yet: the helper counts on one per frame.
+    /// Of a slot's frames, the four latest may wait for theirs.
     pub fn presented(
         &mut self,
         serial: u32,
@@ -306,12 +318,11 @@ impl Session {
             return None;
         }
         let s = self.slots.get_mut(slot as usize)?;
-        let accepted = s.last.is_some_and(|last| sequence <= last);
-        if !accepted || s.fated.is_some_and(|f| sequence <= f) {
-            return None;
-        }
-        s.fated = Some(sequence);
+        let at = s.unreported.iter().position(|&u| u == Some(sequence))?;
+        s.unreported[at] = None;
+        s.unreported[at..].rotate_left(1);
         Some(ToHelper::FramePresented {
+            serial,
             slot,
             sequence,
             fate,
@@ -425,46 +436,83 @@ mod tests {
         let mut s = ready(2);
         let now = Instant::now();
         let serial = s.request().unwrap().serial;
-        let shown = Fate::Presented {
-            time_ns: 5,
-            refresh_ns: 6,
+        let shown = Fate::Presented { time_ns: 5 };
+        let report = |sequence, fate| {
+            Some(ToHelper::FramePresented {
+                serial,
+                slot: 0,
+                sequence,
+                fate,
+            })
         };
         // Nothing accepted in slot 0 yet.
         assert_eq!(s.presented(serial, 0, 1, shown), None);
         assert_eq!(send(&mut s, 0, 1, now), Ok(0));
         let first = s.slots[0].last.unwrap();
-        assert_eq!(
-            s.presented(serial, 0, first, shown),
-            Some(ToHelper::FramePresented {
-                slot: 0,
-                sequence: first,
-                fate: shown
-            })
-        );
-        // Once per frame.
-        assert_eq!(s.presented(serial, 0, first, Fate::Discarded), None);
+        // The second frame of the slot comes before the first's report,
+        // which outlives the buffer's release.
         rel(&mut s, serial, 0).unwrap();
         assert_eq!(send(&mut s, 0, 1, now), Ok(0));
         let second = s.slots[0].last.unwrap();
-        // Not a frame the slot had yet, nor another pool's, nor past it.
-        assert_eq!(s.presented(serial, 0, second + 1, shown), None);
-        assert_eq!(s.presented(serial + 1, 0, second, shown), None);
-        assert_eq!(s.presented(serial, 7, second, shown), None);
         assert_eq!(
             s.presented(serial, 0, second, Fate::NotShown),
-            Some(ToHelper::FramePresented {
-                slot: 0,
-                sequence: second,
-                fate: Fate::NotShown
-            })
+            report(second, Fate::NotShown)
         );
+        assert_eq!(s.presented(serial, 0, first, shown), report(first, shown));
+        // Once per frame.
+        assert_eq!(s.presented(serial, 0, first, Fate::Discarded), None);
+        assert_eq!(s.presented(serial, 0, second, shown), None);
+        rel(&mut s, serial, 0).unwrap();
+        assert_eq!(send(&mut s, 0, 1, now), Ok(0));
+        let third = s.slots[0].last.unwrap();
+        // Only frames the slot was handed: not one between two of its
+        // frames (another slot's), nor past its last, nor another pool's
+        // or slot's.
+        assert_eq!(s.presented(serial, 0, third - 1, shown), None);
+        assert_eq!(s.presented(serial, 0, third + 1, shown), None);
+        assert_eq!(s.presented(serial + 1, 0, third, shown), None);
+        assert_eq!(s.presented(serial, 7, third, shown), None);
+        assert_eq!(s.presented(serial, 1, third, shown), None);
         // After a reset the old pool's frames get none.
         let Some(ToHelper::SetSize { serial: next, .. }) = s.set_size(SIZE) else {
             panic!("nothing pending");
         };
         s.pool_reset(next).unwrap();
-        assert_eq!(s.presented(serial, 0, second, shown), None);
-        assert_eq!(s.presented(next, 0, second, shown), None);
+        assert_eq!(s.presented(serial, 0, third, shown), None);
+        assert_eq!(s.presented(next, 0, third, shown), None);
+    }
+
+    #[test]
+    fn a_slot_keeps_its_latest_frames_waiting_for_a_report() {
+        let mut s = ready(1);
+        let now = Instant::now();
+        let serial = s.request().unwrap().serial;
+        let mut sent = Vec::new();
+        let mut accept = |s: &mut Session| {
+            assert_eq!(send(s, 0, 1, now), Ok(0));
+            sent.push(s.slots[0].last.unwrap());
+            rel(s, serial, 0).unwrap();
+        };
+        for _ in 0..UNREPORTED {
+            accept(&mut s);
+        }
+        // The second is reported; three more come; the oldest unreported
+        // go first: the first, then the third.
+        let second = s.slots[0].unreported[1].unwrap();
+        assert!(s.presented(serial, 0, second, Fate::NotShown).is_some());
+        for _ in 0..3 {
+            accept(&mut s);
+        }
+        let waiting: Vec<u64> = s.slots[0].unreported.iter().flatten().copied().collect();
+        assert_eq!(waiting, sent[3..]);
+        assert_eq!(s.presented(serial, 0, sent[0], Fate::NotShown), None);
+        assert_eq!(s.presented(serial, 0, sent[2], Fate::NotShown), None);
+        for &seq in &sent[3..] {
+            assert!(
+                s.presented(serial, 0, seq, Fate::NotShown).is_some(),
+                "{seq}"
+            );
+        }
     }
 
     #[test]
