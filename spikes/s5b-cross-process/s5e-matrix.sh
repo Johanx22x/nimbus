@@ -84,13 +84,18 @@ for c in "${order[@]}"; do
     extra=()
     for a in ${modes[$mode]//HZ/$hz}; do extra+=(--helper-arg "$a"); done
     extra+=(--helper-arg --readback)
+    # S5E_APP: more options for the app (e.g. --idle-parent); S5E_NO_MODE=1
+    # leaves labwc's output at its default mode.
+    read -ra app_extra <<<"${S5E_APP:-}"
+    mode_args=(--labwc-mode "1280x720@$hz")
+    [[ ${S5E_NO_MODE:-0} == 1 ]] && mode_args=()
     wait_for_quiet
     dir="$out/$c"
     rm -rf "$dir"
     HC_RUST_LOG=warn HC_MODE_BIN="${HC_MODE_BIN:-$here/../headless-compositor/target/release/hc-mode}" \
-        "$harness" --quiet --labwc-mode "1280x720@$hz" --settle 1 --timeout 90 --out "$dir" \
+        "$harness" --quiet "${mode_args[@]}" --settle 1 --timeout 90 --out "$dir" \
         "$bin" --file "$media/$file" --size 1920x1080 --fps "$fps" \
-        --phases "${S5E_PHASES:-steady}" --steady "${S5E_STEADY:-20}" --no-capture "${extra[@]}" \
+        --phases "${S5E_PHASES:-steady}" --steady "${S5E_STEADY:-20}" --no-capture "${extra[@]}" "${app_extra[@]}" \
         >/dev/null 2>&1 || echo "$c: harness exit $?" >&2
     if python3 "$here/s5e-analyze.py" "$dir" "$fps" --hz "$hz" >"$dir/analysis.json" 2>"$dir/analysis.err"; then
         python3 - "$c" "$dir/analysis.json" <<'EOF'
@@ -100,7 +105,10 @@ c = a.get("cadence", {})
 j = a.get("judder_ms", {}).get("residual") or {}
 av = a["av"]["video_minus_audio_ms"] or {}
 m = a["av"]["mpv_avsync_ms"] or {}
+cp = a.get("commit_to_present_ms") or {}
+pt = a.get("presented_minus_target_ms") or {}
 print(f"{sys.argv[1]:28} hz={a['refresh_ms']['estimated_hz']} hist={c.get('histogram')} "
+      f"c2p={cp.get('p50')}/{cp.get('p99')} p-t={pt.get('p50')} "
       f"off={c.get('off_ideal_pct')}% judder_sd={j.get('sd')} max={j.get('max')} "
       f"never={a['frames_never_shown']} av={av.get('p50')}+-{av.get('sd')} "
       f"avsync={m.get('p50')} drops={a['mpv']['frame_drop_count']} "

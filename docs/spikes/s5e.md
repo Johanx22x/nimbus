@@ -11,6 +11,13 @@ SPDX-License-Identifier: GPL-3.0-or-later
   swap on send. Use the forwarded presentation feedback for A/V sync
   only, by moving `audio-delay`. Display-sync modes stay off. Measured
   only in the headless compositor; the real desktop is still to check.
+- **Correction (2026-12-24):** the harness's presentation times are not
+  vblank times. Nested niri stamps a frame "presented" when its own
+  swap returns, and the latency below (9–25 ms) is how long that swap
+  waited on the host compositor, which depends on how busy niri is. An
+  idle niri reports 0.5 ms. See
+  [The harness's presentation times](#the-harnesss-presentation-times).
+  The A/V numbers measure that clock, not a display.
 - **Date:** 2026-12-23
 - **Code:** `spikes/s5b-cross-process` (S5b's spike, extended: binaries
   `s5b` and `s5b-helper`, `gen-av-media.sh`, `s5e-matrix.sh`,
@@ -121,7 +128,113 @@ The commit-to-presentation latency of this nested stack:
 | 61 Hz | 24.4 ms | 32 ms | 1.5–2 |
 | 160 Hz | 8.9 ms | 11.8 ms | about 1.5 |
 
-A real DRM output is likely shorter. That is not measured.
+These latencies are the harness's, not a display's, and they depend on
+the load on niri: see the next section.
+
+## The harness's presentation times
+
+A later run of the importer (m4/importer, `crates/app/tests/in_window.rs`)
+in the same harness saw presentation about 0.4 ms after its commit and
+1.2–2.3 ms after the helper's target, so its `audio-delay` stayed at 0.
+Both are right: they measure the same fake clock under different loads.
+
+**What niri reports.** niri 26.04's winit backend (`src/backend/winit.rs`,
+`render`) calls `presented(get_monotonic_time(), Refresh::Unknown, 0,
+Kind::empty())` on every feedback right after `self.backend.submit()`,
+that is after `eglSwapBuffers` returns. There is no vblank and no
+refresh behind it (hence the 0 refresh). niri also renders as soon as a
+client commits; its own comment says it should wait for the host's
+frame callback and does not.
+
+**What makes it late.** A swap returns at once while niri renders less
+often than the host (labwc) repaints. Once niri renders at about the
+host's rate, each swap waits for the host's frame callback for the
+previous one, and the stamp includes that wait: one to two host
+refreshes. In this spike GPUI asked for an animation frame on every
+render, so the parent window committed on every refresh and niri was
+always at the host's rate. The in-window test draws only when its script
+asks, so niri was idle between video frames.
+
+**Measured** (`send-audio-b1`, 12 s steady, `--quiet`, 2026-12-24;
+`s5e-matrix.sh` with `S5E_APP=--idle-parent` and `S5E_NO_MODE=1`;
+c2p is commit to presentation, p50 / p99):
+
+| parent | labwc mode | content | output | c2p ms | presented − target ms | A/V ms |
+|--------|-----------|---------|--------|--------|-----------------------|--------|
+| animated | 1280x720@60 | 24 fps | 60 Hz | 23.1 / 32.9 | 25.1 | −25.0 |
+| animated | 1280x720@60 | 60 fps | 60 Hz | 24.7 / 33.2 | 25.3 | −25.5 |
+| animated | 1280x720@165 | 24 fps | 165 Hz | 10.0 / 13.5 | 10.6 | −10.7 |
+| animated | 1280x720@165 | 60 fps | 165 Hz | 9.9 / 16.9 | 11.0 | −11.1 |
+| idle | 1280x720@60 | 24 fps | 60 Hz | **0.49 / 1.25** | **1.2** | −1.3 |
+| idle | 1280x720@60 | 60 fps | 60 Hz | 21.1 / 32.3 | 23.5 | −23.5 |
+| idle | 1280x720@165 | 24 fps | 165 Hz | **0.48 / 1.53** | **1.1** | −1.3 |
+| idle | 1280x720@165 | 60 fps | 165 Hz | **0.48 / 1.83** | **1.5** | −1.6 |
+| animated | default | 24 fps | 60 Hz | 24.4 / 32.5 | 24.9 | −25.0 |
+| animated | default | 60 fps | 60 Hz | 25.3 / 32.9 | 26.2 | −26.4 |
+| idle | default | 24 fps | 60 Hz | **0.49 / 2.29** | **1.4** | −1.5 |
+| idle | default | 60 fps | 60 Hz | 22.4 / 32.8 | 24.4 | −24.4 |
+
+- **The flags do not matter.** `--labwc-mode` against labwc's default
+  mode changes nothing. Neither does the refresh asked for, beyond
+  scaling the wait.
+- **Sync vs desync does not matter.** Every steady phase here commits
+  the subsurface in desync mode, as the importer does between resizes.
+- **The load does.** With an idle parent the latency is 0.5 ms, unless
+  the video alone keeps niri at the host's rate: 60 fps on 60 Hz waits
+  as the animated case does. 60 fps on 165 Hz does not.
+- **The refresh the analysis fits is meaningless when niri is idle**
+  (it reported 71 and 180 Hz): the stamps then follow the commits, not
+  any refresh.
+
+**What still holds, and what does not:**
+
+- **Cadence and judder** were measured with an animated parent, so the
+  stamps were the host's frame callbacks: a regular clock at labwc's
+  timer. They show that the hop and the blocking render pace frames as
+  they should. They do not show what a display does.
+- **Swap at presentation halving the frame rate** needs a latency of
+  about two refreshes. That was the harness's wait, not a display's. The
+  mechanism (libmpv's flip waiting for one more swap, below) is real
+  and in mpv's source, so the design keeps the swap on send. A display
+  whose latency is below one refresh would tolerate it, but nothing is
+  lost by not using it.
+- **The A/V compensation** works on the latency it is given: it
+  followed 25 ms, 10 ms and, in the importer's run, 1–2 ms (so 0, inside
+  the hysteresis). **How late a real display is was not measured here,
+  and cannot be in this harness.** niri's DRM backend reports the page
+  flip's time with the real refresh, so the real desktop is where the
+  number comes from.
+- **Tests that assert a latency in the harness** depend on niri's load.
+  The in-window test's "audio-delay stays at 0" holds for 24 fps with an
+  idle window, and would read about 25 ms with a 60 fps clip on 60 Hz.
+
+## Checking it on the real desktop
+
+The owner's niri must not get test requests. So nothing new talks to
+it; the check is the app playing a file as a user would, with a
+readout. Proposed, in order of cost:
+
+1. **The applied delay, as it is now.** Johan's hand test reads
+   `audio-delay` over the app's IPC after 5 s of steady playback.
+   Nonzero means the median lateness was over 8 ms. Zero means only
+   that it was under 8 ms; that alone cannot tell 1 ms from 7 ms.
+2. **A debug readout of the measurement** (small, production-safe):
+   when an environment variable such as `TENO_DEBUG_AVSYNC=1` is set,
+   the helper logs each full window to its stderr log: sample count,
+   span, median, p10/p90 of presented minus target, and the delay
+   applied. This uses the same reports Teno already sends, and adds no
+   request to the compositor. It gives the real latency on niri's DRM
+   output at Johan's refresh.
+3. **An end-to-end check by eye and ear**, if 2 shows a latency worth
+   correcting: play `gen-av-media.sh`'s flash-and-beep clip full screen
+   and film the screen and speaker with a phone's slow-motion camera,
+   with the compensation on and off (off by forcing `audio-delay` over
+   IPC after the window). The flash-to-beep offset in the video is the
+   true A/V error, sound device latency included. That is the only
+   measure that does not trust a compositor's timestamp.
+
+None of these imports a buffer, opens a test client or sends a Wayland
+request beyond what the app does in normal playback.
 
 ## Results
 
@@ -290,8 +403,10 @@ Production keeps the swap on send and makes the pacing explicit:
    carries:
    - each frame's fate (presented, discarded, not shown);
    - the presentation time (`CLOCK_MONOTONIC` ns);
-   - the refresh;
-   - the frame's slot and sequence.
+   - the frame's pool serial, slot and sequence.
+
+   (The spike also sent the refresh. Production leaves it out until
+   display-sync needs it: the review of PR #70.)
 
    Teno's importer reports it through the frame's `FrameRelease`.
 4. **The helper compensates A/V.** The render thread measures presented
@@ -305,8 +420,8 @@ Production keeps the swap on send and makes the pacing explicit:
    - The helper would have to give mpv the display rate.
    - Repeats would need a recommit protocol (the spike's `TNRP`).
 
-   The refresh in FramePresented is kept, so that display-sync can be
-   revisited on real hardware without another wire change.
+   Revisiting display-sync on real hardware would add the refresh to
+   FramePresented (a new protocol version).
 
 **Rejected:**
 
@@ -320,17 +435,19 @@ Production keeps the swap on send and makes the pacing explicit:
   player worker. Teno has the same data, but the worker would need a
   new path from the frames thread. The helper already has the target
   times on its own clock.
-- **Doing nothing.** A/V is 9–25 ms late here and unknown on real
-  outputs. Tens of milliseconds of picture lag is said to be noticeable,
+- **Doing nothing.** A/V was 9–25 ms late here under load, though that
+  is the harness's clock (see above), and it is unknown on real outputs. Tens of milliseconds of picture lag is said to be noticeable,
   but no threshold was checked for this page.
 
 ## Risks and open questions
 
 - **Not measured on the real desktop** (a DRM output, a sound server).
-  The owner's checklist:
-  - commit-to-presentation latency;
+  The harness cannot measure a display's latency (see above). The
+  owner's checklist, done as in "Checking it on the real desktop":
+  - commit-to-presentation latency, from the helper's debug readout;
   - whether niri reports a real refresh;
-  - A/V with a real audio device.
+  - A/V with a real audio device, by camera if the readout shows a
+    latency worth correcting.
 - **`audio-delay` belongs to the user too.** If Teno ever offers an A/V
   offset, it must go to the helper as a user term that the compensation
   adds to. Otherwise one would overwrite the other.
@@ -342,5 +459,5 @@ Production keeps the swap on send and makes the pacing explicit:
   meaning. The render crate's test pins the unit against
   `mpv_get_time_ns`.
 - **The test runs at about 160 Hz, not 165 Hz,** with sub-millisecond
-  jitter. That is a harsher case than a real output for judder, and a
-  milder one for presentation latency.
+  jitter. That is a harsher case than a real output for judder. Its
+  presentation latency is not a display's at all (see above).

@@ -187,6 +187,9 @@ def main():
             "ideal_frame_ms": round(1e3 / fps, 4),
             "residual": summ(res),
         }
+    # Commit to presentation, as the compositor reports it.
+    commit = {seq: c for seq, c, _t in pres}
+    out["commit_to_present_ms"] = summ([(t - commit[s]) / 1e6 for t, _, s in shown if commit.get(s)])
     # Presentation against mpv's target time.
     late = [(t - targets[s]) / 1e6 for t, _, s in shown if targets.get(s)]
     out["presented_minus_target_ms"] = summ(late)

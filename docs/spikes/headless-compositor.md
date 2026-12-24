@@ -163,7 +163,12 @@ missing frame. labwc passes too.
 - S5b (implicit sync, tearing): the stack has no `linux-drm-syncobj`
   on niri either; a client can write into an attached buffer and read
   the output back with grim to see tearing. Fences and timings come
-  from `wp_presentation`, which both compositors report.
+  from `wp_presentation`, which both compositors report. **Those times
+  are not vblanks**: nested niri stamps a frame when its own
+  `eglSwapBuffers` returns, with refresh 0, so the "latency" is how long
+  the swap waited on labwc. It is about 0.5 ms while niri is idle and
+  one to two refreshes once it renders at labwc's rate (s5e.md, "The
+  harness's presentation times"). Do not take a display latency from it.
 - S5e (subsurface geometry, resize, scale): `hc-smoke` is the starting
   point; niri's output scale and size come from `niri.kdl` (an
   `output "winit"` block), labwc's headless output from

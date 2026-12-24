@@ -34,7 +34,10 @@ Options:
   --helper PATH       the helper binary (default: next to this one)
   --out DIR           where the helper writes its report (default $HC_OUT or .)
   --helper-arg A      pass A to the helper (repeatable; S5e: --swap present,
-                      --mpv K=V, --block 0|1, --readback, --repeat-skip)";
+                      --mpv K=V, --block 0|1, --readback, --repeat-skip)
+  --idle-parent       GPUI redraws twice a second instead of every frame
+                      (S5e: the compositor's load sets the harness's
+                      presentation times, see s5e.md)";
 
 mod video;
 
@@ -78,6 +81,8 @@ struct Opts {
 }
 
 struct Ui {
+    /// GPUI draws only on a slow timer, not on every animation frame.
+    idle_parent: bool,
     panel_w: AtomicU32,
     quit: AtomicBool,
     video: Mutex<Option<Arc<VideoSurface>>>,
@@ -101,7 +106,9 @@ impl Render for View {
             window.focus(&self.focus, cx);
         }
         self.video.parent_feedback();
-        window.request_animation_frame();
+        if !self.ui.idle_parent {
+            window.request_animation_frame();
+        }
         let video = self.video.clone();
         let panel = rgb(0x1b_2029);
         let panel_w = self.ui.panel_w.load(Ordering::Relaxed) as f32;
@@ -228,6 +235,7 @@ fn main() {
         hostile_ms: arg(&args, "--hostile-ms").map_or(3000, |s| s.parse().expect("--hostile-ms")),
     };
     let ui = Arc::new(Ui {
+        idle_parent: has("--idle-parent"),
         panel_w: AtomicU32::new(200),
         quit: AtomicBool::new(false),
         video: Mutex::new(None),
@@ -269,11 +277,28 @@ fn main() {
                     ui3.quit.store(true, Ordering::SeqCst);
                 });
                 let focus = cx.focus_handle();
-                cx.new(|_| View {
-                    ui: ui2,
-                    video,
-                    focus,
-                    first: false,
+                cx.new(|cx| {
+                    if ui2.idle_parent {
+                        // Still draw now and then: the quit flag and the
+                        // resize phases are read in render.
+                        cx.spawn(async move |this, cx| {
+                            loop {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(500))
+                                    .await;
+                                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                    }
+                    View {
+                        ui: ui2,
+                        video,
+                        focus,
+                        first: false,
+                    }
                 })
             },
         )
