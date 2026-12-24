@@ -21,12 +21,18 @@
 //!   takes no input, so a click on the video reaches GPUI's card.
 //! - Under [`STRIP_BELOW`] window pixels it is a strip as wide as the
 //!   column, just above the bar.
+//! - Above GPUI, the video would cover any overlay that reaches the box:
+//!   a modal or the palette, the bar's menus, a tooltip. Each tells the
+//!   box where it is as it is laid out ([`over_video`]); the box decides
+//!   while it paints, after every overlay of the frame is laid out, and
+//!   unmaps the video while one meets it. Its black card shows there and
+//!   the overlay draws over it.
 
 use std::rc::Rc;
 
 use gpui::{
-    App, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, fill,
+    App, Bounds, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, fill, point,
     prelude::FluentBuilder as _, px,
 };
 
@@ -244,18 +250,115 @@ pub fn card(
         .child(controls)
 }
 
+/// The overlays laid out this frame that the video in the box must not
+/// cover, in window pixels.
+#[derive(Default)]
+struct Overlays(Vec<Bounds<Pixels>>, AskedAgain);
+
+/// A frame was asked for because of [`Covered::ModalBefore`], and none
+/// since without it.
+#[derive(Default)]
+struct AskedAgain(bool);
+
+impl gpui::Global for Overlays {}
+
+/// A new frame: no overlay yet. The root calls it as it renders, before
+/// anything is laid out.
+pub fn new_frame(cx: &mut App) {
+    cx.default_global::<Overlays>().0.clear();
+}
+
+/// Says, as it is laid out, that its parent is an overlay the mini
+/// player's video must not cover. The parent must be `relative`; this
+/// fills it and draws nothing.
+#[must_use]
+pub fn over_video() -> impl IntoElement {
+    canvas(
+        |bounds, _, cx| cx.default_global::<Overlays>().0.push(bounds),
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// As [`over_video`], for an overlay whose backdrop covers the window: a
+/// modal, the palette.
+#[must_use]
+pub fn over_video_whole_window() -> impl IntoElement {
+    canvas(
+        |_, window, cx| {
+            let whole = Bounds::new(point(px(0.0), px(0.0)), window.viewport_size());
+            cx.default_global::<Overlays>().0.push(whole);
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+}
+
+/// Why the video in `rect` is not shown this frame, if it is not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Covered {
+    /// An overlay laid out this frame meets the box.
+    Overlay,
+    /// Only a modal drawn in the frame before this one: a modal in a
+    /// cached page, whose layout this frame reused. Once it closes,
+    /// another frame is needed to show the video again.
+    ModalBefore,
+}
+
+/// Whether the video in `rect` would cover an overlay this frame.
+#[must_use]
+pub fn covered(rect: Bounds<Pixels>, window: &Window, cx: &App) -> Option<Covered> {
+    let meets = |o: &Bounds<Pixels>| {
+        let common = o.intersect(&rect);
+        common.size.width > px(0.0) && common.size.height > px(0.0)
+    };
+    if cx
+        .try_global::<Overlays>()
+        .is_some_and(|o| o.0.iter().any(meets))
+    {
+        Some(Covered::Overlay)
+    } else if super::modal_rendered(window, cx) {
+        Some(Covered::ModalBefore)
+    } else {
+        None
+    }
+}
+
 /// The video in the box, filling its parent: GPUI paints it black, and
 /// the subsurface above GPUI's surface covers it. Each frame it is drawn
 /// it places the subsurface there and tells the watchdog GPUI draws, as
-/// the full view's area does.
+/// the full view's area does. It does so while it paints, when every
+/// overlay of the frame, deferred menus and the tooltip included, has
+/// been laid out, and still before GPUI commits the frame. While an
+/// overlay meets the box, the video is unmapped through the same path
+/// (`place` at an empty rectangle).
 fn mini_video(surface: video::VideoSurface) -> impl IntoElement {
     canvas(
-        move |bounds, window, _| {
-            let fitted = video::fit(super::video_area::whole_pixels(bounds));
+        |_, _, _| {},
+        move |bounds, (), window, cx| {
+            window.paint_quad(fill(bounds, gpui::black()));
             surface.painted();
-            surface.place_stacked(fitted, video::Stack::Above, window.scale_factor());
+            let scale = window.scale_factor();
+            let why = covered(bounds, window, cx);
+            match why {
+                None => {
+                    let fitted = video::fit(super::video_area::whole_pixels(bounds));
+                    surface.place_stacked(fitted, video::Stack::Above, scale);
+                }
+                Some(_) => surface.place(video::Rect::default(), scale),
+            }
+            // A modal of the frame before only, which may be one no longer
+            // drawn: one more frame tells, since nothing else may draw.
+            // Once, so a modal in a cached page that stays open does not
+            // keep GPUI drawing.
+            let again = why == Some(Covered::ModalBefore);
+            let asked = &mut cx.default_global::<Overlays>().1.0;
+            if again && !*asked {
+                window.request_animation_frame();
+            }
+            *asked = again;
         },
-        |bounds, (), window, _| window.paint_quad(fill(bounds, gpui::black())),
     )
     .size_full()
 }

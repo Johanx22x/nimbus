@@ -80,9 +80,19 @@ pub const QUIT_GRACE: Duration = Duration::from_secs(2);
 /// hold a sender longer.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long mpv has to answer each read-back after start. The budget is
-/// 150 ms from spawn to the first answer; this only bounds a hang.
-const START_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long mpv, or the player helper, has to answer each step of its
+/// start: the helper's hello, once it can render, and each read-back of
+/// the security flags. The budget is 150 ms from spawn to the first
+/// answer; this only bounds a hang.
+///
+/// It was 5 s. On a loaded desktop (a game compiling shaders, a build)
+/// the helper's GPU setup alone can take seconds, and a start that runs
+/// out is worse than a slow one: the load ends unplayed, or the window
+/// player takes over. A helper that really hangs is now found 10 s
+/// later, while the bar says it is starting. Rejected: scaling the limit
+/// with the load average, which says little about the GPU and makes the
+/// limit unpredictable.
+pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The most notices waiting to be read. More are dropped and counted
 /// ([`MpvProcess::dropped_events`]): a flooding mpv cannot grow Nimbus's

@@ -90,7 +90,32 @@ These were set before the options were compared.
 - The undo line moves to the top of the column while the box shows, as
   it does for the mini reader.
 
-## Consequences
+### Overlays over the box
+
+Above GPUI, the video would cover any overlay that reaches the box. Each
+overlay says where it is as it is laid out (`mini_player::over_video`):
+modals and the palette through `focus_trap`, as the whole window, since
+their backdrop covers it; the Now playing bar's track menus and every
+tooltip by their own bounds. The box decides while it paints, after
+every overlay of the frame, deferred menus and the tooltip included, has
+been laid out, and before GPUI commits. While one meets the box, the
+video is placed at an empty rectangle through the normal path, the black
+card shows, and the overlay draws over it.
+
+A cached page reuses its layout, so a modal in one says so only on the
+frames the page is drawn. A modal drawn in the frame before
+(`FocusHandle::is_rendered`) therefore also hides the video, and one
+more frame is asked for, once, in case it was the last.
+
+Rejected: hiding the video while any overlay at all is open, whatever
+its place, which blanks the box for a tooltip across the window; and
+reading GPUI's own deferred and tooltip lists, which it does not
+expose. Not covered: the menus of selects inside a cached page. Their
+mark would be gone on every frame that reuses the page, and the video
+would flicker, so they are not marked. The box sits in the column's
+corner, away from them; a page's menu that reaches it is drawn under the
+video.
+
 
 - ADR 0035's "placed below it" now holds in the full view only, and its
   transparency rule reads "while a frame shows in the full view's hole".

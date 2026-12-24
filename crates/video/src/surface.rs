@@ -595,6 +595,13 @@ impl VideoSurface {
         self.inner.lock().machine.mapped()
     }
 
+    /// Where the video was placed last, and how it is stacked: an empty
+    /// rectangle while it is hidden.
+    #[must_use]
+    pub fn geometry(&self) -> Option<(Rect, Stack)> {
+        self.inner.lock().machine.geometry()
+    }
+
     /// The counters so far.
     #[must_use]
     pub fn stats(&self) -> Stats {

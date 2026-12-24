@@ -423,3 +423,184 @@ fn in_the_box_the_keys_work_and_fullscreen_expands(cx: &mut TestAppContext) {
     click(cx, "now-playing-fullscreen");
     assert!(!mini_shown(cx) && full(cx), "the bar's button too");
 }
+
+/// Where the subsurface is now: shown in the box, above, or hidden.
+fn shown_above(shell: &Shell) -> bool {
+    shell
+        .surface
+        .geometry()
+        .is_some_and(|(rect, stack)| !rect.is_empty() && stack == video::Stack::Above)
+}
+
+/// While the palette is open, the video goes from the box, so the
+/// palette draws over the black card; closed, the video is back.
+#[gpui::test]
+fn the_palette_hides_the_video_in_the_box(cx: &mut TestAppContext) {
+    let (shell, cx) = shell(1280.0, true, cx);
+    report(&shell, true, cx);
+    click(cx, "now-playing-small");
+    assert!(shown_above(&shell), "{:?}", shell.surface.geometry());
+    cx.simulate_keystrokes("ctrl-k");
+    draw(cx);
+    assert!(cx.debug_bounds("palette-backdrop").is_some());
+    assert!(mini_shown(cx), "the box stays, black");
+    let hidden = shell.surface.geometry().map(|(rect, _)| rect);
+    assert_eq!(hidden, Some(video::Rect::default()), "hidden");
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(cx.debug_bounds("palette-backdrop").is_none());
+    draw(cx);
+    assert!(shown_above(&shell), "back: {:?}", shell.surface.geometry());
+}
+
+/// The bar's track menu, opened over the box, hides the video; a menu
+/// that misses the box would not.
+#[gpui::test]
+fn the_bars_menu_over_the_box_hides_the_video(cx: &mut TestAppContext) {
+    let (shell, cx) = shell(1280.0, true, cx);
+    report_with_tracks(&shell, cx);
+    click(cx, "now-playing-small");
+    assert!(shown_above(&shell));
+    click(cx, "now-playing-audio");
+    let menu = bounds(cx, "now-playing-audio-menu");
+    let video = bounds(cx, "mini-player");
+    let common = menu.intersect(&video);
+    let meets = common.size.width > px(0.0) && common.size.height > px(0.0);
+    draw(cx);
+    assert_eq!(!shown_above(&shell), meets, "menu {menu:?}, box {video:?}");
+    assert!(meets, "the test wants a menu that reaches the box");
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(cx.debug_bounds("now-playing-audio-menu").is_none());
+    assert!(
+        shown_above(&shell),
+        "closed: {:?}",
+        shell.surface.geometry()
+    );
+}
+
+#[gpui::test]
+fn nothing_over_the_box_covers_nothing(cx: &mut TestAppContext) {
+    let window = cx.add_empty_window();
+    window.update(|window, cx| {
+        super::new_frame(cx);
+        let rect = Bounds::new(gpui::point(px(10.0), px(10.0)), size(px(100.0), px(50.0)));
+        assert_eq!(super::covered(rect, window, cx), None);
+        cx.default_global::<super::Overlays>().0.push(Bounds::new(
+            gpui::point(px(200.0), px(0.0)),
+            size(px(50.0), px(50.0)),
+        ));
+        assert_eq!(super::covered(rect, window, cx), None, "beside it");
+        cx.default_global::<super::Overlays>().0.push(Bounds::new(
+            gpui::point(px(110.0), px(60.0)),
+            size(px(50.0), px(50.0)),
+        ));
+        assert_eq!(super::covered(rect, window, cx), None, "corner to corner");
+        cx.default_global::<super::Overlays>().0.push(Bounds::new(
+            gpui::point(px(90.0), px(40.0)),
+            size(px(50.0), px(50.0)),
+        ));
+        assert_eq!(
+            super::covered(rect, window, cx),
+            Some(super::Covered::Overlay)
+        );
+        super::new_frame(cx);
+        assert_eq!(super::covered(rect, window, cx), None, "a new frame");
+    });
+}
+
+/// A file playing with two audio tracks, so the bar has its track menu.
+fn report_with_tracks(shell: &Shell, cx: &mut VisualTestContext) {
+    use player::ipc::{Track, TrackId, TrackKind, TrackList};
+    report(shell, true, cx);
+    let now = shell
+        .services
+        .read_with(cx, |s, _| s.now_playing().cloned())
+        .unwrap();
+    let track = |id: u16, lang: &str, selected| Track {
+        id: TrackId::new(id).unwrap(),
+        kind: TrackKind::Audio,
+        lang: Some(lang.into()),
+        title: None,
+        default: false,
+        forced: false,
+        external: false,
+        selected,
+    };
+    let mut now = now;
+    now.snapshot.tracks = TrackList {
+        tracks: vec![track(1, "ja", true), track(2, "en", false)],
+        truncated: false,
+    };
+    let event = Event::NowPlaying(Arc::new(now));
+    shell.services.update(cx, |s, cx| s.apply(event, cx));
+    draw(cx);
+}
+
+/// Draws a modal's container (`focus_trap`), and asks while it paints
+/// whether a box would be covered, as the box does.
+struct WithModal {
+    trap: gpui::FocusHandle,
+    seen: std::rc::Rc<std::cell::Cell<Option<super::Covered>>>,
+    modal: bool,
+}
+
+impl gpui::Render for WithModal {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use gpui::{
+            InteractiveElement as _, ParentElement as _, Styled as _, prelude::FluentBuilder as _,
+        };
+        super::new_frame(cx);
+        let seen = self.seen.clone();
+        let rect = Bounds::new(gpui::point(px(500.0), px(300.0)), size(px(100.0), px(56.0)));
+        gpui::div()
+            .size_full()
+            .when(self.modal, |d| {
+                d.child(crate::ui::focus_trap(
+                    gpui::div().id("modal").size(px(50.0)),
+                    &self.trap,
+                ))
+            })
+            .child(
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |_, (), window, cx| seen.set(super::covered(rect, window, cx)),
+                )
+                .size_full(),
+            )
+    }
+}
+
+/// A modal says so in the frame that draws it: its backdrop covers the
+/// window, wherever its panel is.
+#[gpui::test]
+fn a_modal_covers_the_box_in_the_frame_it_is_drawn(cx: &mut TestAppContext) {
+    let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+    let held = seen.clone();
+    let (view, cx) = cx.add_window_view(move |_, cx| WithModal {
+        trap: cx.focus_handle(),
+        seen: held,
+        modal: false,
+    });
+    draw(cx);
+    assert_eq!(seen.get(), None);
+    view.update(cx, |v, cx| {
+        v.modal = true;
+        cx.notify();
+    });
+    // One frame only: not the frame before's modal.
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert_eq!(seen.get(), Some(super::Covered::Overlay));
+    view.update(cx, |v, cx| {
+        v.modal = false;
+        cx.notify();
+    });
+    draw(cx);
+    assert_eq!(seen.get(), None, "gone with it");
+}
