@@ -481,7 +481,7 @@ fn run(ctl: &mut Ctl, actions: Vec<Action<Held>>) {
         let _ = wl.conn.flush();
     }
     if kill && let Some(helper) = ctl.kill.take() {
-        tracing::warn!("the compositor is waiting on the player helper's buffer; stopping it");
+        tracing::warn!("stopping the player helper: the watchdog, or asked to");
         // Waiting for the process takes a moment: not under the lock.
         let _ = std::thread::Builder::new()
             .name("video-kill".into())
