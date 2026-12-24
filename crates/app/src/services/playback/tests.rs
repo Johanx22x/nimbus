@@ -741,9 +741,9 @@ fn followed_the_bar_hears_what_plays_until_the_player_closes() {
 struct SlowSink(StoreSink, Duration);
 
 impl ProgressSink for SlowSink {
-    fn record(&self, episode: Episode, progress: EpisodeProgress) {
+    fn record(&self, episode: Episode, progress: EpisodeProgress, queue_update: bool) {
         std::thread::sleep(self.1);
-        self.0.record(episode, progress);
+        self.0.record(episode, progress, queue_update);
     }
 }
 
