@@ -148,8 +148,13 @@ struct Counted {
 }
 
 impl playback::ProgressSink for Counted {
-    fn record(&self, episode: playback::Episode, progress: domain::playback::EpisodeProgress) {
-        self.sink.record(episode, progress);
+    fn record(
+        &self,
+        episode: playback::Episode,
+        progress: domain::playback::EpisodeProgress,
+        queue_update: bool,
+    ) {
+        self.sink.record(episode, progress, queue_update);
         self.saves.fetch_add(1, Ordering::Relaxed);
     }
 }
