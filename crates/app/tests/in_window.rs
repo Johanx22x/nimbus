@@ -50,14 +50,24 @@
 //! touch "$out/done"
 //! ```
 //!
+//! The seam check runs the same way, with niri at a fractional scale and
+//! a magenta backdrop, and `TENO_TEST_SEAM=1` added to the test's
+//! environment:
+//!
+//! ```text
+//! HC_RUST_LOG=warn run.sh --out "$out" --timeout 300 \
+//!     --scale 1.25 --backdrop ff00ff -- \
+//!     /usr/bin/bash -c 'until [ -e "$HC_OUT/done" ]; do sleep 0.2; done' &
+//! ```
+//!
 //! It refuses to run without `HC_OUT`, or with a `WAYLAND_DISPLAY` that
 //! is not an absolute path inside it, or with an X11 `DISPLAY`.
 //! `TENO_TEST_HELPER` names the helper binary; by default it is the
 //! first `helper` in a folder above the test's, `target/debug/helper`.
 //! `TENO_TEST_HOSTILE_FENCE` names the `hostile-fence` binary, which the
 //! watchdog's test needs. With `TENO_TEST_SEAM`, the captures are also
-//! checked for a seam around the video, for a compositor at a
-//! fractional scale whose backdrop is magenta (`#ff00ff`).
+//! checked for a seam around the video. That needs the harness's
+//! `--scale` and `--backdrop ff00ff` options (on `m4/harness-scale`).
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
