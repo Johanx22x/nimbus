@@ -647,6 +647,11 @@ fn torrent_of(name: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
 struct EngineStreams {
     engine: Arc<torrent::fake::FakeEngine>,
     hashes: Mutex<std::collections::BTreeMap<domain::ids::DownloadId, domain::download::InfoHash>>,
+    /// The files each download selects, for those files are added to.
+    selected: Mutex<std::collections::BTreeMap<domain::ids::DownloadId, Vec<usize>>>,
+    /// Where files added are recorded, as the download service records
+    /// them.
+    store: Option<Store>,
 }
 
 impl app::services::playback::Streams for EngineStreams {
@@ -680,6 +685,36 @@ impl app::services::playback::Streams for EngineStreams {
         &self,
         _: domain::ids::DownloadId,
     ) -> Result<(), app::services::downloads::DownloadError> {
+        Ok(())
+    }
+
+    fn add(
+        &self,
+        download: domain::ids::DownloadId,
+        files: &[(u32, Option<domain::download::AnimeFile>)],
+        entries: &[(u32, domain::tracker::RemoteId)],
+    ) -> Result<(), app::services::downloads::DownloadError> {
+        use torrent::Engine as _;
+        let hash = *self
+            .hashes
+            .lock()
+            .unwrap()
+            .get(&download)
+            .ok_or(app::services::downloads::DownloadError::NotFound)?;
+        let mut selected = self.selected.lock().unwrap();
+        let all = selected.entry(download).or_default();
+        all.extend(files.iter().map(|(i, _)| *i as usize));
+        all.sort_unstable();
+        all.dedup();
+        self.engine
+            .select(hash, all)
+            .map_err(app::services::downloads::DownloadError::Engine)?;
+        if let Some(store) = &self.store {
+            store.download_select_anime_files(download, files)?;
+            if !entries.is_empty() {
+                store.download_set_entries(download, entries)?;
+            }
+        }
         Ok(())
     }
 }
@@ -833,6 +868,8 @@ fn qa_a_torrent_stream_plays_in_the_window() {
         let streams = Arc::new(EngineStreams {
             engine: Arc::clone(&engine),
             hashes: Mutex::new([(id, hash)].into()),
+            selected: Mutex::default(),
+            store: None,
         });
         rig.playback.set_streams(Arc::clone(&streams) as _);
         // The first MiB, then about five times the clip's rate: the
@@ -905,6 +942,8 @@ fn qa_a_torrent_stream_plays_in_the_window() {
         let streams2 = Arc::new(EngineStreams {
             engine: Arc::clone(&other),
             hashes: Mutex::new([(id2, hash2)].into()),
+            selected: Mutex::default(),
+            store: None,
         });
         rig.playback.set_streams(Arc::clone(&streams2) as _);
         other
@@ -1035,6 +1074,8 @@ fn qa_a_stream_watched_to_the_end_is_queued_and_the_next_plays() {
         rig.playback.set_streams(Arc::new(EngineStreams {
             engine: Arc::clone(&swarm),
             hashes: Mutex::new([(four, hash4), (five, hash5)].into()),
+            selected: Mutex::default(),
+            store: None,
         }) as _);
         let receive = |hash, file, range: std::ops::Range<u64>| {
             swarm
@@ -1138,6 +1179,213 @@ fn qa_a_stream_watched_to_the_end_is_queued_and_the_next_plays() {
             return Err(format!("episode 5 does not play: {playing:?}"));
         }
         button("playing after the next load", PlayButton::Pause)?;
+        no_protocol_error(shared)?;
+        rig.finish()?;
+        none_left(Duration::from_secs(5), "after quitting")
+    });
+}
+
+/// A cached batch of episodes 4 and 5 with their subtitles, picked for
+/// `target`, that fetches episode 4 only, as Play on episode 4 leaves
+/// it; all its bytes are in.
+fn batch_download(
+    store: &Store,
+    engine: &torrent::fake::FakeEngine,
+    four: &[u8],
+    five: &[u8],
+    subs: &[u8],
+    target: domain::download::DownloadTarget,
+) -> Result<(domain::ids::DownloadId, domain::download::InfoHash), String> {
+    use domain::download::{
+        AnimeFile, DownloadPurpose, DownloadSource, FileRole, NewDownload, NewFile,
+    };
+    use torrent::Engine as _;
+    let names = [
+        "Example Stream - 04.mkv",
+        "Example Stream - 04.en.ass",
+        "Example Stream - 05.mkv",
+        "Example Stream - 05.en.ass",
+    ];
+    let data = [four, subs, five, subs];
+    let bytes = torrent_of(
+        "Example Stream (Batch)",
+        &[
+            (names[0], data[0]),
+            (names[1], data[1]),
+            (names[2], data[2]),
+            (names[3], data[3]),
+        ],
+    );
+    let metainfo =
+        torrent::metainfo::Metainfo::from_torrent(&bytes).map_err(|e| format!("{e:?}"))?;
+    let files = (0u32..4)
+        .map(|index| NewFile {
+            index,
+            rel_path: PathBuf::from(names[index as usize]),
+            size: data[index as usize].len() as u64,
+            selected: index < 2,
+            volumes: None,
+            anime: match index {
+                0 => Some(AnimeFile {
+                    role: FileRole::Video,
+                    companion_of: None,
+                    season: None,
+                    episodes: domain::episode::EpisodeNumber::whole(4)
+                        .map(domain::episode::EpisodeRange::single),
+                }),
+                1 => Some(AnimeFile {
+                    role: FileRole::Subtitle,
+                    companion_of: Some(0),
+                    season: None,
+                    episodes: None,
+                }),
+                _ => None,
+            },
+        })
+        .collect();
+    let added = store
+        .download_add(
+            &NewDownload {
+                info_hash: metainfo.info_hashes.primary(),
+                kind: domain::library::MediaKind::Anime,
+                name: "Example Stream (Batch)".into(),
+                source: DownloadSource::Torrent(bytes.clone()),
+                feed: None,
+                release_title: "Example Stream (Batch)".into(),
+                target: Some(target),
+                work: None,
+                work_title: Some("Example Stream".into()),
+                added_at: Timestamp::from_system_time(std::time::SystemTime::now()),
+                purpose: DownloadPurpose::Cache,
+            },
+            files,
+        )
+        .map_err(|e| e.to_string())?;
+    store
+        .download_set_state(
+            added.id,
+            domain::download::DownloadState::Downloading,
+            None,
+            Timestamp::from_system_time(std::time::SystemTime::now()),
+        )
+        .map_err(|e| e.to_string())?;
+    let hash = engine
+        .add(torrent::AddRequest {
+            metainfo,
+            selected: vec![0, 1],
+            paused: false,
+            peers: Vec::new(),
+            seeding: None,
+            root: torrent::RootKind::Cache,
+        })
+        .map_err(|e| format!("{e:?}"))?;
+    engine
+        .set_data(hash, data.concat())
+        .map_err(|e| format!("{e:?}"))?;
+    engine.set_peers(hash, 3).map_err(|e| format!("{e:?}"))?;
+    for (file, d) in data.iter().enumerate() {
+        engine
+            .receive(hash, file, 0..d.len() as u64)
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    Ok((added.id, hash))
+}
+
+/// Episode 4 of a cached batch that skips episode 5: the next episode
+/// is the batch's own file, and Next streams it from the same torrent,
+/// with its subtitles, into the window (ADR 0038, 2026-12-24).
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+fn qa_the_next_episode_of_a_batch_streams_from_the_same_torrent() {
+    use app::services::playback::{Episode, NextSource};
+    support::guard();
+    run_window(PANEL, |shared| {
+        let rig = Rig::new(shared, |_| {}, false, false)?;
+        let media = tempfile::Builder::new()
+            .prefix("qa-media-")
+            .tempdir()
+            .map_err(|e| e.to_string())?;
+        let clip_of = |name: &str| {
+            std::fs::read(quad(
+                media.path(),
+                name,
+                &ClipSpec {
+                    secs: 20,
+                    ..ClipSpec::default()
+                },
+            ))
+            .map_err(|e| e.to_string())
+        };
+        let (four, five) = (clip_of("four.mkv")?, clip_of("five.mkv")?);
+        let subs = support::ass_box(MAGENTA, 20).into_bytes();
+        let target = domain::download::DownloadTarget {
+            tracker: domain::tracker::TrackerKey::new("example-tracker")
+                .map_err(|e| e.to_string())?,
+            remote_id: app::services::convert::to_domain_remote(tracker::RemoteId(12)),
+        };
+        let engine = Arc::new(torrent::fake::FakeEngine::new());
+        let (batch, hash) = batch_download(&rig.store, &engine, &four, &five, &subs, target)?;
+        rig.playback.set_streams(Arc::new(EngineStreams {
+            engine: Arc::clone(&engine),
+            hashes: Mutex::new([(batch, hash)].into()),
+            selected: Mutex::new([(batch, vec![0, 1])].into()),
+            store: Some(rig.store.clone()),
+        }) as _);
+        let companion = |file| app::services::playback::StreamedCompanion {
+            file,
+            role: domain::library::CompanionRole::Subtitle,
+            language: Some("en".into()),
+            label: None,
+        };
+        let surface = shared.in_window()?.surface;
+        rig.playback
+            .play_stream(
+                batch,
+                0,
+                &[companion(1)],
+                "Example Stream – 4",
+                None,
+                &torrent::Cancel::new(),
+            )
+            .map_err(|e| format!("play_stream: {e}"))?;
+        wait_for("frames of episode 4", || {
+            surface.showing() && surface.stats().shown >= 10
+        })
+        .map_err(|e| format!("{e}: {:?}; {}", surface.stats(), rig.log()))?;
+        let next = rig.playback.current().next;
+        if !matches!(
+            next.as_ref().map(|n| &n.source),
+            Some(NextSource::Torrent { download, file: 2, companions, .. })
+                if *download == batch && *companions == [companion(3)]
+        ) {
+            return Err(format!("the batch's episode 5 is not next: {next:?}"));
+        }
+        let shown = surface.stats().shown;
+        rig.playback
+            .play_next()
+            .map_err(|e| format!("play_next: {e}"))?
+            .ok_or("nothing played next")?;
+        wait_for("frames of episode 5", || {
+            surface.showing() && surface.stats().shown >= shown + 20
+        })
+        .map_err(|e| format!("{e}: {:?}; {}", surface.stats(), rig.log()))?;
+        let playing = rig.playback.playing();
+        if playing
+            != Some(Episode::Streamed {
+                download: batch,
+                file: 2,
+            })
+        {
+            return Err(format!("episode 5 of the batch does not play: {playing:?}"));
+        }
+        let files = rig.store.download_files(batch).map_err(|e| e.to_string())?;
+        if !files.iter().all(|f| f.selected) {
+            return Err(format!("episode 5 was not added to the batch: {files:?}"));
+        }
+        wait_state(&rig, "episode 5's subtitle track", |s| {
+            s.tracks.of_kind(TrackKind::Sub).any(|t| t.external)
+        })?;
+        video_in_place(shared, PANEL, "the batch's next episode")?;
         no_protocol_error(shared)?;
         rig.finish()?;
         none_left(Duration::from_secs(5), "after quitting")
