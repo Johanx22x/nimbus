@@ -160,7 +160,7 @@ jobs:
       # required, until they pass there.
       - name: The app's tests
         continue-on-error: true
-        run: cargo nextest run --locked --no-fail-fast -p app
+        run: cargo nextest run --locked --no-fail-fast -p app -p storage
 
   content-policy:
     runs-on: ubuntu-24.04

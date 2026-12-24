@@ -112,3 +112,25 @@ pub fn size_to_sql(size: u64) -> Result<i64> {
 pub fn size_from_sql(v: i64) -> Result<u64> {
     u64::try_from(v).map_err(|_| Error::Invalid(format!("stored file size {v} is negative")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_inside_a_library_folder_are_stored_with_forward_slashes() {
+        let rel = Path::new("Example Show").join("Season 1").join("01.mkv");
+        assert_eq!(path_to_blob(&rel), b"Example Show/Season 1/01.mkv");
+        // Read back in the system's own spelling, so it joins to a root.
+        let back = blob_to_path(b"Example Show/Season 1/01.mkv".to_vec());
+        assert_eq!(back.as_os_str(), rel.as_os_str());
+    }
+
+    #[test]
+    fn library_folders_are_stored_as_spelled() {
+        let root = std::env::temp_dir().join("Example Library");
+        let blob = path_to_blob(&root);
+        assert_eq!(blob, root.to_str().unwrap().as_bytes());
+        assert_eq!(blob_to_path(blob).as_os_str(), root.as_os_str());
+    }
+}
