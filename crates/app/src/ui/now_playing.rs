@@ -436,6 +436,15 @@ impl NowPlayingBar {
         cx.notify();
     }
 
+    /// Where the seek bar's thumb is, seconds, by `snapshot`: a seek on
+    /// its way shows where it goes, not where mpv still is.
+    #[must_use]
+    pub fn thumb_at(&self, snapshot: &Snapshot) -> Option<f64> {
+        self.pending_seek
+            .map(|p| p.target())
+            .or_else(|| snapshot.position.map(MediaTime::as_secs))
+    }
+
     /// Where the seek bar's thumb shows a seek on its way, seconds.
     #[must_use]
     pub fn seek_target(&self) -> Option<f64> {
@@ -1143,11 +1152,9 @@ impl NowPlayingBar {
         let c = theme.colors;
         let duration = snapshot.duration.map(secs_of);
         let max = duration.unwrap_or(0);
-        // A seek on its way shows where it goes, not where mpv still is.
         let at = self
-            .pending_seek
-            .and_then(|p| MediaTime::from_secs(p.target()))
-            .or(snapshot.position)
+            .thumb_at(snapshot)
+            .and_then(MediaTime::from_secs)
             .map_or(0, secs_of)
             .min(max);
         let shown = self.seek.shown(&[at])[0];
