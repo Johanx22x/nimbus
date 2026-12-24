@@ -418,6 +418,8 @@ mod properties {
                         "extra", "extras", "bonus", "omake", "special", "specials", "oneshot",
                         "scan", "scans", "color", "colour", "batch", "complete", "omnibus",
                         "digital", "colored", "coloured", "scanned", "chapters", "volumes",
+                        // The parser's unit and format words (`release.rs`).
+                        "epub", "vols", "volume", "chap", "chapter",
                     ]
                     .contains(&w.as_str())
                 })

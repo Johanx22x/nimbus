@@ -51,6 +51,7 @@ use tracker::UserId;
 
 use super::downloads::{DownloadError, DownloadService};
 use super::last_lists;
+use super::quit::Pending;
 use super::session::SignedInAccount;
 use super::sync::{self, WatchContext};
 use super::worker::Command;
@@ -86,9 +87,13 @@ pub enum Episode {
 
 /// Where an episode's progress is written.
 pub trait ProgressSink: Send + Sync {
-    /// Records `progress` of `episode`, with the tracker update it calls
-    /// for. Errors are the sink's to report: playback goes on.
-    fn record(&self, episode: Episode, progress: EpisodeProgress);
+    /// Records `progress` of `episode` and, if `queue_update`, the
+    /// tracker update it calls for. Playback asks for the update once
+    /// per play, on the first write that carries the watched mark: the
+    /// saves after it only keep the position, so a sent update is never
+    /// queued again before the lists show it. Errors are the sink's to
+    /// report: playback goes on.
+    fn record(&self, episode: Episode, progress: EpisodeProgress, queue_update: bool);
 }
 
 /// Writes straight to the store, with no tracker: for a library with no
@@ -96,7 +101,7 @@ pub trait ProgressSink: Send + Sync {
 pub struct StoreSink(pub Store);
 
 impl ProgressSink for StoreSink {
-    fn record(&self, episode: Episode, progress: EpisodeProgress) {
+    fn record(&self, episode: Episode, progress: EpisodeProgress, _queue_update: bool) {
         let written = match episode {
             Episode::Chapter(chapter) => self.0.record_playback(chapter, progress, None).map(drop),
             Episode::Streamed { download, file } => self
@@ -150,9 +155,9 @@ impl SyncSink {
 }
 
 impl ProgressSink for SyncSink {
-    fn record(&self, episode: Episode, progress: EpisodeProgress) {
-        let Some(key) = &self.key else {
-            StoreSink(self.store.clone()).record(episode, progress);
+    fn record(&self, episode: Episode, progress: EpisodeProgress, queue_update: bool) {
+        let Some(key) = self.key.as_ref().filter(|_| queue_update) else {
+            StoreSink(self.store.clone()).record(episode, progress, false);
             if let Some(sync) = &self.sync {
                 let _ = sync.send(Command::ProgressSaved { queued: false });
             }
@@ -228,6 +233,20 @@ pub trait Streams: Send + Sync {
     ///
     /// What the download service failed with.
     fn keep(&self, download: DownloadId) -> Result<(), DownloadError>;
+
+    /// Adds `files` of its torrent (index and record) to cached
+    /// `download`, and records the entry each video of `entries` is an
+    /// episode of: the next episode of a batch ([`NextSource::Torrent`]).
+    ///
+    /// # Errors
+    ///
+    /// What the download service or the engine failed with.
+    fn add(
+        &self,
+        download: DownloadId,
+        files: &[(u32, Option<domain::download::AnimeFile>)],
+        entries: &[(u32, domain::tracker::RemoteId)],
+    ) -> Result<(), DownloadError>;
 }
 
 impl Streams for DownloadService {
@@ -247,6 +266,15 @@ impl Streams for DownloadService {
 
     fn keep(&self, download: DownloadId) -> Result<(), DownloadError> {
         self.promote(download)
+    }
+
+    fn add(
+        &self,
+        download: DownloadId,
+        files: &[(u32, Option<domain::download::AnimeFile>)],
+        entries: &[(u32, domain::tracker::RemoteId)],
+    ) -> Result<(), DownloadError> {
+        self.play_more_of(download, files, entries)
     }
 }
 
@@ -390,6 +418,9 @@ struct Playing {
     paused: bool,
     played: Duration,
     watched: Option<Watched>,
+    /// The watched mark a write already handed to the sink with its
+    /// tracker update: the writes after it only save.
+    queued: Option<Watched>,
     saved_at: Option<Instant>,
     /// Whose track choices this episode uses and keeps.
     owner: Option<TrackPrefsOwner>,
@@ -567,6 +598,10 @@ pub struct Playback {
     waits: AtomicU64,
     /// What Settings → Player decides.
     settings: Mutex<PlaySettings>,
+    /// While the thread of [`Playback::follow`] runs: the quit's work
+    /// that waits for it to end ([`Playback::quit_saving`]), dropped
+    /// with it. `None` when no thread follows the player.
+    following: Mutex<Option<Vec<Pending>>>,
 }
 
 impl std::fmt::Debug for Playback {
@@ -605,6 +640,27 @@ pub enum NextSource {
         companions: Vec<StreamedCompanion>,
         /// What it is titled.
         title: String,
+    },
+    /// Video `file` of the cached `download` the episode playing streams
+    /// from: another file of the same batch, numbered the next episode
+    /// as the file selection reads it. `add` is what the download is to
+    /// fetch for it, `entries` the entry its video is recorded as; both
+    /// may be fetched or recorded already.
+    Torrent {
+        /// The cached download.
+        download: DownloadId,
+        /// The video's index in its torrent.
+        file: u32,
+        /// Its subtitle and audio files.
+        companions: Vec<StreamedCompanion>,
+        /// What it is titled.
+        title: String,
+        /// The files to add to the download: the video, its companions
+        /// and the fonts, with what each is.
+        add: Vec<(u32, Option<domain::download::AnimeFile>)>,
+        /// The entry its video is an episode of, when the download
+        /// records one per video.
+        entries: Vec<(u32, domain::tracker::RemoteId)>,
     },
     /// Nowhere yet: one-click Play picks a release of the entry the
     /// episode playing is of. Only the screens can, so
@@ -690,6 +746,7 @@ impl Playback {
             loading: Mutex::new(None),
             waits: AtomicU64::new(0),
             settings: Mutex::new(PlaySettings::default()),
+            following: Mutex::new(None),
         }
     }
 
@@ -851,7 +908,8 @@ impl Playback {
         self.set_report(Arc::clone(&report));
         let this = Arc::clone(self);
         let events = self.player.events();
-        std::thread::Builder::new()
+        *self.following() = Some(Vec::new());
+        let spawned = std::thread::Builder::new()
             .name("playback".into())
             .spawn(move || {
                 while let Ok(event) = events.recv_blocking() {
@@ -876,7 +934,31 @@ impl Playback {
                         break;
                     }
                 }
-            })
+                // What a quit waited for is saved.
+                *this.following() = None;
+            });
+        if spawned.is_err() {
+            *self.following() = None;
+        }
+        spawned
+    }
+
+    fn following(&self) -> MutexGuard<'_, Option<Vec<Pending>>> {
+        self.following
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// [`Playback::quit`] as Nimbus exits, with `pending` the quit's work
+    /// that waits for what plays to be saved: dropped once the thread of
+    /// [`Playback::follow`] has handled the player's end, or at once when
+    /// nothing plays or no thread follows the player.
+    pub fn quit_saving(&self, pending: Pending) {
+        let busy = self.playing().is_some() || self.loading().is_some();
+        if busy && let Some(waiting) = self.following().as_mut() {
+            waiting.push(pending);
+        }
+        self.quit();
     }
 
     /// Quits the player as Nimbus exits: what plays is saved as it ends,
@@ -1180,6 +1262,7 @@ impl Playback {
             paused: false,
             played: Duration::ZERO,
             watched: before.and_then(|p| p.watched),
+            queued: None,
             saved_at: None,
             owner,
             next,
@@ -1386,8 +1469,9 @@ impl Playback {
     }
 
     /// What follows `episode` ([`NextEpisode`]): the library's next file
-    /// ([`Playback::next_episode`]), else, by the number after its own on
-    /// the tracker entry it is of, a file of a local work linked to that
+    /// ([`Playback::next_episode`]); for a stream, the next episode's
+    /// file in the same torrent; else, by the number after its own on the
+    /// tracker entry it is of, a file of a local work linked to that
     /// entry, then a cached stream of it, else one-click Play's pick.
     /// `None` for an episode with no number, or of no entry and with no
     /// next file. Whether the entry has that many episodes is the
@@ -1421,6 +1505,9 @@ impl Playback {
                 let Some(s) = super::model::streamed_episode(&self.store, download, file)? else {
                     return Ok(None);
                 };
+                if let Some(next) = same_torrent::next_in(&self.store, download, file, &s)? {
+                    return Ok(Some(next));
+                }
                 let mut works = self.store.works_linked_to(&s.tracker, &s.entry)?;
                 works.extend(s.work);
                 (vec![(s.tracker, s.entry)], s.number, works)
@@ -1489,8 +1576,9 @@ impl Playback {
     }
 
     /// Plays the episode after the one playing ([`Playback::next_after`]):
-    /// a library file titled with its work and number, or a cached
-    /// stream. `None` when nothing plays, there is no next one, or it is
+    /// a library file titled with its work and number, a cached stream,
+    /// or another file of the batch playing, added to its download
+    /// first. `None` when nothing plays, there is no next one, or it is
     /// one-click Play's to pick.
     ///
     /// # Errors
@@ -1518,6 +1606,28 @@ impl Playback {
                     &Cancel::new(),
                 )
                 .map(Some),
+            Some(NextSource::Torrent {
+                download,
+                file,
+                companions,
+                title,
+                add,
+                entries,
+            }) => {
+                self.streams()
+                    .ok_or(PlaybackError::Stream(DownloadError::NotFound))?
+                    .add(download, &add, &entries)
+                    .map_err(PlaybackError::Stream)?;
+                self.play_stream(
+                    download,
+                    usize::try_from(file).unwrap_or(usize::MAX),
+                    &companions,
+                    &title,
+                    None,
+                    &Cancel::new(),
+                )
+                .map(Some)
+            }
             Some(NextSource::Find) | None => Ok(None),
         }
     }
@@ -1659,7 +1769,15 @@ impl Playback {
         if progress.position.is_none() && progress.watched.is_none() {
             return;
         }
-        self.sink.record(p.episode, progress);
+        // Decided under the lock, so two writes of the same play never
+        // both queue; a play already ended decides by its own copy.
+        let queue_update = progress.watched.is_some_and(|mark| {
+            self.lock()
+                .as_mut()
+                .filter(|c| c.load == p.load)
+                .map_or(p.queued.is_none(), |c| c.queued.replace(mark).is_none())
+        });
+        self.sink.record(p.episode, progress, queue_update);
         if let Some(current) = self.lock().as_mut().filter(|c| c.load == p.load) {
             current.saved_at = Some(now);
         }
@@ -1719,5 +1837,7 @@ fn sniff_file(path: &Path) -> Option<domain::media::Container> {
     sniff(&head)
 }
 
+mod same_torrent;
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
