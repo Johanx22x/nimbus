@@ -128,10 +128,10 @@ fn versions_are_read_from_the_first_line() {
     ] {
         assert_eq!(v(bad), None, "{bad:?}");
     }
-    assert!(Version::new(0, 41, 9) < MIN_VERSION);
-    assert!(Version::new(0, 42, 0) >= MIN_VERSION);
+    assert!(Version::new(0, 40, 9) < MIN_VERSION);
+    assert!(Version::new(0, 41, 0) >= MIN_VERSION);
     assert!(Version::new(1, 0, 0) > MIN_VERSION);
-    assert_eq!(MIN_VERSION.to_string(), "0.42.0");
+    assert_eq!(MIN_VERSION.to_string(), "0.41.0");
 }
 
 // Finding the binary.
@@ -339,10 +339,10 @@ fn pathdiff(dir: &Path) -> PathBuf {
 #[test]
 fn an_old_or_unreadable_version_is_refused() {
     let dir = private_dir();
-    let old = version_stub(dir.path(), "mpv v0.41.2 Copyright");
+    let old = version_stub(dir.path(), "mpv v0.40.2 Copyright");
     assert_eq!(
         MpvBinary::find_in(Some(&old), None),
-        Err(FindError::TooOld(Version::new(0, 41, 2)))
+        Err(FindError::TooOld(Version::new(0, 40, 2)))
     );
     let odd = stub(dir.path(), "odd", "echo 'something else'");
     assert_eq!(

@@ -783,11 +783,53 @@ fn client_ids_fall_back_to_the_former_variable_names() {
         (former, "333"),
         (former_pin, "444"),
     ];
-    let both = ClientIds::from_vars(&lookup(&all));
+    let both = ClientIds::from_vars(&lookup(&all), [None; 2]);
     assert_eq!(both.redirect, ClientId::parse("111"), "the new name wins");
     assert_eq!(both.pin, ClientId::parse("222"));
-    let old = ClientIds::from_vars(&lookup(&all[2..]));
+    let old = ClientIds::from_vars(&lookup(&all[2..]), [None; 2]);
     assert_eq!(old.redirect, ClientId::parse("333"));
     assert_eq!(old.pin, ClientId::parse("444"));
-    assert_eq!(ClientIds::from_vars(&|_| None), ClientIds::default());
+    assert_eq!(
+        ClientIds::from_vars(&|_| None, [None; 2]),
+        ClientIds::default()
+    );
+}
+
+#[test]
+fn client_ids_compiled_in_are_the_default_and_the_environment_overrides_them() {
+    let built_in = [Some("555"), Some("666")];
+    let none = ClientIds::from_vars(&|_| None, built_in);
+    assert_eq!(none.redirect, ClientId::parse("555"));
+    assert_eq!(none.pin, ClientId::parse("666"));
+
+    let set = [(ENV_CLIENT_ID, "111"), (ENV_PIN_CLIENT_ID, "222")];
+    let overridden = ClientIds::from_vars(&lookup(&set), built_in);
+    assert_eq!(overridden.redirect, ClientId::parse("111"));
+    assert_eq!(overridden.pin, ClientId::parse("222"));
+
+    let [(_, former), _] = FORMER_ENV;
+    let old = ClientIds::from_vars(&lookup(&[(former, "333")]), built_in);
+    assert_eq!(old.redirect, ClientId::parse("333"), "the former name too");
+    assert_eq!(old.pin, ClientId::parse("666"));
+
+    // A value that is not an id is ignored: the build's default stays.
+    let bad = [(ENV_CLIENT_ID, "1&x=y"), (ENV_PIN_CLIENT_ID, "")];
+    assert_eq!(ClientIds::from_vars(&lookup(&bad), built_in), none);
+    // An empty or malformed default is no default.
+    assert_eq!(
+        ClientIds::from_vars(&|_| None, [Some(""), Some("12a")]),
+        ClientIds::default()
+    );
+}
+
+#[test]
+fn the_build_check_takes_what_the_parser_takes() {
+    for id in ["1", "0123", &"9".repeat(32)] {
+        assert!(is_client_id(id), "{id}");
+        assert!(ClientId::parse(id).is_some(), "{id}");
+    }
+    for id in ["", "12a", "1 2", "-1", &"9".repeat(33)] {
+        assert!(!is_client_id(id), "{id}");
+        assert!(ClientId::parse(id).is_none(), "{id}");
+    }
 }

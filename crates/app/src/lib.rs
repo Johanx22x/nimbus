@@ -18,6 +18,7 @@
 //!   [`theme::Theme`].
 
 pub mod account;
+pub mod cli;
 pub mod desktop;
 pub mod feeds;
 pub mod i18n;
@@ -31,6 +32,7 @@ pub mod in_window;
 pub mod in_window;
 pub mod licences;
 pub mod links;
+pub mod logfile;
 // The Teno to Nimbus move (ADR 0036): there was never a Teno on Windows.
 #[cfg(unix)]
 pub mod migrate;

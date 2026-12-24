@@ -17,7 +17,7 @@ pick.
 
 ## Install mpv
 
-Nimbus does not include a video player. Install mpv 0.42.0 or newer from
+Nimbus does not include a video player. Install mpv 0.41.0 or newer from
 your distribution. Nimbus looks for `mpv` on your `PATH` when it starts.
 If it finds none it can use, it looks again when you press **Play** or
 open **Settings → Player**, so an mpv installed while Nimbus is open is
@@ -28,7 +28,7 @@ cannot use it:
 
 - **Not found**: no `mpv` on your `PATH`. Install it, or choose the
   program with **Choose…**.
-- **too old**: the version found is older than 0.42.0.
+- **too old**: the version found is older than 0.41.0.
 - **Can't be used**: the program is not mpv, other users can change it
   or its folder, or it runs with another user's rights. Nimbus refuses
   such a program, because it would start it with your files and your

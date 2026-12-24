@@ -186,7 +186,7 @@ crate's two are checked by hand here.
 
 | Program | Licence | Use | Status |
 |---|---|---|---|
-| mpv | GPL-2.0-or-later | Video playback (ADR 0022). An external program the user installs: found on `PATH`, or the path chosen in Settings → Player, and never bundled or linked. Started as a separate process (0.42.0 or later) and driven over JSON IPC on an inherited socket, its standard input, so no file-descriptor passing crate is needed. The `player` crate's tests also run it, with no window or sound, when it is installed | in use (`player`) |
+| mpv | GPL-2.0-or-later | Video playback (ADR 0022). An external program the user installs: found on `PATH`, or the path chosen in Settings → Player, and never bundled or linked. Started as a separate process (0.41.0 or later) and driven over JSON IPC on an inherited socket, its standard input, so no file-descriptor passing crate is needed. The `player` crate's tests also run it, with no window or sound, when it is installed | in use (`player`) |
 | prlimit (util-linux) | GPL-2.0-or-later | Starts mpv with no core file inside bubblewrap; used when present at `/usr/bin/prlimit` or `/bin/prlimit` | in use (`player`) |
 | bsdtar (libarchive) | BSD-2-Clause (a few files under other permissive terms, as the distribution package lists: BSD-4-Clause-UC, Apache-2.0 OR CC0-1.0 OR OpenSSL) | Optional. Reads downloaded RAR (4 and 5), 7z and tar archives in a separate process and writes their entries as a tar stream, from which Nimbus writes a CBZ itself (ADR 0028). Found only in system folders, never bundled; without it those files stay unreadable. libarchive's RAR reader is its own code, not the official RAR decompressor, whose licence is not GPL-compatible | in use (app, placement) |
 | bubblewrap (`bwrap`) | LGPL-2.1-or-later | Optional. Runs `bsdtar` with no network, no home and only the archive visible, when it is installed and works (ADR 0028). The player's sandbox on Linux 6.12 to 7.0 (ADR 0031): found only at `/usr/bin/bwrap` or `/bin/bwrap`, checked as mpv's binary is, never bundled; without it on such a kernel, video does not play | in use (app, placement, `player`) |
@@ -196,6 +196,12 @@ crate's two are checked by hand here.
 
 | Service | Terms | Use | Status |
 |---|---|---|---|
-| AniList | AniList API terms of use: free for non-commercial use; no hoarding or mass collection; no use within competing list or tracker services; a product name containing "AniList" must say it is unofficial | First tracker adapter: user login, lists, metadata, progress | in use (`tracker`, M1) |
+| AniList | AniList API terms of use: free for non-commercial use; commercial use by an application or service with less than 150 USD of revenue a month needs no permission, above that a commercial licence is required; no hoarding or mass collection of data, and no use as a backup or data storage service; no use within competing, non-complementary services of the same nature; a product name containing "AniList" must say it is unofficial | First tracker adapter: user login, lists, metadata, progress | in use (`tracker`, M1) |
+
+The terms are at <https://docs.anilist.co/guide/terms-of-use>, read on
+2026-12-17 (spike S4) and again on 2026-12-24. Nimbus is free and only
+syncs a user's own list, so it fits them. The catalogue answers it keeps
+on disk (ADR 0014) are a bounded cache of what the user opened, not a
+collection of the tracker's data.
 
 Nimbus is not affiliated with or endorsed by any service listed here.

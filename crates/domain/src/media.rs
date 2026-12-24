@@ -90,8 +90,8 @@ const SEGMENT: u32 = 0x1853_8067;
 const MAX_EBML_HEADER: usize = 1024;
 
 /// Header fields mpv's own Matroska reader checks, and the values it
-/// takes (checked against mpv 0.42): `EBMLReadVersion`, `EBMLMaxIDLength`,
-/// `EBMLMaxSizeLength`, `DocTypeReadVersion`. A header that reader
+/// takes (checked against mpv 0.41 and 0.42): `EBMLReadVersion`,
+/// `EBMLMaxIDLength`, `EBMLMaxSizeLength`, `DocTypeReadVersion`. A header that reader
 /// refuses would make mpv try its other readers, which probe by content:
 /// a long header holding a session description was opened as one, and
 /// mpv bound UDP ports for it. Each field may appear at most once.
