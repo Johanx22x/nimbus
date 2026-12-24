@@ -576,3 +576,30 @@ fn the_sidebar_is_named_for_a_screen_reader(cx: &mut TestAppContext) {
         [("Link".to_owned(), Some(library.to_string()), Some(false))]
     );
 }
+
+#[gpui::test]
+fn the_brand_shows_the_logo_in_the_sidebar_and_in_the_rail(cx: &mut TestAppContext) {
+    init(cx);
+    let (_root, cx) = root(cx, 1280.0, 800.0);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    for rail in [false, true] {
+        let sidebar = bounds(cx, "sidebar");
+        let logo = bounds(cx, "brand-logo");
+        assert!(
+            (logo.size.width - px(26.0)).abs() < px(0.5)
+                && (logo.size.height - px(26.0)).abs() < px(0.5),
+            "rail {rail}: {logo:?}"
+        );
+        assert!(
+            logo.left() >= sidebar.left() && logo.right() <= sidebar.right(),
+            "rail {rail}: inside the sidebar"
+        );
+        assert!(
+            logo.bottom() <= bounds(cx, "sidebar-toggle").top() + px(0.5) || !rail,
+            "in the rail the fold button sits under the logo"
+        );
+        if !rail {
+            click(cx, "sidebar-toggle");
+        }
+    }
+}

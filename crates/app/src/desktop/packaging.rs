@@ -3,7 +3,24 @@
 
 //! The desktop entry and D-Bus service file, rendered from the templates in
 //! `packaging/linux/` with the names from [`domain::product`], so the
-//! product name stays in one place (ADR 0003).
+//! product name stays in one place (ADR 0003), and the list of the app
+//! icons in `assets/app-icon/`.
+//!
+//! The icons are files in the hicolor layout, named after the app id,
+//! rather than rendered at packaging time: that would need an SVG
+//! rasteriser on every packager's machine, and checked-in PNGs can be
+//! looked at in review. A test renders the SVG and compares, so a PNG that
+//! no longer matches it fails. They sit in the top-level `assets/`, the
+//! only place the content policy lets binary files in
+//! (`scripts/content-policy.sh`).
+//!
+//! The window sets no icon of its own. GPUI 0.3 takes one only on X11
+//! (`WindowOptions::icon`); on Wayland the compositor and the shell find
+//! it through the window's app id, which the shell sets to
+//! [`product::APP_ID`], the name of the desktop entry and of the icons.
+//! Setting the X11 icon too was left out: it would decode a PNG at every
+//! start for the fallback session only, and X11 shells also find the icon
+//! through `StartupWMClass`, which is the app id as well.
 
 use std::path::Path;
 
@@ -13,6 +30,26 @@ use domain::product;
 pub const DESKTOP_TEMPLATE: &str = include_str!("../../../../packaging/linux/app.desktop.in");
 /// The D-Bus session service template.
 pub const SERVICE_TEMPLATE: &str = include_str!("../../../../packaging/linux/app.service.in");
+
+/// The pixel sizes of the app icon's PNGs, each in `hicolor/<n>x<n>/apps/`.
+pub const ICON_SIZES: [u32; 7] = [16, 32, 48, 64, 128, 256, 512];
+
+/// The app icon's files, relative to `assets/app-icon/` and to
+/// `$datadir/icons/` where they are installed: a PNG per [`ICON_SIZES`],
+/// the scalable SVG and the symbolic one. The desktop entry's `Icon=` is
+/// the app id, so these names must be too.
+#[must_use]
+pub fn icon_files() -> Vec<String> {
+    let id = product::APP_ID;
+    ICON_SIZES
+        .iter()
+        .map(|n| format!("hicolor/{n}x{n}/apps/{id}.png"))
+        .chain([
+            format!("hicolor/scalable/apps/{id}.svg"),
+            format!("hicolor/symbolic/apps/{id}-symbolic.svg"),
+        ])
+        .collect()
+}
 
 /// A rendered file and the name it must be installed under.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +153,7 @@ mod tests {
         );
         assert_eq!(entry(d, "DBusActivatable").as_deref(), Some("true"));
         assert_eq!(entry(d, "Exec"), Some(format!("{} %U", product::BINARY)));
+        assert_eq!(entry(d, "Icon").as_deref(), Some(product::APP_ID));
         assert!(!d.contains('@'), "unrendered placeholder:\n{d}");
 
         // DBusActivatable requires the desktop file to be named after the
@@ -130,6 +168,126 @@ mod tests {
                 product::BINARY
             ))
         );
+    }
+
+    fn icons_dir() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/app-icon")
+    }
+
+    fn brand(name: &str) -> Vec<u8> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/brand")
+            .join(name);
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// Every file under `dir`, relative to it, with `/` between parts.
+    fn tree(dir: &Path, base: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                tree(&path, base, out);
+            } else {
+                let rel = path.strip_prefix(base).unwrap();
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_icon_tree_holds_exactly_the_app_icons_named_after_the_app_id() {
+        let mut on_disk = Vec::new();
+        tree(&icons_dir(), &icons_dir(), &mut on_disk);
+        on_disk.sort();
+        let mut expected = icon_files();
+        expected.sort();
+        assert_eq!(on_disk, expected, "a stale or missing icon");
+    }
+
+    #[test]
+    fn the_installed_svgs_are_the_brand_files() {
+        let id = product::APP_ID;
+        let read = |rel: String| std::fs::read(icons_dir().join(rel)).unwrap();
+        assert!(read(format!("hicolor/scalable/apps/{id}.svg")) == brand("nimbus.svg"));
+        assert!(
+            read(format!("hicolor/symbolic/apps/{id}-symbolic.svg"))
+                == brand("nimbus-symbolic.svg")
+        );
+    }
+
+    fn rasterise(svg: &[u8], size: u32) -> resvg::tiny_skia::Pixmap {
+        let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).unwrap();
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size).unwrap();
+        let scale = f32::from(u16::try_from(size).unwrap()) / tree.size().width();
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(scale, scale),
+            &mut pixmap.as_mut(),
+        );
+        pixmap
+    }
+
+    #[test]
+    fn every_brand_svg_parses_as_the_halo_on_a_64_unit_square() {
+        for name in ["nimbus.svg", "nimbus-symbolic.svg", "nimbus-mark.svg"] {
+            let svg = brand(name);
+            let tree = resvg::usvg::Tree::from_data(&svg, &resvg::usvg::Options::default())
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(tree.size().width(), 64.0, "{name}");
+            assert_eq!(tree.size().height(), 64.0, "{name}");
+            let text = std::str::from_utf8(&svg).unwrap();
+            assert!(
+                text.contains("M32 12A20 20 0 1 1 14.7 42"),
+                "{name}: the ring"
+            );
+            assert!(
+                text.contains("<circle cx=\"32\" cy=\"32\" r=\"7\""),
+                "{name}: the core"
+            );
+            for metadata in ["inkscape", "sodipodi", "<metadata", "data-name"] {
+                assert!(!text.contains(metadata), "{name}: editor metadata");
+            }
+        }
+        let symbolic = String::from_utf8(brand("nimbus-symbolic.svg")).unwrap();
+        assert!(
+            !symbolic.contains('#'),
+            "the symbolic icon has no colour of its own"
+        );
+        let mark = String::from_utf8(brand("nimbus-mark.svg")).unwrap();
+        assert!(
+            mark.contains("#4FB3EC") && !mark.contains("<rect"),
+            "the accent mark, no tile"
+        );
+    }
+
+    #[test]
+    fn every_png_is_its_size_and_matches_the_svg() {
+        let svg = brand("nimbus.svg");
+        let id = product::APP_ID;
+        for n in ICON_SIZES {
+            let path = icons_dir().join(format!("hicolor/{n}x{n}/apps/{id}.png"));
+            let png = image::open(&path).unwrap().to_rgba8();
+            assert_eq!(png.dimensions(), (n, n), "{}", path.display());
+            let want = rasterise(&svg, n);
+            // Two rasterisers disagree a little on antialiased edges; a
+            // stale PNG differs across whole shapes.
+            let mut total = 0u64;
+            for (i, px) in png.pixels().enumerate() {
+                let w = want.pixels()[i].demultiply();
+                let w = [w.red(), w.green(), w.blue(), w.alpha()];
+                total +=
+                    px.0.iter()
+                        .zip(w)
+                        .map(|(a, b)| u64::from(a.abs_diff(b)))
+                        .sum::<u64>();
+            }
+            // At most 2 levels in 255 per channel on average.
+            let channels = u64::from(n * n * 4);
+            assert!(
+                total < 2 * channels,
+                "{n}x{n} differs from nimbus.svg: {total} over {channels} channels"
+            );
+        }
     }
 
     #[test]

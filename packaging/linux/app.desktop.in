@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Template: `cargo run -p app --example desktop-files` fills in the names
-# from domain::product and writes the file named after the app id.
+# from domain::product and writes the file named after the app id. Icon
+# names the hicolor icons in assets/app-icon/, named after it too.
 # DBusActivatable launchers start the app through the matching D-Bus
 # service file and pass links over the session bus; others run Exec.
 [Desktop Entry]
@@ -12,6 +13,7 @@ Name=@NAME@
 Comment=Read manga and watch anime
 Comment[es]=Lee manga y mira anime
 Exec=@BINARY@ %U
+Icon=@APP_ID@
 Terminal=false
 Categories=AudioVideo;Video;Player;
 Keywords=manga;anime;reader;
