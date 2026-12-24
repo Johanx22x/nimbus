@@ -371,6 +371,8 @@ fn play_during_a_look_for_old_settings_waits_for_the_new_one(cx: &mut TestAppCon
         ..setup(true)
     };
     let episode = rig.episode();
+    // The redone look answers only once the test saw it under way.
+    rig.looks.hold_from(1);
     rig.services.update(cx, |s, cx| {
         assert!(s.start_playback(setup(true)));
         assert!(!s.start_playback(other.clone()));
@@ -380,6 +382,7 @@ fn play_during_a_look_for_old_settings_waits_for_the_new_one(cx: &mut TestAppCon
     });
     rig.take(true, cx);
     assert!(matches!(rig.state(cx), PlayerState::Checking), "redone");
+    rig.looks.release();
     rig.take(true, cx);
     assert!(matches!(rig.state(cx), PlayerState::Ready { .. }));
     assert_eq!(rig.looks.setups(), [setup(true), other], "one at a time");

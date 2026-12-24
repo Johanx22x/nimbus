@@ -232,6 +232,20 @@ pub trait Streams: Send + Sync {
     ///
     /// What the download service failed with.
     fn keep(&self, download: DownloadId) -> Result<(), DownloadError>;
+
+    /// Adds `files` of its torrent (index and record) to cached
+    /// `download`, and records the entry each video of `entries` is an
+    /// episode of: the next episode of a batch ([`NextSource::Torrent`]).
+    ///
+    /// # Errors
+    ///
+    /// What the download service or the engine failed with.
+    fn add(
+        &self,
+        download: DownloadId,
+        files: &[(u32, Option<domain::download::AnimeFile>)],
+        entries: &[(u32, domain::tracker::RemoteId)],
+    ) -> Result<(), DownloadError>;
 }
 
 impl Streams for DownloadService {
@@ -251,6 +265,15 @@ impl Streams for DownloadService {
 
     fn keep(&self, download: DownloadId) -> Result<(), DownloadError> {
         self.promote(download)
+    }
+
+    fn add(
+        &self,
+        download: DownloadId,
+        files: &[(u32, Option<domain::download::AnimeFile>)],
+        entries: &[(u32, domain::tracker::RemoteId)],
+    ) -> Result<(), DownloadError> {
+        self.play_more_of(download, files, entries)
     }
 }
 
@@ -612,6 +635,27 @@ pub enum NextSource {
         companions: Vec<StreamedCompanion>,
         /// What it is titled.
         title: String,
+    },
+    /// Video `file` of the cached `download` the episode playing streams
+    /// from: another file of the same batch, numbered the next episode
+    /// as the file selection reads it. `add` is what the download is to
+    /// fetch for it, `entries` the entry its video is recorded as; both
+    /// may be fetched or recorded already.
+    Torrent {
+        /// The cached download.
+        download: DownloadId,
+        /// The video's index in its torrent.
+        file: u32,
+        /// Its subtitle and audio files.
+        companions: Vec<StreamedCompanion>,
+        /// What it is titled.
+        title: String,
+        /// The files to add to the download: the video, its companions
+        /// and the fonts, with what each is.
+        add: Vec<(u32, Option<domain::download::AnimeFile>)>,
+        /// The entry its video is an episode of, when the download
+        /// records one per video.
+        entries: Vec<(u32, domain::tracker::RemoteId)>,
     },
     /// Nowhere yet: one-click Play picks a release of the entry the
     /// episode playing is of. Only the screens can, so
@@ -1394,8 +1438,9 @@ impl Playback {
     }
 
     /// What follows `episode` ([`NextEpisode`]): the library's next file
-    /// ([`Playback::next_episode`]), else, by the number after its own on
-    /// the tracker entry it is of, a file of a local work linked to that
+    /// ([`Playback::next_episode`]); for a stream, the next episode's
+    /// file in the same torrent; else, by the number after its own on the
+    /// tracker entry it is of, a file of a local work linked to that
     /// entry, then a cached stream of it, else one-click Play's pick.
     /// `None` for an episode with no number, or of no entry and with no
     /// next file. Whether the entry has that many episodes is the
@@ -1429,6 +1474,9 @@ impl Playback {
                 let Some(s) = super::model::streamed_episode(&self.store, download, file)? else {
                     return Ok(None);
                 };
+                if let Some(next) = same_torrent::next_in(&self.store, download, file, &s)? {
+                    return Ok(Some(next));
+                }
                 let mut works = self.store.works_linked_to(&s.tracker, &s.entry)?;
                 works.extend(s.work);
                 (vec![(s.tracker, s.entry)], s.number, works)
@@ -1497,8 +1545,9 @@ impl Playback {
     }
 
     /// Plays the episode after the one playing ([`Playback::next_after`]):
-    /// a library file titled with its work and number, or a cached
-    /// stream. `None` when nothing plays, there is no next one, or it is
+    /// a library file titled with its work and number, a cached stream,
+    /// or another file of the batch playing, added to its download
+    /// first. `None` when nothing plays, there is no next one, or it is
     /// one-click Play's to pick.
     ///
     /// # Errors
@@ -1526,6 +1575,28 @@ impl Playback {
                     &Cancel::new(),
                 )
                 .map(Some),
+            Some(NextSource::Torrent {
+                download,
+                file,
+                companions,
+                title,
+                add,
+                entries,
+            }) => {
+                self.streams()
+                    .ok_or(PlaybackError::Stream(DownloadError::NotFound))?
+                    .add(download, &add, &entries)
+                    .map_err(PlaybackError::Stream)?;
+                self.play_stream(
+                    download,
+                    usize::try_from(file).unwrap_or(usize::MAX),
+                    &companions,
+                    &title,
+                    None,
+                    &Cancel::new(),
+                )
+                .map(Some)
+            }
             Some(NextSource::Find) | None => Ok(None),
         }
     }
@@ -1735,5 +1806,7 @@ fn sniff_file(path: &Path) -> Option<domain::media::Container> {
     sniff(&head)
 }
 
+mod same_torrent;
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

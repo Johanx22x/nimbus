@@ -19,7 +19,7 @@ use gpui::{
 use jiff::tz::TimeZone;
 use tracker::sync::WorkKey as RemoteKey;
 
-use super::{HomeView, clock, shade, weekday};
+use super::{HeaderLink, HomeView, clock, shade, weekday};
 use crate::{
     i18n::Translate,
     nav::{MediaKind, Route},
@@ -218,7 +218,7 @@ impl HomeView {
                     Some((
                         "home-airing-open",
                         cx.t("home-airing-open"),
-                        Route::Schedule,
+                        HeaderLink::Page(Route::Schedule),
                     )),
                     cx,
                 ))
@@ -407,7 +407,7 @@ impl HomeView {
                 .gap(px(14.0))
                 .child(Self::section_header(
                     cx.t(title),
-                    Some((link, cx.t("home-show-all"), Route::Library)),
+                    Some((link, cx.t("home-show-all"), HeaderLink::InProgress(tab))),
                     cx,
                 ))
                 .child(
