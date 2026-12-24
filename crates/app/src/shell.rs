@@ -502,11 +502,6 @@ const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The pause between tries for the writer lock.
 const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Takes the library's writer lock: one writer at a time. The instance
-/// check normally hands a second launch over; when it could not (no bus
-/// and no runtime directory, or a broken socket), the lock still keeps a
-/// second copy from writing the database. That copy stops and says why:
-/// the check found no instance to hand the request to.
 /// Moves the data of the former name (ADR 0036). Only the primary
 /// instance runs it. `false` when the app must not start: the message is
 /// on the terminal and in the log.
@@ -521,6 +516,11 @@ fn migrated() -> bool {
     }
 }
 
+/// Takes the library's writer lock: one writer at a time. The instance
+/// check normally hands a second launch over; when it could not (no bus
+/// and no runtime directory, or a broken socket), the lock still keeps a
+/// second copy from writing the database. That copy stops and says why:
+/// the check found no instance to hand the request to.
 fn writer_lock() -> Result<Option<storage::WriterLock>, ()> {
     lock_or_refuse(storage::WriterLock::acquire_default, LOCK_WAIT, LOCK_RETRY).map_err(|err| {
         tracing::error!("{err}");

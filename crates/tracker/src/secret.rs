@@ -192,12 +192,21 @@ pub trait Backend: Send {
     ///
     /// [`Unavailable`] when the store cannot be used.
     fn load(&self, key: &ItemKey) -> Result<Option<Zeroizing<Vec<u8>>>, Unavailable>;
-    /// Deletes the item `key`; succeeds if there was none.
+    /// Deletes every item whose attributes include all of `key`'s, as
+    /// the Secret Service matches them; succeeds if there was none.
     ///
     /// # Errors
     ///
     /// [`Unavailable`] when the store cannot be used.
     fn delete(&self, key: &ItemKey) -> Result<(), Unavailable>;
+    /// Deletes only the items whose attributes are exactly `key`'s (the
+    /// service's own `xdg:schema` aside), never one that merely has more:
+    /// for deleting one item found by [`Backend::find`].
+    ///
+    /// # Errors
+    ///
+    /// [`Unavailable`] when the store cannot be used.
+    fn delete_exact(&self, key: &ItemKey) -> Result<(), Unavailable>;
     /// Every item whose attributes include all of `attributes`, with its
     /// label, all its attributes and its secret.
     ///
@@ -220,8 +229,12 @@ pub struct Migrated {
     /// Items now under the new app id, their old copies deleted.
     pub moved: usize,
     /// Items written under the new id whose old copy is kept: the read
-    /// back did not match, or the delete failed. The next run retries.
+    /// back did not match. The next run retries.
     pub kept: usize,
+    /// Old items left alone because the new id already holds a different
+    /// secret, written since (a sign-in under the new name): it is never
+    /// overwritten.
+    pub newer: usize,
 }
 
 /// Moves every item of the app id `from` to the app id `to` (ADR 0036):
@@ -229,7 +242,9 @@ pub struct Migrated {
 /// that started with `from_name` starting with `to_name` instead. Each
 /// item is written, read back by its new attributes and compared, and
 /// only then is the old one deleted, so a failure at any point leaves
-/// the secret in the keyring at least once. Running it again is safe.
+/// the secret in the keyring at least once. An item already under the
+/// new id is never overwritten: the old one is deleted only if it holds
+/// the same secret. Running it again is safe.
 ///
 /// Finds the items before it asks to unlock, so a keyring with nothing
 /// to move never shows a prompt.
@@ -264,13 +279,22 @@ pub fn migrate_app_id(
             })
             .collect();
         let new = ItemKey::found(label, attributes);
-        backend.save_raw(&new, &item.secret)?;
-        let back = backend.load(&new)?;
-        if back.as_deref().map(Vec::as_slice) != Some(item.secret.as_slice()) {
-            done.kept += 1;
-            continue;
+        match backend.load(&new)? {
+            Some(there) if there.as_slice() == item.secret.as_slice() => {}
+            Some(_) => {
+                done.newer += 1;
+                continue;
+            }
+            None => {
+                backend.save_raw(&new, &item.secret)?;
+                let back = backend.load(&new)?;
+                if back.as_deref().map(Vec::as_slice) != Some(item.secret.as_slice()) {
+                    done.kept += 1;
+                    continue;
+                }
+            }
         }
-        backend.delete(&item.key)?;
+        backend.delete_exact(&item.key)?;
         done.moved += 1;
     }
     Ok(done)
@@ -531,6 +555,31 @@ impl Backend for Oo7 {
         })
     }
 
+    fn delete_exact(&self, key: &ItemKey) -> Result<(), Unavailable> {
+        futures_lite::future::block_on(async {
+            self.keyring.unlock().await.map_err(classify)?;
+            let schema = oo7::XDG_SCHEMA_ATTRIBUTE;
+            let want: std::collections::BTreeMap<&str, &str> = key
+                .attrs()
+                .into_iter()
+                .filter(|(k, _)| *k != schema)
+                .collect();
+            let search = key.attrs();
+            for item in self.keyring.search_items(&search).await.map_err(classify)? {
+                let have = item.attributes().await.map_err(classify)?;
+                let have: std::collections::BTreeMap<&str, &str> = have
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != schema)
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                if have == want {
+                    item.delete().await.map_err(classify)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn find(&self, attributes: &[(&str, &str)]) -> Result<Vec<Found>, Unavailable> {
         futures_lite::future::block_on(async {
             let attributes = attributes.to_vec();
@@ -713,6 +762,12 @@ pub mod fake {
         }
     }
 
+    /// Whether `have` holds every attribute of `want`: how the Secret
+    /// Service matches a search.
+    fn covers(have: &Attributes, want: &Attributes) -> bool {
+        want.iter().all(|w| have.contains(w))
+    }
+
     impl Backend for Fake {
         fn save(&self, key: &ItemKey, secret: &str) -> Result<(), Unavailable> {
             self.check()?;
@@ -731,14 +786,27 @@ pub mod fake {
             Ok(self
                 .items()
                 .iter()
-                .find(|i| i.0 == a)
+                .find(|i| covers(&i.0, &a))
                 .map(|i| Zeroizing::new(garble.unwrap_or_else(|| i.2.clone()))))
         }
 
         fn delete(&self, key: &ItemKey) -> Result<(), Unavailable> {
             self.check()?;
             let a = Self::attrs(key);
-            self.items().retain(|i| i.0 != a);
+            // As the Secret Service: every item with at least these.
+            self.items().retain(|i| !covers(&i.0, &a));
+            Ok(())
+        }
+
+        fn delete_exact(&self, key: &ItemKey) -> Result<(), Unavailable> {
+            self.check()?;
+            let mut a = Self::attrs(key);
+            a.sort();
+            self.items().retain(|i| {
+                let mut have = i.0.clone();
+                have.sort();
+                have != a
+            });
             Ok(())
         }
 
@@ -973,7 +1041,14 @@ mod tests {
         let fake = Fake::default();
         old_items(&fake);
         let done = migrate_app_id(&fake, OLD, NEW).unwrap();
-        assert_eq!(done, Migrated { moved: 2, kept: 0 });
+        assert_eq!(
+            done,
+            Migrated {
+                moved: 2,
+                kept: 0,
+                newer: 0
+            }
+        );
         let mut now: Vec<_> = fake
             .attributes()
             .into_iter()
@@ -1050,7 +1125,14 @@ mod tests {
         old_items(&fake);
         *fake.garble_loads.lock().unwrap() = Some(b"something else".to_vec());
         let done = migrate_app_id(&fake, OLD, NEW).unwrap();
-        assert_eq!(done, Migrated { moved: 0, kept: 2 });
+        assert_eq!(
+            done,
+            Migrated {
+                moved: 0,
+                kept: 2,
+                newer: 0
+            }
+        );
         let old = fake
             .attributes()
             .iter()
@@ -1081,6 +1163,97 @@ mod tests {
         );
         assert_eq!(migrate_app_id(&fake, OLD, NEW).unwrap().moved, 2);
         assert_eq!(fake.stored().len(), 3);
+    }
+
+    #[test]
+    fn an_item_already_under_the_new_id_is_never_overwritten() {
+        let fake = Fake::default();
+        old_items(&fake);
+        // The keyring was locked on the first start, and the user signed
+        // in again under the new name.
+        fake.insert(
+            "New tracker session (faketracker)",
+            &[("application", NEW.0), ("tracker", "faketracker")],
+            b"FICTIONAL-newer-token-0002",
+        );
+        let done = migrate_app_id(&fake, OLD, NEW).unwrap();
+        assert_eq!(
+            done,
+            Migrated {
+                moved: 1,
+                kept: 0,
+                newer: 1
+            }
+        );
+        let new_key = ItemKey::new(
+            String::new(),
+            vec![
+                ("application", NEW.0.to_owned()),
+                ("tracker", "faketracker".to_owned()),
+            ],
+        );
+        assert_eq!(
+            fake.load(&new_key).unwrap().as_deref().map(Vec::as_slice),
+            Some(b"FICTIONAL-newer-token-0002".as_slice())
+        );
+        // The old one stays: it is not the same secret.
+        assert!(
+            fake.stored()
+                .contains(&"FICTIONAL-session-token-0001".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_old_item_equal_to_the_new_one_is_deleted() {
+        let fake = Fake::default();
+        old_items(&fake);
+        fake.insert(
+            "New tracker session (faketracker)",
+            &[("application", NEW.0), ("tracker", "faketracker")],
+            b"FICTIONAL-session-token-0001",
+        );
+        let done = migrate_app_id(&fake, OLD, NEW).unwrap();
+        assert_eq!(
+            done,
+            Migrated {
+                moved: 2,
+                kept: 0,
+                newer: 0
+            }
+        );
+        assert_eq!(fake.stored().len(), 3);
+    }
+
+    #[test]
+    fn migrating_one_item_never_deletes_another_with_more_attributes() {
+        let fake = Fake::default();
+        fake.insert(
+            "Old tracker session (faketracker)",
+            &[("application", OLD.0), ("tracker", "faketracker")],
+            b"FICTIONAL-a",
+        );
+        fake.insert(
+            "Old tracker session (faketracker, other)",
+            &[
+                ("application", OLD.0),
+                ("tracker", "faketracker"),
+                ("account", "2"),
+            ],
+            b"FICTIONAL-b",
+        );
+        // The first item moves; then the store goes away.
+        *fake.down_after.lock().unwrap() = Some((5, Unavailable::Locked));
+        assert!(migrate_app_id(&fake, OLD, NEW).is_err());
+        *fake.down_after.lock().unwrap() = None;
+        assert!(
+            fake.stored().contains(&"FICTIONAL-b".to_owned()),
+            "the second item is still somewhere: {:?}",
+            fake.stored()
+        );
+        assert_eq!(migrate_app_id(&fake, OLD, NEW).unwrap().moved, 1);
+        let mut left = fake.stored();
+        left.sort();
+        assert_eq!(left, ["FICTIONAL-a", "FICTIONAL-b"]);
     }
 
     #[test]
