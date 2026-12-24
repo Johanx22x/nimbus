@@ -25,6 +25,7 @@ pub mod images;
 pub mod in_window;
 pub mod licences;
 pub mod links;
+pub mod logfile;
 pub mod migrate;
 pub mod nav;
 pub mod prefs;
