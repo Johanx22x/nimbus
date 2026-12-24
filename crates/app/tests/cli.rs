@@ -68,12 +68,8 @@ fn version_prints_and_exits_without_touching_anything() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    assert!(
-        created(home.path()).is_empty(),
-        "{:?}",
-        created(home.path())
-    );
-    assert!(created(&home.path().join("run")).is_empty());
+    assert_eq!(created(home.path()), Vec::<String>::new());
+    assert_eq!(created(&home.path().join("run")), Vec::<String>::new());
 }
 
 #[cfg(target_os = "linux")]
@@ -92,9 +88,5 @@ fn help_names_the_log_folder_and_exits_without_making_it() {
         stdout.contains(&format!("Log files: {}", logs.display())),
         "{stdout}"
     );
-    assert!(
-        created(home.path()).is_empty(),
-        "{:?}",
-        created(home.path())
-    );
+    assert_eq!(created(home.path()), Vec::<String>::new());
 }
