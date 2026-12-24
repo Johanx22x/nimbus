@@ -173,7 +173,14 @@ impl Rig {
         wait_for("frames on the subsurface", || {
             surface.showing() && surface.stats().shown >= before + 20
         })
-        .map_err(|e| format!("{e}: {:?}; events: {}", surface.stats(), self.log()))
+        .map_err(|e| {
+            format!(
+                "{e}: {:?}; events: {}; warnings:\n{}",
+                surface.stats(),
+                self.log(),
+                support::warnings()
+            )
+        })
     }
 
     /// Quits the player as the app does when it quits, and waits for the

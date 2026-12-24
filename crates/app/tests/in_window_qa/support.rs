@@ -208,8 +208,37 @@ pub fn guard() {
         .with_env_filter(
             std::env::var("QA_LOG").unwrap_or_else(|_| "warn,video=info,player=info".into()),
         )
-        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_writer(|| Tee)
         .try_init();
+}
+
+/// Everything logged, kept for [`warnings`] as it goes to standard error.
+static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+struct Tee;
+
+impl std::io::Write for Tee {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        LOG.lock().unwrap().extend_from_slice(buf);
+        std::io::stderr().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stderr().flush()
+    }
+}
+
+/// Every warning and error logged so far, whole: what a failure quotes,
+/// so that a helper that did not start says why, whatever the output is
+/// filtered for.
+pub fn warnings() -> String {
+    let log = LOG.lock().unwrap();
+    String::from_utf8_lossy(&log)
+        .lines()
+        .filter(|l| l.contains(" WARN ") || l.contains(" ERROR "))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A private folder like `$XDG_RUNTIME_DIR`, for the players' run
