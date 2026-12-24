@@ -5,8 +5,6 @@
 
 mod common;
 
-use std::path::Path;
-
 use common::{Fixture, at, chapter, library, sample, work};
 use domain::ids::{ChapterId, WorkId};
 use domain::progress::ChapterProgress;
@@ -24,7 +22,7 @@ fn read(page: u32, completed: bool, when: i64) -> ChapterProgress {
 fn progress_is_stored_and_older_writes_are_ignored() {
     let f = Fixture::new();
     f.store
-        .upsert_library(sample(Path::new("/lib")), at(1))
+        .upsert_library(sample(&common::abs("/lib")), at(1))
         .unwrap();
     let series = f.store.works(None).unwrap()[0].id;
     let ch1 = f.store.chapters(series).unwrap()[0].id;
@@ -44,7 +42,7 @@ fn progress_is_stored_and_older_writes_are_ignored() {
 fn reading_keeps_a_completed_chapter_completed_and_the_plain_write_does_not() {
     let f = Fixture::new();
     f.store
-        .upsert_library(sample(Path::new("/lib")), at(1))
+        .upsert_library(sample(&common::abs("/lib")), at(1))
         .unwrap();
     let series = f.store.works(None).unwrap()[0].id;
     let ch1 = f.store.chapters(series).unwrap()[0].id;
@@ -105,7 +103,7 @@ fn unknown_records_are_reported() {
 fn work_progress_sums_present_chapters() {
     let f = Fixture::new();
     let scan = library(
-        Path::new("/lib"),
+        &common::abs("/lib"),
         vec![work(
             "Example Series",
             "Example Series",
@@ -157,7 +155,7 @@ fn work_progress_sums_present_chapters() {
 
     // All of them deleted: nothing on disk, progress intact.
     f.store
-        .upsert_library(library(Path::new("/lib"), vec![]), at(3))
+        .upsert_library(library(&common::abs("/lib"), vec![]), at(3))
         .unwrap();
     let p = f.store.work_progress(series).unwrap();
     assert_eq!((p.chapters_total, p.chapters_completed), (0, 0));
@@ -168,7 +166,7 @@ fn work_progress_sums_present_chapters() {
 fn only_chapters_finished_since_a_moment_count_as_read_since_then() {
     let f = Fixture::new();
     f.store
-        .upsert_library(sample(Path::new("/lib")), at(1))
+        .upsert_library(sample(&common::abs("/lib")), at(1))
         .unwrap();
     let series = f.store.works(None).unwrap()[0].id;
     let chapters = f.store.chapters(series).unwrap();

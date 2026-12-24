@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use frame::channel::HelperEnd;
 use frame::validate::{AB24, DMA_BUF_MAGIC, MOD_LINEAR};
-use frame::{FdFacts, FileId, FormatPair, Plane, Tranche};
+use frame::{ErrorCode, FdFacts, FileId, FormatPair, Plane, Tranche};
 
 use super::*;
 

@@ -15,7 +15,8 @@ publish.workspace = true
 # `VideoSurface::on_screen_dmabuf`, for the app's end-to-end test.
 test-support = []
 
-[dependencies]
+# Linux only: elsewhere the crate is empty (src/lib.rs).
+[target.'cfg(target_os = "linux")'.dependencies]
 # Wakes GPUI when what the subsurface shows changes. Already in the
 # tree (app, player).
 async-channel = "2.5"

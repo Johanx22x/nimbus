@@ -12,7 +12,7 @@ use super::*;
 
 /// Makes an engine root as the service does: 0700.
 fn private_dir(path: &Path) {
-    use std::os::unix::fs::DirBuilderExt as _;
+    use platform::fs::DirBuilderExt as _;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -614,9 +614,10 @@ fn a_cache_inside_a_library_folder_is_left_out() {
 
 /// A cache folder the engine refuses, here one open to others, is left
 /// out as well: a broken cache never stops the library's downloads.
+#[cfg(unix)]
 #[test]
 fn a_cache_folder_the_engine_refuses_is_left_out() {
-    use std::os::unix::fs::DirBuilderExt as _;
+    use platform::fs::DirBuilderExt as _;
     let dir = tempfile::tempdir().unwrap();
     fs::DirBuilder::new()
         .recursive(true)
@@ -801,9 +802,10 @@ fn the_cache_holds_no_manga() {
 
 /// Without a cache the engine accepts, Play is refused in our words
 /// and nothing is kept; downloads still work.
+#[cfg(unix)]
 #[test]
 fn play_without_a_cache_is_refused_and_keeps_nothing() {
-    use std::os::unix::fs::DirBuilderExt as _;
+    use platform::fs::DirBuilderExt as _;
     let dir = tempfile::tempdir().unwrap();
     fs::DirBuilder::new()
         .recursive(true)
@@ -1202,6 +1204,7 @@ fn a_paused_episode_kept_halfway_is_not_missing() {
 /// A Keep the engine fails before the move leaves the episode cached;
 /// one it fails after the move, its state not saved in the library root
 /// yet, is a Keep all the same, and the next start finishes it.
+#[cfg(unix)]
 #[test]
 fn a_keep_failed_before_its_move_stays_cached_and_after_it_is_kept() {
     use std::os::unix::fs::PermissionsExt as _;

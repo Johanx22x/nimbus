@@ -35,18 +35,12 @@ pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const FULL_NOTE: &[u8] = b"log file full: later lines go to stderr only\n";
 
 /// The log folder, `None` without a home directory. Nothing is created.
+/// `logs` under the state folder on Unix (the local data folder where
+/// there is none), `%LOCALAPPDATA%\Nimbus\logs` on Windows
+/// ([`platform::dirs::AppDirs`]).
 #[must_use]
 pub fn default_dir() -> Option<PathBuf> {
-    directories::ProjectDirs::from_path(PathBuf::from(product::BINARY)).map(|dirs| dir_of(&dirs))
-}
-
-/// `logs` under the state folder, or under the local data folder where
-/// the platform has none (Windows: under `%LOCALAPPDATA%`; its exact
-/// folder follows the Windows paths of the other data).
-fn dir_of(dirs: &directories::ProjectDirs) -> PathBuf {
-    dirs.state_dir()
-        .unwrap_or_else(|| dirs.data_local_dir())
-        .join("logs")
+    platform::dirs::AppDirs::new(product::BINARY, product::NAME).map(|dirs| dirs.logs)
 }
 
 /// The name of the file `age` starts back: 0 is the current one.
@@ -272,7 +266,10 @@ mod tests {
     fn the_folder_is_logs_under_the_state_folder() {
         let dir = default_dir().expect("a home directory in tests");
         assert_eq!(dir.file_name().unwrap(), "logs");
+        #[cfg(unix)]
         assert_eq!(dir.parent().unwrap().file_name().unwrap(), product::BINARY);
+        #[cfg(windows)]
+        assert_eq!(dir.parent().unwrap().file_name().unwrap(), product::NAME);
         #[cfg(target_os = "linux")]
         {
             let dirs = directories::ProjectDirs::from_path(PathBuf::from(product::BINARY)).unwrap();

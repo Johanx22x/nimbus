@@ -626,10 +626,16 @@ fn a_new_folder_takes_new_downloads_and_waits_for_old_ones(cx: &mut TestAppConte
     // Inside the engine's folder, or a system one: refused here.
     let inside = books.join(".engine").join("x");
     std::fs::create_dir_all(&inside).unwrap();
+    // `/` or the drive's root, and `/etc` or `C:\Windows`.
+    let root = s.dir.path().ancestors().last().unwrap().to_owned();
+    #[cfg(unix)]
+    let system = PathBuf::from("/etc");
+    #[cfg(not(unix))]
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
     for (path, problem) in [
         (inside, FolderProblem::InsideEngine),
-        (PathBuf::from("/"), FolderProblem::System),
-        (PathBuf::from("/etc"), FolderProblem::System),
+        (root, FolderProblem::System),
+        (system, FolderProblem::System),
         (PathBuf::from("relative"), FolderProblem::NotAbsolute),
         (s.dir.path().join("missing"), FolderProblem::NotAFolder),
     ] {
@@ -837,6 +843,7 @@ fn without_a_picker_a_path_can_be_typed(cx: &mut TestAppContext) {
     assert!(s.drawn("network-folder-typed").is_none());
 }
 
+#[cfg(unix)]
 #[test]
 fn folders_are_checked_before_use() {
     let dir = tempfile::tempdir().unwrap();
@@ -928,18 +935,23 @@ fn folders_the_system_empties_are_refused() {
         Ok(real)
     );
     // This system's own table reads, and its /tmp is never a choice.
-    let system = Volatile::system();
-    assert!(system.contains(Path::new("/tmp/x")));
-    assert!(
-        system
-            .mounts
-            .iter()
-            .any(|(point, _)| point == Path::new("/")),
-        "the mount table was read: {:?}",
-        system.mounts
-    );
+    // Linux only: there is no mount table to read elsewhere.
+    #[cfg(target_os = "linux")]
+    {
+        let system = Volatile::system();
+        assert!(system.contains(Path::new("/tmp/x")));
+        assert!(
+            system
+                .mounts
+                .iter()
+                .any(|(point, _)| point == Path::new("/")),
+            "the mount table was read: {:?}",
+            system.mounts
+        );
+    }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_folder_that_cannot_be_written_to_is_refused() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -977,6 +989,7 @@ fn one_apply_runs_at_a_time_and_the_last_change_wins(cx: &mut TestAppContext) {
 
 /// Links are followed before any check: a link is judged by the folder
 /// it leads to.
+#[cfg(unix)]
 #[test]
 fn a_link_is_checked_as_the_folder_it_leads_to() {
     use std::os::unix::fs::symlink;

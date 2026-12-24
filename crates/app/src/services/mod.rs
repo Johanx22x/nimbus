@@ -28,6 +28,7 @@ pub mod mpv;
 pub mod placement;
 pub mod playback;
 mod player_start;
+pub mod quit;
 pub mod repack;
 pub mod scan;
 pub mod schedule;
@@ -147,8 +148,13 @@ struct Counted {
 }
 
 impl playback::ProgressSink for Counted {
-    fn record(&self, episode: playback::Episode, progress: domain::playback::EpisodeProgress) {
-        self.sink.record(episode, progress);
+    fn record(
+        &self,
+        episode: playback::Episode,
+        progress: domain::playback::EpisodeProgress,
+        queue_update: bool,
+    ) {
+        self.sink.record(episode, progress, queue_update);
         self.saves.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -231,7 +237,11 @@ pub enum PlayerState {
     Failed,
     /// mpv was found, and no sandbox can be made for it here (ADR
     /// 0031): it is not started.
+    #[cfg(unix)]
     NoSandbox(player::process::SandboxError),
+    /// Never on Windows, where mpv runs without a sandbox (ADR 0040).
+    #[cfg(not(unix))]
+    NoSandbox(std::convert::Infallible),
 }
 
 /// The services entity: the latest snapshots and the sync state, and the
@@ -958,6 +968,42 @@ impl Services {
         self.download_service.as_ref()
     }
 
+    /// The download service's part of a quit. A quit handler runs on
+    /// the UI thread, and GPUI waits for its future only briefly (200
+    /// ms): the stop runs on a thread of its own, and the app waits for
+    /// it once the event loop is over ([`quit::QuitWork`]). Without the
+    /// app's quit work, as in tests, the future waits for it as long as
+    /// GPUI lets. Every state is written as it changes; what a cut-short
+    /// stop loses is the last second of byte counts.
+    fn stop_downloads(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
+        // A RAR, 7z or tar archive being repacked stops now, its tool
+        // killed; placement goes on from the intent on the next start.
+        repack::shutdown();
+        let service = self.download_service.clone();
+        let pending = cx
+            .try_global::<quit::QuitWork>()
+            .map(|work| work.begin("the download engine"));
+        let waits_here = pending.is_none();
+        let (done, stopped) = async_channel::bounded::<()>(1);
+        if let Some(service) = service {
+            let spawned = std::thread::Builder::new()
+                .name("download-quit".into())
+                .spawn(move || {
+                    service.shutdown();
+                    drop(done);
+                    drop(pending);
+                });
+            if let Err(e) = spawned {
+                tracing::warn!("cannot stop the download engine: {e}");
+            }
+        }
+        async move {
+            if waits_here {
+                let _ = stopped.recv().await;
+            }
+        }
+    }
+
     /// Starts the download service on the engine root `engine_root`
     /// inside the downloads folder `downloads_folder`, with placement
     /// into that folder, and reconciles the stored downloads with the
@@ -1037,32 +1083,7 @@ impl Services {
         self.placement = Some(placement);
         let folders = self.scan_folders.borrow().clone();
         self.rescan(folders);
-        // Stopping the engine can take seconds, and a quit handler runs
-        // on the UI thread, which GPUI lets wait only briefly: the stop
-        // runs on a thread of its own, and the quit waits for it no longer
-        // than GPUI does. Every state is written as it changes; what a
-        // cut-short stop loses is the last second of byte counts.
-        self.download_quit = Some(cx.on_app_quit(|this, _| {
-            // A RAR, 7z or tar archive being repacked stops now, its tool
-            // killed; placement goes on from the intent on the next start.
-            repack::shutdown();
-            let service = this.download_service.clone();
-            let (done, stopped) = async_channel::bounded::<()>(1);
-            if let Some(service) = service {
-                let spawned = std::thread::Builder::new()
-                    .name("download-quit".into())
-                    .spawn(move || {
-                        service.shutdown();
-                        drop(done);
-                    });
-                if let Err(e) = spawned {
-                    tracing::warn!("cannot stop the download engine: {e}");
-                }
-            }
-            async move {
-                let _ = stopped.recv().await;
-            }
-        }));
+        self.download_quit = Some(cx.on_app_quit(Self::stop_downloads));
         let spawned = std::thread::Builder::new()
             .name("download-start".into())
             .spawn(move || {

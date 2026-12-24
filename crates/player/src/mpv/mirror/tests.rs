@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use domain::episode::WatchedThreshold;
@@ -86,7 +85,8 @@ fn a_file_loads_only_after_its_own_start() {
     assert_eq!(m.state.load, Some(LOAD));
     assert_eq!(m.state.position, Some(t(30.0)));
     assert!(!m.state.idle && m.dirty);
-    let track = ExternalTrack::new(Location::file(Path::new("/media/a.srt")).unwrap());
+    let track =
+        ExternalTrack::new(Location::file(&crate::test_paths::abs("/media/a.srt")).unwrap());
     m.loading(
         LOAD,
         Some(ENTRY),

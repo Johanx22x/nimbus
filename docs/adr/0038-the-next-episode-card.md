@@ -92,3 +92,29 @@ that is not on disk.
 
 - Users finding 90 s too early (openings and previews differ by show).
 - A tracker or file metadata that marks credits reliably.
+
+## 2026-12-24: the next file of the same torrent comes first
+
+The owner's hand test streamed episode 6 from a cached batch of a whole
+season and got "No sure release for Episode 7": the batch had episode 7,
+but its cached download fetched only the episodes played, and a file it
+skips has no episode recorded, so neither the cached-stream step nor any
+other step could see it.
+
+For a stream, `Playback::next_after` now reads the torrent it streams
+from before the other steps: library file, then **the same torrent's
+file**, then a linked local work's file, a cached stream, and one-click
+Play's pick. The stored torrent is read as the file selection reads one
+for Play (`AnimeChoice::play`), for the entry the playing video is of,
+with no season chain. A file is taken only when the playing video reads
+as its own recorded number the same way, and the file reads as one
+regular episode, the next number, in the same season, with a number the
+parser did not guess among several. Anything else falls through.
+
+It is `NextSource::Torrent`: Next adds the video, its companions and the
+fonts to the same cached download, with what each is and the entry the
+download records for its videos (`DownloadService::play_more_of`), then
+streams it as any cached episode. Never a second download, and only for
+a cached download the engine still holds; it is cached as the episode
+before it was. The card counts down to it as to any file: one-click Play
+is not asked.

@@ -15,8 +15,9 @@
 //! program the app starts never inherits it.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+
+use platform::fs::OpenOptionsExt;
 
 use crate::error::{Error, Result};
 use crate::store::Store;
@@ -85,9 +86,11 @@ mod tests {
     use super::*;
 
     /// Linux's close-on-exec open flag.
+    #[cfg(target_os = "linux")]
     const O_CLOEXEC: u32 = 0o2_000_000;
 
     /// The open-file flags of the descriptor on `path`, from `/proc`.
+    #[cfg(target_os = "linux")]
     fn fd_flags(path: &Path) -> Option<u32> {
         for fd in std::fs::read_dir("/proc/self/fd").ok()?.flatten() {
             if std::fs::read_link(fd.path()).ok().as_deref() == Some(path) {
@@ -109,8 +112,14 @@ mod tests {
         let db = dir.path().join("data").join("library.sqlite3");
         let first = WriterLock::acquire(&db).unwrap();
         assert_eq!(first.path(), dir.path().join("data/library.sqlite3.lock"));
-        let flags = fd_flags(first.path()).expect("the lock is open");
-        assert_ne!(flags & O_CLOEXEC, 0, "flags {flags:o}");
+        // Not inherited by programs this process runs: read from /proc,
+        // so checked on Linux; std's handles are never inherited on
+        // Windows.
+        #[cfg(target_os = "linux")]
+        {
+            let flags = fd_flags(first.path()).expect("the lock is open");
+            assert_ne!(flags & O_CLOEXEC, 0, "flags {flags:o}");
+        }
         // A second open file description, as another process would have.
         let err = WriterLock::acquire(&db).unwrap_err();
         assert!(matches!(err, Error::InUse { .. }), "{err:?}");

@@ -5,6 +5,8 @@
 //! and a cleared environment, driven over an inherited socket, and
 //! stopped.
 //!
+//! On Unix (`unix.rs`):
+//!
 //! - **Binary** ([`MpvBinary`]): the configured path or one `PATH`
 //!   lookup, resolved to an absolute canonical path; refused when it or
 //!   its folder is writable by group or others or owned by anyone but
@@ -18,7 +20,7 @@
 //!   [`MpvProcess::spawn`] returns; a flag that did not take refuses the
 //!   process.
 //! - **Environment**: cleared, then an allowlist (`env.rs`).
-//! - **Sandbox** ([`Sandbox`], ADR 0031): mpv reaches the system's
+//! - **Sandbox** (`Sandbox`, ADR 0031): mpv reaches the system's
 //!   files, the media it plays, its run folder, the screenshot folder,
 //!   the GPU, the display and sound sockets and the stream's port, and
 //!   nothing else (`sandbox/`). Without a sandbox it is not started.
@@ -36,41 +38,86 @@
 //!   handle that still owns the PID (it is not reaped before), so no
 //!   other process can be hit. The end of the process, expected or not,
 //!   comes as [`Notice::Exited`].
+//!
+//! On Windows (`windows.rs`, ADR 0040), the same command line and
+//! read-back, and:
+//!
+//! - **Binary**: the configured path, else `mpv.exe` beside Nimbus's own
+//!   executable (the bundled one), else one `PATH` lookup; canonical, a
+//!   regular `.exe` file, not a reparse point. It, its folder and every
+//!   folder above must be owned by this user, `SYSTEM`, Administrators
+//!   or `TrustedInstaller`, and no one else may be allowed to change the
+//!   binary, add a file to its folder (a DLL mpv would load first) or
+//!   move a folder above (`winsys::acl`). `mpv --version` as on Unix.
+//! - **Environment**: cleared, then a short allowlist (`SystemRoot`,
+//!   the profile folders); `TEMP` and `TMP` point into the run folder.
+//! - **IPC**: one end of a private pipe (`winsys::Pipe`: one instance,
+//!   this user only, no remote clients, both ends overlapped) is mpv's
+//!   standard input, and mpv is told `--input-ipc-client=fd://0`, as on
+//!   Unix. mpv does not quit when it closes, so the job object below is
+//!   what stops it.
+//! - **Job object** (`winsys::Job`): kill on close, one process at most,
+//!   no crash dialog. A crashed Nimbus closes the job and mpv dies with
+//!   it; mpv cannot start another process.
+//! - **No sandbox**: mpv runs with the user's rights (an accepted risk,
+//!   ADR 0040).
+//! - **Run folder**: `%LOCALAPPDATA%\<binary>\player\<random>\`,
+//!   checked to be open to no one but this user and the trusted
+//!   principals; removed when the process is done.
+//! - **Shutdown**: `quit`, then 2 s, then the job is terminated.
 
+mod access;
 mod binary;
 mod env;
 mod flags;
+#[cfg(unix)]
 mod helper;
+#[cfg(unix)]
 mod helper_mpv;
 mod run_dir;
+#[cfg(unix)]
 pub mod sandbox;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
+#[cfg(all(test, windows))]
+mod windows_tests;
 
 use std::ffi::OsString;
 use std::io;
-use std::net::Shutdown;
-use std::os::fd::OwnedFd;
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as Process, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::process::ExitStatus;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-pub use binary::{Checked, FindError, MIN_VERSION, MpvBinary, Version};
+pub use access::Access;
+pub use binary::{Checked, FindError, MIN_VERSION, MpvBinary, Version, bundled_dir};
+#[cfg(unix)]
 pub use helper::{HelperOptions, HelperProcess};
+#[cfg(unix)]
 pub use helper_mpv::{HelperKill, HelperLaunch, HelperMpv};
-pub use sandbox::{
-    Access, Driver, Gpu, GpuError, HelperGrants, Mechanism, Sandbox, SandboxError, Sound,
-};
+#[cfg(unix)]
+pub use sandbox::{Driver, Gpu, GpuError, HelperGrants, Mechanism, Sandbox, SandboxError, Sound};
 
 use crate::ipc::{self, Client, Command, Event, Property, PropertyValue, connect};
 use run_dir::RunDir;
+#[cfg(unix)]
+use unix as os;
+#[cfg(all(test, unix))]
+use unix::unwrap_status;
+#[cfg(unix)]
+pub(crate) use unix::{Reaper, no_core_dumps};
+#[cfg(windows)]
+use windows as os;
+#[cfg(windows)]
+use windows::Reaper;
 
 /// How long mpv has to exit after `quit` or after the socket closes,
 /// before it is killed.
@@ -122,6 +169,7 @@ pub struct LaunchOptions {
     output: Output,
     log_file: bool,
     environment: Vec<(OsString, OsString)>,
+    #[cfg(unix)]
     sandbox: Sandbox,
     access: Access,
 }
@@ -130,22 +178,22 @@ impl std::fmt::Debug for LaunchOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The environment may hold secrets of Nimbus's own: names only
         // pass the allowlist, so neither is shown.
-        f.debug_struct("LaunchOptions")
-            .field("own_config", &self.own_config)
+        let mut f = f.debug_struct("LaunchOptions");
+        f.field("own_config", &self.own_config)
             .field("hwdec", &self.hwdec)
             .field("output", &self.output)
-            .field("log_file", &self.log_file)
-            .field("sandbox", &self.sandbox)
-            .field("access", &self.access)
-            .finish_non_exhaustive()
+            .field("log_file", &self.log_file);
+        #[cfg(unix)]
+        f.field("sandbox", &self.sandbox);
+        f.field("access", &self.access).finish_non_exhaustive()
     }
 }
 
 impl LaunchOptions {
     /// mpv's run folder goes under `runtime_dir` (normally
-    /// `$XDG_RUNTIME_DIR`), and screenshots taken with its keys into
-    /// a folder of their own in `screenshot_dir`
-    /// ([`sandbox::screenshot_folder`]). The environment is this
+    /// `$XDG_RUNTIME_DIR` on Unix, `%LOCALAPPDATA%` on Windows), and
+    /// screenshots taken with its keys into a folder of their own in
+    /// `screenshot_dir` ([`screenshot_folder`]). The environment is this
     /// process's, filtered when mpv starts.
     #[must_use]
     pub fn new(runtime_dir: impl Into<PathBuf>, screenshot_dir: impl Into<PathBuf>) -> Self {
@@ -157,12 +205,14 @@ impl LaunchOptions {
             output: Output::Window,
             log_file: false,
             environment: std::env::vars_os().collect(),
+            #[cfg(unix)]
             sandbox: Sandbox::Auto,
             access: Access::new(),
         }
     }
 
     /// The sandbox mpv starts in; [`Sandbox::Auto`] by default.
+    #[cfg(unix)]
     #[must_use]
     pub fn sandbox(mut self, sandbox: Sandbox) -> Self {
         self.sandbox = sandbox;
@@ -246,6 +296,7 @@ pub enum SpawnError {
     #[error("the player's reader could not be started")]
     Thread(#[source] io::Error),
     /// No sandbox could be made, so mpv was not started.
+    #[cfg(unix)]
     #[error("the player cannot be sandboxed")]
     Sandbox(#[source] SandboxError),
     /// mpv did not answer, or went away, before it was ready.
@@ -254,7 +305,7 @@ pub enum SpawnError {
     /// The helper's frame session did not start: no hello in time, or
     /// an error instead.
     #[error("the helper's frame session did not start")]
-    Frames(crate::frames::SessionEnd),
+    Frames(crate::SessionEnd),
     /// A security flag read back with another value: something (a
     /// configuration file, an unknown mpv build) overrode it.
     #[error("mpv did not apply {0}")]
@@ -269,11 +320,11 @@ impl SpawnError {
     /// may pass.
     #[must_use]
     pub fn repeats(&self) -> bool {
-        use crate::frames::SessionEnd;
+        use crate::SessionEnd;
         match self {
-            Self::BadFolder(_) | Self::Binary(_) | Self::Sandbox(_) | Self::FlagNotApplied(_) => {
-                true
-            }
+            #[cfg(unix)]
+            Self::Sandbox(_) => true,
+            Self::BadFolder(_) | Self::Binary(_) | Self::FlagNotApplied(_) => true,
             Self::Frames(end) => matches!(
                 end,
                 SessionEnd::Closed
@@ -306,10 +357,18 @@ impl Exit {
         !self.killed && self.status.success()
     }
 
-    /// The signal that ended it, if one did.
+    /// The signal that ended it, if one did; always `None` on Windows,
+    /// which has no signals (a kill there is [`Exit::killed`]).
     #[must_use]
     pub fn signal(&self) -> Option<i32> {
-        self.status.signal()
+        #[cfg(unix)]
+        {
+            std::os::unix::process::ExitStatusExt::signal(&self.status)
+        }
+        #[cfg(windows)]
+        {
+            None
+        }
     }
 }
 
@@ -324,138 +383,20 @@ pub enum Notice {
     Exited(Exit),
 }
 
-/// mpv's own status: through bubblewrap (`wrapped`), an exit code of
-/// `128 + n` is mpv ended by signal `n` (mpv's own exit codes are below 5).
-fn unwrap_status(status: ExitStatus, wrapped: bool) -> ExitStatus {
-    match status.code() {
-        Some(code @ 129..=192) if wrapped => ExitStatus::from_raw(code - 128),
-        _ => status,
-    }
-}
-
-/// The child, and how it ended once it has.
-pub(crate) struct Reaper {
-    child: Mutex<Child>,
-    exit: OnceLock<Exit>,
-    killed: AtomicBool,
-    /// The child is bubblewrap, which exits with `128 + n` when mpv is
-    /// ended by signal `n`.
-    wrapped: bool,
-    /// The child leads a process group of its own, killed with it (the
-    /// helper, ADR 0034): what it forked dies too, unless it left the
-    /// group.
-    group: bool,
-}
-
-impl Reaper {
-    pub(crate) fn new(child: Child, wrapped: bool, group: bool) -> Self {
-        Self {
-            child: Mutex::new(child),
-            exit: OnceLock::new(),
-            killed: AtomicBool::new(false),
-            wrapped,
-            group,
-        }
-    }
-
-    /// SIGKILL to the child's process group. Only while the child is
-    /// not reaped: until then its PID, and so the group's id, cannot be
-    /// another process's.
-    fn kill_group(&self, child: &Child) {
-        if !self.group {
-            return;
-        }
-        if let Some(pid) = i32::try_from(child.id())
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-        {
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-        }
-    }
-
-    fn try_exit(&self) -> Option<Exit> {
-        if let Some(exit) = self.exit.get() {
-            return Some(*exit);
-        }
-        let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.group {
-            // It exited by itself: what it left in its group goes before
-            // it is reaped (WNOWAIT keeps its zombie, and the group id).
-            let pid = i32::try_from(child.id())
-                .ok()
-                .and_then(rustix::process::Pid::from_raw)?;
-            let options = rustix::process::WaitIdOptions::EXITED
-                | rustix::process::WaitIdOptions::NOHANG
-                | rustix::process::WaitIdOptions::NOWAIT;
-            match rustix::process::waitid(rustix::process::WaitId::Pid(pid), options) {
-                Ok(Some(_)) => self.kill_group(&child),
-                Ok(None) => return None,
-                // Already reaped elsewhere cannot happen (only this
-                // reaps); let `try_wait` say.
-                Err(_) => {}
-            }
-        }
-        let status = child.try_wait().ok().flatten()?;
-        Some(*self.exit.get_or_init(|| Exit {
-            status: self.unwrap(status),
-            killed: self.killed.load(Ordering::Relaxed),
-        }))
-    }
-
-    fn unwrap(&self, status: ExitStatus) -> ExitStatus {
-        unwrap_status(status, self.wrapped)
-    }
-
-    /// Waits up to `grace` for the process to exit, then kills it and
-    /// waits for that.
-    fn reap(&self, grace: Duration) -> Exit {
-        let deadline = Instant::now() + grace;
-        loop {
-            if let Some(exit) = self.try_exit() {
-                return exit;
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            thread::sleep(POLL);
-        }
-        let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(exit) = self.exit.get() {
-            return *exit;
-        }
-        // `Child` has not been reaped (no exit is recorded), so its PID
-        // is still ours and the signal reaches mpv and nothing else.
-        self.killed.store(true, Ordering::Relaxed);
-        self.kill_group(&child);
-        let _ = child.kill();
-        let status = child.wait();
-        drop(child);
-        match status {
-            Ok(status) => *self.exit.get_or_init(|| Exit {
-                status: self.unwrap(status),
-                killed: true,
-            }),
-            // Waiting failed: report a kill by SIGKILL.
-            Err(_) => *self.exit.get_or_init(|| Exit {
-                status: ExitStatus::from_raw(9),
-                killed: true,
-            }),
-        }
-    }
-}
-
 /// A running mpv. Dropping it shuts it down as [`MpvProcess::shutdown`]
 /// does.
 pub struct MpvProcess {
     client: Client,
-    socket: UnixStream,
+    socket: os::Socket,
     reaper: Arc<Reaper>,
     reader: Option<JoinHandle<()>>,
     dropped: Arc<AtomicU64>,
     pid: u32,
     /// What the sandbox grants; `None` without one.
+    #[cfg(unix)]
     granted: Option<sandbox::Granted>,
     // Released after the process is gone (bubblewrap dies with it).
+    #[cfg(unix)]
     holder: Option<sandbox::Holder>,
     // Removed after the process is gone (field order: last).
     run_dir: Option<RunDir>,
@@ -465,7 +406,7 @@ impl std::fmt::Debug for MpvProcess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MpvProcess")
             .field("pid", &self.pid)
-            .field("exit", &self.reaper.exit.get())
+            .field("exit", &self.reaper.recorded())
             .finish_non_exhaustive()
     }
 }
@@ -492,83 +433,9 @@ impl MpvProcess {
         program: &Path,
         options: &LaunchOptions,
     ) -> Result<(Self, Receiver<Notice>, Vec<flags::Flag>), SpawnError> {
-        utf8_folder(&options.runtime_dir, "runtime")?;
-        let screenshot_folder = sandbox::screenshot_folder(&options.screenshot_dir);
-        let screenshot_dir = utf8_folder(&screenshot_folder, "screenshot")?;
-        let mechanism = sandbox::mechanism(options.sandbox).map_err(SpawnError::Sandbox)?;
-        let run_dir = RunDir::create(&options.runtime_dir).map_err(SpawnError::RunDir)?;
-        let plan = flags::Plan {
-            run_dir: &run_dir,
-            screenshot_dir,
-            own_config: options.own_config,
-            hwdec: options.hwdec,
-            output: options.output,
-            log_file: options.log_file,
-        };
-        let args = flags::args(&plan);
-        let checks = flags::security_flags(&plan);
-
-        // Both ends are close-on-exec; mpv's end becomes its standard
-        // input, which `dup2` in the child makes inheritable. Nothing
-        // else Nimbus opens through `std` reaches mpv. A descriptor Nimbus
-        // itself was started with, or that a C library opened, without
-        // close-on-exec does: closing those in the child needs `unsafe`
-        // code (`pre_exec` with `close_range`), which `player` forbids.
-        let (ours, theirs) = UnixStream::pair().map_err(SpawnError::Socket)?;
-        ours.set_write_timeout(Some(WRITE_TIMEOUT))
-            .map_err(SpawnError::Socket)?;
-        let reader_half = ours.try_clone().map_err(SpawnError::Socket)?;
-        let writer_half = ours.try_clone().map_err(SpawnError::Socket)?;
-
-        let environment = env::allowed(options.environment.iter().cloned());
-        let session = sandbox::rules::Session::current(&environment);
-        let mut command = match &mechanism {
-            Some(Mechanism::Bubblewrap(bwrap)) => Process::new(bwrap),
-            _ => Process::new(program),
-        };
-        command
-            .env_clear()
-            .envs(environment)
-            .current_dir(run_dir.path())
-            .stdin(Stdio::from(OwnedFd::from(theirs)))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let (granted, spawned) = match &mechanism {
-            None => {
-                let spawned = command.args(&args).spawn();
-                // Our copy of mpv's end must close, or mpv would never
-                // see the socket close when ours does.
-                drop(command);
-                (None, spawned.map(|c| (c, None)))
-            }
-            Some(mechanism) => {
-                let sandboxed = Sandboxed {
-                    mechanism,
-                    program,
-                    run_dir: run_dir.path(),
-                    screenshot_dir: Path::new(screenshot_dir),
-                    session: &session,
-                };
-                let (granted, spawned) = sandboxed.spawn(command, &args, options);
-                (Some(granted), spawned)
-            }
-        };
-        let (child, holder) = spawned.map_err(SpawnError::Spawn)?;
-        let pid = child.id();
-        // No core dump: one would keep what mpv held in memory (a stream
-        // URL with its token, what played) on disk. Set from outside
-        // right after the start, before the first file reaches mpv over
-        // the socket; the child handle still owns the PID, so the limit
-        // cannot land on another process. A failure is ignored: the
-        // dump stays as the system configures it.
-        let _ = no_core_dumps(pid);
-        let reaper = Arc::new(Reaper::new(
-            child,
-            matches!(mechanism, Some(Mechanism::Bubblewrap(_))),
-            false,
-        ));
-
-        let (client, event_loop) = connect(reader_half, writer_half);
+        let launched = os::launch(program, options)?;
+        let reaper = launched.reaper;
+        let (client, event_loop) = connect(launched.reader_half, launched.writer_half);
         let (tx, notices) = sync_channel(EVENT_QUEUE);
         let dropped = Arc::new(AtomicU64::new(0));
         let spawned_reader = {
@@ -580,14 +447,16 @@ impl MpvProcess {
         };
         let mut process = Self {
             client,
-            socket: ours,
+            socket: launched.socket,
             reaper,
             reader: None,
             dropped,
-            pid,
-            granted,
-            holder,
-            run_dir: Some(run_dir),
+            pid: launched.pid,
+            #[cfg(unix)]
+            granted: launched.granted,
+            #[cfg(unix)]
+            holder: launched.holder,
+            run_dir: Some(launched.run_dir),
         };
         match spawned_reader {
             Ok(handle) => process.reader = Some(handle),
@@ -596,7 +465,7 @@ impl MpvProcess {
                 return Err(SpawnError::Thread(e));
             }
         }
-        Ok((process, notices, checks))
+        Ok((process, notices, launched.checks))
     }
 
     /// The connection to this mpv.
@@ -625,10 +494,25 @@ impl MpvProcess {
     }
 
     /// Whether the sandbox it runs in already grants what `access`
-    /// needs; always without a sandbox.
+    /// needs; always without a sandbox (and so always on Windows).
     #[must_use]
+    #[cfg_attr(
+        windows,
+        expect(
+            clippy::unused_self,
+            reason = "no sandbox on Windows: nothing to cover"
+        )
+    )]
     pub(crate) fn covers(&self, access: &Access) -> bool {
-        self.granted.as_ref().is_none_or(|g| g.covers(access))
+        #[cfg(unix)]
+        {
+            self.granted.as_ref().is_none_or(|g| g.covers(access))
+        }
+        #[cfg(windows)]
+        {
+            let _ = access;
+            true
+        }
     }
 
     /// The run folder, while the process runs.
@@ -649,16 +533,18 @@ impl MpvProcess {
             // Not waited for: mpv may quit before it answers.
             let _ = self.client.send(&Command::Quit(None));
         }
-        // mpv quits when the socket closes, even if `quit` was lost.
-        let _ = self.socket.shutdown(Shutdown::Write);
+        os::close_write(&self.socket);
         let exit = self.reaper.reap(QUIT_GRACE);
         // The reader ends at the end of the stream; make sure it does
         // even if something else still holds mpv's end.
-        let _ = self.socket.shutdown(Shutdown::Both);
+        os::close(&self.socket);
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
-        self.holder = None;
+        #[cfg(unix)]
+        {
+            self.holder = None;
+        }
         self.run_dir = None;
         exit
     }
@@ -669,73 +555,6 @@ impl Drop for MpvProcess {
         if self.reader.is_some() || self.run_dir.is_some() {
             self.stop();
         }
-    }
-}
-
-/// What starting mpv in a sandbox takes.
-struct Sandboxed<'a> {
-    mechanism: &'a Mechanism,
-    program: &'a Path,
-    run_dir: &'a Path,
-    screenshot_dir: &'a Path,
-    session: &'a sandbox::rules::Session,
-}
-
-impl Sandboxed<'_> {
-    /// Starts `command` (mpv's, or bubblewrap's in its place) with mpv's
-    /// `args`, from a thread restricted to the rules.
-    fn spawn(
-        &self,
-        mut command: Process,
-        args: &[String],
-        options: &LaunchOptions,
-    ) -> (
-        sandbox::Granted,
-        io::Result<(Child, Option<sandbox::Holder>)>,
-    ) {
-        let granted = sandbox::Granted::new(self.session.clone(), &options.access);
-        // mpv cannot make the folder inside the sandbox. A folder that
-        // cannot be made, or whose real path is not safe, is not
-        // granted, and screenshots fail. A folder that is itself a link
-        // is refused too: it could point at a wider folder, such as all
-        // of the user's pictures. Its real path is what is granted.
-        let shots = Some(self.screenshot_dir)
-            .filter(|dir| self.session.folder_is_safe(dir))
-            .filter(|dir| std::fs::create_dir_all(dir).is_ok())
-            .filter(|dir| std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()))
-            .and_then(|dir| std::fs::canonicalize(dir).ok())
-            .filter(|real| self.session.folder_is_safe(real));
-        let gpu = sandbox::gpu_devices();
-        let rules = sandbox::rules::rules(&sandbox::rules::Launch {
-            program: self.program,
-            run_dir: self.run_dir,
-            session: self.session,
-            reads: granted.reads(),
-            ports: options.access.ports(),
-            profile: sandbox::rules::Profile::Window {
-                screenshot_dir: shots.as_deref(),
-                own_config: options.own_config,
-                gpu_devices: &gpu,
-            },
-        })
-        .applicable();
-        let domain = match self.mechanism {
-            Mechanism::Bubblewrap(_) => {
-                command.args(sandbox::bwrap_args(&rules, self.run_dir));
-                // bubblewrap forks mpv before the core file limit set
-                // from outside can reach it: set it inside.
-                if let Some(prlimit) = sandbox::prlimit() {
-                    command.arg(prlimit).arg("--core=0").arg("--");
-                }
-                command.arg(self.program);
-                sandbox::Domain::NetworkOnly
-            }
-            Mechanism::Landlock => sandbox::Domain::Full,
-        };
-        command.args(args);
-        // The command, with mpv's end of the socket, is dropped in the
-        // thread that starts it.
-        (granted, sandbox::spawn(command, rules, domain))
     }
 }
 
@@ -762,7 +581,7 @@ fn verify(client: &Client, checks: &[flags::Flag]) -> Result<(), SpawnError> {
 
 /// The reading thread: events until the stream ends, then the exit.
 fn read(
-    event_loop: ipc::EventLoop<UnixStream>,
+    event_loop: ipc::EventLoop<os::Socket>,
     tx: &SyncSender<Notice>,
     reaper: &Reaper,
     dropped: &AtomicU64,
@@ -781,15 +600,34 @@ fn read(
     }
 }
 
-/// Sets `pid`'s core file limit to zero, soft and hard.
-fn no_core_dumps(pid: u32) -> Option<()> {
-    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).ok()?)?;
-    let zero = rustix::process::Rlimit {
-        current: Some(0),
-        maximum: Some(0),
-    };
-    rustix::process::prlimit(Some(pid), rustix::process::Resource::Core, zero).ok()?;
-    Some(())
+/// What [`os::launch`] started: mpv, its socket (ours, and its halves
+/// for the reader and the writer), and what it holds until it is gone.
+struct Launched {
+    socket: os::Socket,
+    reader_half: os::Socket,
+    writer_half: os::Socket,
+    reaper: Arc<Reaper>,
+    pid: u32,
+    #[cfg(unix)]
+    granted: Option<sandbox::Granted>,
+    #[cfg(unix)]
+    holder: Option<sandbox::Holder>,
+    run_dir: RunDir,
+    checks: Vec<flags::Flag>,
+}
+
+/// The folder mpv's screenshots go to: one of Nimbus's own, which Nimbus
+/// makes and mpv may write in (ADR 0031; on Windows, ADR 0040). It is
+/// `chosen` when that is named after the product (the default,
+/// `~/Pictures/Nimbus`), else a folder so named inside it, so mpv never
+/// writes among the user's other files.
+#[must_use]
+pub fn screenshot_folder(chosen: &Path) -> PathBuf {
+    if chosen.file_name() == Some(std::ffi::OsStr::new(domain::product::NAME)) {
+        chosen.to_path_buf()
+    } else {
+        chosen.join(domain::product::NAME)
+    }
 }
 
 /// `path` as an absolute UTF-8 string without control characters: mpv

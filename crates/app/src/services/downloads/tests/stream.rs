@@ -4,7 +4,7 @@
 //! A cached episode streamed to the scripted player through the
 //! download service, on the in-memory engine. Fictional names only.
 
-use std::os::unix::fs::DirBuilderExt as _;
+use platform::fs::DirBuilderExt as _;
 
 use domain::download::{AnimeFile, FileRole};
 use domain::episode::PlaybackPosition;
@@ -16,7 +16,9 @@ use sha1::{Digest as _, Sha1};
 use torrent::{Cancel, EngineError};
 
 use super::*;
-use crate::services::playback::{Episode, Playback, PlaybackError, StoreSink, StreamedCompanion};
+use crate::services::playback::{
+    Episode, NextSource, Playback, PlaybackError, StoreSink, StreamedCompanion,
+};
 
 /// A fictional two-file .torrent with real piece hashes, so the engine
 /// serves its bytes.
@@ -217,6 +219,134 @@ fn a_cached_episode_streams_with_its_subtitles() {
     s.pump(Duration::from_secs(3));
     let files = s.fx.store.download_files(s.id).unwrap();
     assert!(files[0].playback.is_some(), "{files:?}");
+}
+
+/// Next after episode 6 of a cached batch that skips episode 7 plays
+/// episode 7 from the same download: its video and subtitles are added
+/// to it, recorded as the file selection reads them, and streamed with
+/// the subtitles; no second download of the torrent.
+#[test]
+#[expect(clippy::too_many_lines, reason = "one flow, step by step")]
+fn next_plays_the_batchs_next_episode_from_the_same_download() {
+    use domain::episode::{EpisodeNumber, EpisodeRange};
+    let s = Streamed::new();
+    let (six, seven) = (episode(6), episode(7));
+    let names = [
+        "Example Anime - 06.mkv",
+        "Example Anime - 06.en.ass",
+        "Example Anime - 07.mkv",
+        "Example Anime - 07.en.ass",
+    ];
+    let bytes = real_torrent(
+        "Example Anime (Batch)",
+        &[
+            (names[0], &six),
+            (names[1], SUBS),
+            (names[2], &seven),
+            (names[3], SUBS),
+        ],
+    );
+    let m = Metainfo::from_torrent(&bytes).unwrap();
+    let six_n = EpisodeRange::single(EpisodeNumber::whole(6).unwrap());
+    let id =
+        s.fx.service
+            .start(StartRequest {
+                source: Source::Torrent(m.clone()),
+                metainfo: m,
+                selected: vec![0, 1],
+                work: Some(WorkKey {
+                    kind: RemoteKind::Anime,
+                    id: RemoteId(777),
+                }),
+                local_work: None,
+                work_title: Some("Example Anime".into()),
+                feed: None,
+                release_title: "Example Anime (Batch)".into(),
+                purpose: DownloadPurpose::Cache,
+                anime: BTreeMap::from([
+                    (
+                        0,
+                        AnimeFile {
+                            role: FileRole::Video,
+                            companion_of: None,
+                            season: None,
+                            episodes: Some(six_n),
+                        },
+                    ),
+                    (
+                        1,
+                        AnimeFile {
+                            role: FileRole::Subtitle,
+                            companion_of: Some(0),
+                            season: None,
+                            episodes: None,
+                        },
+                    ),
+                ]),
+                entries: BTreeMap::new(),
+            })
+            .unwrap();
+    // The pick recorded the entry of its video: the next one's follows.
+    let entry = crate::services::convert::to_domain_remote(RemoteId(777));
+    s.fx.store
+        .download_set_entries(id, &[(0, entry.clone())])
+        .unwrap();
+    let hash = s.fx.hash(id);
+    let data = [six.as_slice(), SUBS, seven.as_slice(), SUBS].concat();
+    s.engine().set_data(hash, data).unwrap();
+    s.engine().set_peers(hash, 1).unwrap();
+    s.engine().receive(hash, 0, 0..PIECE as u64).unwrap();
+    s.player.script(FakeMedia::lasting(1440.0));
+    s.playback
+        .play_stream(id, 0, &[], "Example Anime – 6", None, &Cancel::new())
+        .expect("episode 6 plays");
+    let next = s.playback.current().next.expect("a next episode");
+    assert!(
+        matches!(next.source, NextSource::Torrent { download, file: 2, .. } if download == id),
+        "{next:?}"
+    );
+    s.engine().receive(hash, 2, 0..PIECE as u64).unwrap();
+    s.player.script(FakeMedia::lasting(1440.0));
+    s.playback.play_next().unwrap().expect("episode 7 plays");
+    assert_eq!(
+        s.playback.playing(),
+        Some(Episode::Streamed {
+            download: id,
+            file: 2
+        })
+    );
+    let Some(Call::Open {
+        subtitles, title, ..
+    }) = s.player.calls().last().cloned()
+    else {
+        panic!("{:?}", s.player.calls())
+    };
+    assert_eq!((subtitles, title.as_str()), (1, "Example Anime – 7"));
+    let files = s.fx.store.download_files(id).unwrap();
+    let selected: Vec<u32> = files
+        .iter()
+        .filter(|f| f.selected)
+        .map(|f| f.index)
+        .collect();
+    assert_eq!(selected, [0, 1, 2, 3]);
+    assert_eq!(
+        files[2].anime.and_then(|a| a.episodes),
+        Some(EpisodeRange::single(EpisodeNumber::whole(7).unwrap()))
+    );
+    assert_eq!(files[3].anime.and_then(|a| a.companion_of), Some(2));
+    assert_eq!(
+        s.fx.store.download_entries(id).unwrap(),
+        [(0, entry.clone()), (2, entry)]
+    );
+    assert_eq!(
+        s.fx.store
+            .downloads()
+            .unwrap()
+            .iter()
+            .filter(|d| d.info_hash == hash)
+            .count(),
+        1
+    );
 }
 
 /// Ended, the episode no longer plays: the cap holds over it again, and
@@ -574,6 +704,15 @@ impl crate::services::playback::Streams for Gated {
     fn keep(&self, download: DownloadId) -> Result<(), DownloadError> {
         self.inner.promote(download)
     }
+
+    fn add(
+        &self,
+        download: DownloadId,
+        files: &[(u32, Option<domain::download::AnimeFile>)],
+        entries: &[(u32, domain::tracker::RemoteId)],
+    ) -> Result<(), DownloadError> {
+        self.inner.play_more_of(download, files, entries)
+    }
 }
 
 /// Lets a held opening go when dropped, and gives up its wait.
@@ -720,6 +859,15 @@ impl crate::services::playback::Streams for Refusing {
 
     fn keep(&self, download: DownloadId) -> Result<(), DownloadError> {
         self.inner.promote(download)
+    }
+
+    fn add(
+        &self,
+        download: DownloadId,
+        files: &[(u32, Option<domain::download::AnimeFile>)],
+        entries: &[(u32, domain::tracker::RemoteId)],
+    ) -> Result<(), DownloadError> {
+        self.inner.play_more_of(download, files, entries)
     }
 }
 

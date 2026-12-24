@@ -3,10 +3,16 @@
 
 //! The archive tool: where `bsdtar` is, whether it is safe to run, and
 //! how it is started, in bubblewrap when that works.
+//!
+//! On Windows it is the system's own `tar.exe` (bsdtar, in
+//! `%SystemRoot%\System32` since Windows 10 1803), run without a
+//! sandbox (ADR 0042); which formats it reads depends on the Windows
+//! build. Without it, archives are held and say why, as on Linux.
 
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,10 +20,34 @@ use std::time::Duration;
 
 /// Where `bsdtar` is looked for, in order. Only system folders: a folder
 /// on `PATH` the user can write would let anything they run replace it.
-const BSDTAR: &[&str] = &["/usr/bin/bsdtar", "/bin/bsdtar", "/usr/local/bin/bsdtar"];
+#[cfg(unix)]
+fn bsdtar_candidates() -> Vec<PathBuf> {
+    ["/usr/bin/bsdtar", "/bin/bsdtar", "/usr/local/bin/bsdtar"]
+        .iter()
+        .map(PathBuf::from)
+        .collect()
+}
 
-/// Where bubblewrap is looked for, in order.
+/// Where `tar.exe` is looked for: the system folder only.
+#[cfg(windows)]
+fn bsdtar_candidates() -> Vec<PathBuf> {
+    system32()
+        .map(|dir| dir.join("tar.exe"))
+        .into_iter()
+        .collect()
+}
+
+/// `%SystemRoot%\System32`.
+#[cfg(windows)]
+fn system32() -> Option<PathBuf> {
+    std::env::var_os("SystemRoot").map(|root| PathBuf::from(root).join("System32"))
+}
+
+/// Where bubblewrap is looked for, in order. None on Windows.
+#[cfg(unix)]
 const BWRAP: &[&str] = &["/usr/bin/bwrap", "/bin/bwrap"];
+#[cfg(not(unix))]
+const BWRAP: &[&str] = &[];
 
 /// The folders of the host's root that hold programs and libraries,
 /// recreated in the sandbox as they are: a link stays a link, a folder is
@@ -83,8 +113,8 @@ impl Tool {
     pub fn system() -> Result<Self, ToolError> {
         let mut first = None;
         let mut program = None;
-        for candidate in BSDTAR {
-            match checked(Path::new(candidate)) {
+        for candidate in bsdtar_candidates() {
+            match checked(&candidate) {
                 Ok(path) => {
                     program = Some(path);
                     break;
@@ -112,10 +142,13 @@ impl Tool {
             }
         }
         // Found once a session (`Repacker::system` keeps it), so said once.
+        #[cfg(unix)]
         tracing::warn!(
             "archives are repacked by bsdtar without a sandbox: {}",
             sandbox_reason(why)
         );
+        #[cfg(not(unix))]
+        tracing::warn!("archives are repacked by tar.exe without a sandbox (ADR 0042)");
         Ok(Self {
             program,
             sandbox: None,
@@ -189,7 +222,7 @@ impl Tool {
         let Ok(mut child) = command.spawn() else {
             return false;
         };
-        let watch = super::Watchdog::start(&child, timeout);
+        let watch = super::Watchdog::start(&mut child, timeout);
         if let Some(stdout) = child.stdout.take() {
             // Bounded; the pipe closes when the child exits or is killed.
             let _ = stdout.take(4096).read_to_end(&mut Vec::new());
@@ -260,6 +293,7 @@ impl Tool {
 
 /// Why bubblewrap is not used, from the first candidate's error
 /// (`None`: none is installed).
+#[cfg(unix)]
 pub(super) fn sandbox_reason(error: Option<ToolError>) -> &'static str {
     match error {
         None | Some(ToolError::Missing) => "bubblewrap is not installed",
@@ -291,6 +325,7 @@ fn system_roots() -> Vec<OsString> {
 }
 
 /// `path` resolved, once it passes [`Tool::unsandboxed`]'s checks.
+#[cfg(unix)]
 fn checked(path: &Path) -> Result<PathBuf, ToolError> {
     if !path.is_absolute() {
         return Err(ToolError::Unsafe);
@@ -316,6 +351,32 @@ fn checked(path: &Path) -> Result<PathBuf, ToolError> {
         if !meta.is_dir() || !owned(&meta) || (writable && (depth == 0 || !sticky)) {
             return Err(ToolError::Unsafe);
         }
+    }
+    Ok(real)
+}
+
+/// `path` resolved, once it passes the checks Windows allows: an absolute
+/// path to a regular file in the system folder (`%SystemRoot%\System32`),
+/// which only the system can change, links resolved first.
+#[cfg(windows)]
+fn checked(path: &Path) -> Result<PathBuf, ToolError> {
+    if !path.is_absolute() {
+        return Err(ToolError::Unsafe);
+    }
+    let real = match fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(ToolError::Missing),
+        Err(_) => return Err(ToolError::Unsafe),
+    };
+    let meta = fs::metadata(&real).map_err(|_| ToolError::Unsafe)?;
+    if !meta.is_file() {
+        return Err(ToolError::NotExecutable);
+    }
+    let system = system32()
+        .and_then(|dir| fs::canonicalize(dir).ok())
+        .ok_or(ToolError::Unsafe)?;
+    if real.parent() != Some(system.as_path()) {
+        return Err(ToolError::Unsafe);
     }
     Ok(real)
 }

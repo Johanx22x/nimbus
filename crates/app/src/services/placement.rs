@@ -74,12 +74,22 @@
 //!   download, and the playback of each video moves to its chapter when
 //!   the work is recorded (`Store::download_set_work`).
 //!
+//! - **Folders held, names never followed** (`platform::at`). On Linux
+//!   every call is relative to a folder descriptor (`openat`, `mkdirat`,
+//!   `unlinkat`, `renameat2`). On Windows the same rules hold through
+//!   paths under folders held open without delete sharing, so none of
+//!   them can be renamed or swapped for a link while it is used; a link
+//!   at a name is refused, the rename never replaces (`MoveFileExW`),
+//!   there is no block clone (the bytes are copied), and folder syncs do
+//!   nothing. What that leaves weaker is listed in `platform::at`.
+//!
 //! Every call blocks on the disk and the database: run them off the UI
 //! thread. [`Hooks::files_complete`] starts a thread of its own.
 
 mod anime;
 mod names;
-#[cfg(test)]
+// Unix modes, inodes and the archive tests' shell scripts: Unix only.
+#[cfg(all(test, unix))]
 mod tests;
 
 /// Entry points for the fuzz targets (`fuzz/`), built only under
@@ -97,7 +107,6 @@ pub mod fuzzing {
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, Write};
-use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::SystemTime;
@@ -109,9 +118,8 @@ use domain::ids::{DownloadId, WorkId};
 use domain::library::{ContentHash, MediaKind};
 use domain::time::Timestamp;
 use domain::tracker::TrackerLink;
+use platform::at::{self, Dir, Errno, open_dir, open_dir_at, open_rel_dir};
 use reader::{BookLimits, ImageLimits};
-use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
-use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use storage::Store;
 use torrent::FREE_SPACE_MARGIN;
@@ -148,8 +156,7 @@ pub struct SystemDisk;
 
 impl Disk for SystemDisk {
     fn free_bytes(&self, folder: &Path) -> io::Result<u64> {
-        let stat = rustix::fs::statvfs(folder)?;
-        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+        platform::fs::free_bytes(folder)
     }
 }
 
@@ -585,10 +592,10 @@ impl Placement {
     fn work_dir(
         &self,
         root_path: &Path,
-        root: &OwnedFd,
+        root: &Dir,
         download: &Download,
         files: &[DownloadFile],
-    ) -> Result<(String, OwnedFd), PlaceError> {
+    ) -> Result<(String, Dir), PlaceError> {
         let base = match earlier_folder(files) {
             Some(name) => name,
             None => self.existing_work(root_path, download)?.unwrap_or_else(|| {
@@ -621,16 +628,16 @@ impl Placement {
         &self,
         kind: MediaKind,
         root: &Path,
-        parent: &OwnedFd,
+        parent: &Dir,
         name: &str,
         rel: &Path,
-    ) -> Result<Option<OwnedFd>, PlaceError> {
-        match rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(0o755)) {
+    ) -> Result<Option<Dir>, PlaceError> {
+        match at::mkdir_at(parent, name) {
             Ok(()) => {
                 // Recorded right after: a crash in between leaves at worst
                 // an empty folder Nimbus will not remove.
                 self.store.download_folder_created(kind, root, rel, now())?;
-                rustix::fs::fsync(parent).map_err(errno("sync the downloads folder"))?;
+                at::sync(parent).map_err(errno("sync the downloads folder"))?;
             }
             Err(Errno::EXIST) => {}
             Err(e) => return Err(errno("create a work folder")(e)),
@@ -826,7 +833,7 @@ impl Placement {
         &self,
         job: &Job<'_>,
         f: &DownloadFile,
-        dir: &OwnedFd,
+        dir: &Dir,
         name: &str,
         rel: PathBuf,
         hash: ContentHash,
@@ -846,7 +853,7 @@ impl Placement {
             Ok(()) => Ok(()),
             Err(e) => {
                 // Removed meanwhile: the file is ours, made just now.
-                let _ = rustix::fs::unlinkat(dir, name, AtFlags::empty());
+                let _ = at::unlink_at(dir, name);
                 if self.gone(id)? {
                     Err(PlaceError::Gone)
                 } else {
@@ -927,7 +934,7 @@ impl Placement {
         job: &Job<'_>,
         parent: &Path,
         group: &[&DownloadFile],
-    ) -> Result<(PathBuf, OwnedFd), PlaceError> {
+    ) -> Result<(PathBuf, Dir), PlaceError> {
         let earlier = group.iter().find_map(|f| {
             let path = f.placed.as_ref().map(|p| &p.path).or(f.intent.as_ref())?;
             let mut parts = path.components();
@@ -954,11 +961,11 @@ impl Placement {
             let name = names::attempt(&stem, n, "");
             let rel = Path::new(job.work_name).join(&name);
             // A new folder only: a folder of the user's is never filled.
-            match rustix::fs::mkdirat(job.work, name.as_str(), Mode::from_raw_mode(0o755)) {
+            match at::mkdir_at(job.work, name.as_str()) {
                 Ok(()) => {
                     self.store
                         .download_folder_created(MediaKind::Manga, job.root, &rel, now())?;
-                    rustix::fs::fsync(job.work).map_err(errno("sync a work folder"))?;
+                    at::sync(job.work).map_err(errno("sync a work folder"))?;
                     let fd = open_dir_at(job.work, &name).map_err(errno("open a page folder"))?;
                     return Ok((rel, fd));
                 }
@@ -979,7 +986,7 @@ impl Placement {
         &self,
         job: &Job<'_>,
         f: &DownloadFile,
-        dir: &OwnedFd,
+        dir: &Dir,
         dir_rel: &Path,
         stem: &str,
         ext: &str,
@@ -999,7 +1006,7 @@ impl Placement {
         job: &Job<'_>,
         f: &DownloadFile,
         source: &File,
-        dir: &OwnedFd,
+        dir: &Dir,
         dir_rel: &Path,
         stem: &str,
         ext: &str,
@@ -1016,7 +1023,7 @@ impl Placement {
         job: &Job<'_>,
         f: &DownloadFile,
         source: &File,
-        dir: &OwnedFd,
+        dir: &Dir,
         dir_rel: &Path,
         name: impl Fn(u32) -> String,
     ) -> Result<(), PlaceError> {
@@ -1064,7 +1071,7 @@ struct Job<'a> {
     root: &'a Path,
     download: &'a Download,
     engine: &'a Path,
-    work: &'a OwnedFd,
+    work: &'a Dir,
     work_name: &'a str,
 }
 
@@ -1276,7 +1283,7 @@ fn remove_part(root: &Path, intent: &Path, id: DownloadId, index: u32) {
     };
     for binary in [domain::product::BINARY, domain::product::FORMER_BINARY] {
         let name = part_name_of(binary, id, index);
-        let _ = rustix::fs::unlinkat(&dir, name.as_str(), AtFlags::empty());
+        let _ = at::unlink_at(&dir, name.as_str());
     }
 }
 
@@ -1313,40 +1320,6 @@ fn image_readable(path: &Path, size: u64, book: &BookLimits) -> bool {
         && u64::from(width) * u64::from(height) <= limits.max_pixels
 }
 
-fn open_dir(path: &Path) -> io::Result<OwnedFd> {
-    Ok(rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?)
-}
-
-fn open_dir_at<P: rustix::path::Arg>(parent: &OwnedFd, name: P) -> Result<OwnedFd, Errno> {
-    rustix::fs::openat(
-        parent,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-}
-
-/// The folder at `rel` from `root`, each step opened without following
-/// a link.
-fn open_rel_dir(root: &Path, rel: &Path) -> Result<OwnedFd, Errno> {
-    let mut dir = rustix::fs::open(
-        root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    for part in rel.components() {
-        let Component::Normal(name) = part else {
-            return Err(Errno::INVAL);
-        };
-        dir = open_dir_at(&dir, name)?;
-    }
-    Ok(dir)
-}
-
 /// Deletes the file at `rel` from `root` if `ours` says, from the file
 /// itself, that it is still Nimbus's. No link is followed on the way, nor
 /// at the file, and the name is unlinked only if it still holds the file
@@ -1357,7 +1330,6 @@ fn delete_if(
     rel: &Path,
     ours: impl FnOnce(&File, &std::fs::Metadata) -> bool,
 ) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt as _;
     let Some(name) = rel.file_name() else {
         return Ok(false);
     };
@@ -1367,13 +1339,8 @@ fn delete_if(
         Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    let file = match rustix::fs::openat(
-        &dir,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => File::from(fd),
+    let file = match at::open_file_at(&dir, name) {
+        Ok(file) => file,
         Err(Errno::NOENT | Errno::LOOP | Errno::NXIO) => return Ok(false),
         Err(e) => return Err(e.into()),
     };
@@ -1383,12 +1350,12 @@ fn delete_if(
     }
     // The name may have been given to another file while this one was
     // read: only the one checked goes.
-    match rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(now) if (now.st_dev, now.st_ino) == (meta.dev(), meta.ino()) => {}
-        Ok(_) | Err(Errno::NOENT) => return Ok(false),
+    match at::same_at(&dir, name, &file) {
+        Ok(true) => {}
+        Ok(false) | Err(Errno::NOENT) => return Ok(false),
         Err(e) => return Err(e.into()),
     }
-    match rustix::fs::unlinkat(&dir, name, AtFlags::empty()) {
+    match at::unlink_at(&dir, name) {
         Ok(()) => Ok(true),
         Err(Errno::NOENT) => Ok(false),
         Err(e) => Err(e.into()),
@@ -1402,20 +1369,14 @@ fn remove_empty_dir(root: &Path, rel: &Path) -> bool {
         return false;
     };
     match open_rel_dir(root, rel.parent().unwrap_or(Path::new(""))) {
-        Ok(dir) => matches!(
-            rustix::fs::unlinkat(&dir, name, AtFlags::REMOVEDIR),
-            Ok(()) | Err(Errno::NOENT)
-        ),
+        Ok(dir) => matches!(at::rmdir_at(&dir, name), Ok(()) | Err(Errno::NOENT)),
         Err(e) => e == Errno::NOENT,
     }
 }
 
 /// Whether anything at all, a dangling link included, has `name` in `dir`.
-fn exists_at(dir: &OwnedFd, name: &str) -> bool {
-    !matches!(
-        rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW),
-        Err(Errno::NOENT)
-    )
+fn exists_at(dir: &Dir, name: &str) -> bool {
+    at::exists_at(dir, name)
 }
 
 /// The modification time as the scanner reads it.
@@ -1502,8 +1463,8 @@ fn engine_hash(source: &Path, size: u64) -> Option<ContentHash> {
 /// its name, which must be a regular file of `size` bytes.
 fn open_source(source: &Path, size: u64) -> Result<File, PlaceError> {
     let file = reader::open_file(source).map_err(io_error("open a downloaded file"))?;
-    let meta = rustix::fs::fstat(&file).map_err(errno("read a downloaded file"))?;
-    if u64::try_from(meta.st_size).ok() != Some(size) {
+    let len = at::len(&file).map_err(errno("read a downloaded file"))?;
+    if u64::try_from(len).ok() != Some(size) {
         return Err(PlaceError::Io(
             "read a downloaded file",
             io::ErrorKind::InvalidData,
@@ -1520,7 +1481,7 @@ fn open_source(source: &Path, size: u64) -> Result<File, PlaceError> {
 fn put(
     mut file: &File,
     size: u64,
-    dir: &OwnedFd,
+    dir: &Dir,
     name: &str,
     part: &str,
     clone: bool,
@@ -1530,7 +1491,7 @@ fn put(
     let filled = put_with(dir, name, part, |out| {
         // A clone shares the engine's blocks but not its inode: what the
         // engine writes later is its own (copy on write).
-        let cloned = clone && rustix::fs::ioctl_ficlone(&*out, file).is_ok();
+        let cloned = clone && at::clone_into(out, file);
         // Every byte of `size` read, and the file made of that size: a
         // source cut short while it is read is never placed, since its
         // record would hold another size than the copy's.
@@ -1587,22 +1548,15 @@ enum Filled {
 /// its digest, or `None` to throw it away. The folder is synced once the
 /// name is taken.
 fn put_with(
-    dir: &OwnedFd,
+    dir: &Dir,
     name: &str,
     part: &str,
     fill: impl FnOnce(&mut File) -> Result<Option<ContentHash>, PlaceError>,
 ) -> Result<Filled, PlaceError> {
-    let _ = rustix::fs::unlinkat(dir, part, AtFlags::empty());
-    let out = rustix::fs::openat(
-        dir,
-        part,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o644),
-    )
-    .map_err(errno("create a file in the library"))?;
-    let mut out = File::from(out);
+    let _ = at::unlink_at(dir, part);
+    let mut out = at::create_at(dir, part).map_err(errno("create a file in the library"))?;
     let unlink_part = || {
-        let _ = rustix::fs::unlinkat(dir, part, AtFlags::empty());
+        let _ = at::unlink_at(dir, part);
     };
     let hash = match fill(&mut out) {
         Ok(Some(hash)) => hash,
@@ -1616,7 +1570,7 @@ fn put_with(
         }
     };
     drop(out);
-    match rustix::fs::renameat_with(dir, part, dir, name, RenameFlags::NOREPLACE) {
+    match at::rename_noreplace_at(dir, part, name) {
         Ok(()) => {}
         Err(Errno::EXIST) => {
             unlink_part();
@@ -1625,7 +1579,7 @@ fn put_with(
         // A file system without the flag: a hard link of the temporary
         // file fails the same way on a taken name.
         Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {
-            let linked = rustix::fs::linkat(dir, part, dir, name, AtFlags::empty());
+            let linked = at::link_at(dir, part, name);
             unlink_part();
             match linked {
                 Ok(()) => {}
@@ -1638,6 +1592,6 @@ fn put_with(
             return Err(errno("place a copied file")(e));
         }
     }
-    rustix::fs::fsync(dir).map_err(errno("sync a work folder"))?;
+    at::sync(dir).map_err(errno("sync a work folder"))?;
     Ok(Filled::Placed(hash))
 }

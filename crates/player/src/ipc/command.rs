@@ -102,12 +102,14 @@ impl Target {
 
     /// The path checks of [`Target::file`] alone, without touching the
     /// file system: absolute, UTF-8, at most 4 KiB, no control
-    /// characters.
+    /// characters. Absolute means starting with `/` on Unix, and on
+    /// Windows a drive letter, a colon and a separator (the `\\?\` that
+    /// canonical paths carry is dropped first), so neither a protocol
+    /// (`fd://`, `av://`), `-`, a device (`\\.\`) nor a network share
+    /// can be named.
     pub(crate) fn file_path(path: &Path) -> Result<Self, TargetError> {
         let s = path.to_str().ok_or(TargetError::NotUtf8)?;
-        if !s.starts_with('/') {
-            return Err(TargetError::NotAbsolute);
-        }
+        let s = local_form(s).ok_or(TargetError::NotAbsolute)?;
         if s.len() > MAX_PATH_BYTES {
             return Err(TargetError::TooLong);
         }
@@ -403,10 +405,31 @@ fn quoted(s: &str) -> String {
     format!("%{}%{s}", s.len())
 }
 
+/// `s` as mpv is given it, when it is an absolute local path.
+#[cfg(unix)]
+fn local_form(s: &str) -> Option<&str> {
+    s.starts_with('/').then_some(s)
+}
+
+/// `s` as mpv is given it, when it is an absolute path on a drive: a
+/// letter, a colon and a separator, with the verbatim prefix of a
+/// canonical path dropped.
+#[cfg(windows)]
+fn local_form(s: &str) -> Option<&str> {
+    let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+    match s.as_bytes() {
+        [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic() => Some(s),
+        _ => None,
+    }
+}
+
+/// Under `/proc`, `/dev` or `/sys`. Nothing on Windows, where devices
+/// are not on a drive and [`local_form`] refuses them.
 fn special(path: &Path) -> bool {
-    ["/proc", "/dev", "/sys"]
-        .iter()
-        .any(|root| path.starts_with(root))
+    cfg!(unix)
+        && ["/proc", "/dev", "/sys"]
+            .iter()
+            .any(|root| path.starts_with(root))
 }
 
 /// Where `seek` goes.

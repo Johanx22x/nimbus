@@ -6,12 +6,14 @@
 
 [graph]
 all-features = true
-# Only the targets we ship (ADR 0006). rustls-platform-verifier pulls
-# webpki-root-certs (CDLA-Permissive-2.0) on other platforms only. Revisit
-# when another OS is added.
+# Only the targets we ship (ADR 0006), and Windows, which the beta adds.
+# rustls-platform-verifier pulls webpki-root-certs (CDLA-Permissive-2.0)
+# on other platforms only (Android and the BSDs); Windows uses the
+# system's store.
 targets = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
 ]
 
 [advisories]

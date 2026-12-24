@@ -7,6 +7,7 @@
 
 use super::*;
 
+#[cfg(target_os = "linux")]
 use crate::in_window::TestSurface;
 
 /// What plays, as [`with`], `left` seconds before the end of the
@@ -100,6 +101,8 @@ fn without_autoplay_the_card_has_no_countdown(cx: &mut TestAppContext) {
 
 /// Shift+N over the video plays the next episode at once, wherever the
 /// episode is.
+// Shift+N is a key of the video in the window: Linux only.
+#[cfg(target_os = "linux")]
 #[gpui::test]
 fn shift_n_plays_the_next_episode(cx: &mut TestAppContext) {
     let surface = ::video::VideoSurface::without_wayland();

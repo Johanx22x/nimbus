@@ -631,7 +631,7 @@ fn a_start_cut_short_before_the_engine_got_it_finishes() {
     let fx = Fixture::new();
     // A start creates the engine root before it records the download.
     fs::create_dir(fx.manga()).unwrap();
-    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+    platform::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
         .create(fx.root())
         .unwrap();
     let m = metainfo(12);
@@ -1628,6 +1628,9 @@ fn a_paused_download_cannot_resume_while_the_folder_is_missing() {
     let fx = Fixture::new();
     let id = fx.start(45);
     fx.service.pause(id).unwrap();
+    // The folder goes while the app is closed: a running engine holds
+    // files in it, which Windows will not let a rename move.
+    fx.service.shutdown();
     fx.unmount();
     let fx = fx.restart();
     assert_eq!(fx.stored(id).state, DownloadState::Paused, "not failed");
@@ -1949,7 +1952,7 @@ fn a_start_cut_short_inside_the_engine_finishes() {
     let hash = m.info_hashes.primary();
     fs::create_dir(fx.manga()).unwrap();
     let mut builder = fs::DirBuilder::new();
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    platform::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(fx.root()).unwrap();
     builder.create(fx.root().join(hash.to_string())).unwrap();
     let added = fx
@@ -2420,6 +2423,7 @@ fn the_engines_own_words_never_reach_the_user() {
 
 /// A complete download with its first file recorded as placed in
 /// `<root>/<folder>/v01.cbz`, as placement leaves it.
+#[cfg(unix)]
 fn placed_in(fx: &Fixture, seed: u8, root: &Path, folder: &str) -> DownloadId {
     let id = complete_download(fx, seed);
     fx.store.download_set_library_root(id, root).unwrap();
@@ -2441,6 +2445,7 @@ fn placed_in(fx: &Fixture, seed: u8, root: &Path, folder: &str) -> DownloadId {
 
 /// Open folder opens a folder of ours: under the recorded library root,
 /// as the disk has it now, never where a link put in its place points.
+#[cfg(unix)]
 #[test]
 fn the_library_folder_stays_inside_the_recorded_root() {
     let fx = Fixture::new();

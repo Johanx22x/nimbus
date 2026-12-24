@@ -12,12 +12,12 @@
 use std::{
     fs,
     io::{self, Write as _},
-    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use domain::product;
+use platform::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use serde::{Deserialize, Serialize};
 
 pub mod player;
@@ -118,8 +118,8 @@ impl StreamCacheSettings {
 /// home directory.
 #[must_use]
 pub fn stream_cache_root() -> Option<PathBuf> {
-    directories::ProjectDirs::from_path(PathBuf::from(product::BINARY))
-        .map(|dirs| dirs.cache_dir().join("stream"))
+    platform::dirs::AppDirs::new(product::BINARY, product::NAME)
+        .map(|dirs| dirs.cache.join("stream"))
 }
 
 /// A play choice; anything else reads as the default.
@@ -1048,8 +1048,8 @@ impl SettingsStore {
     /// `~/.config/<binary>/settings.toml`, or `None` without a home.
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
-        directories::ProjectDirs::from_path(PathBuf::from(product::BINARY))
-            .map(|dirs| dirs.config_dir().join("settings.toml"))
+        platform::dirs::AppDirs::new(product::BINARY, product::NAME)
+            .map(|dirs| dirs.config.join("settings.toml"))
     }
 
     /// Defaults that are never saved, for a session without a home
@@ -1147,7 +1147,7 @@ impl SettingsStore {
         file.sync_all()?;
         fs::rename(&tmp, &self.path)?;
         // The rename itself lasts only once the folder is on disk.
-        fs::File::open(dir)?.sync_all()
+        platform::fs::sync_dir(dir)
     }
 }
 
@@ -1157,6 +1157,7 @@ mod tests {
 
     /// Saves under `mask` as the process umask, restoring it after; the
     /// modes asked for must come out whatever the umask lets through.
+    #[cfg(unix)]
     fn save_under_umask(mask: u32) {
         use rustix::fs::Mode;
         use std::os::unix::fs::PermissionsExt as _;
@@ -1188,6 +1189,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_file_and_the_folders_made_for_it_are_private_under_any_umask() {
         // 000 lets everything through; 077 is the usual private one.
@@ -1511,16 +1513,16 @@ mod tests {
     fn the_engine_lives_in_the_downloads_folder() {
         let library = LibrarySettings {
             folders: Vec::new(),
-            downloads_folder: Some(PathBuf::from("/srv/books")),
-            anime_downloads_folder: Some(PathBuf::from("/srv/shows")),
+            downloads_folder: Some(crate::test_paths::abs("/srv/books")),
+            anime_downloads_folder: Some(crate::test_paths::abs("/srv/shows")),
         };
         assert_eq!(
             library.anime_engine_root(),
-            Some(PathBuf::from("/srv/shows/.engine"))
+            Some(crate::test_paths::abs("/srv/shows/.engine"))
         );
         assert_eq!(
             library.engine_root(),
-            Some(PathBuf::from("/srv/books/.engine"))
+            Some(crate::test_paths::abs("/srv/books/.engine"))
         );
         let relative = LibrarySettings {
             folders: Vec::new(),
@@ -1568,10 +1570,12 @@ mod tests {
         .expect("serialises");
         assert_eq!(read(&text), chosen);
         if let Some(root) = stream_cache_root() {
-            assert!(
-                root.ends_with(format!("{}/stream", product::BINARY)),
-                "{root:?}"
-            );
+            // `~/.cache/<binary>`, or `%LOCALAPPDATA%\<name>\cache`.
+            #[cfg(unix)]
+            let tail = format!("{}/stream", product::BINARY);
+            #[cfg(not(unix))]
+            let tail = format!("{}/cache/stream", product::NAME);
+            assert!(root.ends_with(tail), "{root:?}");
         }
     }
 

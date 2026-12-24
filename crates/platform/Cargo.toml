@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 The Nimbus contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "platform"
+description = "The few file-system calls that differ between Unix and Windows: modes, owners, folder syncs, links, free space, renames."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The home, configuration and data folders. Already in the tree.
+directories = "6"
+
+# This user's uid for the owner check, the free space, the no-follow
+# opens and the calls relative to a folder. Already in the tree.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
+
+# The Win32 calls std does not make (ADR 0041).
+[target.'cfg(windows)'.dependencies]
+winsys = { path = "../winsys" }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true

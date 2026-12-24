@@ -81,7 +81,7 @@ fn migrates_an_empty_database_to_the_latest_schema() {
 fn data_survives_reopening() {
     let f = Fixture::new();
     f.store
-        .upsert_library(sample(Path::new("/lib")), at(1))
+        .upsert_library(sample(&common::abs("/lib")), at(1))
         .unwrap();
     let path = f.db_path();
     let Fixture { store, dir } = f;
@@ -130,7 +130,7 @@ fn damaged_pages_are_reported_as_corrupt() {
     // Enough rows to span many pages.
     for i in 0..20 {
         f.store
-            .upsert_library(sample(&Path::new("/lib").join(i.to_string())), at(1))
+            .upsert_library(sample(&common::abs("/lib").join(i.to_string())), at(1))
             .unwrap();
     }
     let path = f.db_path();
@@ -180,13 +180,13 @@ fn writes_blocked_by_another_writer_fail_cleanly_and_reads_go_on() {
     let path = dir.path().join("library.sqlite3");
     let store = Store::open_with(&path, quick()).unwrap();
     store
-        .upsert_library(sample(Path::new("/lib")), at(1))
+        .upsert_library(sample(&common::abs("/lib")), at(1))
         .unwrap();
 
     let holder = Connection::open(&path).unwrap();
     holder.execute_batch("BEGIN IMMEDIATE").unwrap();
     let err = store
-        .upsert_library(sample(Path::new("/lib2")), at(2))
+        .upsert_library(sample(&common::abs("/lib2")), at(2))
         .unwrap_err();
     assert!(matches!(err, Error::Locked { .. }), "{err:?}");
     // WAL: readers are not blocked by the other writer.
@@ -195,7 +195,7 @@ fn writes_blocked_by_another_writer_fail_cleanly_and_reads_go_on() {
 
     // The writer thread survived the error.
     store
-        .upsert_library(sample(Path::new("/lib2")), at(3))
+        .upsert_library(sample(&common::abs("/lib2")), at(3))
         .unwrap();
     assert_eq!(store.works(None).unwrap().len(), 4);
 }
@@ -228,11 +228,19 @@ fn the_default_path_is_in_the_app_data_directory() {
     let Ok(path) = Store::default_path() else {
         return; // No home directory on this machine: nothing to check.
     };
-    let expected = Path::new(domain::product::BINARY).join("library.sqlite3");
+    // `~/.local/share/<binary>`, or `%LOCALAPPDATA%\<name>\data`.
+    let expected = if cfg!(unix) {
+        Path::new(domain::product::BINARY).join("library.sqlite3")
+    } else {
+        Path::new(domain::product::NAME)
+            .join("data")
+            .join("library.sqlite3")
+    };
     assert!(path.ends_with(&expected), "{}", path.display());
     assert!(path.is_absolute());
 }
 
+#[cfg(unix)]
 fn mode(path: &std::path::Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -243,6 +251,7 @@ fn mode(path: &std::path::Path) -> u32 {
 /// code), so it covers both a fresh folder under whatever umask runs it
 /// and files an older run left at 0644 in a 0755 folder, as umask 022
 /// makes them.
+#[cfg(unix)]
 #[test]
 fn the_database_and_its_folder_are_private() {
     use std::os::unix::fs::PermissionsExt;

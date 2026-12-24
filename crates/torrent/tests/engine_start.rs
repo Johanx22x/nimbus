@@ -20,6 +20,9 @@
 //! verified-pieces records the runs before left (`src/verified.rs`, where
 //! the numbers are).
 
+// The engine's roots, streams and files are Unix only for now.
+#![cfg(unix)]
+
 mod common;
 
 use std::fs::{self, File};

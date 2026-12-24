@@ -290,6 +290,38 @@ mod tests {
         }
     }
 
+    /// The Windows icon (`assets/windows/nimbus.ico`, built into the
+    /// executable) holds the checked-in PNGs up to 256 px, unchanged, so
+    /// it shows the same logo.
+    #[test]
+    fn the_windows_icon_is_the_png_icons() {
+        let ico = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/windows/nimbus.ico"),
+        )
+        .unwrap();
+        let u16_at = |at: usize| u16::from_le_bytes([ico[at], ico[at + 1]]);
+        let u32_at = |at: usize| u32::from_le_bytes(ico[at..at + 4].try_into().unwrap());
+        let sizes: Vec<u32> = ICON_SIZES.into_iter().filter(|n| *n <= 256).collect();
+        assert_eq!((u16_at(0), u16_at(2)), (0, 1), "an icon file");
+        assert_eq!(usize::from(u16_at(4)), sizes.len());
+        let mut end = 6 + 16 * sizes.len();
+        for (i, n) in sizes.iter().enumerate() {
+            let entry = 6 + 16 * i;
+            // 0 stands for 256.
+            let side = u32::from(ico[entry]);
+            assert_eq!(if side == 0 { 256 } else { side }, *n);
+            assert_eq!(u32::from(ico[entry + 1]), side);
+            let (len, at) = (u32_at(entry + 8) as usize, u32_at(entry + 12) as usize);
+            let png = std::fs::read(
+                icons_dir().join(format!("hicolor/{n}x{n}/apps/{}.png", product::APP_ID)),
+            )
+            .unwrap();
+            assert_eq!(&ico[at..at + len], png.as_slice(), "{n}x{n}");
+            end = end.max(at + len);
+        }
+        assert_eq!(end, ico.len(), "nothing else in it");
+    }
+
     #[test]
     fn unknown_placeholders_are_refused_and_lone_at_signs_kept() {
         assert_eq!(

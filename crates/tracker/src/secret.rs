@@ -4,7 +4,7 @@
 //! Where the token is kept between runs (ADR 0006).
 //!
 //! The Secret Service through `oo7`, which uses the Secret portal under
-//! Flatpak. When no secret service answers, or the user dismisses the
+//! Flatpak; on Windows, the Credential Manager (`credentials`). When no secret service answers, or the user dismisses the
 //! unlock prompt, the token stays in memory for this session only and
 //! [`SessionStore::status`] says so, for the UI to tell the user. There is
 //! **no** file fallback: a year-long, full-access token is never written
@@ -22,7 +22,12 @@ use std::fmt;
 
 use zeroize::Zeroizing;
 
-use crate::{error::clean, token::AccessToken};
+#[cfg(target_os = "linux")]
+use crate::error::clean;
+
+#[cfg(windows)]
+mod credentials;
+use crate::token::AccessToken;
 
 /// Where the token lives right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,7 +311,10 @@ pub fn migrate_app_id(
 ///
 /// [`Unavailable`] when there is no store to connect to.
 pub fn connect() -> Result<Box<dyn Backend>, Unavailable> {
-    Oo7::connect()
+    #[cfg(windows)]
+    return credentials::Credentials::connect();
+    #[cfg(not(windows))]
+    return Oo7::connect();
 }
 
 /// The token of one tracker, in the secret store or, failing that, in
@@ -333,7 +341,7 @@ impl SessionStore {
     /// the status is [`StoreStatus::MemoryOnly`].
     #[must_use]
     pub fn open(tracker_id: &str) -> Self {
-        Self::with_backend(ItemKey::session(tracker_id), Oo7::connect())
+        Self::with_backend(ItemKey::session(tracker_id), connect())
     }
 
     fn with_backend(key: ItemKey, backend: Result<Box<dyn Backend>, Unavailable>) -> Self {
@@ -377,7 +385,7 @@ impl SessionStore {
             }
             return &self.status;
         }
-        match Oo7::connect() {
+        match connect() {
             Ok(b) => {
                 self.backend = Some(b);
                 self.status = StoreStatus::Persistent;
@@ -472,7 +480,7 @@ impl SessionStore {
                 }
                 r
             }
-            None => match Oo7::connect() {
+            None => match connect() {
                 // The store may have come back, holding a token from an
                 // earlier run.
                 Ok(b) => {
@@ -507,10 +515,12 @@ pub fn delete_with_former(backend: &dyn Backend, key: &ItemKey) -> Result<(), Un
 }
 
 /// The Secret Service (or the portal) through oo7.
+#[cfg(target_os = "linux")]
 struct Oo7 {
     keyring: oo7::Keyring,
 }
 
+#[cfg(target_os = "linux")]
 impl Oo7 {
     fn connect() -> Result<Box<dyn Backend>, Unavailable> {
         futures_lite::future::block_on(async {
@@ -520,6 +530,7 @@ impl Oo7 {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Backend for Oo7 {
     fn save(&self, key: &ItemKey, secret: &str) -> Result<(), Unavailable> {
         futures_lite::future::block_on(async {
@@ -634,6 +645,7 @@ impl Backend for Oo7 {
 /// Maps oo7's errors to what the UI can act on. D-Bus errors carry no
 /// secret bytes, so their text is safe to show (docs/spikes/s4.md,
 /// finding 12).
+#[cfg(target_os = "linux")]
 fn classify(e: oo7::Error) -> Unavailable {
     match e {
         oo7::Error::DBus(
@@ -651,6 +663,23 @@ fn classify(e: oo7::Error) -> Unavailable {
                 Unavailable::Failed(clean(&text))
             }
         }
+    }
+}
+
+/// No secret store but on Linux and Windows: the token stays in memory
+/// for the session, and the status says so, as when no Secret Service
+/// answers.
+#[cfg(not(any(target_os = "linux", windows)))]
+struct Oo7;
+
+#[cfg(not(any(target_os = "linux", windows)))]
+impl Oo7 {
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the same signature as the Secret Service's"
+    )]
+    fn connect() -> Result<Box<dyn Backend>, Unavailable> {
+        Err(Unavailable::NoService)
     }
 }
 
@@ -1302,7 +1331,7 @@ mod tests {
                 ("tracker", "test-only".to_owned()),
             ],
         );
-        let mut s = SessionStore::with_backend(key, Oo7::connect());
+        let mut s = SessionStore::with_backend(key, connect());
         match s.status().clone() {
             StoreStatus::MemoryOnly(why) => {
                 // No service: check the fallback instead.

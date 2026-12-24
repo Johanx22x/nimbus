@@ -700,6 +700,7 @@ pub(crate) mod tests {
         assert!(!on_disk.feed(&first.id).unwrap().enabled());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_save_leaves_the_feeds_as_they_were() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -832,6 +833,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_delete_that_cannot_write_keeps_the_feed_in_memory() {
         use std::os::unix::fs::PermissionsExt as _;

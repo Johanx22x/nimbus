@@ -34,25 +34,41 @@
 //! "Checking it on the real desktop"): the harness's presentation
 //! times are not a display's.
 
+#[cfg(target_os = "linux")]
 mod args;
+#[cfg(target_os = "linux")]
 mod core;
+#[cfg(target_os = "linux")]
 mod fds;
+#[cfg(target_os = "linux")]
 mod pacing;
+#[cfg(target_os = "linux")]
 mod renderer;
+#[cfg(target_os = "linux")]
 mod session;
+#[cfg(target_os = "linux")]
 mod wire;
 
+#[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
+#[cfg(target_os = "linux")]
 use std::process::ExitCode;
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
 use std::thread;
 
+#[cfg(target_os = "linux")]
 use frame::channel::{Channel, HelperEnd};
+#[cfg(target_os = "linux")]
 use render::{ConfigPolicy, Mpv, OptionSet};
+#[cfg(target_os = "linux")]
 use rustix::event::{EventfdFlags, eventfd};
 
 /// The exit statuses, for Nimbus's logs.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Exit {
@@ -72,10 +88,12 @@ enum Exit {
     Thread = 7,
 }
 
+#[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     ExitCode::from(run() as u8)
 }
 
+#[cfg(target_os = "linux")]
 fn run() -> Exit {
     let Ok(args) = args::parse(std::env::args_os().skip(1)) else {
         return Exit::Args;
@@ -149,6 +167,15 @@ fn run() -> Exit {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn signal(stop: &OwnedFd) {
     let _ = rustix::io::write(stop, &1u64.to_ne_bytes());
+}
+
+/// The helper renders through EGL and GBM into dmabufs for a Wayland
+/// subsurface: there is nothing for it to do elsewhere.
+#[cfg(not(target_os = "linux"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("the player helper runs on Linux only");
+    std::process::ExitCode::FAILURE
 }

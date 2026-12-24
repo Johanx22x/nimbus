@@ -27,10 +27,9 @@ use std::sync::mpsc::{self, Sender};
 use std::time::Instant;
 
 use frame::channel::{AppEnd, Channel, ChannelError};
-use frame::session::SessionError;
 use frame::wire::VERSION;
 use frame::{
-    ErrorCode, Fate, Feedback, FormatList, FrameReady, ReceivedFd, Session, Size, ToApp, ToHelper,
+    Fate, Feedback, FormatList, FrameReady, ReceivedFd, Session, Size, ToApp, ToHelper,
     ValidatedFrame,
 };
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
@@ -99,27 +98,7 @@ pub fn is_readable(frame: &ValidatedFrame<OwnedFd>) -> bool {
         && fds.iter().all(|f| f.revents().contains(PollFlags::IN))
 }
 
-/// Why a frame session ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SessionEnd {
-    /// The socket closed: the helper exited, or was stopped.
-    Closed,
-    /// The helper's hello was not one Nimbus speaks, or came out of
-    /// order.
-    Protocol,
-    /// The socket failed, or a message did not parse.
-    Channel,
-    /// The frame crate's session ended it (too many rejects, a frame
-    /// before any size, a serial not asked for).
-    Session(SessionError),
-    /// The helper reported an error.
-    Helper(ErrorCode),
-    /// The helper did not answer the hello in time.
-    NoAnswer,
-    /// Nimbus stopped it ([`Stopper::stop`]).
-    Stopped,
-}
+pub use crate::session_end::SessionEnd;
 
 /// Ends a [`run`] from another thread, whatever the helper does: Nimbus
 /// never waits on the peer to close the socket (a fork of the helper

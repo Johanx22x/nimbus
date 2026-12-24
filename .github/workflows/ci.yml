@@ -138,6 +138,42 @@ jobs:
           persist-credentials: false
       - uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0
 
+  # Windows (beta.2): not a required check until the port is done. The
+  # crates listed already build there and must keep building, tests
+  # included; the whole workspace does not yet (the app and the crates
+  # that test through it), so that step may fail.
+  windows-check:
+    runs-on: windows-2025
+    continue-on-error: true
+    env:
+      # aws-lc-sys's prebuilt assembly objects, so no NASM is needed.
+      AWS_LC_SYS_PREBUILT_NASM: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: The crates ported so far
+        run: >-
+          cargo check --all-targets --locked
+          -p platform -p winsys -p domain -p parser -p pixels -p sources
+          -p reader -p storage -p fetch -p torrent -p tracker -p frame
+          -p render -p player
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-nextest
+      # The Win32 wrappers, the file-system port (ADR 0041), the Windows
+      # process layer (job object, private pipes, binary and run-folder
+      # checks), the Credential Manager store and the app folders, tested
+      # where they run. The tests that make symbolic links need an
+      # administrator, which the runner is.
+      - name: The Windows tests
+        run: cargo nextest run --locked --no-fail-fast -p winsys -p platform -p torrent -p reader -p player -p tracker
+      - name: The whole workspace
+        run: cargo check --workspace --all-targets --locked
+      - name: The app's and storage's tests
+        run: cargo nextest run --locked --no-fail-fast -p app -p storage
+
   content-policy:
     runs-on: ubuntu-24.04
     steps:

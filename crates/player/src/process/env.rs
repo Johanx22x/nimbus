@@ -3,7 +3,16 @@
 
 //! The environment mpv gets: cleared, then an allowlist.
 //!
-//! What passes is what mpv needs to open a window, play sound, find
+//! On Windows the list is its own and short ([`ALLOWED`] there): what a
+//! program needs to start and find its fonts (`SystemRoot`, `windir`,
+//! the profile folders), matched without regard to case as Windows
+//! does. `TEMP` and `TMP` are set by the launcher, into the run folder.
+//! Never `PATH` (it is also the DLL search path), `PATHEXT`, `ComSpec`,
+//! `MPV_HOME`, proxies, or `_started_from_console` (which makes mpv
+//! attach to a console and reopen its standard handles, its IPC
+//! included).
+//!
+//! On Unix, what passes is what mpv needs to open a window, play sound, find
 //! fonts and pick a GPU driver: names that select a server, a socket, a
 //! locale or a driver. What never passes, whatever the list below says:
 //!
@@ -38,6 +47,7 @@
 use std::ffi::{OsStr, OsString};
 
 /// Variables passed by exact name.
+#[cfg(unix)]
 pub(crate) const ALLOWED: &[&str] = &[
     // The window: Wayland, and X11 for sessions without it.
     "WAYLAND_DISPLAY",
@@ -75,8 +85,29 @@ pub(crate) const ALLOWED: &[&str] = &[
     "VK_ICD_FILENAMES",
 ];
 
+/// Variables passed by name on Windows, compared without regard to case.
+#[cfg(windows)]
+pub(crate) const ALLOWED: &[&str] = &[
+    // Where Windows is: system DLLs, fonts, Winsock's configuration.
+    "SystemRoot",
+    "windir",
+    "SystemDrive",
+    // The profile's folders: mpv's own configuration folder (only read
+    // when the user's configuration is on) and font caches.
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    // How many decoding threads to start.
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+];
+
 /// Variables passed by prefix: locale categories and Mesa's settings.
+#[cfg(unix)]
 pub(crate) const ALLOWED_PREFIXES: &[&str] = &["LC_", "MESA_"];
+/// None on Windows.
+#[cfg(windows)]
+pub(crate) const ALLOWED_PREFIXES: &[&str] = &[];
 
 /// The variables of `vars` that pass, in their order. A name that is
 /// not UTF-8 never matches.
@@ -90,7 +121,11 @@ fn passes(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
-    ALLOWED.contains(&name)
+    #[cfg(windows)]
+    let listed = ALLOWED.iter().any(|a| a.eq_ignore_ascii_case(name));
+    #[cfg(unix)]
+    let listed = ALLOWED.contains(&name);
+    listed
         || ALLOWED_PREFIXES.iter().any(|prefix| {
             name.strip_prefix(prefix).is_some_and(|rest| {
                 !rest.is_empty()
@@ -104,6 +139,7 @@ fn passes(name: &OsStr) -> bool {
 /// Of [`ALLOWED`], what the helper also gets: locale and GPU driver
 /// selection. Not the display, the base folders or the sound server's
 /// variables: the helper's are set to its own folders (`helper.rs`).
+#[cfg(unix)]
 const HELPER_ALLOWED: &[&str] = &[
     "LANG",
     "__GLX_VENDOR_LIBRARY_NAME",
@@ -124,15 +160,18 @@ const HELPER_ALLOWED: &[&str] = &[
 ];
 
 /// Turns on the helper's A/V sync readout when it is `1`.
+#[cfg(unix)]
 pub(crate) const DEBUG_AVSYNC: &str = "NIMBUS_DEBUG_AVSYNC";
 
 /// Prefixes no variable the helper gets may have, whatever the lists
 /// say: the session bus, the compositor.
+#[cfg(unix)]
 pub(crate) const NEVER_FOR_HELPER: &[&str] = &["DBUS_", "WAYLAND_"];
 
 /// The variables of `vars` the helper gets, in their order: those of
 /// [`HELPER_ALLOWED`], and the `LC_` and `MESA_` ones that [`allowed`]
 /// passes. Never one that starts with [`NEVER_FOR_HELPER`].
+#[cfg(unix)]
 pub(crate) fn helper_allowed(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Vec<(OsString, OsString)> {
@@ -149,6 +188,7 @@ pub(crate) fn helper_allowed(
 
 /// A name starting with one of [`NEVER_FOR_HELPER`]; one that is not
 /// UTF-8 too.
+#[cfg(unix)]
 pub(crate) fn for_helper_never(name: &OsStr) -> bool {
     name.to_str()
         .is_none_or(|n| NEVER_FOR_HELPER.iter().any(|p| n.starts_with(p)))

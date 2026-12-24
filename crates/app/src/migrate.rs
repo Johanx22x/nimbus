@@ -367,9 +367,7 @@ fn copy_tree(from: &Path, to: &Path, data: bool) -> Result<(), Error> {
 }
 
 fn sync_dir(dir: &Path) -> Result<(), Error> {
-    fs::File::open(dir)
-        .and_then(|f| f.sync_all())
-        .map_err(io_at(dir))
+    platform::fs::sync_dir(dir).map_err(io_at(dir))
 }
 
 /// Writes the note that says where the data went. A failure is logged:

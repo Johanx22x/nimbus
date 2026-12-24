@@ -63,6 +63,10 @@
 //! # }
 //! ```
 
+// EGL, GBM and dmabufs: Linux only. Elsewhere the crate is empty, and
+// nothing builds it but `cargo check --workspace`.
+#![cfg(target_os = "linux")]
+
 pub mod device;
 pub mod ffi;
 pub mod format;

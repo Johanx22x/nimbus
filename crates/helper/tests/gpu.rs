@@ -18,6 +18,9 @@
 //! `/dev/dri/renderD128`). The Intel iGPU is refused under any name: no
 //! buffer is ever imported there. Nothing talks to a compositor.
 
+// The helper runs on Linux only.
+#![cfg(target_os = "linux")]
+
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};

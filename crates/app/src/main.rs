@@ -3,6 +3,10 @@
 
 //! Desktop application entry point.
 
+// A release build on Windows is a GUI program: no console window opens
+// with it. A debug build keeps the console, for its log.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

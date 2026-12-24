@@ -911,8 +911,7 @@ fn engine_message_id(e: &EngineError) -> &'static str {
 #[must_use]
 pub fn free_space(folder: &Path) -> Option<u64> {
     let there = folder.ancestors().find(|p| p.is_dir())?;
-    let stat = rustix::fs::statvfs(there).ok()?;
-    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+    platform::fs::free_bytes(there).ok()
 }
 
 /// A size for people: binary units, one decimal from KiB up.
@@ -2942,8 +2941,8 @@ impl DownloadService {
 /// downloads folder it is in if missing: those two folders only, the one
 /// above must be there.
 fn create_root(root: &Path) -> Result<(), DownloadError> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    let create = |path: &Path, mode: u32| match std::fs::DirBuilder::new().mode(mode).create(path) {
+    use platform::fs::DirBuilderExt as _;
+    let made = |path: &Path, result: std::io::Result<()>| match result {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
         Err(_) => Err(DownloadError::FolderUnavailable),
@@ -2952,9 +2951,14 @@ fn create_root(root: &Path) -> Result<(), DownloadError> {
         && !folder.as_os_str().is_empty()
         && !folder.is_dir()
     {
-        create(folder, 0o755)?;
+        made(
+            folder,
+            std::fs::DirBuilder::new().mode(0o755).create(folder),
+        )?;
     }
-    create(root, 0o700)
+    // Closed to others, on Windows by an ACL of its own: the engine
+    // refuses a root that is not (`torrent::root`).
+    made(root, platform::fs::create_private_dir(root))
 }
 
 /// The engine root a download's torrent lives in: the cache for a cached
