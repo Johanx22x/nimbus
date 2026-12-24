@@ -192,6 +192,12 @@ crate's two are checked by hand here.
 
 | Service | Terms | Use | Status |
 |---|---|---|---|
-| AniList | AniList API terms of use: free for non-commercial use; no hoarding or mass collection; no use within competing list or tracker services; a product name containing "AniList" must say it is unofficial | First tracker adapter: user login, lists, metadata, progress | in use (`tracker`, M1) |
+| AniList | AniList API terms of use: free for non-commercial use; commercial use by an application or service with less than 150 USD of revenue a month needs no permission, above that a commercial licence is required; no hoarding or mass collection of data, and no use as a backup or data storage service; no use within competing, non-complementary services of the same nature; a product name containing "AniList" must say it is unofficial | First tracker adapter: user login, lists, metadata, progress | in use (`tracker`, M1) |
+
+The terms are at <https://docs.anilist.co/guide/terms-of-use>, read on
+2026-12-17 (spike S4) and again on 2026-12-24. Nimbus is free and only
+syncs a user's own list, so it fits them. The catalogue answers it keeps
+on disk (ADR 0014) are a bounded cache of what the user opened, not a
+collection of the tracker's data.
 
 Nimbus is not affiliated with or endorsed by any service listed here.
