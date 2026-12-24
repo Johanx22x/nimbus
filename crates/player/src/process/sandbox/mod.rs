@@ -69,8 +69,11 @@ pub(crate) use self::landlock::Domain;
 use self::rules::{Grant, Reads, Rule, Rules, Session};
 use crate::ipc::Target;
 
-/// How long the bubblewrap check may take.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the bubblewrap check may take: as long as a start's step
+/// ([`super::START_TIMEOUT`]). A check that runs out means no sandbox,
+/// and the helper is then never tried again, so a loaded desktop must not
+/// make it fail.
+const PROBE_TIMEOUT: Duration = super::START_TIMEOUT;
 
 /// Which sandbox mpv is started in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

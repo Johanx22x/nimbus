@@ -262,6 +262,35 @@ fn a_helper_that_never_says_hello_is_not_used() {
     assert_eq!(std::fs::read_dir(player).unwrap().count(), 0);
 }
 
+/// A helper that starts but never says hello is given up once its start
+/// limit has passed, and not before: the limit bounds a hang, and a
+/// loaded desktop gets all of it.
+#[test]
+fn a_helper_that_never_says_hello_is_given_up_after_its_start_limit() {
+    let tree = crate::process::sandbox::fake::Tree::new();
+    let (_dir, runtime, bin) = script("exec sleep 60");
+    let limit = std::time::Duration::from_millis(800);
+    let launch =
+        super::super::HelperLaunch::new(&bin, options(&tree, &runtime)).start_timeout(limit);
+    let started = std::time::Instant::now();
+    let err = super::super::HelperMpv::spawn(&launch, &super::Access::new()).unwrap_err();
+    let took = started.elapsed();
+    assert!(
+        matches!(
+            err,
+            super::SpawnError::Frames(crate::frames::SessionEnd::NoAnswer)
+        ),
+        "{err:?}"
+    );
+    assert!(took >= limit, "gave up after {took:?}, before its limit");
+    assert!(
+        took < limit + std::time::Duration::from_secs(4),
+        "gave up after {took:?}: not its own limit"
+    );
+    // Not a failure for good: the next load tries again.
+    assert!(!err.repeats());
+}
+
 /// A fork of the helper that keeps the frame socket (its stdout) must
 /// die with it, or Nimbus's frame session would wait on it for ever (ADR
 /// 0034). `body` forks a `sleep` and then waits or exits.
@@ -364,7 +393,9 @@ impl Rig {
             script(&format!("echo x >> '{}'\n{body}", starts.display()));
         let media = root.join("a.mkv");
         std::fs::write(&media, b"not a video").unwrap();
-        let launch = super::super::HelperLaunch::new(&bin, options(&tree, &runtime));
+        // Short, so a helper that never says hello fails quickly here.
+        let launch = super::super::HelperLaunch::new(&bin, options(&tree, &runtime))
+            .start_timeout(std::time::Duration::from_secs(2));
         let window = fallback.map(|binary| {
             let shots = runtime.join("shots");
             let options = crate::process::LaunchOptions::new(&runtime, &shots)
