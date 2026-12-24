@@ -1885,8 +1885,15 @@ impl Render for AppRoot {
                         this.child(Self::notice_bar(err, cx))
                     })
                     .children(reading_notice)
-                    .child(div().flex_1().min_h_0().child(screen))
-                    .children(mini)
+                    .child(
+                        div()
+                            .debug_selector(|| "screen-area".into())
+                            .flex_1()
+                            .min_h_0()
+                            .relative()
+                            .child(screen)
+                            .children(mini),
+                    )
                     .child(self.now_playing.clone())
                     .children(undo),
             )
@@ -1904,10 +1911,11 @@ impl Render for AppRoot {
 
 impl AppRoot {
     /// The screen, or the video area while a file plays in the window;
-    /// in the mini player, the screen and the mini player's band; and
-    /// whether the video is drawn. The window is transparent only while a
-    /// frame shows (ADR 0035). There is one video area at most, so one
-    /// hole.
+    /// in the mini player, the screen and the mini player's box over it;
+    /// and whether the video is in the full view's hole. The window is
+    /// transparent only while a frame shows in that hole (ADR 0035). In
+    /// the box the video is above GPUI's surface: no hole, an opaque
+    /// window (ADR 0037).
     fn screen_or_video(
         &mut self,
         window: &mut Window,
@@ -1922,16 +1930,17 @@ impl AppRoot {
                 super::video_area::not_drawn(&surface, window.scale_factor());
             }
         }
-        let showing = video.as_ref().is_some_and(video::VideoSurface::showing);
+        let mini = self.mini.mode() == super::mini_player::Mode::Mini;
+        let showing = !mini && video.as_ref().is_some_and(video::VideoSurface::showing);
         window.set_background_appearance(if showing {
             gpui::WindowBackgroundAppearance::Transparent
         } else {
             gpui::WindowBackgroundAppearance::Opaque
         });
         match video {
-            Some(surface) if self.mini.mode() == super::mini_player::Mode::Mini => {
-                let band = self.mini_band(surface, window, cx);
-                (self.screen(cx), Some(band), true)
+            Some(surface) if mini => {
+                let card = self.mini_card(surface, window, cx);
+                (self.screen(cx), Some(card), false)
             }
             Some(surface) => (
                 super::video_area::video_area(surface, self.video_hole.clone()).into_any_element(),
@@ -1942,8 +1951,8 @@ impl AppRoot {
         }
     }
 
-    /// The mini player's band, under the screen and over the bar.
-    fn mini_band(
+    /// The mini player's box, over the screen.
+    fn mini_card(
         &self,
         surface: video::VideoSurface,
         window: &Window,
@@ -1978,8 +1987,7 @@ impl AppRoot {
                     .player_control(player::Control::TogglePause);
             }),
         };
-        super::mini_player::band(at, surface, self.video_hole.clone(), paused, actions, cx)
-            .into_any_element()
+        super::mini_player::card(at, surface, paused, actions, cx).into_any_element()
     }
 
     /// A dialog over its backdrop.

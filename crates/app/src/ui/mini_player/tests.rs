@@ -60,7 +60,6 @@ fn the_box_keeps_its_size_while_the_column_has_room() {
             },
             "{column}"
         );
-        assert!((at.band_height() - (202.0 + 2.0 * super::MARGIN)).abs() < 0.01);
     }
 }
 
@@ -230,17 +229,25 @@ fn the_bars_button_shrinks_the_video_and_brings_it_back(cx: &mut TestAppContext)
     report(&shell, true, cx);
     assert!(!mini_shown(cx), "a video starts in the whole column");
     let placed = shell.surface.stats().placed;
+    let page = bounds(cx, "screen-area");
     click(cx, "now-playing-small");
     assert!(mini_shown(cx));
-    assert!(
-        shell.surface.stats().placed > placed,
-        "the subsurface goes to the box"
-    );
-    // The bar stays, under the box.
+    let stats = shell.surface.stats();
+    assert!(stats.placed > placed, "the subsurface goes to the box");
+    assert_eq!(stats.restacked, 1, "above GPUI's surface");
+    // The bar stays, under the box, and the page keeps all its room: the
+    // box floats over it.
     let (video, bar) = (bounds(cx, "mini-player"), bounds(cx, "now-playing"));
     assert!(video.bottom() <= bar.top(), "{video:?} {bar:?}");
+    assert_eq!(bounds(cx, "screen-area"), page, "the page is not shortened");
+    let controls = bounds(cx, "mini-player-controls");
+    assert!(
+        controls.top() >= video.bottom(),
+        "the buttons are under the video"
+    );
     click(cx, "now-playing-small");
     assert!(!mini_shown(cx));
+    assert_eq!(shell.surface.stats().restacked, 2, "below it again");
     // The helper never heard of a small window.
     let calls = shell.player.calls();
     assert!(
@@ -326,10 +333,14 @@ fn the_box_keeps_its_corner_as_the_window_resizes(cx: &mut TestAppContext) {
             bounds(cx, "now-playing"),
         );
         let near = |a: Pixels, b: Pixels| (a - b).abs() < px(1.0);
+        let under = px(super::CONTROLS);
         if width < STRIP_BELOW {
             assert!(near(video.left(), screen.left()), "{width}: {video:?}");
             assert!(near(video.right(), screen.right()), "{width}: {video:?}");
-            assert!(near(video.bottom(), bar.top()), "{width}: {video:?}");
+            assert!(
+                near(video.bottom() + under, bar.top()),
+                "{width}: {video:?}"
+            );
         } else {
             assert!(near(video.size.width, px(WIDTH)), "{width}: {video:?}");
             assert!(near(video.size.height, px(202.0)), "{width}: {video:?}");
@@ -338,7 +349,7 @@ fn the_box_keeps_its_corner_as_the_window_resizes(cx: &mut TestAppContext) {
                 "{width}: {video:?} {screen:?}"
             );
             assert!(
-                near(bar.top() - video.bottom(), px(super::MARGIN)),
+                near(bar.top() - video.bottom(), px(super::MARGIN) + under),
                 "{width}: {video:?} {bar:?}"
             );
         }

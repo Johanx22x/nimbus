@@ -139,7 +139,7 @@ pub fn around(bounds: Bounds<Pixels>, hole: Option<Bounds<Pixels>>) -> Vec<Bound
     clippy::cast_possible_truncation,
     reason = "window coordinates, far inside i32"
 )]
-fn whole_pixels(bounds: Bounds<Pixels>) -> video::Rect {
+pub(crate) fn whole_pixels(bounds: Bounds<Pixels>) -> video::Rect {
     let x0 = f32::from(bounds.origin.x).ceil();
     let y0 = f32::from(bounds.origin.y).ceil();
     let x1 = f32::from(bounds.origin.x + bounds.size.width).floor();

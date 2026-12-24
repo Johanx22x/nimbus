@@ -1,34 +1,36 @@
 // SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The mini player (M4, ADR 0037): video in the window, shrunk to a box
-//! at the bottom right of the content column, so the user can browse
-//! while it plays.
+//! The mini player (M4, ADR 0037): video in the window, shrunk to a
+//! floating box at the bottom right of the content column, so the user
+//! can browse while it plays.
 //!
 //! - It starts from the Now playing bar's button, or when another page is
-//!   asked for while the video fills the column. Clicking the box, or its
-//!   Expand button, gives the column back to the video; Close stops
-//!   playing.
-//! - The box is the same video area as the full view
-//!   (`super::video_area`), only smaller: the subsurface is placed at the
-//!   box through `VideoSurface::place`, so a change of size goes through
-//!   the sync hold, and GPUI cuts the one hole there.
-//! - The box sits in a band of its own between the page and the bar,
-//!   never over the page. GPUI cannot cut a hole through what a page has
-//!   painted, so a page under the box would cover the video. ADR 0037
-//!   says why the band and not a box over the page.
+//!   asked for while the video fills the column. Clicking the video, or
+//!   Expand, gives the column back to the video; Close stops playing.
+//! - In the box the subsurface is stacked above GPUI's surface
+//!   (`VideoSurface::place_stacked` with `Stack::Above`): the video
+//!   covers the page where it sits, so there is no hole and the window
+//!   stays opaque. GPUI cannot cut a hole through what a page painted, so
+//!   below it the page would cover the video.
+//! - The stacking goes out in the same batch as the box's geometry,
+//!   through the sync hold, and the compositor applies both with GPUI's
+//!   commit of the first frame without the full view's hole.
+//! - GPUI draws the box's card: black under the video, a shadow, and the
+//!   buttons in a strip under the video, never over it. The subsurface
+//!   takes no input, so a click on the video reaches GPUI's card.
 //! - Under [`STRIP_BELOW`] window pixels it is a strip as wide as the
-//!   column.
+//!   column, just above the bar.
 
 use std::rc::Rc;
 
 use gpui::{
     App, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, fill,
+    prelude::FluentBuilder as _, px,
 };
 
 use super::icons::{Icon, icon_button};
-use super::video_area::{Hole, video_area};
 use crate::i18n::Translate as _;
 use crate::theme::Theme;
 
@@ -40,6 +42,8 @@ pub const MIN_WIDTH: f32 = 240.0;
 pub const STRIP_BELOW: f32 = 600.0;
 /// The space between the box and the column's edge and the bar.
 pub const MARGIN: f32 = 16.0;
+/// The strip of buttons under the video, logical px.
+pub const CONTROLS: f32 = 44.0;
 /// The most of the window's height the box or the strip may take, so a
 /// short window still shows the page.
 pub const MAX_HEIGHT_SHARE: f32 = 0.4;
@@ -103,19 +107,10 @@ pub struct Placement {
     pub strip: bool,
     /// The box's width; for a strip, the column's.
     pub width: f32,
-    /// The box's height.
+    /// The video's height; the buttons' strip, [`CONTROLS`], is under it.
     pub height: f32,
-    /// The space around the box inside its band.
+    /// The space between the box and the column's right edge and the bar.
     pub margin: f32,
-}
-
-impl Placement {
-    /// The height of the band the box sits in, between the page and the
-    /// bar.
-    #[must_use]
-    pub fn band_height(&self) -> f32 {
-        self.height + 2.0 * self.margin
-    }
 }
 
 /// Where the box goes in a content column `column` wide, in a window
@@ -163,14 +158,14 @@ pub struct Actions {
     pub toggle_pause: Action,
 }
 
-/// The band with the box in it, as wide as its parent and
-/// [`Placement::band_height`] tall. Its buttons show while the pointer
-/// is over the box.
+/// The box, to put in the content column's area above the bar, which
+/// must be `relative`: floating at its bottom right, or for a strip along
+/// its foot. The video is stacked above GPUI's surface over the box's top
+/// part; the buttons are in a strip under it.
 #[must_use]
-pub fn band(
+pub fn card(
     at: Placement,
     surface: video::VideoSurface,
-    hole: Hole,
     paused: bool,
     actions: Actions,
     cx: &App,
@@ -182,9 +177,7 @@ pub fn band(
         toggle_pause,
     } = actions;
     let button = |id: &'static str, glyph, label: SharedString| {
-        icon_button(id, glyph, label, BUTTON, cx)
-            .debug_selector(move || id.into())
-            .bg(theme.colors.overlay_strong)
+        icon_button(id, glyph, label, BUTTON, cx).debug_selector(move || id.into())
     };
     let play = button(
         "mini-player-play",
@@ -195,77 +188,76 @@ pub fn band(
             cx.t("now-playing-pause")
         },
     )
-    .on_click(move |_, window, cx| {
-        cx.stop_propagation();
-        toggle_pause(window, cx);
-    });
+    .on_click(move |_, window, cx| toggle_pause(window, cx));
     let expand_click = expand.clone();
     let grow = button(
         "mini-player-expand",
         Icon::Maximize,
         cx.t("mini-player-expand"),
     )
-    .on_click(move |_, window, cx| {
-        cx.stop_propagation();
-        expand_click(window, cx);
-    });
-    let stop = button("mini-player-close", Icon::Close, cx.t("mini-player-close")).on_click(
-        move |_, window, cx| {
-            cx.stop_propagation();
-            close(window, cx);
-        },
-    );
+    .on_click(move |_, window, cx| expand_click(window, cx));
+    let stop = button("mini-player-close", Icon::Close, cx.t("mini-player-close"))
+        .on_click(move |_, window, cx| close(window, cx));
     let controls = div()
-        .absolute()
-        .inset_0()
-        .p(theme.spacing.xs)
+        .debug_selector(|| "mini-player-controls".into())
+        .h(px(CONTROLS))
+        .flex_none()
+        .px(theme.spacing.xs)
         .flex()
-        .flex_col()
+        .items_center()
         .justify_between()
-        // Shown while the pointer is over the box.
-        .opacity(0.0)
-        .group_hover("mini-player", |s| s.opacity(1.0))
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap(theme.spacing.xs)
-                .child(grow)
-                .child(stop),
-        )
-        .child(div().flex().justify_start().child(play));
+        .child(play)
+        .child(div().flex().gap(theme.spacing.xs).child(grow).child(stop));
     let video_box = div()
         .id("mini-player")
         .debug_selector(|| "mini-player".into())
-        .group("mini-player")
-        .relative()
         .flex_none()
+        .w_full()
         .h(px(at.height))
-        .map(|d| {
-            if at.strip {
-                d.w_full()
-            } else {
-                d.w(px(at.width))
-            }
-        })
-        // No background: the area paints its black around the hole, and
-        // anything painted under the hole would cover the video.
         .cursor_pointer()
         .role(gpui::Role::Button)
         .aria_label(cx.t("mini-player-expand"))
         .on_click(move |_, window, cx| expand(window, cx))
-        .child(video_area(surface, hole))
-        .child(controls);
+        .child(mini_video(surface));
     div()
-        .debug_selector(|| "mini-player-band".into())
-        .flex_none()
-        .w_full()
-        .h(px(at.band_height()))
-        .p(px(at.margin))
+        .id("mini-player-card")
+        .debug_selector(|| "mini-player-card".into())
+        .absolute()
+        .bottom(px(at.margin))
+        .map(|d| {
+            if at.strip {
+                d.left_0().right_0()
+            } else {
+                d.right(px(at.margin))
+                    .w(px(at.width))
+                    .rounded_b(theme.radii.lg)
+                    .shadow(theme.shadows.control.clone())
+            }
+        })
         .flex()
-        .justify_end()
-        .items_end()
+        .flex_col()
+        .bg(theme.colors.surface_raised)
+        // Clicks and the pointer stop here: the page under the box is
+        // covered.
+        .occlude()
         .child(video_box)
+        .child(controls)
+}
+
+/// The video in the box, filling its parent: GPUI paints it black, and
+/// the subsurface above GPUI's surface covers it. Each frame it is drawn
+/// it places the subsurface there and tells the watchdog GPUI draws, as
+/// the full view's area does.
+fn mini_video(surface: video::VideoSurface) -> impl IntoElement {
+    canvas(
+        move |bounds, window, _| {
+            let fitted = video::fit(super::video_area::whole_pixels(bounds));
+            surface.painted();
+            surface.place_stacked(fitted, video::Stack::Above, window.scale_factor());
+        },
+        |bounds, (), window, _| window.paint_quad(fill(bounds, gpui::black())),
+    )
+    .size_full()
 }
 
 /// A live surface for the root's tests, standing in for the main
