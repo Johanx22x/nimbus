@@ -14,6 +14,9 @@ without the owner's approval.
 | File | What it is |
 |---|---|
 | `nimbus-<version>-linux-x86_64.tar.gz` | The Linux build, for glibc 2.39 or newer |
+| `nimbus-<version>-windows-x86_64-setup.exe` | From beta.2: the Windows installer, for the current user |
+| `nimbus-<version>-windows-x86_64.zip` | From beta.2: the portable Windows copy |
+| `nimbus-<version>-windows-mpv-source.tar` | From beta.2: the source of the mpv build the Windows files bundle |
 | `SHA256SUMS` | The SHA-256 of every other file |
 
 Each file also carries a build-provenance attestation, stored by GitHub
@@ -60,13 +63,103 @@ It refuses `/usr`, which belongs to the distribution's packages.
 The runtime needs are listed in the README: mpv, bubblewrap, a Secret
 Service keyring and the kernel version for video.
 
+## Windows (from beta.2)
+
+The Windows files are built only when the repository variable
+`NIMBUS_RELEASE_WINDOWS` is `true` (see "One-time setup"). Until then a
+tag releases Linux alone, and the Windows jobs are skipped. Set it once
+the app builds on Windows, before tagging beta.2.
+
+Both Windows files hold the same folder:
+
+```text
+nimbus.exe                     the app, with the C runtime linked in
+mpv.exe, *.dll                 the bundled mpv and the DLLs it loads;
+                               Nimbus looks for mpv.exe beside itself
+doc/                           LICENSE, LICENSES/, third-party.md,
+                               THIRD-PARTY-CRATES.txt, README.md,
+                               CHANGELOG.md
+doc/mpv/NOTICE.txt             each mpv package, its version, licence
+                               and source package
+doc/mpv/licenses/              their licence files
+```
+
+- **The installer** (Inno Setup 6, `packaging/windows/nimbus.iss`)
+  installs for the current user without administrator rights, in
+  `%LOCALAPPDATA%\Programs\Nimbus`. It adds a Start menu shortcut and
+  registers the `nimbus://` link scheme under
+  `HKCU\Software\Classes\nimbus`, which the tracker sign-in returns to.
+  Running a newer installer updates the install in place. Uninstalling
+  (Settings → Apps) removes the files, the shortcut and the scheme, and
+  leaves the user's data alone.
+- **The zip** runs from any folder the user owns. It registers nothing,
+  so the browser sign-in cannot return to it: it signs in with the PIN
+  instead.
+- **mpv** is MSYS2's UCRT64 build, pinned with every DLL it loads and
+  their source packages in `packaging/windows/mpv.lock` (see
+  docs/third-party.md for the licences). `packaging/windows/fetch-mpv.sh`
+  downloads them and checks each SHA-256; the release publishes the
+  source packages as `nimbus-<version>-windows-mpv-source.tar`, which
+  is the corresponding source the GPL asks for.
+- **Unsigned** during the beta. Windows SmartScreen warns about the
+  installer and about `nimbus.exe` from the zip: "Windows protected your
+  PC". Users who have verified the download (below) choose **More info**,
+  then **Run anyway**. Signing is planned after the beta.
+
+### Moving to a newer mpv build
+
+```sh
+python3 -I packaging/windows/update-mpv-lock.py --work /var/tmp/mpv-lock
+git diff packaging/windows/mpv.lock
+```
+
+The script takes the current MSYS2 mpv package, follows `mpv.exe`'s
+imports to the DLLs it needs, and pins each package and its source
+package (over a gigabyte to download). Review the diff, especially new
+packages and their licences, in a pull request, and run a dry run with
+`windows: stub` to check the result.
+
+### Dry runs on Windows
+
+Actions → Release → Run workflow takes a `windows` input:
+
+- `auto` (the default): as a tag would, following
+  `NIMBUS_RELEASE_WINDOWS`.
+- `build`: builds the app on Windows even when the variable is not set.
+- `stub`: packages a stand-in for `nimbus.exe`
+  (`packaging/windows/dry-run-stub.rs`), to test the mpv download, the
+  packaging, the installer and the install test before the app builds
+  on Windows. A tag never runs it.
+- `skip`: Linux only.
+
+### Building the Windows files locally
+
+As the workflow does: the first two steps on Linux, which has bsdtar,
+and the rest on Windows, in Git Bash, with Inno Setup 6, once the
+mpv folder and the notice are copied over.
+
+```sh
+# Linux
+packaging/windows/fetch-mpv.sh --out /tmp/mpv
+cargo about generate --workspace --all-features --target x86_64-pc-windows-msvc \
+    -c packaging/about.toml -o /tmp/THIRD-PARTY-CRATES.txt packaging/about.hbs
+# Windows
+RUSTFLAGS='-C target-feature=+crt-static' cargo build --release --locked -p app --bin nimbus
+scripts/package-windows.sh --exe target/release/nimbus.exe --mpv /tmp/mpv \
+    --crates /tmp/THIRD-PARTY-CRATES.txt --iscc "/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+```
+
+`packaging/windows/test-install.sh` installs, runs and removes the result for the current user; it is meant
+for the release runner, not for a machine where Nimbus is installed.
+
 ## One-time setup (owner)
 
 1. **Repository variables** (Settings → Secrets and variables → Actions →
    Variables): `NIMBUS_ANILIST_CLIENT_ID` and
    `NIMBUS_ANILIST_PIN_CLIENT_ID`, the production tracker clients. They are
    variables, not secrets: the ids are public in every authorize URL. A
-   tag fails the workflow if either is missing.
+   tag fails the workflow if either is missing. From beta.2, also
+   `NIMBUS_RELEASE_WINDOWS` = `true`, which adds the Windows files.
 2. **The `release` environment** (Settings → Environments → New
    environment, named `release`):
    - Required reviewers: the owner. "Prevent self-review" stays off, or
@@ -134,6 +227,14 @@ Before anything is published, on the tagged commit:
   temporary prefix, installed again, checked (links, Exec lines, icons,
   licences, `nimbus --version`) and removed without leftovers
   (`packaging/linux/test-install.sh`).
+- **Windows** (when enabled): the pinned mpv packages and source
+  packages match their SHA-256; `nimbus.exe` is built on `windows-2025`
+  with `+crt-static` and imports no Visual C++ runtime; `nimbus.exe
+  --version` names the version and the bundled `mpv.exe --version` runs;
+  the installer is installed silently for the runner's user, checked
+  (files, shortcut, the `nimbus://` command), run and uninstalled without
+  leftovers, and the zip is unpacked and run
+  (`packaging/windows/test-install.sh`).
 - **Publish**: only from a tag, only after the owner's approval, with
   `contents: write` and the attestation permissions given to that job
   alone. Every other job can only read.
@@ -143,6 +244,14 @@ Before anything is published, on the tagged commit:
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
 gh attestation verify nimbus-<version>-linux-x86_64.tar.gz -R Johanx22x/nimbus
+```
+
+On Windows, in PowerShell, compare the hash with the file's line in
+`SHA256SUMS` (the case does not matter):
+
+```powershell
+Get-FileHash .\nimbus-<version>-windows-x86_64-setup.exe -Algorithm SHA256
+gh attestation verify .\nimbus-<version>-windows-x86_64-setup.exe -R Johanx22x/nimbus
 ```
 
 The first checks the file against the published sums. The second checks

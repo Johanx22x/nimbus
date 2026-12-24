@@ -182,11 +182,46 @@ crate's two are checked by hand here.
 
 | Program | Licence | Use | Status |
 |---|---|---|---|
-| mpv | GPL-2.0-or-later | Video playback (ADR 0022). An external program the user installs: found on `PATH`, or the path chosen in Settings → Player, and never bundled or linked. Started as a separate process (0.41.0 or later) and driven over JSON IPC on an inherited socket, its standard input, so no file-descriptor passing crate is needed. The `player` crate's tests also run it, with no window or sound, when it is installed | in use (`player`) |
+| mpv | GPL-2.0-or-later | Video playback (ADR 0022). On Linux, an external program the user installs: found on `PATH`, or the path chosen in Settings → Player, and never bundled or linked. On Windows (from beta.2), bundled but not linked: see "mpv in the Windows release" below. Started as a separate process (0.41.0 or later) and driven over JSON IPC on an inherited socket, its standard input, so no file-descriptor passing crate is needed. The `player` crate's tests also run it, with no window or sound, when it is installed | in use (`player`) |
 | prlimit (util-linux) | GPL-2.0-or-later | Starts mpv with no core file inside bubblewrap; used when present at `/usr/bin/prlimit` or `/bin/prlimit` | in use (`player`) |
 | bsdtar (libarchive) | BSD-2-Clause (a few files under other permissive terms, as the distribution package lists: BSD-4-Clause-UC, Apache-2.0 OR CC0-1.0 OR OpenSSL) | Optional. Reads downloaded RAR (4 and 5), 7z and tar archives in a separate process and writes their entries as a tar stream, from which Nimbus writes a CBZ itself (ADR 0028). Found only in system folders, never bundled; without it those files stay unreadable. libarchive's RAR reader is its own code, not the official RAR decompressor, whose licence is not GPL-compatible | in use (app, placement) |
 | bubblewrap (`bwrap`) | LGPL-2.1-or-later | Optional. Runs `bsdtar` with no network, no home and only the archive visible, when it is installed and works (ADR 0028). The player's sandbox on Linux 6.12 to 7.0 (ADR 0031): found only at `/usr/bin/bwrap` or `/bin/bwrap`, checked as mpv's binary is, never bundled; without it on such a kernel, video does not play | in use (app, placement, `player`) |
 | ffmpeg | LGPL-2.1-or-later or GPL, by build | Generates the test media of the `player` crate's tests at test time; never used by the app. Tests that need it are skipped when it is not installed | in use (`player` tests) |
+
+### mpv in the Windows release
+
+The Windows installer and zip (from beta.2) ship `mpv.exe` beside
+`nimbus.exe`, with the DLLs it loads. Nimbus still only starts it as a
+separate program and talks to it over JSON IPC; nothing of mpv is linked
+into Nimbus.
+
+- **Which build**: MSYS2's UCRT64 `mpv` package (0.42.0 when this was
+  written) and the packages of the DLLs that `mpv.exe` imports, taken
+  unchanged from the MSYS2 repository. `packaging/windows/mpv.lock` pins
+  every one, and its source package, by SHA-256; it is written by
+  `packaging/windows/update-mpv-lock.py` and fetched and checked by
+  `packaging/windows/fetch-mpv.sh` (docs/release.md). Mesa's
+  `opengl32.dll` is left out on purpose: mpv must use the system's.
+- **Licence**: mpv is GPL-2.0-or-later. MSYS2's FFmpeg is built with
+  `--enable-gpl --enable-version3` and without `--enable-nonfree`, so
+  the bundle as a whole is distributed under GPL-3.0-or-later. The other
+  packages are under GPL- or LGPL-family and permissive licences
+  (Apache-2.0, BSD, MIT, ISC, Zlib, MPL); none is non-free. Two MSYS2
+  labels are narrower than the sources: jbigkit's `GPL-2.0` is "version
+  2 or later" in its source, and uchardet's `MPL-1.1` is MPL-1.1, or
+  GPL-2.0-or-later, or LGPL-2.1-or-later (checked on 2026-12-24). Each
+  package's licence, as MSYS2 records it, is listed in `doc/mpv/NOTICE.txt`
+  inside the installer and the zip, and its licence files are in
+  `doc/mpv/licenses/`, from the package or, when the package has none,
+  from the upstream source in its source package.
+- **Source**: each release that ships Windows files also publishes
+  `nimbus-<version>-windows-mpv-source.tar`: the MSYS2 source package
+  (`makepkg --allsource`: PKGBUILD, patches and upstream sources) of every
+  bundled package, which is the exact corresponding source of the
+  binaries, plus the lock. It is covered by `SHA256SUMS` and the build
+  attestation like the other files.
+- The bundle includes libdvdcss, which MSYS2's libdvdread links; Nimbus
+  never opens DVDs.
 
 ## Web services
 
