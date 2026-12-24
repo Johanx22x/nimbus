@@ -394,9 +394,9 @@ struct Playing {
     paused: bool,
     played: Duration,
     watched: Option<Watched>,
-    /// A write carrying the watched mark was handed to the sink with its
-    /// tracker update: the later ones only save.
-    update_queued: bool,
+    /// The watched mark a write already handed to the sink with its
+    /// tracker update: the writes after it only save.
+    queued: Option<Watched>,
     saved_at: Option<Instant>,
     /// Whose track choices this episode uses and keeps.
     owner: Option<TrackPrefsOwner>,
@@ -1187,7 +1187,7 @@ impl Playback {
             paused: false,
             played: Duration::ZERO,
             watched: before.and_then(|p| p.watched),
-            update_queued: false,
+            queued: None,
             saved_at: None,
             owner,
             next,
@@ -1669,14 +1669,12 @@ impl Playback {
         }
         // Decided under the lock, so two writes of the same play never
         // both queue; a play already ended decides by its own copy.
-        let queue_update = progress.watched.is_some()
-            && self
-                .lock()
+        let queue_update = progress.watched.is_some_and(|mark| {
+            self.lock()
                 .as_mut()
                 .filter(|c| c.load == p.load)
-                .map_or(!p.update_queued, |c| {
-                    !std::mem::replace(&mut c.update_queued, true)
-                });
+                .map_or(p.queued.is_none(), |c| c.queued.replace(mark).is_none())
+        });
         self.sink.record(p.episode, progress, queue_update);
         if let Some(current) = self.lock().as_mut().filter(|c| c.load == p.load) {
             current.saved_at = Some(now);
