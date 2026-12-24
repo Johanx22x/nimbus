@@ -1248,6 +1248,13 @@ async fn build_session_with(
     blocklist: Option<&Path>,
     records: &Arc<Records>,
 ) -> Result<Arc<librqbit::Session>, EngineError> {
+    let blocklist_url = match blocklist {
+        Some(path) => Some(crate::lan::file_url(path).ok_or(EngineError::Io(
+            "read the blocklist",
+            std::io::ErrorKind::InvalidInput,
+        ))?),
+        None => None,
+    };
     let mut last = EngineError::Settings("listen ports");
     // A port found free can be taken before librqbit binds it: try again.
     for attempt in 0..4 {
@@ -1285,7 +1292,7 @@ async fn build_session_with(
             listen,
             disable_local_service_discovery: true,
             ipv4_only,
-            blocklist_url: blocklist.map(crate::lan::file_url),
+            blocklist_url: blocklist_url.clone(),
             ratelimits: LimitsConfig {
                 download_bps: network.rate_limits.download,
                 upload_bps: network.rate_limits.upload,

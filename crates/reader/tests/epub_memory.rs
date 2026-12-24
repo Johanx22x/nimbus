@@ -4,6 +4,9 @@
 //! Peak memory of a spine that repeats one image with a long name. This
 //! file holds a single test so the process peak is its own.
 
+// The peak is read from Linux's `/proc/self/status`.
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::io::Cursor;

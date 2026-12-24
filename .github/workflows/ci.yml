@@ -153,8 +153,17 @@ jobs:
       - name: The crates ported so far
         run: >-
           cargo check --all-targets --locked
-          -p platform -p domain -p parser -p pixels -p sources -p reader
-          -p storage -p fetch -p torrent -p tracker -p frame -p render
+          -p platform -p winsys -p domain -p parser -p pixels -p sources
+          -p reader -p storage -p fetch -p torrent -p tracker -p frame
+          -p render
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-nextest
+      # The file-system port (ADR 0041), tested where it runs. The tests
+      # that make symbolic links need an administrator, which the runner
+      # is.
+      - name: The file-system tests
+        run: cargo nextest run --locked --no-fail-fast -p winsys -p platform -p torrent -p reader
       - name: The whole workspace
         continue-on-error: true
         run: cargo check --workspace --all-targets --locked

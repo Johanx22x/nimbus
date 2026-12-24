@@ -3,7 +3,7 @@
 
 [package]
 name = "platform"
-description = "The few file-system calls that differ between Unix and Windows: modes, owners, folder syncs."
+description = "The few file-system calls that differ between Unix and Windows: modes, owners, folder syncs, links, free space, renames."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,9 +11,14 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-# This user's uid, for the owner check. Already in the tree.
+# This user's uid for the owner check, the free space, the no-follow
+# opens and the calls relative to a folder. Already in the tree.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", default-features = false, features = ["process", "std"] }
+rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
+
+# The Win32 calls std does not make (ADR 0041).
+[target.'cfg(windows)'.dependencies]
+winsys = { path = "../winsys" }
 
 [dev-dependencies]
 tempfile = "3.27"

@@ -44,12 +44,14 @@ Issue → branch → pull request → CI → review → merge by the maintainer.
 - `cargo machete`: no unused dependencies
 - `reuse lint`: every file has licence information
 - Content policy: no denylisted content in files or commit messages
-- `unsafe_code = "forbid"` in every crate. Two crates lift it to
+- `unsafe_code = "forbid"` in every crate. Three crates lift it to
   `deny`, checked by `scripts/unsafe-policy.sh`:
   - `render`, the player helper's FFI, with the unsafe code only in its
     `src/ffi/` (ADR 0033);
   - `video`, the importer, with the unsafe code only in its
-    `src/ffi.rs` (ADR 0035).
+    `src/ffi.rs` (ADR 0035);
+  - `winsys`, the Win32 calls std does not make, with the unsafe code
+    only in its listed modules, `src/fs.rs` for files (ADR 0041).
 
   Any other crate needs an ADR, with every unsafe block reviewed
 
