@@ -204,11 +204,13 @@ name = "app"
 version = "0.0.0"
 dependencies = [
  "async-channel",
+ "async-signal",
  "directories",
  "domain",
  "fetch",
  "fluent-bundle",
  "fluent-syntax",
+ "futures-lite",
  "getrandom 0.3.4",
  "gpui",
  "gpui_platform",

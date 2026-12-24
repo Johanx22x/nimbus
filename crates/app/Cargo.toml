@@ -32,6 +32,10 @@ storage = { path = "../storage" }
 torrent = { path = "../torrent" }
 tracker = { path = "../tracker" }
 async-channel = "2.5"
+# SIGTERM and SIGINT quit as Ctrl-Q does (`shell::quit_on_signals`);
+# both already in the tree through GPUI's process spawning.
+async-signal = "0.2.15"
+futures-lite = "2.7"
 directories = "6"
 fluent-bundle = "0.16"
 # Random feed ids; already in the tree through the tracker crate.

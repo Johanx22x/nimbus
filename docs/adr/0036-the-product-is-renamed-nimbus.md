@@ -85,10 +85,10 @@ pre-alpha.
     unlock, and waits for the next start when the store is locked or
     missing. Signing out and deleting a feed key also delete the copy
     under the former id.
-- `NIMBUS_ANILIST_CLIENT_ID` and `NIMBUS_ANILIST_PIN_CLIENT_ID` fall back
-  to their former names for one release, with a warning. The git hooks
-  read the denylist from `nimbus-dev`, and from the former folder with a
-  warning until it is moved.
+- The tracker client id variables fall back to their former names for
+  one release, with a warning. The git hooks read the denylist from
+  `nimbus-dev`, and from the former folder with a warning until it is
+  moved.
 - The SPDX holder is "The Nimbus contributors" everywhere. ADR bodies,
   their file names and spike reports are records and keep the former
   name.

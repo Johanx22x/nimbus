@@ -1,0 +1,34 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Config for the disposable niri that run.sh starts nested in a headless
+// labwc. Nothing is spawned, nothing is bound to keys: the only client
+// is the test. run.sh validates this file before every start, because
+// niri falls back to its built-in default config (which spawns programs)
+// when the file does not parse.
+
+hotkey-overlay {
+    skip-at-startup
+}
+
+xwayland-satellite {
+    off
+}
+
+prefer-no-csd
+
+// One window fills the output, so a test window gets a predictable size.
+layout {
+    gaps 0
+    default-column-width { proportion 1.0; }
+}
+
+animations {
+    off
+}
+
+screenshot-path null
+
+config-notification {
+    disable-failed
+}

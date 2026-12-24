@@ -145,6 +145,14 @@ pub struct InWindowGlobal(pub Option<InWindow>);
 
 impl gpui::Global for InWindowGlobal {}
 
+/// A video subsurface for the views' tests, without the helper and the
+/// GPU that [`InWindow`] needs: the root shows the video area over it.
+#[cfg(test)]
+pub struct TestSurface(pub video::VideoSurface);
+
+#[cfg(test)]
+impl gpui::Global for TestSurface {}
+
 #[cfg(test)]
 mod tests {
     use super::{WATCH_EVERY, helper_beside, keep_in_step};
