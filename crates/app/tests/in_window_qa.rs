@@ -1354,6 +1354,77 @@ fn qa_quitting_while_playing() {
     assert!(bad.is_empty(), "niri saw protocol errors: {bad:?}");
 }
 
+/// SIGTERM, then SIGINT, while the app plays: each quits as Ctrl-Q does
+/// (`shell::quit_on_signals`). The process exits within about half a
+/// second, and its helper, bubblewrap and mpv are gone a second after
+/// the signal. Before, a signal ended the process at once and the helper
+/// lived on for seconds, until it saw its pipe close.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+fn qa_a_signal_quits_while_playing() {
+    support::guard();
+    let dir = tempfile::Builder::new()
+        .prefix("qa-signal-")
+        .tempdir()
+        .unwrap();
+    for name in ["TERM", "INT"] {
+        let marks = dir.path().join(name);
+        std::fs::create_dir_all(&marks).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "qa_quit_child", "--nocapture"])
+            .env("QA_CHILD", &marks)
+            .env("QA_CHILD_MODE", "signal")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while !marks.join("playing").exists() {
+            assert!(Instant::now() < deadline, "the child never played");
+            assert!(child.try_wait().unwrap().is_none(), "the child ended early");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let below = support::descendants(pid);
+        assert!(
+            below.iter().any(|p| p.comm == "helper"),
+            "no helper below the child: {below:?}"
+        );
+        let sent = Instant::now();
+        let status = std::process::Command::new("/usr/bin/kill")
+            .args([format!("-{name}"), pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "kill -{name} failed");
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if sent.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                panic!("the app did not exit within 10 s of SIG{name}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let exited = sent.elapsed();
+        eprintln!("SIG{name}: exited {status:?} {exited:?} after the signal");
+        std::thread::sleep(Duration::from_secs(1).saturating_sub(sent.elapsed()));
+        let left: Vec<Proc> = below
+            .iter()
+            .filter(|p| support::alive(p))
+            .cloned()
+            .collect();
+        assert!(left.is_empty(), "left 1 s after SIG{name}: {left:?}");
+        let log = std::fs::read_to_string(marks.join("log")).unwrap_or_default();
+        assert!(
+            status.success(),
+            "SIG{name} killed the app rather than quitting it ({status:?}): {log}"
+        );
+        assert!(
+            exited < Duration::from_millis(1500),
+            "SIG{name}: the app took {exited:?} to exit"
+        );
+    }
+}
+
 /// The playing app for `qa_quitting_while_playing`; nothing without
 /// `QA_CHILD`.
 #[test]
@@ -1366,21 +1437,41 @@ fn qa_quit_child() {
     let mode = std::env::var("QA_CHILD_MODE").unwrap_or_default();
     let gentle = mode == "gentle";
     let close = mode == "close";
+    let signal = mode == "signal";
     let rig: Arc<Mutex<Option<Rig>>> = Arc::new(Mutex::new(None));
     let kept = Arc::clone(&rig);
     let quitting = Arc::clone(&rig);
     let m = marks.clone();
+    // Written when the app quits: a signal's quit ends the script.
+    let quit_mark = marks.join("app-quit");
+    // As the shell's quit handler: the subsurface goes before GPUI's
+    // connection.
+    let surface: Arc<Mutex<Option<video::VideoSurface>>> = Arc::default();
+    let (shown, shut) = (Arc::clone(&surface), Arc::clone(&surface));
     let outcome = support::run_window_with(
         PANEL,
         move |cx| {
             // As the services: the player quits when the app does.
+            let quit_mark = quit_mark.clone();
             cx.on_app_quit(move |_| {
                 if let Some(rig) = quitting.lock().unwrap().as_ref() {
                     rig.playback.quit();
                 }
+                if let Some(surface) = shut.lock().unwrap().as_ref() {
+                    surface.shutdown();
+                }
+                let _ = std::fs::write(&quit_mark, b"");
                 async {}
             })
             .detach();
+            if signal {
+                // As the shell: a signal quits as Ctrl-Q does, which
+                // saves the window's geometry first.
+                cx.set_global(app::prefs::Prefs::new(
+                    app::settings::SettingsStore::memory(),
+                ));
+                app::shell::quit_on_signals(cx);
+            }
         },
         move |shared| {
             let playing = Rig::new(
@@ -1392,12 +1483,17 @@ fn qa_quit_child() {
                 false,
             )?;
             playing.play(shared, 0)?;
+            *shown.lock().unwrap() = Some(shared.in_window()?.surface);
             let playback = Arc::clone(&playing.playback);
             *kept.lock().unwrap() = Some(playing);
             std::fs::write(m.join("playing"), b"").map_err(|e| e.to_string())?;
             wait_within(Duration::from_secs(60), "the quit", || {
-                m.join("quit").exists()
+                m.join("quit").exists() || m.join("app-quit").exists()
             })?;
+            if signal {
+                // The app quit on its own: nothing more to do.
+                return Ok(());
+            }
             let error = shared.in_window()?.surface.protocol_error();
             if let Some(e) = error {
                 return Err(format!("protocol error: {e}"));
