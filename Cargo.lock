@@ -5563,7 +5563,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "directories",
  "rustix",
@@ -9141,7 +9141,7 @@ dependencies = [
 
 [[package]]
 name = "winsys"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
