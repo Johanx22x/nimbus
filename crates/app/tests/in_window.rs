@@ -471,9 +471,13 @@ fn script(script: &Arc<Script>, clip: &Path, runtime: &Path, ending: Ending) -> 
 
 /// The helper hears when each frame was presented, and its A/V sync is
 /// settled: `audio-delay`, read over the helper's IPC, holds still within
-/// 0..=100 ms. It moves only when the compositor is late by more than
-/// the helper's hysteresis (8 ms); this harness's niri presents our
-/// commits within about 2 ms of the helper's target, so here it stays 0.
+/// 0..=100 ms. It moves only when presentation is later than the helper's
+/// hysteresis (8 ms) allows. This harness cannot say what a display would
+/// do: nested niri stamps a frame when its own swap returns (s5e.md, "The
+/// harness's presentation times"). While niri is idle, as with this
+/// 30 fps clip and a window that draws only when asked, that is within
+/// about 2 ms of the target, so here the delay stays 0. A 60 fps clip on
+/// the 60 Hz output keeps niri busy and would read about 25 ms.
 fn av_sync(surface: &video::VideoSurface, player: &player::HelperPlayer) -> Result<(), String> {
     let delay = || {
         let name = player::ipc::OptionName::new("options/audio-delay");
