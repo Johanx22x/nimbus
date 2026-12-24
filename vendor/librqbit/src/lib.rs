@@ -1,4 +1,4 @@
-// Modified by the Teno contributors: the verified_bitfields module (LOCAL-PATCH.md).
+// Modified by the Nimbus contributors: the verified_bitfields module (LOCAL-PATCH.md).
 //!
 //! This crate provides everything necessary to download [torrents](https://en.wikipedia.org/wiki/BitTorrent).
 //!
@@ -73,7 +73,7 @@ pub mod spawn_utils;
 
 pub mod storage;
 mod stream_connect;
-// Added by the Teno contributors (LOCAL-PATCH.md).
+// Added by the Nimbus contributors (LOCAL-PATCH.md).
 mod verified_bitfields;
 mod torrent_state;
 #[cfg(feature = "tracing-subscriber-utils")]

@@ -989,7 +989,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn custom_list_names_are_shown_without_hidden_characters(cx: &mut TestAppContext) {
         init(cx);
-        // Made on the tracker's site, so never checked by Teno.
+        // Made on the tracker's site, so never checked by Nimbus.
         let raw = "\u{202e}Weekend\u{200b} reads\u{3164}";
         let mut snap = remote();
         snap.entries[2].custom_lists = vec![raw.into()];

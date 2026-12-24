@@ -648,7 +648,7 @@ fn near_valid_inputs_reach_the_plane_checks() {
     );
 }
 
-/// What Teno tells the helper it may use is accepted when the helper
+/// What Nimbus tells the helper it may use is accepted when the helper
 /// uses it with a sane layout: the list and the validator agree.
 #[test]
 fn every_listed_pair_is_accepted_with_a_fitting_buffer() {

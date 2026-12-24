@@ -272,7 +272,7 @@ impl Media {
     }
 
     /// Played time this file had in earlier sessions
-    /// ([`WatchProgress::played`] as Teno saved it), so a resumed
+    /// ([`WatchProgress::played`] as Nimbus saved it), so a resumed
     /// episode still reaches the watched rule. Never a saved position.
     #[must_use]
     pub fn played_before(mut self, played: Duration) -> Self {
@@ -660,7 +660,7 @@ pub enum PlayerEvent {
     },
     /// The mpv process ended. The next open starts a new one.
     Exited {
-        /// Teno asked for it ([`Player::quit`]).
+        /// Nimbus asked for it ([`Player::quit`]).
         requested: bool,
         /// It had to be killed.
         killed: bool,
@@ -676,7 +676,7 @@ pub enum VideoOutput {
     /// The helper renders on this GPU, in this format: what its first
     /// accepted frame was.
     Helper {
-        /// The render node Teno granted it.
+        /// The render node Nimbus granted it.
         render_node: PathBuf,
         /// The DRM fourcc.
         fourcc: u32,

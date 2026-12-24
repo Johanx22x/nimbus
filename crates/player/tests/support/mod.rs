@@ -210,7 +210,7 @@ impl MpvRig {
         }
     }
 
-    /// Where mpv's screenshots go: Teno's own folder in `shots`.
+    /// Where mpv's screenshots go: Nimbus's own folder in `shots`.
     pub fn shot_folder(&self) -> PathBuf {
         player::process::sandbox::screenshot_folder(self.shots.path())
     }

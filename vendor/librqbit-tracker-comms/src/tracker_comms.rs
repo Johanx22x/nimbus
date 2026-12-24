@@ -1,4 +1,4 @@
-// Modified by the Teno contributors: HTTP announces and UDP tracker
+// Modified by the Nimbus contributors: HTTP announces and UDP tracker
 // addresses go through the host's hooks (LOCAL-PATCH.md).
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -36,7 +36,7 @@ pub struct TrackerComms {
     tx: Sender,
     // This MUST be set as trackers don't work with 0 port.
     announce_port: u16,
-    // Teno patch: unused, HTTP announces go through the hooks.
+    // Nimbus patch: unused, HTTP announces go through the hooks.
     #[allow(dead_code)]
     reqwest_client: reqwest::Client,
     key: u32,
@@ -111,7 +111,7 @@ async fn udp_tracker_to_socket_addrs(
     port: u16,
     peer_id: Id20,
 ) -> anyhow::Result<UdpTrackerResolveResult> {
-    // Teno patch: only addresses the hooks allow.
+    // Nimbus patch: only addresses the hooks allow.
     let hooks = crate::app_hooks::hooks()?;
     let allowed = |addr: SocketAddr| hooks.udp_target_allowed(peer_id, addr);
     let res = match host {
@@ -304,7 +304,7 @@ impl TrackerComms {
         }
         url.set_query(Some(&queries));
 
-        // Teno patch: the hooks make the request, under the host's rules.
+        // Nimbus patch: the hooks make the request, under the host's rules.
         let bytes = crate::app_hooks::hooks()?
             .announce(self.peer_id, url)
             .await?;
@@ -326,7 +326,7 @@ impl TrackerComms {
         for peer in response.iter_peers() {
             self.tx.send(peer).await?;
         }
-        // Teno patch: at least a minute between announces, whatever the
+        // Nimbus patch: at least a minute between announces, whatever the
         // tracker says; an interval of 0 would announce in a loop.
         Ok(Duration::from_secs(
             response.min_interval.unwrap_or(response.interval).max(60),

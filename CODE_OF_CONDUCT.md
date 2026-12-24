@@ -5,7 +5,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # Code of conduct
 
-Teno is built by people who want a good tool and a calm place to make it.
+Nimbus is built by people who want a good tool and a calm place to make it.
 
 ## Expected
 

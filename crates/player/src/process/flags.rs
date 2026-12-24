@@ -130,7 +130,7 @@ pub(crate) fn security_flags(plan: &Plan<'_>) -> Vec<Flag> {
         // writes a cookie under `~/.config/pulse` (found by the hostile
         // media tests on mpv 0.42). Its two front ends go with it: the
         // context menu and the command palette (which needs the console,
-        // off above). Teno has its own menus.
+        // off above). Nimbus has its own menus.
         off(OptionName::new("options/load-select")),
         off(OptionName::new("options/load-context-menu")),
         off(OptionName::new("options/load-commands")),
@@ -139,7 +139,7 @@ pub(crate) fn security_flags(plan: &Plan<'_>) -> Vec<Flag> {
         off(OptionName::new("options/audio-file-auto")),
         off(OptionName::new("options/cover-art-auto")),
         off(OptionName::new("options/autoload-files")),
-        // Positions and history are Teno's to keep; anything mpv writes
+        // Positions and history are Nimbus's to keep; anything mpv writes
         // anyway goes to the run folder, never next to the media.
         off(OptionName::new("options/save-position-on-quit")),
         off(OptionName::new("options/resume-playback")),

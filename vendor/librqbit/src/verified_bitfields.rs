@@ -1,4 +1,4 @@
-// Added by the Teno contributors (LOCAL-PATCH.md): not in upstream.
+// Added by the Nimbus contributors (LOCAL-PATCH.md): not in upstream.
 //
 // The host application's own record of the pieces it holds. Upstream
 // reads a fast-resume bitfield only from its session persistence store,

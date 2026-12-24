@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 The Teno contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Fails if Teno's app links the render crate (ADR 0034). Rendering, EGL
+# Fails if Nimbus's app links the render crate (ADR 0034). Rendering, EGL
 # and libmpv live in the player helper, a process of its own in a
 # sandbox; the app only receives its frames.
 #

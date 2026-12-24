@@ -4,7 +4,7 @@
 //! The real [`Engine`], on librqbit 9.1.0 (spike S3, docs/spikes/s3.md).
 //!
 //! librqbit runs on a tokio runtime of its own, on two worker threads
-//! named `teno-engine`, so it never shares a thread with the UI. Every
+//! named `nimbus-engine`, so it never shares a thread with the UI. Every
 //! call into it runs as a task on that runtime: a librqbit panic (spike
 //! S3 found one on a zero piece length) ends that task, not the app, and
 //! comes back as [`EngineError::Panicked`].

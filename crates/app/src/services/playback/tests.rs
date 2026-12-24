@@ -642,7 +642,7 @@ fn a_saved_name_picks_its_track() {
 
 /// Followed on its own thread, every state reaches the bar with the
 /// episode playing, the end says nothing plays, and the thread ends
-/// when Teno quits the player.
+/// when Nimbus quits the player.
 #[test]
 fn followed_the_bar_hears_what_plays_until_the_player_closes() {
     let fx = Fixture::new();

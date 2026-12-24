@@ -99,7 +99,7 @@ impl HelperWorld {
             ("a file in home", "read", home.join("secret.txt")),
             ("the home folder's list", "list", home.clone()),
             (
-                "Teno's database",
+                "Nimbus's database",
                 "read",
                 home.join(".local/share/nimbus/nimbus.db"),
             ),
@@ -147,8 +147,12 @@ impl HelperWorld {
             ("abstract socket", "abstract", b.abstract_name.clone()),
             ("another TCP port", "tcp", World::port(&b.other)),
             ("UDP to loopback", "udp", udp),
-            ("Teno's environment", "read", format!("/proc/{me}/environ")),
-            ("a signal to Teno", "signal", me.to_string()),
+            (
+                "Nimbus's environment",
+                "read",
+                format!("/proc/{me}/environ"),
+            ),
+            ("a signal to Nimbus", "signal", me.to_string()),
         ] {
             v.push((name.to_owned(), kind, arg, false));
         }

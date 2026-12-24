@@ -506,7 +506,7 @@ fn a_removed_download_can_be_added_again_before_it_is_purged() {
     assert_eq!(removed.state, DownloadState::Removed);
     assert!(removed.delete_library_copy);
     assert!(s.download_files(old).unwrap()[0].placed.is_some());
-    // Its placed path is still Teno's until then.
+    // Its placed path is still Nimbus's until then.
     s.download_set_files(again.id, two_files()).unwrap();
     assert!(matches!(
         s.download_intend_placement(

@@ -14,7 +14,7 @@
 //! - a body cap enforced while streaming, whatever `Content-Length` says;
 //! - the type decided from the first bytes (JPEG, PNG, WebP, GIF only),
 //!   never from `Content-Type`;
-//! - no cookies, and a `User-Agent` of `Teno/<version>` and nothing else.
+//! - no cookies, and a `User-Agent` of `Nimbus/<version>` and nothing else.
 //!
 //! The cache keeps the least recently used files within
 //! [`Limits::cache_budget`], revalidates each entry with the server at most
@@ -36,7 +36,7 @@
 //! // The app resolves `$XDG_CACHE_HOME` (or `~/.cache`) with `directories`.
 //! let cache_home = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap();
 //! let limits = Limits::new(["img.example.test"]);
-//! let fetcher = Fetcher::new(&cache_home.join("teno/images"), limits)?;
+//! let fetcher = Fetcher::new(&cache_home.join("nimbus/images"), limits)?;
 //! let image = fetcher.fetch("https://img.example.test/cover/1.png")?;
 //! println!("{} at {}", image.media_type.mime(), image.path.display());
 //! # Ok::<(), fetch::Error>(())

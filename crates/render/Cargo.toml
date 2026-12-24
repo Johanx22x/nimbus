@@ -12,7 +12,7 @@ repository.workspace = true
 publish.workspace = true
 
 # Links libmpv, libEGL and libgbm, as spike S5a did. Only the player
-# helper may depend on this crate: Teno's own process must never link
+# helper may depend on this crate: Nimbus's own process must never link
 # libmpv (ADR 0033).
 
 [features]

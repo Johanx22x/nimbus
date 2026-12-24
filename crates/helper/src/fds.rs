@@ -5,7 +5,7 @@
 //!
 //! - **Standard input** is the JSON IPC socket, a `SOCK_STREAM` that
 //!   libmpv reads as `input-ipc-client=fd://0`, exactly as M3's mpv does.
-//!   It stays where it is, because the number is part of the flag Teno
+//!   It stays where it is, because the number is part of the flag Nimbus
 //!   reads back, but is made close-on-exec at once, so nothing started
 //!   before libmpv's IPC (which sets the flag itself) inherits it. mpv
 //!   only needs the number: the GPU test's session goes over it.

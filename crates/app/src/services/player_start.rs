@@ -5,7 +5,7 @@
 //!
 //! The first look runs at start ([`Services::start_playback`]). One that
 //! found no usable mpv is not the last word: mpv may be installed while
-//! Teno runs, or `mpv --version` may have run out of time on a busy
+//! Nimbus runs, or `mpv --version` may have run out of time on a busy
 //! machine. So a Play, Settings → Player shown, or its "Check again"
 //! look again ([`Services::recheck_player`]); a Play that started a
 //! look goes ahead once mpv is found ([`WaitingPlay`]). Only one look

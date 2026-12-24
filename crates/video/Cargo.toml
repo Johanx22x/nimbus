@@ -3,7 +3,7 @@
 
 [package]
 name = "video"
-description = "The video in Teno's window: the player helper's frames on a Wayland subsurface (ADR 0035)."
+description = "The video in Nimbus's window: the player helper's frames on a Wayland subsurface (ADR 0035)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

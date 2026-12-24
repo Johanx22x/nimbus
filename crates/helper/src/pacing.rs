@@ -9,7 +9,7 @@
 //! which paces playback with the ideal cadence. mpv then takes each frame
 //! as shown at its target time, so its own `avsync` reads 0 while the
 //! picture is really late by the compositor's latency: 9 ms on a 160 Hz
-//! output and 25 ms on a 61 Hz one in S5e's measurements. Teno reports
+//! output and 25 ms on a 61 Hz one in S5e's measurements. Nimbus reports
 //! when each frame was shown ([`frame::ToHelper::FramePresented`]), and
 //! [`AvSync`] delays the audio by the median lateness.
 //!
@@ -20,16 +20,16 @@
 //! - **Hysteresis**: the delay changes only when the median moves by more
 //!   than [`HYSTERESIS`]. Each change makes mpv resync the audio, a small
 //!   audible step, so steady playback gets one at start-up.
-//! - **Bounds**: [`MIN_DELAY`]..=[`MAX_DELAY`]. Teno is trusted, but a
+//! - **Bounds**: [`MIN_DELAY`]..=[`MAX_DELAY`]. Nimbus is trusted, but a
 //!   wrong clock should not push the sound a second away.
 //! - **What is measured**: frames with a target time that left in time.
 //!   Redraws carry none (mpv's `vo.c` sets a redraw's pts to 0, and the
 //!   render thread zeroes any frame flagged as one), and a frame that
 //!   left more than [`LEFT_LATE`] after its target (a seek, a load, a
 //!   stall) measures the helper, not the compositor. Without the refresh
-//!   period, which Teno does not send, "one refresh" is bounded by
+//!   period, which Nimbus does not send, "one refresh" is bounded by
 //!   [`LEFT_LATE`]: every output above 20 Hz refreshes within it.
-//! - **Order**: reports may come out of order (Teno drops a frame it
+//! - **Order**: reports may come out of order (Nimbus drops a frame it
 //!   never committed before an earlier one is shown), so each report
 //!   takes only its own frame; frames that never get one are forgotten
 //!   after [`KEEP`] more.
@@ -40,10 +40,10 @@
 //! Rejected (s5e.md): reporting the swap at the presentation instead,
 //! which halves the frame rate once the presentation takes two refreshes
 //! (libmpv's flip waits for one more swap after each draw); and doing the
-//! compensation in Teno over the IPC socket, which has the same data but
+//! compensation in Nimbus over the IPC socket, which has the same data but
 //! no path from the frames thread to the player worker.
 //!
-//! `audio-delay` is the helper's from now on: a user A/V offset, if Teno
+//! `audio-delay` is the helper's from now on: a user A/V offset, if Nimbus
 //! ever offers one, must come here as a term to add, or the two would
 //! overwrite each other.
 

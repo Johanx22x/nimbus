@@ -944,7 +944,7 @@ fn real_mpv_quits_when_its_socket_closes() {
     let shots = private_dir();
     let (process, notices) =
         MpvProcess::spawn(&binary, &options(runtime.path(), shots.path())).unwrap();
-    // As if Teno had crashed: the socket closes, no `quit` is sent.
+    // As if Nimbus had crashed: the socket closes, no `quit` is sent.
     process.socket.shutdown(std::net::Shutdown::Both).unwrap();
     let exit = wait_for_exit(&notices);
     assert!(exit.clean(), "{exit:?}");

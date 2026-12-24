@@ -17,7 +17,7 @@
 //! `amdgpu`, ...) are refused with [`GpuError::Unsupported`] rather than
 //! given a guessed list: a guess that was never run would show up as a
 //! helper that cannot start or decodes in software, which is what the
-//! refusal gives anyway, but without saying why; and Teno has the
+//! refusal gives anyway, but without saying why; and Nimbus has the
 //! window profile to fall back on. A driver is added once a run like
 //! S5c's has measured what it needs.
 

@@ -4,7 +4,7 @@
 //! The command line: `helper --render-node=/dev/dri/renderDN [mpv flags]`.
 //!
 //! The render node comes first and is required: the helper never picks a
-//! GPU itself, it renders on the one Teno granted (the sandbox's helper
+//! GPU itself, it renders on the one Nimbus granted (the sandbox's helper
 //! profile grants exactly one). The rest are M3's mpv flags, unchanged
 //! (`player::process::flags`), which `render::OptionSet::for_helper`
 //! turns into library options. Nothing secret is on a command line:

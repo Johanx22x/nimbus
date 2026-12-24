@@ -260,7 +260,7 @@ impl Session {
     /// shared root (`/tmp`, `/home`) nor in the system's or the
     /// kernel's folders, is not the home folder or one above it, and is
     /// not in or above the runtime, configuration, data or cache folders
-    /// (Teno's database and settings are there), in any spelling.
+    /// (Nimbus's database and settings are there), in any spelling.
     pub(crate) fn folder_is_safe(&self, folder: &Path) -> bool {
         if !folder.is_absolute()
             || folder

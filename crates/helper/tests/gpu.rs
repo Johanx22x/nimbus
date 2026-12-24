@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The helper end to end, as Teno drives it: started by `HelperPlayer`
+//! The helper end to end, as Nimbus drives it: started by `HelperPlayer`
 //! under the real sandbox (`Sandbox::Auto`), it plays a generated clip
 //! and its frames come through the frame crate's session and checks;
 //! some are read back on the GPU and compared with the clip. Then the

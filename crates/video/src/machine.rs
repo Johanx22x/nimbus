@@ -361,7 +361,7 @@ impl<F> Machine<F> {
         }
     }
 
-    /// The compositor refused `slot`'s buffer, one that passed Teno's
+    /// The compositor refused `slot`'s buffer, one that passed Nimbus's
     /// checks: this helper's frames cannot be shown, so it is killed
     /// and the player falls back.
     pub fn failed(&mut self, slot: usize) -> Vec<Action<F>> {

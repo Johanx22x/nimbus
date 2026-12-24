@@ -54,7 +54,7 @@ impl RedirectTarget {
         }
     }
 
-    /// The redirect URL to register with the tracker, e.g. `teno://auth`.
+    /// The redirect URL to register with the tracker, e.g. `nimbus://auth`.
     #[must_use]
     pub fn url(self) -> String {
         format!("{}://{}", self.scheme, self.host)

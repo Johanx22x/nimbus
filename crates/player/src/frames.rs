@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Teno's side of the frame socket: the helper's frames, checked, handed
+//! Nimbus's side of the frame socket: the helper's frames, checked, handed
 //! to a [`FrameSink`].
 //!
 //! The sink is where the frames go. For now that is a trait: the Wayland
@@ -105,7 +105,7 @@ pub fn is_readable(frame: &ValidatedFrame<OwnedFd>) -> bool {
 pub enum SessionEnd {
     /// The socket closed: the helper exited, or was stopped.
     Closed,
-    /// The helper's hello was not one Teno speaks, or came out of
+    /// The helper's hello was not one Nimbus speaks, or came out of
     /// order.
     Protocol,
     /// The socket failed, or a message did not parse.
@@ -117,11 +117,11 @@ pub enum SessionEnd {
     Helper(ErrorCode),
     /// The helper did not answer the hello in time.
     NoAnswer,
-    /// Teno stopped it ([`Stopper::stop`]).
+    /// Nimbus stopped it ([`Stopper::stop`]).
     Stopped,
 }
 
-/// Ends a [`run`] from another thread, whatever the helper does: Teno
+/// Ends a [`run`] from another thread, whatever the helper does: Nimbus
 /// never waits on the peer to close the socket (a fork of the helper
 /// may hold it open).
 #[derive(Clone, Debug)]
@@ -164,7 +164,7 @@ pub(crate) enum Step<F> {
     Notice(FrameNotice),
 }
 
-/// The frame protocol on Teno's side, with no I/O.
+/// The frame protocol on Nimbus's side, with no I/O.
 #[derive(Debug)]
 pub(crate) struct Driver {
     feedback: Feedback,
@@ -532,7 +532,7 @@ impl Drop for FrameRelease {
     }
 }
 
-/// Teno's end of a helper's frame socket once the helper has answered
+/// Nimbus's end of a helper's frame socket once the helper has answered
 /// the hello.
 pub struct Greeted {
     end: AppEnd,
@@ -565,7 +565,7 @@ impl std::fmt::Debug for Greeted {
 /// Sends the hello on `socket` and waits up to `timeout` for the
 /// helper's. The helper answers only once its render context exists,
 /// and libmpv refuses a file that comes before (`vo=libmpv`: "No render
-/// context set"), so Teno loads nothing until this returns.
+/// context set"), so Nimbus loads nothing until this returns.
 ///
 /// # Errors
 /// [`SessionEnd`]: no answer in time ([`SessionEnd::NoAnswer`]), an

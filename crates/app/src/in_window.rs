@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Video in the window (M4, ADR 0035): the main window's video
-//! subsurface, the player helper beside Teno's executable, and the GPU
+//! subsurface, the player helper beside Nimbus's executable, and the GPU
 //! they share. When any of the three is missing, video plays in mpv's
 //! own window, as in M3.
 
@@ -13,7 +13,7 @@ use player::process::{
     Gpu, HelperGrants, HelperLaunch, HelperOptions, LaunchOptions, MpvBinary, Sound,
 };
 
-/// The helper's file name, beside Teno's executable (ADR 0034).
+/// The helper's file name, beside Nimbus's executable (ADR 0034).
 pub const HELPER: &str = "helper";
 
 /// What playing in the window needs, found once the main window opens.

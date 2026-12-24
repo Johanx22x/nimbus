@@ -112,7 +112,7 @@ enum Downloaded {
 
 impl Fetcher {
     /// Opens the cache under `cache_dir`, creating it (0700) if needed.
-    /// The app passes `$XDG_CACHE_HOME/teno/images`.
+    /// The app passes `$XDG_CACHE_HOME/nimbus/images`.
     ///
     /// # Errors
     ///

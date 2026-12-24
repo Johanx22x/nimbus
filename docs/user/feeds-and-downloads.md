@@ -5,7 +5,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # Feeds and downloads
 
-Teno can download manga volumes and anime episodes over BitTorrent
+Nimbus can download manga volumes and anime episodes over BitTorrent
 from feeds that you add. Playing and streaming anime is in
 [Playing and streaming episodes](playing-and-streaming.md). It ships no feeds, suggests none and has no built-in sources
 (ADR 0004). You choose where releases come from, and you are
@@ -26,7 +26,7 @@ Open **Settings → Feeds** and choose **Add feed**.
   those marked Anime. At least one stays on; feeds added before this
   choice existed are marked Manga.
 - **API key**: only if the feed needs one.
-- **Categories**: Torznab only. Teno reads the categories from the
+- **Categories**: Torznab only. Nimbus reads the categories from the
   indexer and lets you pick. It never presets any.
 - **Use in searches**: turn a feed off without deleting it.
 
@@ -35,7 +35,7 @@ items, or the reason it failed. Removing a feed also removes its key.
 
 ### Address templates
 
-The address is a URL with placeholders that Teno fills in for each
+The address is a URL with placeholders that Nimbus fills in for each
 search:
 
 | Placeholder | Filled with |
@@ -46,7 +46,7 @@ search:
 | `{category}` | The categories you picked, comma separated (Torznab only) |
 | `{apikey}` | The feed's API key, from the keyring |
 
-Teno escapes every value, so a value cannot add a parameter or change
+Nimbus escapes every value, so a value cannot add a parameter or change
 where the request goes. Placeholders go in the path or the query, never
 in the host, and `{apikey}` goes in the query only. Write `{{` and `}}`
 for literal braces. An unknown placeholder is refused.
@@ -58,7 +58,7 @@ https://feeds.example/rss?q={query}
 https://feeds.example/api?t=search&q={query}&cat={category}&apikey={apikey}
 ```
 
-A template without `{query}` is a plain feed. Teno fetches it as it is
+A template without `{query}` is a plain feed. Nimbus fetches it as it is
 and keeps the items whose titles hold every word of your search.
 
 Never type the key into the address. Put it in the **API key** field and
@@ -81,24 +81,24 @@ Anyone on that network can read plain http requests, key included. The
 editor warns you about this.
 
 A local feed is only allowed to reach this computer and your local
-network. Any other feed is only allowed to reach the internet. Teno checks the
+network. Any other feed is only allowed to reach the internet. Nimbus checks the
 address it actually connects to, and every redirect, against that rule.
 
 ### API keys
 
 Keys are stored in your desktop keyring (Secret Service), one item per
 feed. They never go into `feeds.toml` or any other file, and never into
-logs or error messages. If no keyring answers, or it stays locked, Teno
+logs or error messages. If no keyring answers, or it stays locked, Nimbus
 keeps the key in memory until it closes and says so. You enter it again
 on the next start.
 
-The feeds themselves are in `~/.config/teno/feeds.toml`, readable by you
-only. If that file is broken or was written by a newer version, Teno
+The feeds themselves are in `~/.config/nimbus/feeds.toml`, readable by you
+only. If that file is broken or was written by a newer version, Nimbus
 leaves it as it is and tells you, and you fix it by hand.
 
 ## Find volumes
 
-On a manga's page, choose **Find volumes**. Teno searches every feed
+On a manga's page, choose **Find volumes**. Nimbus searches every feed
 that is turned on, with the work's main title. You can edit the search
 text, or pick another of the work's titles. Each feed shows how many
 items it found, or why it failed.
@@ -109,9 +109,9 @@ group says whether it is **New**, partly on disk, or **On disk**
 already, and shows the name of its best release as the feed gave it
 (hover it for the whole name), with its size, seeders, leechers and age.
 When the name says a language, such as `[EN]`, `English` or `Raw`, a
-small chip shows it; when it says none, there is no chip, as Teno does
+small chip shows it; when it says none, there is no chip, as Nimbus does
 not guess. Weak matches stay hidden until you choose **Show weak
-matches**. Teno never downloads a volume on its own. You always pick.
+matches**. Nimbus never downloads a volume on its own. You always pick.
 (For anime, one-click **Play** can pick a release for you; see
 [One-click Play](playing-and-streaming.md#one-click-play).)
 
@@ -150,7 +150,7 @@ downloads go to the anime folder, `~/Anime` unless you change it there
 your own files.
 
 - While a torrent downloads and seeds, its files are kept in
-  `.engine` inside that folder, a hidden folder for Teno only.
+  `.engine` inside that folder, a hidden folder for Nimbus only.
 - When a download finishes, each readable file is checked, then copied
   into a folder named after the work, as `<work> v01.cbz` and so on.
   On file systems that support it (Btrfs, XFS) the copy shares the
@@ -168,22 +168,22 @@ your own files.
   download waits and says so; install it and choose **Retry**.
 - RAR, 7z and tar files you put in your library folders yourself are
   not read; a `.cbr` that is really a ZIP is.
-- Teno never overwrites a file. If a name is taken, it adds ` (2)`.
+- Nimbus never overwrites a file. If a name is taken, it adds ` (2)`.
 - If you downloaded from a tracker work's page, the work is linked to
   that tracker entry, so reading progress syncs as usual. The work is
   never added to your lists.
-- Teno deletes only files it placed itself, and only if they are
+- Nimbus deletes only files it placed itself, and only if they are
   unchanged.
 
 You can change a folder only when no download is using it.
 
 ## Seeding
 
-When a download is complete, Teno shares it back (seeds) until the
+When a download is complete, Nimbus shares it back (seeds) until the
 upload ratio or the seeding time reaches its limit, whichever comes
 first. The default is a ratio of 1.0 or 72 hours of seeding. You can
 change both in **Settings → Network and downloads**, or set either to
-none. Seeding time counts only while Teno is open. Once a torrent stops
+none. Seeding time counts only while Nimbus is open. Once a torrent stops
 seeding, it is never seeded again, and its copy in `.engine` is
 deleted. Your library copy stays.
 
@@ -200,15 +200,15 @@ In **Settings → Network and downloads**:
 | Ask trackers for peers | On |
 | Allow peers on the local network | Off |
 
-With **Allow peers on the local network** off, Teno neither connects
+With **Allow peers on the local network** off, Nimbus neither connects
 to nor accepts peers on your local network, so a torrent from a feed
-cannot make Teno probe your LAN. One gap remains: while Teno fetches a
+cannot make Nimbus probe your LAN. One gap remains: while Nimbus fetches a
 magnet link's file list, the download engine does not apply this rule.
 
-The peers and trackers of every torrent can see your IP address. Teno
+The peers and trackers of every torrent can see your IP address. Nimbus
 does not hide it, and has no proxy setting yet.
 
-## What Teno never does
+## What Nimbus never does
 
 - Ship, suggest or name a feed, site, indexer or release group.
 - Download anything you did not pick. One-click **Play** for anime

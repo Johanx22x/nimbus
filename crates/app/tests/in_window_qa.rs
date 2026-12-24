@@ -765,7 +765,7 @@ fn swarm(
     })
 }
 
-/// A cached episode streams from the engine through Teno's local stream
+/// A cached episode streams from the engine through Nimbus's local stream
 /// server while its pieces still arrive; the helper reaches the server
 /// only by the port the sandbox grants (Landlock's TCP rule), so a
 /// stream on another server's port needs a new helper.
@@ -1266,7 +1266,7 @@ fn qa_a_killed_helper_and_play_again() {
 
 // --- 8. Quitting while playing ----------------------------------------
 
-/// The app quits while it plays, as Teno does: the subsurface is shut
+/// The app quits while it plays, as Nimbus does: the subsurface is shut
 /// down and the player told to quit when the app quits, and the process
 /// then exits without waiting for anything. It must exit within a few
 /// seconds and leave no helper, bubblewrap or mpv behind, and the
@@ -1533,7 +1533,7 @@ fn qa_audio_goes_to_pipewire() {
 // --- 10. A long run ---------------------------------------------------
 
 /// Ten minutes of 1080p60 in the window: frames keep coming at the
-/// clip's rate, and neither Teno's nor the helper's descriptors or
+/// clip's rate, and neither Nimbus's nor the helper's descriptors or
 /// memory grow. `QA_LONG_SECS` shortens it.
 #[test]
 #[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper; ten minutes"]

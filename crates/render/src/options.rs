@@ -134,7 +134,7 @@ impl MpvOption {
 /// Whether mpv reads a configuration folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigPolicy {
-    /// `config=no`: no configuration file at all (Teno's default).
+    /// `config=no`: no configuration file at all (Nimbus's default).
     Isolated,
     /// `config=yes` with this `config-dir`: the user's own mpv
     /// configuration. The sandbox must then let the helper read it.

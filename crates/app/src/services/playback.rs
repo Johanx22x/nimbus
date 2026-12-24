@@ -435,7 +435,7 @@ impl Selected {
     }
 }
 
-/// How long a track change Teno asked for may take to show.
+/// How long a track change Nimbus asked for may take to show.
 const SETTLE: Duration = Duration::from_secs(2);
 
 /// The track of `kind` in `tracks` that best matches `choice`: the same
@@ -791,7 +791,7 @@ impl Playback {
             .clone()
     }
 
-    /// Follows the player's events on a thread of its own until Teno
+    /// Follows the player's events on a thread of its own until Nimbus
     /// quits the player ([`Playback::quit`]) or the player closes them:
     /// each is handled, and `report` hears what plays after each state
     /// and each end.
@@ -835,7 +835,7 @@ impl Playback {
             })
     }
 
-    /// Quits the player as Teno exits: what plays is saved as it ends,
+    /// Quits the player as Nimbus exits: what plays is saved as it ends,
     /// and the thread of [`Playback::follow`] ends with it.
     pub fn quit(&self) {
         if let Err(e) = self.player.quit() {

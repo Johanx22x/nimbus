@@ -28,7 +28,7 @@
 //!   into place in the child, which clears close-on-exec), so `player`
 //!   keeps `unsafe` forbidden and needs no fd-passing crate. Nothing is
 //!   on disk for another process to connect to, and mpv quits when the
-//!   socket closes, so a crashed Teno leaves no mpv behind.
+//!   socket closes, so a crashed Nimbus leaves no mpv behind.
 //! - **Run folder**: `$XDG_RUNTIME_DIR/<binary>/player/<random>/`,
 //!   0700, for the watch-later files and the optional log; removed when
 //!   the process is done.
@@ -85,7 +85,7 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The most notices waiting to be read. More are dropped and counted
-/// ([`MpvProcess::dropped_events`]): a flooding mpv cannot grow Teno's
+/// ([`MpvProcess::dropped_events`]): a flooding mpv cannot grow Nimbus's
 /// memory.
 pub const EVENT_QUEUE: usize = 1024;
 
@@ -118,7 +118,7 @@ pub struct LaunchOptions {
 
 impl std::fmt::Debug for LaunchOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The environment may hold secrets of Teno's own: names only
+        // The environment may hold secrets of Nimbus's own: names only
         // pass the allowlist, so neither is shown.
         f.debug_struct("LaunchOptions")
             .field("own_config", &self.own_config)
@@ -254,7 +254,7 @@ pub enum SpawnError {
 impl SpawnError {
     /// Whether trying again would fail the same way: the binary, the
     /// sandbox, a flag mpv overrode, a folder, or the helper's own
-    /// failure (an error, a hello Teno does not speak, an exit before
+    /// failure (an error, a hello Nimbus does not speak, an exit before
     /// it). Running out of fds or threads, a slow start and the like
     /// may pass.
     #[must_use]
@@ -500,7 +500,7 @@ impl MpvProcess {
 
         // Both ends are close-on-exec; mpv's end becomes its standard
         // input, which `dup2` in the child makes inheritable. Nothing
-        // else Teno opens through `std` reaches mpv. A descriptor Teno
+        // else Nimbus opens through `std` reaches mpv. A descriptor Nimbus
         // itself was started with, or that a C library opened, without
         // close-on-exec does: closing those in the child needs `unsafe`
         // code (`pre_exec` with `close_range`), which `player` forbids.

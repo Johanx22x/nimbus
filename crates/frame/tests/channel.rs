@@ -156,7 +156,7 @@ fn a_frame_brings_its_fd_close_on_exec_with_facts_the_app_gathered() {
     assert_eq!(fds.len(), 1);
     let got = &fds[0];
     assert!(same_file(got.fd().as_fd(), buffer.as_fd()));
-    // A new fd in Teno's table, close-on-exec from the start.
+    // A new fd in Nimbus's table, close-on-exec from the start.
     assert!(fcntl_getfd(got.fd()).unwrap().contains(FdFlags::CLOEXEC));
     // Its link says memfd, not dmabuf: nothing else was asked.
     assert_eq!(*got.facts(), FdFacts::for_tests(0, None, None, None));
@@ -243,7 +243,7 @@ fn a_helper_that_never_reads_ends_the_session_and_never_blocks_the_app() {
     });
     let (sent, r) = finished
         .recv_timeout(Duration::from_secs(10))
-        .expect("Teno's send blocked");
+        .expect("Nimbus's send blocked");
     sender.join().unwrap();
     assert_eq!(r, ChannelError::PeerNotReading);
     assert!(sent > 0, "the socket took nothing at all");
@@ -435,7 +435,7 @@ fn fds_on_a_message_without_fds_end_the_session() {
             got: 0
         }
     );
-    // And the helper takes no fds from Teno.
+    // And the helper takes no fds from Nimbus.
     let (c, d) = pair();
     let helper = HelperEnd::new(d);
     c.send_raw(&ToHelper::Shutdown.encode(), &[stray.as_fd()])

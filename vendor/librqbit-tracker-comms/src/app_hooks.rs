@@ -1,4 +1,4 @@
-// Added by the Teno contributors (LOCAL-PATCH.md): not in upstream.
+// Added by the Nimbus contributors (LOCAL-PATCH.md): not in upstream.
 //
 // The host application's say over tracker traffic. librqbit builds its
 // HTTP client itself (no timeout, no size cap, redirects followed, proxy

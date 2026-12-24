@@ -119,7 +119,7 @@ pub struct CatalogCache {
 
 impl CatalogCache {
     /// The cache folder by default: `catalog` in the app's cache
-    /// directory (on Linux, `$XDG_CACHE_HOME/teno/catalog`).
+    /// directory (on Linux, `$XDG_CACHE_HOME/nimbus/catalog`).
     ///
     /// # Errors
     ///

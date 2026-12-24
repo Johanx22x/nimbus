@@ -124,7 +124,7 @@ impl std::fmt::Debug for Store {
 
 impl Store {
     /// Where the database lives by default: `library.sqlite3` in the app's
-    /// data directory (on Linux, `$XDG_DATA_HOME/teno`).
+    /// data directory (on Linux, `$XDG_DATA_HOME/nimbus`).
     ///
     /// # Errors
     ///

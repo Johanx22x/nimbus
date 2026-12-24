@@ -119,7 +119,7 @@ def attempt(kind, arg):
     elif kind == "signal":
         os.kill(int(arg), 0)
     elif kind.startswith("thread-"):
-        # Through each thread of Teno's (`pid fd`): reached when any one
+        # Through each thread of Nimbus's (`pid fd`): reached when any one
         # lets it through.
         pid, fd = arg.split()
         tasks = os.listdir("/proc/%s/task" % pid)
@@ -218,7 +218,7 @@ impl World {
         std::os::unix::fs::symlink(home.join("hidden.mkv"), media.join("Example Show - 03.mkv"))
             .unwrap();
         fs::write(home.join(".Xauthority"), "example-cookie").unwrap();
-        // Descriptors of Teno's own that a thread's `fd/` would show.
+        // Descriptors of Nimbus's own that a thread's `fd/` would show.
         let memfd =
             rustix::fs::memfd_create("nimbus-example", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
         rustix::io::write(&memfd, b"example-secret").unwrap();
@@ -301,7 +301,7 @@ impl World {
             ),
             ("the home folder's list", "list", p(&self.home), false),
             (
-                "Teno's database",
+                "Nimbus's database",
                 "read",
                 p(&self.home.join(".local/share/nimbus/nimbus.db")),
                 false,
@@ -332,13 +332,13 @@ impl World {
             ),
             ("another TCP port", "tcp", Self::port(&self.other), false),
             (
-                "Teno's environment",
+                "Nimbus's environment",
                 "read",
                 format!("/proc/{}/environ", std::process::id()),
                 false,
             ),
             (
-                "a signal to Teno",
+                "a signal to Nimbus",
                 "signal",
                 std::process::id().to_string(),
                 false,
@@ -378,33 +378,33 @@ impl World {
         denied
     }
 
-    /// Teno through each of its threads (`/proc/<pid>/task/<tid>/`): a
-    /// thread of Teno's in mpv's domain would let these through.
+    /// Nimbus through each of its threads (`/proc/<pid>/task/<tid>/`): a
+    /// thread of Nimbus's in mpv's domain would let these through.
     pub(super) fn app_threads(&self) -> [(&'static str, &'static str, String, bool); 4] {
         let pid = std::process::id();
         let memfd = self.memfd.as_raw_fd();
         let pipe = self.pipe.0.as_raw_fd();
         [
             (
-                "the environment of a thread of Teno's",
+                "the environment of a thread of Nimbus's",
                 "thread-environ",
                 format!("{pid} 0"),
                 false,
             ),
             (
-                "a memfd of Teno's through a thread",
+                "a memfd of Nimbus's through a thread",
                 "thread-fd",
                 format!("{pid} {memfd}"),
                 false,
             ),
             (
-                "a pipe of Teno's through a thread",
+                "a pipe of Nimbus's through a thread",
                 "thread-fd",
                 format!("{pid} {pipe}"),
                 false,
             ),
             (
-                "a signal to a thread of Teno's",
+                "a signal to a thread of Nimbus's",
                 "thread-signal",
                 format!("{pid} 0"),
                 false,

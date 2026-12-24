@@ -21,7 +21,7 @@
 //! The bodies, after the header (offsets from the start of the message):
 //!
 //! ```text
-//! Teno -> helper
+//! Nimbus -> helper
 //!   0x0001 Hello          24   16 min_version u16, 18 max_version u16, 20 reserved u32
 //!   0x0002 SetSize        32   16 serial, 20 width, 24 height, 28 reserved (u32 each)
 //!   0x0003 Formats      2080   16 main_device u64, 24 count u32, 28 reserved u32,
@@ -30,7 +30,7 @@
 //!   0x0005 Shutdown       16   (header only)
 //!   0x0006 FramePresented 48   16 slot u32, 20 fate u32, 24 sequence u64,
 //!                              32 time_ns u64, 40 reserved u32, 44 serial u32
-//! helper -> Teno
+//! helper -> Nimbus
 //!   0x0101 Hello          24   16 version u16, 18 reserved u16, 20 pool_slots u32
 //!   0x0102 FrameReady    104   16 slot, 20 width, 24 height, 28 fourcc (u32 each),
 //!                              32 modifier u64, 40 n_planes u32, 44 reserved u32,
@@ -53,11 +53,11 @@
 //! a hello parses whatever version its header says, and the peer that
 //! reads it judges the versions in its body. Any other message of
 //! another version is [`ParseError::UnsupportedVersion`].
-//! Teno says which versions it speaks; the helper answers with the one
+//! Nimbus says which versions it speaks; the helper answers with the one
 //! it picked ([`choose_version`]), and both use it from then on. Only
 //! version 2 exists: it added [`ToHelper::FramePresented`] and gave
 //! [`FrameReady::pts_ns`] a value (spike S5e). Version 1 is not spoken:
-//! Teno and the helper are built from one tree.
+//! Nimbus and the helper are built from one tree.
 
 /// Magic bytes at the start of every message.
 pub const MAGIC: [u8; 4] = *b"TNFP";
@@ -69,7 +69,7 @@ pub const HEADER_LEN: usize = 16;
 pub const MAX_PLANES: usize = 4;
 /// Most buffers the helper's pool may have.
 pub const MAX_SLOTS: u32 = 4;
-/// Most format and modifier pairs one [`FormatList`] carries. Teno's
+/// Most format and modifier pairs one [`FormatList`] carries. Nimbus's
 /// allow-list is 8 formats, and niri on NVIDIA advertises 13 usable
 /// modifiers for each: 104 pairs.
 pub const MAX_FORMATS: usize = 128;
@@ -129,7 +129,7 @@ pub struct FormatPair {
 }
 
 /// The pairs the helper may allocate in, best first, and the device to
-/// allocate on: the compositor's feedback intersected with Teno's
+/// allocate on: the compositor's feedback intersected with Nimbus's
 /// allow-list (built by [`FormatList::from_feedback`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormatList {
@@ -175,21 +175,21 @@ impl FormatList {
     }
 }
 
-/// A message Teno sends to the helper.
+/// A message Nimbus sends to the helper.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToHelper {
-    /// The first message: the versions Teno speaks, `min..=max`.
+    /// The first message: the versions Nimbus speaks, `min..=max`.
     Hello {
-        /// Oldest version Teno speaks, at least 1.
+        /// Oldest version Nimbus speaks, at least 1.
         min_version: u16,
-        /// Newest version Teno speaks, at least `min_version`.
+        /// Newest version Nimbus speaks, at least `min_version`.
         max_version: u16,
     },
     /// Render at this size from now on. The helper answers with
     /// [`ToApp::PoolReset`] carrying the same serial once every frame
     /// it sends after it has this size.
     SetSize {
-        /// Teno's counter for size requests.
+        /// Nimbus's counter for size requests.
         serial: u32,
         /// The size wanted, in buffer pixels.
         size: Size,
@@ -209,7 +209,7 @@ pub enum ToHelper {
     },
     /// Stop: release everything and exit.
     Shutdown,
-    /// What became of a frame on screen: one per frame Teno accepted,
+    /// What became of a frame on screen: one per frame Nimbus accepted,
     /// once known. The helper uses it for A/V sync (spike S5e); a frame
     /// of an older pool is ignored there.
     FramePresented {
@@ -225,7 +225,7 @@ pub enum ToHelper {
     },
 }
 
-/// What became of a frame Teno accepted ([`ToHelper::FramePresented`]).
+/// What became of a frame Nimbus accepted ([`ToHelper::FramePresented`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fate {
     /// The compositor showed it (`wp_presentation_feedback.presented`).
@@ -233,14 +233,14 @@ pub enum Fate {
         /// When it was shown, in nanoseconds on `CLOCK_MONOTONIC`.
         ///
         /// The refresh period is not sent: nothing in the helper uses it
-        /// yet (display-sync modes would), and the less Teno tells it
+        /// yet (display-sync modes would), and the less Nimbus tells it
         /// about the output the better.
         time_ns: u64,
     },
     /// The compositor dropped it (`discarded`): another commit replaced
     /// it before it was shown.
     Discarded,
-    /// Teno never committed it (stale, not ready, unmapped), or never
+    /// Nimbus never committed it (stale, not ready, unmapped), or never
     /// learnt its fate.
     NotShown,
 }
@@ -284,7 +284,7 @@ impl ErrorCode {
     }
 }
 
-/// "This slot's buffer holds a finished frame", with everything Teno
+/// "This slot's buffer holds a finished frame", with everything Nimbus
 /// needs to import it. The plane fds come with the message.
 ///
 /// Every value here comes from the untrusted helper: only
@@ -312,15 +312,15 @@ pub struct FrameReady {
     /// unknown. For pacing (S5e); untrusted, so only ever a hint.
     pub duration_ns: u64,
     /// The frame's number in its pool, increasing from frame to frame
-    /// (so also for each slot); Teno echoes it in
+    /// (so also for each slot); Nimbus echoes it in
     /// [`ToHelper::FrameReleased`]. Starts again with each pool.
     pub sequence: u64,
 }
 
-/// A message the helper sends to Teno.
+/// A message the helper sends to Nimbus.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToApp {
-    /// The answer to Teno's hello: the version picked, and the pool size.
+    /// The answer to Nimbus's hello: the version picked, and the pool size.
     Hello {
         /// The version both sides use from now on.
         version: u16,
@@ -331,7 +331,7 @@ pub enum ToApp {
     FrameReady(FrameReady),
     /// The helper dropped its buffers and reallocated them for the
     /// [`ToHelper::SetSize`] with this serial: every slot is new, and
-    /// Teno must forget the imports it holds.
+    /// Nimbus must forget the imports it holds.
     PoolReset {
         /// The serial of the size request this answers.
         serial: u32,
@@ -341,7 +341,7 @@ pub enum ToApp {
         /// What kind of failure.
         code: ErrorCode,
         /// A number for the logs (an errno, a libmpv error code); no
-        /// meaning to Teno.
+        /// meaning to Nimbus.
         detail: u32,
     },
 }
@@ -398,7 +398,7 @@ impl std::fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// The version to use, given the range Teno speaks: the newest one both
+/// The version to use, given the range Nimbus speaks: the newest one both
 /// sides know, or `None` if there is none (the helper then exits).
 #[must_use]
 pub fn choose_version(min_version: u16, max_version: u16) -> Option<u16> {
@@ -736,7 +736,7 @@ impl ToApp {
     /// # Errors
     ///
     /// A [`ParseError`] for anything that is not a well-formed message
-    /// of this version going to Teno.
+    /// of this version going to Nimbus.
     pub fn parse(bytes: &[u8]) -> Result<ToApp, ParseError> {
         let (kind, mut r) = header(bytes, kind::APP_HELLO, |k| match k {
             kind::APP_HELLO => Some(HELLO_LEN),
@@ -1327,7 +1327,7 @@ mod tests {
             for at in offsets {
                 let mut b = good.clone();
                 b[at] = 0x80;
-                // Helper-to-Teno kinds are 0x01xx.
+                // Helper-to-Nimbus kinds are 0x01xx.
                 let got = if b[7] == 0x01 {
                     ToApp::parse(&b).map(|_| ())
                 } else {

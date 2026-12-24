@@ -148,7 +148,7 @@ impl Process {
         match self {
             Self::Window(p) => p.shutdown(),
             Self::Helper { helper, frames } => {
-                // The session first: Teno's end closes, so the helper's
+                // The session first: Nimbus's end closes, so the helper's
                 // render thread ends and the helper exits sooner.
                 drop(frames);
                 helper.shutdown()

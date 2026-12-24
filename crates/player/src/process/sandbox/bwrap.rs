@@ -46,7 +46,7 @@ const OWN_DEVICES: &[&str] = &[
 ///   loopback. Landlock holds it to the stream's port.
 /// - `--die-with-parent`: bubblewrap, and mpv with it, is killed when
 ///   the thread that started it ends; that thread waits for as long as
-///   the process is Teno's ([`super::Holder`]), and dies with Teno.
+///   the process is Nimbus's ([`super::Holder`]), and dies with Nimbus.
 pub(crate) fn args(rules: &Rules, workdir: &Path) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "--unshare-user",

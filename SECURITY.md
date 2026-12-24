@@ -16,11 +16,11 @@ public.
 
 ## Supported versions
 
-Teno is pre-alpha. Only the latest `master` is supported.
+Nimbus is pre-alpha. Only the latest `master` is supported.
 
 ## Scope
 
-Teno handles untrusted input: torrent metadata and peers, feed documents,
+Nimbus handles untrusted input: torrent metadata and peers, feed documents,
 archives, images and subtitles. It also runs a local stream server and
 stores a tracker token. Issues in any of these are in scope. The controls
 the project applies are listed under "Security baseline" in

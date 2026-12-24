@@ -34,13 +34,13 @@
 //!   download is removed: its status cannot change and the file list can
 //!   no longer be replaced. The schema enforces it as well.
 //! - A managed folder may also hold the user's own files, so the placed
-//!   paths are the only record of what Teno put there. No two files of
+//!   paths are the only record of what Nimbus put there. No two files of
 //!   the same kind, in any download, removed ones included, record the
 //!   same intended or placed path (a unique index), so deleting one
 //!   download's library copy can never take a file another one placed.
 //!   Paths are compared as exact bytes, which is what Linux file names
 //!   are; see the schema notes for case-insensitive file systems.
-//! - The work folders Teno created are recorded
+//! - The work folders Nimbus created are recorded
 //!   ([`Store::download_folder_created`]), so removal can tell them from
 //!   the user's: it may delete a work folder only if it is recorded and
 //!   empty.
@@ -913,11 +913,11 @@ impl Store {
         })
     }
 
-    /// Records that Teno created the work folder `path`, relative to the
+    /// Records that Nimbus created the work folder `path`, relative to the
     /// managed folder `root` of `kind`. Call it right after creating the
     /// folder, and never for one that was already there: a crash in
-    /// between then leaves at worst an empty folder Teno will not remove,
-    /// never a folder of the user's that Teno would. Recording it again
+    /// between then leaves at worst an empty folder Nimbus will not remove,
+    /// never a folder of the user's that Nimbus would. Recording it again
     /// keeps the first time.
     ///
     /// # Errors
@@ -944,7 +944,7 @@ impl Store {
         })
     }
 
-    /// The work folders Teno created in the managed folder `root` of
+    /// The work folders Nimbus created in the managed folder `root` of
     /// `kind`, in byte order.
     ///
     /// # Errors
@@ -963,7 +963,7 @@ impl Store {
         })
     }
 
-    /// Forgets a work folder Teno created in `root`, once it was removed
+    /// Forgets a work folder Nimbus created in `root`, once it was removed
     /// (or the user took it over). Returns whether it was recorded.
     ///
     /// # Errors

@@ -98,7 +98,7 @@ For every load, checked over the whole session (both):
 
 As ADR 0024: at the threshold (85% by default) or the end of the file,
 with a duration of at least 60 s, and covered by played time and the
-user's own seeks through Teno. Never by a position or duration mpv
+user's own seeks through Nimbus. Never by a position or duration mpv
 reports on its own. (both: not before the threshold, once after it,
 kept across a seek back; unit: the clock; mpv: the hostile corpus)
 

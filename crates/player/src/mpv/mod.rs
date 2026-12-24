@@ -129,7 +129,7 @@ impl MpvPlayer {
 
     /// Quits mpv and waits for the worker: up to a few seconds with a
     /// stalled mpv. Never call it on the UI thread; it is meant for
-    /// Teno's own exit, on a background thread.
+    /// Nimbus's own exit, on a background thread.
     pub fn shutdown(self) {
         self.shared.closing.store(true, Ordering::Relaxed);
         let _ = self.inbox.try_send(Inbox::Shutdown);

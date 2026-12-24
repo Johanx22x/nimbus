@@ -2161,7 +2161,7 @@ fn a_download_goes_from_the_engine_into_the_library_and_out_again() {
     assert!(!library.exists(), "the library copy went");
     assert!(
         !fx.manga().join("Example Manga").exists(),
-        "and the folder Teno made"
+        "and the folder Nimbus made"
     );
     assert!(!folder.exists(), "and the engine copy");
     assert!(fx.store.download(id).unwrap().is_none(), "purged");

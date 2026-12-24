@@ -4,13 +4,13 @@
 //! Archives the reader cannot open (RAR, 7z, tar) repacked as a CBZ of
 //! their pages, outside the app process (ADR 0028).
 //!
-//! Teno has no decoder of its own for these formats. When the system has
+//! Nimbus has no decoder of its own for these formats. When the system has
 //! `bsdtar` (libarchive, BSD-2-Clause), it is run as a separate process
 //! that turns the archive into a tar stream on its standard output
-//! (`bsdtar -c -f - --format pax @archive`); Teno reads that stream
+//! (`bsdtar -c -f - --format pax @archive`); Nimbus reads that stream
 //! itself, keeps only the entries that are page images by their bytes,
 //! and writes the CBZ itself. `bsdtar` never writes a file, never sees a
-//! name Teno chose, and its own path handling is never used: entry names
+//! name Nimbus chose, and its own path handling is never used: entry names
 //! are only sorted, never turned into paths.
 //!
 //! - **The tool** ([`Tool`]) is looked up once, in fixed system folders,
@@ -24,7 +24,7 @@
 //!   itself and the system's `/usr` visible, read only. Each run has a
 //!   deadline ([`Limits::timeout`]) and is killed at it, on a cancel, or
 //!   when the app quits ([`shutdown`]).
-//! - **The stream** is read with Teno's own bounds ([`Limits`]): entries,
+//! - **The stream** is read with Nimbus's own bounds ([`Limits`]): entries,
 //!   name length, bytes per entry and in all. Anything over a bound
 //!   refuses the whole archive.
 //! - **Two runs.** The first reads the stream to learn the pages and

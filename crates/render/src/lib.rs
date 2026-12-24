@@ -3,9 +3,9 @@
 
 //! The player helper's render core (ADR 0033): libmpv renders headless on
 //! one GPU into a pool of dmabufs, each frame with a native fence, ready
-//! for the frame protocol to send to Teno.
+//! for the frame protocol to send to Nimbus.
 //!
-//! Only the helper process links this crate. Teno's own process never
+//! Only the helper process links this crate. Nimbus's own process never
 //! does: that is the point of the helper (ADR 0031, the M4 plan's option
 //! 2b), so none of libmpv, EGL or GBM is in the process that holds the
 //! tracker token.

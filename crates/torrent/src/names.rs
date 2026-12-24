@@ -8,7 +8,7 @@
 //! another file system, hide text, or break a terminal: a repaired name
 //! could collide with another one, and a torrent with a bad name is not
 //! worth the guess. Even an accepted name is used only inside the engine's
-//! own folder for that torrent; Teno builds its library paths from its
+//! own folder for that torrent; Nimbus builds its library paths from its
 //! own names (ADR 0020).
 
 use std::fmt;

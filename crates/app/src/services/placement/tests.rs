@@ -348,7 +348,7 @@ fn readable_books_are_placed_scanned_and_linked() {
         fx.engine_folder(id).join("notes.txt").exists(),
         "left in the engine copy"
     );
-    // The folder was created, so it is recorded as Teno's.
+    // The folder was created, so it is recorded as Nimbus's.
     assert_eq!(
         fx.store
             .download_folders_created(MediaKind::Manga, &fx.manga())

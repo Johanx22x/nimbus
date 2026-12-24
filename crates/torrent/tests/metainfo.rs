@@ -662,7 +662,7 @@ fn v2_torrents() {
     // Fetched metadata is the info dictionary alone: its layers come
     // from peers.
     assert!(Metainfo::from_info(&enc(&info)).is_ok());
-    // The copy Teno saves keeps no layers: it reads back with
+    // The copy Nimbus saves keeps no layers: it reads back with
     // `from_saved`, which still checks layers that are there.
     let saved = meta.to_torrent();
     assert_eq!(check(&saved), Err(E::Missing("piece layers")));

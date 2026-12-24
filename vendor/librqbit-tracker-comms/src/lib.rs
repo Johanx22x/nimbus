@@ -1,4 +1,4 @@
-// Modified by the Teno contributors: the hooks module (LOCAL-PATCH.md).
+// Modified by the Nimbus contributors: the hooks module (LOCAL-PATCH.md).
 mod app_hooks;
 mod tracker_comms;
 mod tracker_comms_http;

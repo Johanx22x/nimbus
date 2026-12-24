@@ -263,7 +263,7 @@ fn a_helper_that_never_says_hello_is_not_used() {
 }
 
 /// A fork of the helper that keeps the frame socket (its stdout) must
-/// die with it, or Teno's frame session would wait on it for ever (ADR
+/// die with it, or Nimbus's frame session would wait on it for ever (ADR
 /// 0034). `body` forks a `sleep` and then waits or exits.
 fn a_fork_dies_with_the_helper(body: &str, shut_down: bool) {
     use rustix::event::{PollFd, PollFlags, poll};

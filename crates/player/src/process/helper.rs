@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The M4 helper process (ADR 0031, "Helper profile"): a program of
-//! Teno's that runs libmpv headless and hands frames to Teno over its
+//! Nimbus's that runs libmpv headless and hands frames to Nimbus over its
 //! socket. It never talks to the compositor, so it is started in the
 //! helper profile, which grants one GPU and at most the sound server.
 //!
@@ -26,12 +26,12 @@
 //! - **No protocol here**: the sockets are handed to the caller as they
 //!   are (`HelperMpv` speaks both).
 //! - **Standard error** goes nowhere, unless `NIMBUS_DEBUG_AVSYNC=1` is in
-//!   Teno's environment: the helper then gets that variable and prints
-//!   its A/V sync readout (S5e), and Teno reads its standard error into
+//!   Nimbus's environment: the helper then gets that variable and prints
+//!   its A/V sync readout (S5e), and Nimbus reads its standard error into
 //!   its own log, at `info` under the target `player::helper`. The lines
 //!   are the helper's, so they are cut to [`STDERR_LINE`] bytes, control
 //!   characters are replaced, and after [`STDERR_LINES`] lines the rest
-//!   is read and dropped. A pipe, not Teno's own standard error: that
+//!   is read and dropped. A pipe, not Nimbus's own standard error: that
 //!   may be a terminal, and a sandboxed process must not hold one.
 
 use std::ffi::OsString;
@@ -67,7 +67,7 @@ pub struct HelperOptions {
 
 impl std::fmt::Debug for HelperOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The environment may hold secrets of Teno's own.
+        // The environment may hold secrets of Nimbus's own.
         f.debug_struct("HelperOptions")
             .field("grants", &self.grants)
             .field("sandbox", &self.sandbox)
@@ -175,7 +175,7 @@ impl HelperProcess {
         let mechanism = sandbox::mechanism(options.sandbox).map_err(SpawnError::Sandbox)?;
         let run_dir = RunDir::create(&options.runtime_dir).map_err(SpawnError::RunDir)?;
         let dirs = Dirs::create(run_dir.path()).map_err(SpawnError::RunDir)?;
-        // Teno's view of the session: which folders are safe, where the
+        // Nimbus's view of the session: which folders are safe, where the
         // sound server's socket is.
         let session =
             sandbox::rules::Session::current(&env::allowed(options.environment.iter().cloned()));
@@ -274,13 +274,13 @@ impl HelperProcess {
         })
     }
 
-    /// Teno's end of the helper's IPC socket (its standard input).
+    /// Nimbus's end of the helper's IPC socket (its standard input).
     #[must_use]
     pub fn socket(&self) -> &UnixStream {
         &self.socket
     }
 
-    /// Teno's end of the frame socket (the helper's standard output), a
+    /// Nimbus's end of the frame socket (the helper's standard output), a
     /// close-on-exec `SOCK_SEQPACKET`; `None` once taken.
     pub fn take_frames(&mut self) -> Option<OwnedFd> {
         self.frames.take()

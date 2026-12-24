@@ -10,7 +10,7 @@ use render::BufferLayout;
 
 use crate::session::{Failure, Incoming, Outgoing};
 
-/// A message from Teno as the session sees it.
+/// A message from Nimbus as the session sees it.
 #[must_use]
 pub fn incoming(message: ToHelper) -> Incoming {
     match message {
@@ -37,7 +37,7 @@ pub fn incoming(message: ToHelper) -> Incoming {
             sequence: Some(sequence),
         },
         ToHelper::Shutdown => Incoming::Shutdown,
-        // The slot is Teno's business; the A/V sync needs the frame, its
+        // The slot is Nimbus's business; the A/V sync needs the frame, its
         // pool and when it was shown.
         ToHelper::FramePresented {
             serial,

@@ -1,6 +1,6 @@
 //! Reading the pages of a PDF document.
 
-// Modified for Teno: the page-tree walk and the brute-force page search
+// Modified for Nimbus: the page-tree walk and the brute-force page search
 // are bounded by `PageLimits` and fail instead of building an unbounded
 // page list. See LOCAL-PATCH.md.
 

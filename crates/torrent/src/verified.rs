@@ -35,7 +35,7 @@
 //! record is checked then, against the files as they are at that moment:
 //!
 //! ```text
-//! teno-engine-verified 1
+//! <HEADER: a format tag that keeps the former name, ADR 0036>
 //! hash <info hash>
 //! pieces <piece count>
 //! bits <the bitfield, hex, most significant bit first>
