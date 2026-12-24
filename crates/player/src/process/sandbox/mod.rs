@@ -56,8 +56,10 @@ mod tests;
 pub(crate) use gpu::fake;
 pub use gpu::{Driver, Gpu, GpuError};
 
+pub use super::access::Access;
+pub use super::screenshot_folder;
+
 use std::collections::BTreeSet;
-use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -67,7 +69,6 @@ use std::time::{Duration, Instant};
 
 pub(crate) use self::landlock::Domain;
 use self::rules::{Grant, Reads, Rule, Rules, Session};
-use crate::ipc::Target;
 
 /// How long the bubblewrap check may take: as long as a start's step
 /// ([`super::START_TIMEOUT`]). A check that runs out means no sandbox,
@@ -270,67 +271,7 @@ impl HelperGrants {
     }
 }
 
-/// What the media mpv is to play needs to read, and the stream ports it
-/// connects to. Built from what the player checked before loading.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct Access {
-    files: BTreeSet<PathBuf>,
-    folders: BTreeSet<PathBuf>,
-    ports: BTreeSet<u16>,
-}
-
-impl fmt::Debug for Access {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Paths name what plays: counts only.
-        f.debug_struct("Access")
-            .field("files", &self.files.len())
-            .field("folders", &self.folders.len())
-            .field("ports", &self.ports)
-            .finish()
-    }
-}
-
 impl Access {
-    /// Nothing: no media.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A file to play or add as a track, absolute and canonical. It is
-    /// granted, and so are the video, audio and subtitle files beside it
-    /// when their folder is safe.
-    #[must_use]
-    pub fn file(mut self, path: impl Into<PathBuf>) -> Self {
-        self.files.insert(path.into());
-        self
-    }
-
-    /// A fonts folder, absolute and canonical: its font files are
-    /// granted where the folder is safe; else it is left out.
-    #[must_use]
-    pub fn folder(mut self, path: impl Into<PathBuf>) -> Self {
-        self.folders.insert(path.into());
-        self
-    }
-
-    /// A TCP port to connect to (the stream server's, on loopback).
-    #[must_use]
-    pub fn port(mut self, port: u16) -> Self {
-        self.ports.insert(port);
-        self
-    }
-
-    /// A file to play or add as a track, or a loopback URL.
-    pub(crate) fn target(&mut self, target: &Target) {
-        if let Some(path) = target.local_path() {
-            self.files.insert(path.to_path_buf());
-        }
-        if let Some(port) = target.port() {
-            self.ports.insert(port);
-        }
-    }
-
     /// The paths granted for reading in `session`, looked up on disk:
     /// each file, and the media files beside it in a safe folder; each
     /// safe fonts folder, to list, and its font files. A file beside is
@@ -356,10 +297,6 @@ impl Access {
         self.folders
             .iter()
             .filter(|dir| session.folder_is_safe(dir))
-    }
-
-    pub(crate) fn ports(&self) -> &BTreeSet<u16> {
-        &self.ports
     }
 }
 
@@ -407,20 +344,6 @@ impl Granted {
                 .fonts(&self.session)
                 .all(|dir| self.reads.lists.contains(dir))
             && access.ports().is_subset(&self.ports)
-    }
-}
-
-/// The folder mpv's screenshots go to: one of Nimbus's own, which Nimbus
-/// makes and mpv may write in (ADR 0031). It is `chosen` when that is
-/// named after the product (the default, `~/Pictures/Nimbus`), else a
-/// folder so named inside it, so mpv never writes among the user's
-/// other files.
-#[must_use]
-pub fn screenshot_folder(chosen: &Path) -> PathBuf {
-    if chosen.file_name() == Some(std::ffi::OsStr::new(domain::product::NAME)) {
-        chosen.to_path_buf()
-    } else {
-        chosen.join(domain::product::NAME)
     }
 }
 

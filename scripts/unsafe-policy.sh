@@ -5,7 +5,7 @@
 # Fails if unsafe code, or a lint that allows it, appears in the workspace
 # anywhere but the render crate's FFI modules (ADR 0033), the video
 # crate's FFI module (ADR 0035) and the winsys crate's Win32 modules
-# (ADR 0041).
+# (ADR 0039, ADR 0041).
 #
 # The compiler already enforces `unsafe_code = "forbid"` in every crate
 # that inherits the workspace lints. This catches what it cannot: an
@@ -20,7 +20,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 # Path prefixes: a folder (trailing slash) or one file.
-allowed_code=('crates/render/src/ffi/' 'crates/video/src/ffi.rs' 'crates/winsys/src/fs.rs')
+allowed_code=('crates/render/src/ffi/' 'crates/video/src/ffi.rs' 'crates/winsys/src/ffi.rs' 'crates/winsys/src/fs.rs')
 allowed_manifests=('crates/render/Cargo.toml' 'crates/video/Cargo.toml' 'crates/winsys/Cargo.toml')
 code='(^|[^A-Za-z0-9_])unsafe[[:space:]]*(\{|fn[[:space:]]|impl[[:space:]]|extern[[:space:]]|trait[[:space:]])|#\[unsafe\(|(allow|expect)\([^)]*unsafe_code'
 

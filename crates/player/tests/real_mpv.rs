@@ -5,6 +5,10 @@
 //! (`--vo=null --ao=null`), over a socket in a private temporary folder.
 //! Skipped when mpv is not installed.
 
+// mpv started the Unix way, with the sandbox and stub scripts; the
+// Windows process layer has its own tests (src/process/windows_tests.rs).
+#![cfg(unix)]
+
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command as Process, Stdio};

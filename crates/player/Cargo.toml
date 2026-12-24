@@ -21,14 +21,21 @@ async-channel = "2.5"
 # The run folder's random name, from the OS random source. Already in
 # the tree.
 getrandom = "0.3"
+serde_json = "1"
+thiserror = "2.0.21"
+tracing = "0.1"
+
+[target.'cfg(unix)'.dependencies]
 # This user's uid, for the ownership checks on the mpv binary and the
 # run folder. Already in the tree.
 # The helper's frame socket, a `SOCK_SEQPACKET` pair, and its session
 # thread's poll and wake-up eventfd, also.
 rustix = { version = "1", default-features = false, features = ["event", "net", "process", "std"] }
-serde_json = "1"
-thiserror = "2.0.21"
-tracing = "0.1"
+
+# On Windows: the job object, the private pipe, and the owner and
+# access-list reads for the binary and run-folder checks (ADR 0039).
+[target.'cfg(windows)'.dependencies]
+winsys = { path = "../winsys" }
 
 # The player's sandbox (ADR 0031): Landlock rules mpv's process is
 # started under, from a thread of its own, so no `unsafe` code is needed
@@ -47,9 +54,11 @@ test-support = []
 # Facts for received fds in the frame session's tests.
 frame = { path = "../frame", features = ["testing"] }
 proptest = "1.12.0"
+tempfile = "3.27"
+
+[target.'cfg(unix)'.dev-dependencies]
 # A memfd in the sandbox tests, for mpv to try to reach.
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
-tempfile = "3.27"
 
 [lints]
 workspace = true

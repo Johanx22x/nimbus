@@ -7,6 +7,10 @@
 //! read-backs from its own command line, and plays the part each test
 //! asks for. Skipped without `/usr/bin/python3`.
 
+// mpv started the Unix way, with the sandbox and stub scripts; the
+// Windows process layer has its own tests (src/process/windows_tests.rs).
+#![cfg(unix)]
+
 mod support;
 
 use std::fs;

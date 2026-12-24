@@ -4,6 +4,10 @@
 //! The process layer against the installed mpv, with no window and no
 //! sound (`--vo=null --ao=null`). Skipped when no usable mpv is found.
 
+// mpv started the Unix way, with the sandbox and stub scripts; the
+// Windows process layer has its own tests (src/process/windows_tests.rs).
+#![cfg(unix)]
+
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;

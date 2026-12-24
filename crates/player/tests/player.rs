@@ -6,6 +6,10 @@
 //! the temporary folder and removed afterwards. Skipped when mpv or
 //! ffmpeg is missing.
 
+// mpv started the Unix way, with the sandbox and stub scripts; the
+// Windows process layer has its own tests (src/process/windows_tests.rs).
+#![cfg(unix)]
+
 mod support;
 
 use std::ffi::OsString;

@@ -664,7 +664,7 @@ pub enum PlayerEvent {
     /// [`crate::HelperPlayer`] only): no more frames come from it.
     FramesEnded {
         /// Why.
-        reason: crate::frames::SessionEnd,
+        reason: crate::SessionEnd,
     },
     /// The mpv process ended. The next open starts a new one.
     Exited {
@@ -791,7 +791,7 @@ mod tests {
 
     #[test]
     fn media_titles_are_required_and_debug_shows_nothing_of_the_media() {
-        let path = Path::new("/media/Example Show/Example Show - 01.mkv");
+        let path = &crate::test_paths::abs("/media/Example Show/Example Show - 01.mkv");
         let location = Location::file(path).unwrap();
         assert_eq!(
             Media::new(location.clone(), Container::Matroska, " \n").unwrap_err(),
@@ -800,14 +800,16 @@ mod tests {
         let media = Media::new(location, Container::Matroska, "Example Show - 01")
             .unwrap()
             .subtitle(
-                ExternalTrack::new(Location::file(Path::new("/media/a.ass")).unwrap())
-                    .titled("Example Subs")
-                    .lang("en"),
+                ExternalTrack::new(
+                    Location::file(&crate::test_paths::abs("/media/a.ass")).unwrap(),
+                )
+                .titled("Example Subs")
+                .lang("en"),
             )
             .unwrap();
         let shown = format!("{media:?}");
         assert!(!shown.contains("Example"), "{shown}");
-        assert!(!shown.contains("/media"), "{shown}");
+        assert!(!shown.contains("a.ass"), "{shown}");
         assert_eq!(media.title(), "Example Show - 01");
         let url = Location::loopback("http://127.0.0.1:4000/s/abc").unwrap();
         assert_eq!(format!("{url:?}"), "Location::Loopback(..)");
@@ -855,8 +857,9 @@ mod tests {
 
     #[test]
     fn external_tracks_are_capped() {
-        let location = Location::file(Path::new("/media/a.mkv")).unwrap();
-        let track = ExternalTrack::new(Location::file(Path::new("/media/a.srt")).unwrap());
+        let location = Location::file(&crate::test_paths::abs("/media/a.mkv")).unwrap();
+        let track =
+            ExternalTrack::new(Location::file(&crate::test_paths::abs("/media/a.srt")).unwrap());
         let mut media = Media::new(location, Container::Mp4, "x").unwrap();
         for _ in 0..MAX_EXTERNAL_TRACKS {
             media = media.subtitle(track.clone()).unwrap();
