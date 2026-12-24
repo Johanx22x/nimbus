@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Spike S5d: a pure validator for the helper's dmabuf frame message, fuzzed,
+# and measured against a running compositor on a throwaway connection.
+# Throwaway code outside the main workspace; findings go to docs/spikes/s5d.md.
+
+[package]
+name = "s5d-dmabuf-validate"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Its own workspace, so the main CI never builds it.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+# The library (wire format + validator) has no dependencies and no I/O.
+[dependencies]
+
+# Only the probe binary talks to the compositor and the GPU.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+rustix = { version = "1", features = ["fs", "mm", "std"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+
+[dev-dependencies]
+proptest = "1"
