@@ -626,10 +626,16 @@ fn a_new_folder_takes_new_downloads_and_waits_for_old_ones(cx: &mut TestAppConte
     // Inside the engine's folder, or a system one: refused here.
     let inside = books.join(".engine").join("x");
     std::fs::create_dir_all(&inside).unwrap();
+    // `/` or the drive's root, and `/etc` or `C:\Windows`.
+    let root = s.dir.path().ancestors().last().unwrap().to_owned();
+    #[cfg(unix)]
+    let system = PathBuf::from("/etc");
+    #[cfg(not(unix))]
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
     for (path, problem) in [
         (inside, FolderProblem::InsideEngine),
-        (PathBuf::from("/"), FolderProblem::System),
-        (PathBuf::from("/etc"), FolderProblem::System),
+        (root, FolderProblem::System),
+        (system, FolderProblem::System),
         (PathBuf::from("relative"), FolderProblem::NotAbsolute),
         (s.dir.path().join("missing"), FolderProblem::NotAFolder),
     ] {
@@ -929,16 +935,20 @@ fn folders_the_system_empties_are_refused() {
         Ok(real)
     );
     // This system's own table reads, and its /tmp is never a choice.
-    let system = Volatile::system();
-    assert!(system.contains(Path::new("/tmp/x")));
-    assert!(
-        system
-            .mounts
-            .iter()
-            .any(|(point, _)| point == Path::new("/")),
-        "the mount table was read: {:?}",
-        system.mounts
-    );
+    // Linux only: there is no mount table to read elsewhere.
+    #[cfg(target_os = "linux")]
+    {
+        let system = Volatile::system();
+        assert!(system.contains(Path::new("/tmp/x")));
+        assert!(
+            system
+                .mounts
+                .iter()
+                .any(|(point, _)| point == Path::new("/")),
+            "the mount table was read: {:?}",
+            system.mounts
+        );
+    }
 }
 
 #[cfg(unix)]

@@ -1628,6 +1628,9 @@ fn a_paused_download_cannot_resume_while_the_folder_is_missing() {
     let fx = Fixture::new();
     let id = fx.start(45);
     fx.service.pause(id).unwrap();
+    // The folder goes while the app is closed: a running engine holds
+    // files in it, which Windows will not let a rename move.
+    fx.service.shutdown();
     fx.unmount();
     let fx = fx.restart();
     assert_eq!(fx.stored(id).state, DownloadState::Paused, "not failed");

@@ -72,6 +72,10 @@ pub fn video_area(surface: video::VideoSurface, hole: Hole) -> impl IntoElement 
 /// No video in the window here (`crate::in_window`).
 #[cfg(not(target_os = "linux"))]
 #[must_use]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the Linux one's signature; no value ever reaches it"
+)]
 pub fn video_area(surface: crate::in_window::Surface, _hole: Hole) -> gpui::Div {
     match surface {}
 }

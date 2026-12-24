@@ -374,6 +374,10 @@ fn mini_video(surface: video::VideoSurface) -> impl IntoElement {
 
 /// No video in the window here (`crate::in_window`).
 #[cfg(not(target_os = "linux"))]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the Linux one's signature; no value ever reaches it"
+)]
 fn mini_video(surface: crate::in_window::Surface) -> gpui::Div {
     match surface {}
 }

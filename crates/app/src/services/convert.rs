@@ -108,14 +108,25 @@ pub fn to_remote_id(id: &dom::RemoteId) -> Option<tracker::RemoteId> {
     id.as_str().parse().ok().map(tracker::RemoteId)
 }
 
-/// A timestamp as a system time.
+/// A timestamp as a system time. One the system cannot hold (Windows
+/// keeps 1601 to about 30828; Unix holds every timestamp) is the nearest
+/// of 1601-01-01 and 9999-12-31, which every system can, instead of a
+/// panic: stored and received timestamps are not trusted to be sane.
 #[must_use]
 pub fn to_system_time(t: Timestamp) -> SystemTime {
+    /// 1601-01-01 and 9999-12-31 23:59:59, in seconds from 1970.
+    const EARLIEST: u64 = 11_644_473_600;
+    const LATEST: u64 = 253_402_300_799;
     let millis = t.as_millis();
+    let span = Duration::from_millis(millis.unsigned_abs());
     if millis >= 0 {
-        UNIX_EPOCH + Duration::from_millis(millis.unsigned_abs())
+        UNIX_EPOCH
+            .checked_add(span)
+            .unwrap_or_else(|| UNIX_EPOCH + Duration::from_secs(LATEST))
     } else {
-        UNIX_EPOCH - Duration::from_millis(millis.unsigned_abs())
+        UNIX_EPOCH
+            .checked_sub(span)
+            .unwrap_or_else(|| UNIX_EPOCH - Duration::from_secs(EARLIEST))
     }
 }
 
@@ -133,5 +144,13 @@ mod tests {
         assert_eq!(to_remote_id(&dom::RemoteId::new("abc").unwrap()), None);
         let t = Timestamp::from_millis(-1_500);
         assert_eq!(Timestamp::from_system_time(to_system_time(t)), t);
+    }
+
+    #[test]
+    fn timestamps_past_what_the_system_holds_keep_their_order() {
+        let far = to_system_time(Timestamp::from_millis(i64::MAX / 2));
+        let past = to_system_time(Timestamp::from_millis(i64::MIN / 2));
+        let now = SystemTime::now();
+        assert!(past < UNIX_EPOCH && UNIX_EPOCH < now && now < far);
     }
 }

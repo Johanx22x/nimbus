@@ -48,3 +48,24 @@ pub mod ui;
 #[cfg(test)]
 #[path = "../tests/fixtures/cbz.rs"]
 pub(crate) mod cbz;
+
+/// Absolute paths for tests, spelled for the system they run on.
+#[cfg(test)]
+pub(crate) mod test_paths {
+    use std::path::PathBuf;
+
+    /// `unix`, an absolute Unix path such as `/srv/shows`: itself on
+    /// Unix, on drive `C:` (`C:\srv\shows`) on Windows, so a test means
+    /// the same folder on both.
+    pub(crate) fn abs(unix: &str) -> PathBuf {
+        debug_assert!(unix.starts_with('/'), "{unix:?}");
+        #[cfg(unix)]
+        {
+            PathBuf::from(unix)
+        }
+        #[cfg(not(unix))]
+        {
+            PathBuf::from(format!("C:{}", unix.replace('/', "\\")))
+        }
+    }
+}

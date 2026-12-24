@@ -1513,16 +1513,16 @@ mod tests {
     fn the_engine_lives_in_the_downloads_folder() {
         let library = LibrarySettings {
             folders: Vec::new(),
-            downloads_folder: Some(PathBuf::from("/srv/books")),
-            anime_downloads_folder: Some(PathBuf::from("/srv/shows")),
+            downloads_folder: Some(crate::test_paths::abs("/srv/books")),
+            anime_downloads_folder: Some(crate::test_paths::abs("/srv/shows")),
         };
         assert_eq!(
             library.anime_engine_root(),
-            Some(PathBuf::from("/srv/shows/.engine"))
+            Some(crate::test_paths::abs("/srv/shows/.engine"))
         );
         assert_eq!(
             library.engine_root(),
-            Some(PathBuf::from("/srv/books/.engine"))
+            Some(crate::test_paths::abs("/srv/books/.engine"))
         );
         let relative = LibrarySettings {
             folders: Vec::new(),
@@ -1570,10 +1570,12 @@ mod tests {
         .expect("serialises");
         assert_eq!(read(&text), chosen);
         if let Some(root) = stream_cache_root() {
-            assert!(
-                root.ends_with(format!("{}/stream", product::BINARY)),
-                "{root:?}"
-            );
+            // `~/.cache/<binary>`, or `%LOCALAPPDATA%\<name>\cache`.
+            #[cfg(unix)]
+            let tail = format!("{}/stream", product::BINARY);
+            #[cfg(not(unix))]
+            let tail = format!("{}/cache/stream", product::NAME);
+            assert!(root.ends_with(tail), "{root:?}");
         }
     }
 

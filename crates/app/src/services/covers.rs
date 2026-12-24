@@ -430,9 +430,11 @@ mod tests {
     use super::*;
 
     /// Linux's close-on-exec open flag.
+    #[cfg(target_os = "linux")]
     const O_CLOEXEC: u32 = 0o2_000_000;
 
     /// The open-file flags of the descriptor on `path`, from `/proc`.
+    #[cfg(target_os = "linux")]
     fn fd_flags(path: &Path) -> Option<u32> {
         for fd in std::fs::read_dir("/proc/self/fd").ok()?.flatten() {
             if std::fs::read_link(fd.path()).ok().as_deref() == Some(path) {
@@ -454,9 +456,14 @@ mod tests {
         let first = Covers::open(dir.path(), &["img.example.test"]);
         assert_eq!(first.mode(), CoverMode::Disk);
         assert!(first.fetch.is_some());
-        // The lock is not inherited by programs this process runs.
-        let flags = fd_flags(&dir.path().join("lock")).expect("the lock is open");
-        assert_ne!(flags & O_CLOEXEC, 0, "flags {flags:o}");
+        // The lock is not inherited by programs this process runs. Read
+        // from /proc, so checked on Linux; std's handles are never
+        // inherited on Windows.
+        #[cfg(target_os = "linux")]
+        {
+            let flags = fd_flags(&dir.path().join("lock")).expect("the lock is open");
+            assert_ne!(flags & O_CLOEXEC, 0, "flags {flags:o}");
+        }
         let second = Covers::open(dir.path(), &["img.example.test"]);
         assert_eq!(second.mode(), CoverMode::GeneratedCacheInUse);
         assert!(second.fetch.is_none());
