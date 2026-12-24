@@ -56,6 +56,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unic-langid = "0.9"
 # Internationalised feed hosts to punycode; already in the tree through `sources`.
 url = "2.5.9"
+# The video in the window: the helper's frames on a subsurface (ADR 0035).
+video = { path = "../video" }
 zbus = "5.19"
 # Writes the CBZ that RAR, 7z and tar archives are repacked into (ADR 0028),
 # and the generated test CBZ; already in the tree through `reader`.
@@ -63,6 +65,9 @@ zip = { version = "9.10.0", default-features = false, features = ["deflate-flate
 zeroize = "1"
 
 [dev-dependencies]
+video = { path = "../video", features = ["test-support"] }
+# The helper's audio-delay, read in the in-window test.
+player = { path = "../player", features = ["test-support"] }
 gpui = { version = "=0.3.0", features = ["test-support"] }
 # Property tests of the release grouping and the file selection.
 proptest = "1.12.0"

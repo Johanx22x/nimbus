@@ -73,6 +73,13 @@ pub trait FrameSink: Send {
 
     /// The helper made a new pool: every buffer imported so far is gone.
     fn reset(&mut self) {}
+
+    /// The helper process the frames come from, before its first frame:
+    /// a sink that finds the compositor stalled on one of its buffers
+    /// kills it (S5b's watchdog).
+    fn helper(&mut self, helper: crate::process::HelperKill) {
+        let _ = helper;
+    }
 }
 
 /// Whether every plane of `frame` polls readable now: its GPU work is
@@ -457,6 +464,65 @@ impl FramePresentation {
 impl Drop for FramePresentation {
     fn drop(&mut self) {
         self.send(Fate::NotShown);
+    }
+}
+
+/// Frame releases whose reports a test reads, for sinks' tests.
+#[cfg(feature = "test-support")]
+pub mod testing {
+    use std::sync::Arc;
+    use std::sync::mpsc;
+
+    use frame::Fate;
+    use rustix::event::{EventfdFlags, eventfd};
+
+    use super::{Back, FrameRelease, Released, SinkEvent};
+
+    /// What the sink told the helper about a frame.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Told {
+        /// Its slot back.
+        Released,
+        /// Its fate on screen.
+        Presented(Fate),
+    }
+
+    /// The other end of [`release`].
+    #[derive(Debug)]
+    pub struct Reports(mpsc::Receiver<SinkEvent>);
+
+    impl Reports {
+        /// Everything told so far, in order.
+        #[must_use]
+        pub fn told(&self) -> Vec<Told> {
+            self.0
+                .try_iter()
+                .map(|e| match e {
+                    SinkEvent::Released(_) => Told::Released,
+                    SinkEvent::Presented(_, fate) => Told::Presented(fate),
+                })
+                .collect()
+        }
+    }
+
+    /// A release for slot `slot`, whose reports go to [`Reports`].
+    ///
+    /// # Panics
+    /// When no eventfd can be made.
+    #[must_use]
+    pub fn release(slot: u32, sequence: u64) -> (FrameRelease, Reports) {
+        let (to, from) = mpsc::channel();
+        let wake = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("an eventfd");
+        let back = Back {
+            to,
+            wake: Arc::new(wake),
+        };
+        let frame = Released {
+            serial: 0,
+            slot,
+            sequence,
+        };
+        (FrameRelease::new(frame, back), Reports(from))
     }
 }
 

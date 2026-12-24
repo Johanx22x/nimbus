@@ -1,0 +1,59 @@
+# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "video"
+description = "The video in Teno's window: the player helper's frames on a Wayland subsurface (ADR 0035)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# `VideoSurface::on_screen_dmabuf`, for the app's end-to-end test.
+test-support = []
+
+[dependencies]
+# Wakes GPUI when what the subsurface shows changes. Already in the
+# tree (app, player).
+async-channel = "2.5"
+# The checked frames and the compositor's feedback (ADR 0032).
+frame = { path = "../frame" }
+# The `FrameSink` contract the importer fills, and the kill handle.
+player = { path = "../player" }
+# The window's raw handles. Already in the tree (GPUI).
+raw-window-handle = "0.6"
+# The readiness poll and the device numbers. Already in the tree.
+rustix = { version = "1", default-features = false, features = ["event", "fs", "std", "time"] }
+thiserror = "2.0.21"
+tracing = "0.1"
+# Our connection on GPUI's display (spike S2): the same crates and
+# versions GPUI links, which share one libwayland connection. Already in
+# the tree (GPUI).
+wayland-backend = { version = "0.3.17", features = ["client_system"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client"] }
+
+# The workspace forbids unsafe code. This crate is the second exception
+# (ADR 0035, after ADR 0033's render): `deny` instead of `forbid`, so
+# that src/ffi.rs (and only it) can allow it. The rest repeats the
+# workspace lints, since Cargo cannot inherit them and change one.
+[dev-dependencies]
+# Frame releases whose reports the tests read.
+player = { path = "../player", features = ["test-support"] }
+# Fake sysfs trees and format tables.
+tempfile = "3.27"
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Every unsafe block says why it is sound.
+undocumented_unsafe_blocks = "warn"

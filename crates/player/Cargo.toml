@@ -34,6 +34,12 @@ serde_json = "1"
 thiserror = "2.0.21"
 tracing = "0.1"
 
+[features]
+# For other crates' tests: a frame release whose reports can be read
+# (`testing::release`), and a property read through the helper player
+# (`HelperPlayer::property`).
+test-support = []
+
 [dev-dependencies]
 # Facts for received fds in the frame session's tests.
 frame = { path = "../frame", features = ["testing"] }

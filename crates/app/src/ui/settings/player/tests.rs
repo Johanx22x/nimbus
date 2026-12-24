@@ -243,6 +243,51 @@ fn switches_segments_and_the_menu_save_at_once(cx: &mut TestAppContext) {
     assert!(s.saved().player.hwdec);
 }
 
+#[test]
+fn video_shows_in_the_window_unless_it_is_not_available() {
+    use VideoPlace::{InWindow, Separate};
+    assert_eq!(video_shown(None, true), InWindow);
+    assert_eq!(video_shown(Some(InWindow), true), InWindow);
+    assert_eq!(video_shown(Some(Separate), true), Separate);
+    for saved in [None, Some(InWindow), Some(Separate)] {
+        assert_eq!(video_shown(saved, false), Separate, "{saved:?}");
+    }
+}
+
+#[gpui::test]
+fn where_video_plays_saves_on_the_click(cx: &mut TestAppContext) {
+    let mut s = open(cx, 1280.0);
+    assert!(s.player.read_with(s.cx, |p, _| p.in_window_available()));
+    assert_eq!(s.saved().player.video, None, "not chosen until clicked");
+    s.click("player-video-separate");
+    assert_eq!(s.saved().player.video, Some(VideoPlace::Separate));
+    s.click("player-video-in-window");
+    assert_eq!(s.saved().player.video, Some(VideoPlace::InWindow));
+}
+
+#[gpui::test]
+fn without_the_in_window_player_only_the_separate_window_is_picked(cx: &mut TestAppContext) {
+    let mut s = open(cx, 1280.0);
+    s.player
+        .update(s.cx, |p, cx| p.set_in_window_available(false, cx));
+    assert!(!s.player.read_with(s.cx, |p, _| p.in_window_available()));
+    s.click("player-video-in-window");
+    assert_eq!(
+        s.saved().player.video,
+        None,
+        "in the window cannot be picked"
+    );
+    s.click("player-video-separate");
+    assert_eq!(s.saved().player.video, Some(VideoPlace::Separate));
+    s.click("player-video-in-window");
+    assert_eq!(s.saved().player.video, Some(VideoPlace::Separate));
+    // Available again: it can be picked.
+    s.player
+        .update(s.cx, |p, cx| p.set_in_window_available(true, cx));
+    s.click("player-video-in-window");
+    assert_eq!(s.saved().player.video, Some(VideoPlace::InWindow));
+}
+
 #[gpui::test]
 fn numbers_save_when_valid_and_say_why_when_not(cx: &mut TestAppContext) {
     let mut s = open(cx, 1280.0);
@@ -467,6 +512,8 @@ fn the_page_stays_inside_its_column_from_360_px(cx: &mut TestAppContext) {
         assert!(page.size.width <= px(760.5), "{width}: {page:?}");
         for selector in [
             "player-mpv-change",
+            "player-video-in-window",
+            "player-video-separate",
             "player-sub",
             "player-quality-2160",
             "player-min-seeders",

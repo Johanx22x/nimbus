@@ -175,6 +175,9 @@ pub(super) struct Worker {
     /// Whether the helper is tried; the window player stands in when
     /// it is not.
     helper: HelperState,
+    /// A sink killed a helper ([`crate::process::HelperKill`]): the
+    /// window player stands in for the rest of this player's life.
+    killed_helper: Arc<std::sync::atomic::AtomicBool>,
     /// The load whose decoder was reported.
     decoder_for: Option<LoadId>,
     inbox: Receiver<Inbox>,
@@ -199,6 +202,7 @@ impl Worker {
         Self {
             launch,
             helper: HelperState::Usable,
+            killed_helper: Arc::default(),
             decoder_for: None,
             inbox,
             notices_to,
@@ -263,6 +267,16 @@ impl Worker {
             }
             // Frame notices are read after every item.
             Inbox::Frames | Inbox::Shutdown => {}
+            #[cfg(feature = "test-support")]
+            Inbox::Get(property, reply) => {
+                let value = self.mpv.as_ref().and_then(|m| {
+                    m.process
+                        .client()
+                        .get(property, std::time::Duration::from_secs(2))
+                        .ok()
+                });
+                let _ = reply.send(value);
+            }
         }
     }
 
@@ -403,12 +417,18 @@ impl Worker {
                 .ok()
                 .map(|(p, n)| (Process::Window(p), n))
         };
+        if self.killed_helper.load(Ordering::SeqCst) {
+            self.helper = HelperState::Lost;
+        }
         let due = self.helper_due();
+        let killed = Arc::clone(&self.killed_helper);
         let failed = match &mut self.launch {
             Launch::Window { binary, options } => return window(binary, options),
             Launch::Helper { helper, sink, .. } if due => {
                 match HelperMpv::spawn(helper, access).and_then(|(process, notices, greeted)| {
-                    let frames = frames_thread(greeted, sink(), &self.notices_to)
+                    let mut sink = sink();
+                    sink.helper(process.kill_handle(killed));
+                    let frames = frames_thread(greeted, sink, &self.notices_to)
                         .map_err(SpawnError::Thread)?;
                     Ok((process, notices, frames))
                 }) {

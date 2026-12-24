@@ -278,23 +278,21 @@ pub fn run() -> ExitCode {
         follow_play_settings(&services, cx);
         cx.set_global(crate::services::mpv::MpvProbe::system());
         let options = window_options(Prefs::settings(cx), cx);
-        let opening = cx.open_window(options, |window, cx| {
+        let playback = services.clone();
+        let opening = cx.open_window(options, move |window, cx| {
             window.on_window_should_close(cx, |window, cx| {
                 let geometry = geometry(window.window_bounds());
                 Prefs::record(cx, |s| s.window = Some(geometry));
+                shut_video(cx);
                 true
             });
+            attach_video(window, &playback, cx);
             cx.new(|cx| {
                 follow_scale(&images, window, cx);
                 AppRoot::new(images, services, window, cx)
             })
         });
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+        quit_with_the_window(cx);
 
         cx.spawn(async move |cx| {
             let window = match opening.await {
@@ -360,6 +358,50 @@ fn start_playback(services: &gpui::Entity<Services>, cx: &mut App) {
     .detach();
 }
 
+/// Quits when the last window closes, and drops the video subsurface
+/// first, whichever way the app ends.
+fn quit_with_the_window(cx: &mut App) {
+    cx.on_app_quit(|cx| {
+        shut_video(cx);
+        async {}
+    })
+    .detach();
+    cx.on_window_closed(|cx, _| {
+        if cx.windows().is_empty() {
+            shut_video(cx);
+            cx.quit();
+        }
+    })
+    .detach();
+}
+
+/// Attaches the video subsurface to the main window (ADR 0035), and
+/// makes the player again now that video can play in the window.
+fn attach_video(window: &gpui::Window, services: &gpui::Entity<Services>, cx: &mut App) {
+    let in_window = crate::in_window::InWindow::attach(window);
+    if let Some(in_window) = &in_window {
+        crate::in_window::keep_in_step(&in_window.surface, cx);
+    }
+    cx.set_global(crate::in_window::InWindowGlobal(in_window));
+    if let Some(setup) = player_setup(cx) {
+        services.update(cx, |s, cx| {
+            if s.start_playback(setup) {
+                cx.notify();
+            }
+        });
+    }
+}
+
+/// Drops the video subsurface and its connection before GPUI's own
+/// goes (ADR 0035's safety model). Video then plays in mpv's window.
+fn shut_video(cx: &mut App) {
+    if let Some(global) = cx.try_global::<crate::in_window::InWindowGlobal>()
+        && let Some(in_window) = &global.0
+    {
+        in_window.surface.shutdown();
+    }
+}
+
 /// Where the player runs, as Settings → Player says. Without a run
 /// folder (`$XDG_RUNTIME_DIR`) mpv's control socket has nowhere private
 /// to live, so nothing plays.
@@ -375,6 +417,10 @@ fn player_setup(cx: &App) -> Option<crate::services::PlayerSetup> {
         screenshot_dir,
         hwdec: player.hwdec,
         own_config: player.own_config,
+        video: player.video,
+        in_window: cx
+            .try_global::<crate::in_window::InWindowGlobal>()
+            .and_then(|g| g.0.clone()),
     })
 }
 

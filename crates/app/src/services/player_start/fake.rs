@@ -86,6 +86,8 @@ pub(crate) fn setup(hwdec: bool) -> PlayerSetup {
         screenshot_dir: PathBuf::from("/nonexistent/shots"),
         hwdec,
         own_config: false,
+        video: None,
+        in_window: None,
     }
 }
 

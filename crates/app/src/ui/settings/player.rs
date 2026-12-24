@@ -15,7 +15,11 @@
 //!   shown and with "Check again" while it cannot be used; a new one is
 //!   checked off the UI thread, and saved only when it can be started; a
 //!   refused one is said under the row, and the one before stays;
-//! - the mpv, hardware decoding, its own configuration and the
+//! - "Video" says where video plays: in the window, or mpv's own
+//!   window; while the in-window player is not available
+//!   (`PlayerView::in_window_available`) only the separate window can
+//!   be picked, and is shown picked;
+//! - where video plays, the mpv, hardware decoding, its own configuration and the
 //!   screenshot folder apply without a restart: the services make the
 //!   player again from them once nothing plays;
 //! - without a system file picker, the path is typed instead.
@@ -53,7 +57,9 @@ use crate::{
     },
     settings::{
         PlayKeeps,
-        player::{LangEdit, MAX_MIN_SEEDERS, QUALITIES, addable, edit_langs, mpv_takes_folder},
+        player::{
+            LangEdit, MAX_MIN_SEEDERS, QUALITIES, VideoPlace, addable, edit_langs, mpv_takes_folder,
+        },
     },
     theme::Theme,
     ui::{
@@ -62,7 +68,7 @@ use crate::{
         feeds::tag,
         icons::{Icon, icon},
         input::{FieldEvent, TextField},
-        segmented,
+        segmented, segmented_gated,
         select::{Select, SelectEvent},
     },
 };
@@ -221,6 +227,9 @@ pub struct PlayerView {
     keeps: Entity<Select>,
     /// Set by tests: where files do not last, instead of this system's.
     volatile: Option<Volatile>,
+    /// Whether the in-window player can play here; while it cannot,
+    /// "Video" offers only the separate window.
+    in_window_available: bool,
 }
 
 impl PlayerView {
@@ -306,6 +315,29 @@ impl PlayerView {
             audio_add,
             keeps,
             volatile: None,
+            // Known once the main window is open (`InWindowGlobal`);
+            // without the global, as in tests, it counts as available.
+            in_window_available: cx
+                .try_global::<crate::in_window::InWindowGlobal>()
+                .is_none_or(|g| g.0.is_some()),
+        }
+    }
+
+    /// Whether the in-window player can play here.
+    #[must_use]
+    pub(crate) fn in_window_available(&self) -> bool {
+        self.in_window_available
+    }
+
+    /// Says whether the in-window player can play here.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the window sets it at start; tests change it")
+    )]
+    pub(crate) fn set_in_window_available(&mut self, available: bool, cx: &mut Context<Self>) {
+        if self.in_window_available != available {
+            self.in_window_available = available;
+            cx.notify();
         }
     }
 
@@ -914,6 +946,27 @@ impl PlayerView {
         )
     }
 
+    /// "Video": in the window, or mpv's own window. Not chosen shows in
+    /// the window, unless it is not available here.
+    fn video_row(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        const PLACES: [VideoPlace; 2] = [VideoPlace::InWindow, VideoPlace::Separate];
+        let available = self.in_window_available();
+        let shown = video_shown(Prefs::settings(cx).player.video, available);
+        let options: Vec<(&'static str, SharedString)> =
+            ["player-video-in-window", "player-video-separate"]
+                .iter()
+                .map(|id| (*id, cx.t(id)))
+                .collect();
+        let picked = PLACES.iter().position(|p| *p == shown).unwrap_or(1);
+        let usable = move |ix: usize| available || PLACES.get(ix) != Some(&VideoPlace::InWindow);
+        let control = segmented_gated(&options, picked, usable, cx, move |ix, cx| {
+            if let Some(place) = PLACES.get(ix).copied() {
+                Prefs::update(cx, |s| s.player.video = Some(place));
+            }
+        });
+        row(div().child(cx.t("player-video")), Some(control), cx).into_any_element()
+    }
+
     fn quality_row(cx: &mut Context<Self>) -> gpui::AnyElement {
         let current = Prefs::settings(cx).player.quality;
         let ids: [&'static str; 3] = [
@@ -936,6 +989,18 @@ impl PlayerView {
     }
 }
 
+/// The place "Video" shows picked for the saved `video`: none chosen
+/// is in the window, and while the in-window player is not `available`
+/// it is the separate window, whatever was saved.
+#[must_use]
+pub fn video_shown(video: Option<VideoPlace>, available: bool) -> VideoPlace {
+    match video {
+        _ if !available => VideoPlace::Separate,
+        Some(place) => place,
+        None => VideoPlace::InWindow,
+    }
+}
+
 /// The offered quality nearest `quality`, for one a hand edit saved.
 fn nearest(quality: Resolution) -> usize {
     let h = i32::from(quality.height());
@@ -950,10 +1015,12 @@ impl Render for PlayerView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let player = Prefs::settings(cx).player.clone();
+        let video = self.video_row(cx);
         let mpv = self.mpv_row(cx);
         let screenshots = self.screenshots_row(cx);
         let first = panel(
             vec![
+                video,
                 mpv,
                 Self::switch("player-hwdec", player.hwdec, cx, |p, on| p.hwdec = on),
                 Self::switch("player-own-config", player.own_config, cx, |p, on| {

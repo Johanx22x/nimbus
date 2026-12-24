@@ -27,6 +27,8 @@ pub use contract::{
     MediaError, Player, PlayerError, PlayerEvent, SeekTo, Snapshot, VideoOutput,
 };
 pub use fake::{Call, FAKE_TICK, FakeMedia, FakeOutcome, FakePlayer};
+#[cfg(feature = "test-support")]
+pub use frames::testing;
 pub use frames::{
     FrameNotice, FramePresentation, FrameRelease, FrameSink, SessionEnd, is_readable,
 };
