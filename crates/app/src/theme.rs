@@ -690,6 +690,8 @@ mod tests {
         assert!(w.medium.0 < w.semibold.0 && w.semibold.0 < w.strong.0);
     }
 
+    // The display cut belongs to the Linux preference's first family.
+    #[cfg(not(windows))]
     #[test]
     fn the_display_cut_is_used_only_with_its_family() {
         let both = installed(&["Inter", "Inter Display"]);

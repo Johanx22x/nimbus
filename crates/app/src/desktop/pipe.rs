@@ -210,9 +210,11 @@ pub fn send(name: &str, request: &Request) -> io::Result<()> {
     let mut message = write_request(request)?;
     message.push('\n');
     client.write_all(message.as_bytes())?;
-    let mut answer = String::new();
-    (&mut client).take(16).read_to_string(&mut answer)?;
-    if answer == "ok\n" {
+    // Exactly the answer's length: the instance keeps its end open until
+    // this one closes, so reading to the end would wait out its timeout.
+    let mut answer = [0u8; 3];
+    client.read_exact(&mut answer)?;
+    if &answer == b"ok\n" {
         Ok(())
     } else {
         Err(io::Error::other("the running instance did not confirm"))
@@ -254,6 +256,13 @@ mod tests {
         events.recv_timeout(Duration::from_secs(5)).unwrap()
     }
 
+    fn activated(events: &mpsc::Receiver<InstanceEvent>) {
+        match next(events) {
+            InstanceEvent::Activate { .. } => {}
+            other => panic!("expected Activate, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_second_launch_hands_its_link_to_the_first_and_exits() {
         let config = config("handoff");
@@ -262,7 +271,7 @@ mod tests {
             panic!("the first launch must run");
         };
         assert!(primary.serves_socket());
-        assert!(matches!(next(&events), InstanceEvent::Activate { .. }));
+        activated(&events);
 
         let link = format!("{}://auth?code=x&state=y", product::URI_SCHEME);
         let request = Request {
@@ -289,7 +298,7 @@ mod tests {
             start(&config, Request::default(), &other_sink).unwrap(),
             Startup::HandedOff
         ));
-        assert!(matches!(next(&events), InstanceEvent::Activate { .. }));
+        activated(&events);
 
         // Once the first is gone, a launch runs itself.
         drop(primary);
@@ -308,7 +317,7 @@ mod tests {
         let Ok(Startup::Primary(_primary)) = start(&config, Request::default(), &sink) else {
             panic!("the first launch must run");
         };
-        assert!(matches!(next(&events), InstanceEvent::Activate { .. }));
+        activated(&events);
         for bad in [
             "something-else 1\nopen x\n\n".to_owned(),
             // No empty line: the message never ends.
@@ -325,7 +334,7 @@ mod tests {
         }
         assert!(events.try_recv().is_err(), "nothing delivered");
         send(&name, &Request::default()).unwrap();
-        assert!(matches!(next(&events), InstanceEvent::Activate { .. }));
+        activated(&events);
     }
 
     #[test]
