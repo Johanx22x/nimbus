@@ -220,6 +220,7 @@ dependencies = [
  "player",
  "proptest",
  "reader",
+ "resvg",
  "rusqlite",
  "rustix",
  "serde",

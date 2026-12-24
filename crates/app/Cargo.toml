@@ -71,6 +71,9 @@ player = { path = "../player", features = ["test-support"] }
 gpui = { version = "=0.3.0", features = ["test-support"] }
 # Property tests of the release grouping and the file selection.
 proptest = "1.12.0"
+# Renders the logo SVG to check the checked-in PNG icons against it;
+# already in the tree through GPUI.
+resvg = { version = "0.49", default-features = false }
 tempfile = "3"
 tracker = { path = "../tracker", features = ["test-support"] }
 # The in-memory engine and feed the download service tests run on.

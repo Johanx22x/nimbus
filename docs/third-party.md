@@ -151,6 +151,10 @@ from the package's `icons/` folder into `crates/app/assets/icons/`:
 `LICENSES/ISC.txt` and `LICENSES/MIT.txt`. To add an icon, copy it from the
 same package version and add it to both lists.
 
+The logo (`crates/app/assets/brand/`) and the app icons rendered from it
+(`assets/app-icon/`) are not third-party: they are the project's own
+artwork, under the repository's licence, GPL-3.0-or-later.
+
 ## Test-only libraries
 
 Dev-dependencies: built only for the test suite, never into the app, so
