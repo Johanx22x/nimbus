@@ -462,6 +462,41 @@ fn restart_resumes_and_reports(kind: Kind) {
     assert_eq!(engine.stats().len(), 1);
 }
 
+/// Stopping takes well under a second, seeding torrents and all, so the
+/// app's quit can wait for it; what was seeded comes back complete, with
+/// its upload counted.
+fn a_stop_is_quick_and_keeps_the_counts(kind: Kind) {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("engine");
+    let clock = Arc::new(ManualClock::new());
+    let network = NetworkSettings {
+        seeding: SeedLimits::UNLIMITED,
+        ..offline()
+    };
+    let (engine, metas) =
+        complete_torrents(kind, &root, &network, &clock, &[(51, None), (52, None)]);
+    for meta in &metas {
+        let hash = meta.info_hashes.primary();
+        engine.resume(hash).expect("resume");
+        wait_for(&*engine, hash, SHORT, "seeding", |s| {
+            s.state == TorrentState::Seeding
+        });
+    }
+    clock.advance(2 * HOUR);
+    let started = Instant::now();
+    engine.shutdown();
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(1), "the stop took {took:?}");
+    drop(engine);
+    let hash = metas[0].info_hashes.primary();
+    let engine = reopen_complete(kind, &root, &network, &clock, hash);
+    let stats = wait_for(&*engine, hash, SHORT, "back complete", |s| {
+        s.is_finished() && s.state != TorrentState::Checking
+    });
+    assert!(stats.seeding_time >= HOUR, "{stats:?}");
+    engine.shutdown();
+}
+
 /// A symlink where a torrent's folder goes is refused, and deleting it
 /// removes the link, never what it points to.
 fn symlinked_folder_is_not_followed(kind: Kind) {
@@ -1626,6 +1661,7 @@ contract!(
     unsafe_roots_are_refused,
     seeding_ends_by_time_and_survives_restarts,
     seeding_overrides_and_stop,
+    a_stop_is_quick_and_keeps_the_counts,
     rate_limits_are_checked_and_apply_live,
     huge_saved_counts_saturate,
     a_finish_saved_late_is_still_final,
