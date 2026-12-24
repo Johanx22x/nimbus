@@ -2194,6 +2194,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "frame"
+version = "0.0.0"
+dependencies = [
+ "frame",
+ "proptest",
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
 name = "freetype-sys"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
