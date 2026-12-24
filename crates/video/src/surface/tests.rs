@@ -197,8 +197,7 @@ fn a_feedback_event_is_a_frames_fate_in_monotonic_nanoseconds() {
     assert_eq!(
         fate(&presented),
         Some(Fate::Presented {
-            time_ns: ((1u64 << 32) + 2) * 1_000_000_000 + 345,
-            refresh_ns: 16_666_667,
+            time_ns: ((1u64 << 32) + 2) * 1_000_000_000 + 345
         })
     );
     assert_eq!(fate(&Event::Discarded), Some(Fate::Discarded));
@@ -225,8 +224,7 @@ fn a_feedback_time_that_is_not_one_is_unusable() {
     assert_eq!(
         fate(&at(0, 1, 999_999_999)),
         Some(Fate::Presented {
-            time_ns: 1_999_999_999,
-            refresh_ns: 0
+            time_ns: 1_999_999_999
         })
     );
 }
@@ -264,18 +262,12 @@ mod reports {
         let report = show_report(&mut m, 0, true).expect("the report is taken");
         assert!(show_report(&mut m, 0, true).is_none(), "once");
         let feedback = Report(Mutex::new(Some(report)));
-        let presented = Fate::Presented {
-            time_ns: 42,
-            refresh_ns: 6_250_000,
-        };
+        let presented = Fate::Presented { time_ns: 42 };
         deliver(&feedback, presented);
         deliver(&feedback, Fate::Discarded);
         assert_eq!(
             reports.told(),
-            vec![Told::Presented(frame::Fate::Presented {
-                time_ns: 42,
-                refresh_ns: 6_250_000
-            })],
+            vec![Told::Presented(frame::Fate::Presented { time_ns: 42 })],
             "one fate, the first"
         );
         // Released later: only the slot goes back.

@@ -921,10 +921,9 @@ struct Report(Mutex<Option<FramePresentation>>);
 /// What a frame's `wp_presentation_feedback` says, for the helper.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fate {
-    /// On screen at this `CLOCK_MONOTONIC` time, in ns, at this refresh.
+    /// On screen at this `CLOCK_MONOTONIC` time, in ns.
     Presented {
         time_ns: u64,
-        refresh_ns: u32,
     },
     Discarded,
     /// A time that is not one (nanoseconds past a second, or past what
@@ -939,7 +938,6 @@ fn fate(event: &wp_presentation_feedback::Event) -> Option<Fate> {
             tv_sec_hi,
             tv_sec_lo,
             tv_nsec,
-            refresh,
             ..
         } => {
             let secs = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
@@ -949,10 +947,7 @@ fn fate(event: &wp_presentation_feedback::Event) -> Option<Fate> {
                         .checked_add(u64::from(tv_nsec))
                 })
                 .flatten();
-            Some(time_ns.map_or(Fate::Unusable, |time_ns| Fate::Presented {
-                time_ns,
-                refresh_ns: refresh,
-            }))
+            Some(time_ns.map_or(Fate::Unusable, |time_ns| Fate::Presented { time_ns }))
         }
         wp_presentation_feedback::Event::Discarded => Some(Fate::Discarded),
         _ => None,
@@ -970,10 +965,7 @@ fn deliver(report: &Report, fate: Fate) {
         return;
     };
     match fate {
-        Fate::Presented {
-            time_ns,
-            refresh_ns,
-        } => presentation.presented(time_ns, refresh_ns),
+        Fate::Presented { time_ns } => presentation.presented(time_ns),
         Fate::Discarded => presentation.discarded(),
         // Dropped: not shown.
         Fate::Unusable => drop(presentation),
