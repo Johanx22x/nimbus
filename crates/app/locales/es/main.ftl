@@ -1087,6 +1087,21 @@ find-feed-found = { $count ->
     [one] 1 elemento
    *[other] { $count } elementos
 }
+find-feed-left-out = { $count } filtrados
+find-feed-left-out-capped = { $count }+ filtrados
+find-feed-left-query = { $count ->
+    [one] 1 sin todas las palabras de la búsqueda
+   *[other] { $count } sin todas las palabras de la búsqueda
+}
+find-feed-left-links = { $count ->
+    [one] 1 descartado por las reglas de enlaces
+   *[other] { $count } descartados por las reglas de enlaces
+}
+find-feed-left-unreadable = { $count ->
+    [one] 1 sin título ni enlace
+   *[other] { $count } sin título ni enlace
+}
+find-feed-left-capped = Se alcanzó el límite de elementos: el resto no se leyó
 find-key-locked = El llavero está bloqueado, así que no se pudo leer la clave de esta fuente.
 find-show-weak = { $count ->
     [one] Mostrar 1 coincidencia débil

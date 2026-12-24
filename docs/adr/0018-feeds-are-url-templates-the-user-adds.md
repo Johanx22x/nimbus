@@ -143,3 +143,13 @@ ADR 0017; this ADR is about what a feed is.
   left with no known media is reported like any other failed check.
   Searches use only the enabled feeds whose media includes the work's
   kind (`FeedsService::searchable`).
+- 2026-12-23: the client-side filter of a template without `{query}`
+  compares words as the title matcher spells them
+  (`parser::matching::romanise`: case, width, accents and punctuation
+  folded, long vowels read as one), and a hyphen inside a word both
+  splits it and is dropped, so `Kyo-hen` meets `Kyouhen`. The plain
+  lowercase word match left such items out. `sources` now depends on
+  `parser` for it; copying the folding into `sources` was rejected, as
+  two spellings of one rule would drift. Find episodes shows, per feed,
+  what an answer left out (query words, link rules, items with no title
+  or link, the item cap) as a badge with the reasons in its tooltip.

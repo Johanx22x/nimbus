@@ -1143,3 +1143,94 @@ fn seeders_are_coloured_by_health(cx: &mut TestAppContext) {
         assert!(text.ends_with("Anime Feed"));
     });
 }
+
+#[gpui::test]
+fn an_unnumbered_season_pack_shows_as_a_batch_of_the_season(cx: &mut TestAppContext) {
+    globals(cx, "en");
+    let feeds = Feeds::new();
+    anime_feed(
+        &feeds,
+        &[
+            ("[Example Subs] Example Anime (BD 1080p)", 41),
+            ("[Example Subs] Example Anime - 05 [1080p]", 2),
+        ],
+    );
+    let mut b = backend(&feeds, None, Arc::default());
+    b.chain = Some(Arc::new(|_| Some(fake_chain(&[(1, Some(26), true)]))));
+    let mut p = open_with(request(SEASON_1), b, 1280.0, cx);
+    let groups = p.groups();
+    let shown: Vec<String> = p.view.update(p.cx, |v, cx| {
+        groups
+            .iter()
+            .map(|g| group_text(g, &v.on, cx).to_string())
+            .collect()
+    });
+    assert_eq!(shown, ["Season 1 · Episodes 1–26", "Episode 5"]);
+    assert!(p.drawn("find-ep-batch-0") && !p.drawn("find-ep-batch-1"));
+    assert!(!p.drawn("find-ep-weak"), "no weak match left");
+}
+
+#[gpui::test]
+fn a_feed_chip_counts_what_its_answer_left_out(cx: &mut TestAppContext) {
+    let feeds = Feeds::new();
+    let (_, fake) = feeds.add_for("Anime Feed", PLAIN, &[FeedMedia::Anime]);
+    fake.put([
+        release("x", "[Example Subs] Example Anime - 03 [1080p]", 1),
+        release("x", "[Example Subs] Other Sample - 03 [1080p]", 2),
+    ]);
+    let mut dropped = sources::link::DropCounts::default();
+    dropped.add(sources::link::DropReason::NoLink);
+    dropped.add(sources::link::DropReason::NoLink);
+    fake.set_dropped(dropped);
+    let (_, clean) = feeds.add_for("Clean Feed", PLAIN, &[FeedMedia::Anime]);
+    clean.put([release("x", "[Example Subs] Example Anime - 04 [1080p]", 3)]);
+    let mut p = open(&feeds, SEASON_1, cx);
+    assert!(p.drawn("find-feed-left-out-0"));
+    assert!(!p.drawn("find-feed-left-out-1"), "nothing left out");
+    let left = p
+        .view
+        .read_with(p.cx, |v, _| v.results().feeds.as_ref().unwrap()[0].left_out);
+    assert_eq!(
+        left,
+        LeftOut {
+            query: 1,
+            links: 2,
+            unreadable: 0,
+            capped: false
+        }
+    );
+    let (short, why) = p.cx.update(|_, cx| left_out_text(left, cx));
+    assert_eq!(short.as_ref(), "3 filtered");
+    assert_eq!(
+        why.as_ref(),
+        "1 without every query word · 2 dropped by the link rules"
+    );
+    let capped = LeftOut {
+        unreadable: 1,
+        capped: true,
+        ..LeftOut::default()
+    };
+    let (short, why) = p.cx.update(|_, cx| left_out_text(capped, cx));
+    assert_eq!(short.as_ref(), "1+ filtered");
+    assert_eq!(
+        why.as_ref(),
+        "1 with no title or link · Item cap reached: the rest was not read"
+    );
+}
+
+#[gpui::test]
+fn what_a_feed_left_out_reads_in_spanish(cx: &mut TestAppContext) {
+    globals(cx, "es");
+    let left = LeftOut {
+        query: 2,
+        links: 1,
+        unreadable: 0,
+        capped: false,
+    };
+    let (short, why) = cx.update(|cx| left_out_text(left, cx));
+    assert_eq!(short.as_ref(), "3 filtrados");
+    assert_eq!(
+        why.as_ref(),
+        "2 sin todas las palabras de la búsqueda · 1 descartado por las reglas de enlaces"
+    );
+}

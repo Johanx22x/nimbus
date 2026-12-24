@@ -7077,6 +7077,7 @@ version = "0.0.0"
 dependencies = [
  "domain",
  "jiff 0.2.46",
+ "parser",
  "proptest",
  "quick-xml 0.42.0",
  "rustls",
