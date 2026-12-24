@@ -219,7 +219,7 @@ impl BufferPool {
             buffer: self.view(slot)?,
             fence,
             sequence,
-            target_time_us: info.and_then(|i| i.target_time_us),
+            target_time_ns: info.and_then(|i| i.target_time_ns),
             redraw: info.is_some_and(|i| i.redraw),
         })
     }
