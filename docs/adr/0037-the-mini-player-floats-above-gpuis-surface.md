@@ -110,10 +110,11 @@ more frame is asked for, once, in case it was the last.
 Rejected: hiding the video while any overlay at all is open, whatever
 its place, which blanks the box for a tooltip across the window; and
 reading GPUI's own deferred and tooltip lists, which it does not
-expose. Not covered: the menus of selects inside a cached page, which
-are not marked, so they flicker on no reused frame; the box sits in the
-column's corner, away from them, and a page's select that reaches it is
-drawn under the video until it is marked.
+expose. Not covered: the menus of selects inside a cached page. Their
+mark would be gone on every frame that reuses the page, and the video
+would flicker, so they are not marked. The box sits in the column's
+corner, away from them; a page's menu that reaches it is drawn under the
+video.
 
 
 - ADR 0035's "placed below it" now holds in the full view only, and its
