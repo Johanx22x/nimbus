@@ -386,25 +386,139 @@ fn the_thread_speaks_the_protocol_over_a_socket_and_hands_back_what_it_drops() {
 }
 
 #[test]
-fn a_release_goes_to_the_session_thread_once_whether_called_or_dropped() {
-    let (to, releases) = mpsc::channel();
-    let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap());
-    let release = |slot| FrameRelease {
-        frame: Released {
+fn a_frames_fate_is_reported_once_and_only_in_its_pool() {
+    let mut d = running();
+    let _ = d.receive(ToTeno::FrameReady(frame(0, 1, 64)), dmabuf(0), now());
+    let shown = Fate::Presented { time_ns: 7 };
+    let f = Released {
+        serial: 1,
+        slot: 0,
+        sequence: 1,
+    };
+    assert!(matches!(
+        d.presented::<()>(f, shown).as_slice(),
+        [Step::Send(ToHelper::FramePresented {
             serial: 1,
-            slot,
-            sequence: u64::from(slot),
-        },
-        to: to.clone(),
-        wake: Arc::clone(&wake),
-        done: false,
+            slot: 0,
+            sequence: 1,
+            fate: Fate::Presented { time_ns: 7 }
+        })]
+    ));
+    // Once.
+    assert!(d.presented::<()>(f, Fate::NotShown).is_empty());
+    // Not for one never accepted.
+    assert!(
+        d.presented::<()>(Released { sequence: 2, ..f }, shown)
+            .is_empty()
+    );
+    // A frame accepted before a pool reset gets none after it.
+    let _ = d.receive(ToTeno::FrameReady(frame(1, 2, 64)), dmabuf(1), now());
+    let old = Released {
+        serial: 1,
+        slot: 1,
+        sequence: 2,
+    };
+    let next = d.session.as_mut().unwrap().set_size(SIZE);
+    assert!(matches!(next, Some(ToHelper::SetSize { serial: 2, .. })));
+    assert!(matches!(
+        d.receive::<()>(ToTeno::PoolReset { serial: 2 }, vec![], now())
+            .as_slice(),
+        [Step::Reset]
+    ));
+    assert!(d.presented::<()>(old, shown).is_empty());
+    assert!(
+        d.presented::<()>(Released { serial: 2, ..old }, shown)
+            .is_empty()
+    );
+    // Not even when the new pool's frame in that slot has its sequence.
+    let _ = d.receive(ToTeno::FrameReady(frame(1, 2, 64)), dmabuf(1), now());
+    assert!(d.presented::<()>(old, shown).is_empty());
+    assert_eq!(
+        d.presented::<()>(Released { serial: 2, ..old }, shown)
+            .len(),
+        1
+    );
+}
+
+fn back() -> (Back, mpsc::Receiver<SinkEvent>) {
+    let (to, events) = mpsc::channel();
+    let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap());
+    (Back { to, wake }, events)
+}
+
+fn released(slot: u32) -> Released {
+    Released {
+        serial: 1,
+        slot,
+        sequence: u64::from(slot),
+    }
+}
+
+#[test]
+fn a_frame_not_reported_counts_as_not_shown_and_a_report_goes_once() {
+    let (back, events) = back();
+    // Never taken: "not shown", then the release.
+    FrameRelease::new(released(1), back.clone()).release();
+    assert_eq!(
+        events.try_iter().collect::<Vec<_>>(),
+        [
+            SinkEvent::Presented(released(1), Fate::NotShown),
+            SinkEvent::Released(released(1))
+        ]
+    );
+    // Taken: the report is its own, once, and the release says nothing.
+    let mut r = FrameRelease::new(released(2), back.clone());
+    let report = r.presentation().expect("the first time");
+    assert!(r.presentation().is_none(), "once");
+    drop(r);
+    report.presented(5);
+    let shown = Fate::Presented { time_ns: 5 };
+    assert_eq!(
+        events.try_iter().collect::<Vec<_>>(),
+        [
+            SinkEvent::Released(released(2)),
+            SinkEvent::Presented(released(2), shown)
+        ]
+    );
+    // Discarded, or dropped unreported: not shown.
+    let mut r = FrameRelease::new(released(3), back.clone());
+    r.presentation().unwrap().discarded();
+    drop(r.presentation());
+    let mut r4 = FrameRelease::new(released(4), back);
+    drop(r4.presentation());
+    assert_eq!(
+        events.try_iter().collect::<Vec<_>>(),
+        [
+            SinkEvent::Presented(released(3), Fate::Discarded),
+            SinkEvent::Presented(released(4), Fate::NotShown)
+        ]
+    );
+    drop(r);
+    drop(r4);
+}
+
+#[test]
+fn a_release_goes_to_the_session_thread_once_whether_called_or_dropped() {
+    let (back, events) = back();
+    let wake = Arc::clone(&back.wake);
+    let release = |slot| {
+        let mut r = FrameRelease::new(released(slot), back.clone());
+        // The report goes its own way here.
+        std::mem::forget(r.presentation());
+        r
     };
     let first = release(1);
     assert_eq!(first.slot(), 1);
     first.release();
     drop(release(2));
-    let got: Vec<u32> = releases.try_iter().map(|r| r.slot).collect();
-    assert_eq!(got, [1, 2]);
+    let got: Vec<SinkEvent> = events.try_iter().collect();
+    assert_eq!(
+        got,
+        [
+            SinkEvent::Released(released(1)),
+            SinkEvent::Released(released(2))
+        ]
+    );
     // The thread was woken.
     let mut fds = [PollFd::new(&*wake, PollFlags::IN)];
     let zero = rustix::event::Timespec {
@@ -413,7 +527,7 @@ fn a_release_goes_to_the_session_thread_once_whether_called_or_dropped() {
     };
     assert_eq!(poll(&mut fds, Some(&zero)).unwrap(), 1);
     // After the session is gone a release is dropped quietly.
-    drop(releases);
+    drop(events);
     drop(release(3));
 }
 
@@ -526,6 +640,18 @@ fn an_accepted_frame_reaches_the_sink_and_its_release_reaches_the_helper() {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the frame reached the sink");
         assert_eq!((slot, sequence), (3, 9));
+        // Shown: the report reaches the helper.
+        let mut release = release;
+        release.presentation().unwrap().presented(1_000);
+        assert_eq!(
+            helper.recv().unwrap(),
+            ToHelper::FramePresented {
+                serial: 1,
+                slot: 3,
+                sequence: 9,
+                fate: Fate::Presented { time_ns: 1_000 }
+            }
+        );
         // Held: nothing goes back until the sink lets go.
         release.release();
         assert_eq!(

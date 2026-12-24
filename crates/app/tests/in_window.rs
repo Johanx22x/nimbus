@@ -50,14 +50,24 @@
 //! touch "$out/done"
 //! ```
 //!
+//! The seam check runs the same way, with niri at a fractional scale and
+//! a magenta backdrop, and `TENO_TEST_SEAM=1` added to the test's
+//! environment:
+//!
+//! ```text
+//! HC_RUST_LOG=warn run.sh --out "$out" --timeout 300 \
+//!     --scale 1.25 --backdrop ff00ff -- \
+//!     /usr/bin/bash -c 'until [ -e "$HC_OUT/done" ]; do sleep 0.2; done' &
+//! ```
+//!
 //! It refuses to run without `HC_OUT`, or with a `WAYLAND_DISPLAY` that
 //! is not an absolute path inside it, or with an X11 `DISPLAY`.
 //! `TENO_TEST_HELPER` names the helper binary; by default it is the
 //! first `helper` in a folder above the test's, `target/debug/helper`.
 //! `TENO_TEST_HOSTILE_FENCE` names the `hostile-fence` binary, which the
 //! watchdog's test needs. With `TENO_TEST_SEAM`, the captures are also
-//! checked for a seam around the video, for a compositor at a
-//! fractional scale whose backdrop is magenta (`#ff00ff`).
+//! checked for a seam around the video. That needs the harness's
+//! `--scale` and `--backdrop ff00ff` options (on `m4/harness-scale`).
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -379,6 +389,7 @@ fn script(script: &Arc<Script>, clip: &Path, runtime: &Path, ending: Ending) -> 
         format!("{e}: {:?}; events {seen:?}", surface.stats())
     })?;
     redraw(script);
+    av_sync(&surface, &player)?;
     std::thread::sleep(Duration::from_millis(500));
     let first = capture();
     check_size(quadrants(&first)?, expected(script, NARROW), "at first")?;
@@ -454,6 +465,43 @@ fn script(script: &Arc<Script>, clip: &Path, runtime: &Path, ending: Ending) -> 
         if !exit.success() {
             return Err(format!("hostile-fence: {exit}"));
         }
+    }
+    Ok(())
+}
+
+/// The helper hears when each frame was presented, and its A/V sync is
+/// settled: `audio-delay`, read over the helper's IPC, holds still within
+/// 0..=100 ms. It moves only when presentation is later than the helper's
+/// hysteresis (8 ms) allows. This harness cannot say what a display would
+/// do: nested niri stamps a frame when its own swap returns (s5e.md, "The
+/// harness's presentation times"). While niri is idle, as with this
+/// 30 fps clip and a window that draws only when asked, that is within
+/// about 2 ms of the target, so here the delay stays 0. A 60 fps clip on
+/// the 60 Hz output keeps niri busy and would read about 25 ms.
+fn av_sync(surface: &video::VideoSurface, player: &player::HelperPlayer) -> Result<(), String> {
+    let delay = || {
+        let name = player::ipc::OptionName::new("options/audio-delay");
+        match player.property(player::ipc::Property::Option(name), Duration::from_secs(2)) {
+            Some(player::ipc::PropertyValue::Scalar(player::ipc::Scalar::Float(v))) => Some(v),
+            _ => None,
+        }
+    };
+    // Past the helper's first window: 60 presentations over 2 s.
+    wait_for("60 presentations", || surface.stats().presented >= 60)?;
+    std::thread::sleep(Duration::from_millis(2500));
+    let mut values = Vec::new();
+    for _ in 0..12 {
+        let v = delay().ok_or("audio-delay could not be read")?;
+        if values.last() != Some(&v) {
+            values.push(v);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let presented = surface.stats().presented;
+    eprintln!("audio-delay {values:?}, {presented} presented");
+    let settled = values.len() <= 2 && values.iter().all(|v| (0.0..=0.1).contains(v));
+    if !settled {
+        return Err(format!("audio-delay did not settle: {values:?}"));
     }
     Ok(())
 }

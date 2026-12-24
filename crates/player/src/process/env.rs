@@ -118,7 +118,13 @@ const HELPER_ALLOWED: &[&str] = &[
     "VDPAU_DRIVER",
     "VK_DRIVER_FILES",
     "VK_ICD_FILENAMES",
+    // The helper's A/V sync readout (`helper.rs`, S5e): a debug switch
+    // of Teno's own, which only makes the helper print its measurements.
+    DEBUG_AVSYNC,
 ];
+
+/// Turns on the helper's A/V sync readout when it is `1`.
+pub(crate) const DEBUG_AVSYNC: &str = "TENO_DEBUG_AVSYNC";
 
 /// Prefixes no variable the helper gets may have, whatever the lists
 /// say: the session bus, the compositor.

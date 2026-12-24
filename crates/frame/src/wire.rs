@@ -12,7 +12,7 @@
 //! ```text
 //! offset size field
 //!      0    4 magic     b"TNFP"
-//!      4    2 version   1
+//!      4    2 version   2
 //!      6    2 kind      see below; the two directions use disjoint values
 //!      8    4 length    the whole message, header included
 //!     12    4 reserved  0
@@ -28,6 +28,8 @@
 //!                              32 entries[128] { fourcc u32, reserved u32, modifier u64 }
 //!   0x0004 FrameReleased  32   16 slot u32, 20 reserved u32, 24 sequence u64
 //!   0x0005 Shutdown       16   (header only)
+//!   0x0006 FramePresented 48   16 slot u32, 20 fate u32, 24 sequence u64,
+//!                              32 time_ns u64, 40 reserved u32, 44 serial u32
 //! helper -> Teno
 //!   0x0101 Hello          24   16 version u16, 18 reserved u16, 20 pool_slots u32
 //!   0x0102 FrameReady    104   16 slot, 20 width, 24 height, 28 fourcc (u32 each),
@@ -47,15 +49,20 @@
 //! [`validate`](mod@crate::validate)'s job.
 //!
 //! **Versions.** Both hellos keep this layout in every future version,
-//! so peers of different versions can always read each other's hello.
+//! so peers of different versions can always read each other's hello:
+//! a hello parses whatever version its header says, and the peer that
+//! reads it judges the versions in its body. Any other message of
+//! another version is [`ParseError::UnsupportedVersion`].
 //! Teno says which versions it speaks; the helper answers with the one
 //! it picked ([`choose_version`]), and both use it from then on. Only
-//! version 1 exists.
+//! version 2 exists: it added [`ToHelper::FramePresented`] and gave
+//! [`FrameReady::pts_ns`] a value (spike S5e). Version 1 is not spoken:
+//! Teno and the helper are built from one tree.
 
 /// Magic bytes at the start of every message.
 pub const MAGIC: [u8; 4] = *b"TNFP";
 /// The protocol version this crate speaks, and the only one it parses.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 /// Size of the common header.
 pub const HEADER_LEN: usize = 16;
 /// Most planes any DRM format has, and smithay's `MAX_PLANES`.
@@ -76,6 +83,7 @@ const FORMAT_ENTRY_LEN: usize = 16;
 const FORMATS_LEN: usize = 32 + MAX_FORMATS * FORMAT_ENTRY_LEN;
 const FRAME_RELEASED_LEN: usize = 32;
 const SHUTDOWN_LEN: usize = HEADER_LEN;
+const FRAME_PRESENTED_LEN: usize = 48;
 const FRAME_READY_LEN: usize = 104;
 const POOL_RESET_LEN: usize = 24;
 const ERROR_LEN: usize = 24;
@@ -86,6 +94,7 @@ mod kind {
     pub const FORMATS: u16 = 0x0003;
     pub const FRAME_RELEASED: u16 = 0x0004;
     pub const SHUTDOWN: u16 = 0x0005;
+    pub const FRAME_PRESENTED: u16 = 0x0006;
     pub const TENO_HELLO: u16 = 0x0101;
     pub const FRAME_READY: u16 = 0x0102;
     pub const POOL_RESET: u16 = 0x0103;
@@ -200,6 +209,50 @@ pub enum ToHelper {
     },
     /// Stop: release everything and exit.
     Shutdown,
+    /// What became of a frame on screen: one per frame Teno accepted,
+    /// once known. The helper uses it for A/V sync (spike S5e); a frame
+    /// of an older pool is ignored there.
+    FramePresented {
+        /// The size serial of the frame's pool, from its
+        /// [`ToTeno::PoolReset`].
+        serial: u32,
+        /// The pool slot.
+        slot: u32,
+        /// The frame's [`FrameReady::sequence`].
+        sequence: u64,
+        /// Its fate.
+        fate: Fate,
+    },
+}
+
+/// What became of a frame Teno accepted ([`ToHelper::FramePresented`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    /// The compositor showed it (`wp_presentation_feedback.presented`).
+    Presented {
+        /// When it was shown, in nanoseconds on `CLOCK_MONOTONIC`.
+        ///
+        /// The refresh period is not sent: nothing in the helper uses it
+        /// yet (display-sync modes would), and the less Teno tells it
+        /// about the output the better.
+        time_ns: u64,
+    },
+    /// The compositor dropped it (`discarded`): another commit replaced
+    /// it before it was shown.
+    Discarded,
+    /// Teno never committed it (stale, not ready, unmapped), or never
+    /// learnt its fate.
+    NotShown,
+}
+
+impl Fate {
+    fn code(self) -> u32 {
+        match self {
+            Fate::Presented { .. } => 1,
+            Fate::Discarded => 2,
+            Fate::NotShown => 3,
+        }
+    }
 }
 
 /// Why the helper reports an error.
@@ -333,6 +386,8 @@ pub enum ParseError {
     FormatCount(u32),
     /// An error code this version does not define.
     UnknownErrorCode(u32),
+    /// A frame fate this version does not define.
+    UnknownFate(u32),
 }
 
 impl std::fmt::Display for ParseError {
@@ -347,7 +402,8 @@ impl std::error::Error for ParseError {}
 /// sides know, or `None` if there is none (the helper then exits).
 #[must_use]
 pub fn choose_version(min_version: u16, max_version: u16) -> Option<u16> {
-    (min_version.max(1)..=max_version.min(VERSION)).next_back()
+    // VERSION is the only one spoken (see the module docs).
+    (min_version.max(VERSION)..=max_version.min(VERSION)).next_back()
 }
 
 struct Writer(Vec<u8>);
@@ -431,8 +487,11 @@ impl Reader<'_> {
 /// Checks the header and the size, and returns the kind and a reader at
 /// the start of the body. `size_of` gives a kind's size, `None` for a
 /// kind the direction does not have.
+/// `hello` is the direction's hello kind, whose layout every version
+/// keeps: it parses whatever its version.
 fn header(
     bytes: &[u8],
+    hello: u16,
     size_of: fn(u16) -> Option<usize>,
 ) -> Result<(u16, Reader<'_>), ParseError> {
     if bytes.len() < HEADER_LEN {
@@ -443,10 +502,10 @@ fn header(
         return Err(ParseError::BadMagic);
     }
     let version = r.u16();
-    if version != VERSION {
+    let kind = r.u16();
+    if version != VERSION && kind != hello {
         return Err(ParseError::UnsupportedVersion(version));
     }
-    let kind = r.u16();
     let expected = size_of(kind).ok_or(ParseError::UnknownKind(kind))?;
     let length = r.u32();
     if usize::try_from(length) != Ok(expected) {
@@ -507,6 +566,24 @@ impl ToHelper {
                 w.finish()
             }
             ToHelper::Shutdown => Writer::new(kind::SHUTDOWN, SHUTDOWN_LEN).finish(),
+            ToHelper::FramePresented {
+                serial,
+                slot,
+                sequence,
+                fate,
+            } => {
+                let mut w = Writer::new(kind::FRAME_PRESENTED, FRAME_PRESENTED_LEN);
+                w.u32(*slot);
+                w.u32(fate.code());
+                w.u64(*sequence);
+                w.u64(match *fate {
+                    Fate::Presented { time_ns } => time_ns,
+                    Fate::Discarded | Fate::NotShown => 0,
+                });
+                w.zeros(4);
+                w.u32(*serial);
+                w.finish()
+            }
         }
     }
 
@@ -517,12 +594,13 @@ impl ToHelper {
     /// A [`ParseError`] for anything that is not a well-formed message
     /// of this version going to the helper.
     pub fn parse(bytes: &[u8]) -> Result<ToHelper, ParseError> {
-        let (kind, mut r) = header(bytes, |k| match k {
+        let (kind, mut r) = header(bytes, kind::HELPER_HELLO, |k| match k {
             kind::HELPER_HELLO => Some(HELLO_LEN),
             kind::SET_SIZE => Some(SET_SIZE_LEN),
             kind::FORMATS => Some(FORMATS_LEN),
             kind::FRAME_RELEASED => Some(FRAME_RELEASED_LEN),
             kind::SHUTDOWN => Some(SHUTDOWN_LEN),
+            kind::FRAME_PRESENTED => Some(FRAME_PRESENTED_LEN),
             _ => None,
         })?;
         Ok(match kind {
@@ -570,6 +648,31 @@ impl ToHelper {
                 ToHelper::FrameReleased {
                     slot,
                     sequence: r.u64(),
+                }
+            }
+            kind::FRAME_PRESENTED => {
+                let slot = r.u32();
+                let code = r.u32();
+                let sequence = r.u64();
+                let fate = match code {
+                    1 => Fate::Presented { time_ns: r.u64() },
+                    // Only a presented frame has a time.
+                    2 | 3 => {
+                        r.zeros(8)?;
+                        if code == 2 {
+                            Fate::Discarded
+                        } else {
+                            Fate::NotShown
+                        }
+                    }
+                    _ => return Err(ParseError::UnknownFate(code)),
+                };
+                r.zeros(4)?;
+                ToHelper::FramePresented {
+                    serial: r.u32(),
+                    slot,
+                    sequence,
+                    fate,
                 }
             }
             _ => ToHelper::Shutdown,
@@ -635,7 +738,7 @@ impl ToTeno {
     /// A [`ParseError`] for anything that is not a well-formed message
     /// of this version going to Teno.
     pub fn parse(bytes: &[u8]) -> Result<ToTeno, ParseError> {
-        let (kind, mut r) = header(bytes, |k| match k {
+        let (kind, mut r) = header(bytes, kind::TENO_HELLO, |k| match k {
             kind::TENO_HELLO => Some(HELLO_LEN),
             kind::FRAME_READY => Some(FRAME_READY_LEN),
             kind::POOL_RESET => Some(POOL_RESET_LEN),
@@ -769,6 +872,26 @@ mod tests {
                 sequence: 11,
             },
             ToHelper::Shutdown,
+            ToHelper::FramePresented {
+                serial: 0x0a0b_0c0d,
+                slot: 2,
+                sequence: 12,
+                fate: Fate::Presented {
+                    time_ns: 0x0102_0304_0506_0708,
+                },
+            },
+            ToHelper::FramePresented {
+                serial: 1,
+                slot: 1,
+                sequence: 13,
+                fate: Fate::Discarded,
+            },
+            ToHelper::FramePresented {
+                serial: u32::MAX,
+                slot: 0,
+                sequence: 14,
+                fate: Fate::NotShown,
+            },
         ]
     }
 
@@ -789,7 +912,7 @@ mod tests {
 
     #[test]
     fn every_message_round_trips_at_its_size() {
-        let sizes = [24, 32, 2080, 2080, 32, 16];
+        let sizes = [24, 32, 2080, 2080, 32, 16, 48, 48, 48];
         for (m, size) in all_to_helper().into_iter().zip(sizes) {
             let b = m.encode();
             assert_eq!(b.len(), size, "{m:?}");
@@ -818,7 +941,7 @@ mod tests {
         let b = ToTeno::FrameReady(frame()).encode();
         let mut want = Vec::new();
         want.extend_from_slice(b"TNFP");
-        want.extend_from_slice(&[1, 0, 0x02, 0x01, 104, 0, 0, 0, 0, 0, 0, 0]);
+        want.extend_from_slice(&[2, 0, 0x02, 0x01, 104, 0, 0, 0, 0, 0, 0, 0]);
         want.extend_from_slice(&2u32.to_le_bytes());
         want.extend_from_slice(&3840u32.to_le_bytes());
         want.extend_from_slice(&2160u32.to_le_bytes());
@@ -844,7 +967,7 @@ mod tests {
         assert_eq!(
             hello.encode(),
             [
-                b'T', b'N', b'F', b'P', 1, 0, 1, 0, 24, 0, 0, 0, 0, 0, 0, 0, 1, 0, 3, 0, 0, 0, 0, 0
+                b'T', b'N', b'F', b'P', 2, 0, 1, 0, 24, 0, 0, 0, 0, 0, 0, 0, 1, 0, 3, 0, 0, 0, 0, 0
             ]
         );
         let set = ToHelper::SetSize {
@@ -917,6 +1040,38 @@ mod tests {
     }
 
     #[test]
+    fn the_presented_layout_is_the_documented_one() {
+        let presented = ToHelper::FramePresented {
+            serial: 0x0809,
+            slot: 3,
+            sequence: 0x0102,
+            fate: Fate::Presented {
+                time_ns: 0x0a0b_0c0d,
+            },
+        }
+        .encode();
+        assert_eq!(
+            &presented[6..],
+            [
+                6, 0, 48, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0,
+                0x0d, 0x0c, 0x0b, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0, 9, 8, 0, 0
+            ]
+        );
+        for (fate, code) in [(Fate::Discarded, 2), (Fate::NotShown, 3)] {
+            let b = ToHelper::FramePresented {
+                serial: 0x0809,
+                slot: 3,
+                sequence: 0x0102,
+                fate,
+            }
+            .encode();
+            assert_eq!(&b[16..24], [3, 0, 0, 0, code, 0, 0, 0]);
+            assert!(b[32..44].iter().all(|&x| x == 0));
+            assert_eq!(&b[44..], [9, 8, 0, 0]);
+        }
+    }
+
+    #[test]
     fn unused_planes_are_written_as_zero() {
         let mut f = frame();
         f.planes[3] = Plane {
@@ -965,16 +1120,48 @@ mod tests {
     #[test]
     fn unsupported_version() {
         let mut b = frame_bytes();
-        b[4] = 2;
-        assert_eq!(ToTeno::parse(&b), Err(ParseError::UnsupportedVersion(2)));
+        b[4] = 1;
+        assert_eq!(ToTeno::parse(&b), Err(ParseError::UnsupportedVersion(1)));
+        b[4] = 3;
+        assert_eq!(ToTeno::parse(&b), Err(ParseError::UnsupportedVersion(3)));
         b[4] = 0;
         assert_eq!(ToTeno::parse(&b), Err(ParseError::UnsupportedVersion(0)));
         let mut b = ToHelper::Shutdown.encode();
         b[5] = 1;
         assert_eq!(
             ToHelper::parse(&b),
-            Err(ParseError::UnsupportedVersion(0x0101))
+            Err(ParseError::UnsupportedVersion(0x0102))
         );
+    }
+
+    #[test]
+    fn a_hello_of_any_version_parses() {
+        // Peers of other versions read each other's hello, and judge
+        // the versions in its body.
+        for v in [0u16, 1, 3, u16::MAX] {
+            let hello = ToTeno::Hello {
+                version: 1,
+                pool_slots: 2,
+            };
+            let mut b = hello.encode();
+            b[4..6].copy_from_slice(&v.to_le_bytes());
+            assert_eq!(ToTeno::parse(&b), Ok(hello), "{v}");
+            let hello = ToHelper::Hello {
+                min_version: 1,
+                max_version: 3,
+            };
+            let mut b = hello.encode();
+            b[4..6].copy_from_slice(&v.to_le_bytes());
+            assert_eq!(ToHelper::parse(&b), Ok(hello), "{v}");
+        }
+        // Only its own direction's hello.
+        let mut b = ToTeno::Hello {
+            version: 1,
+            pool_slots: 2,
+        }
+        .encode();
+        b[4] = 1;
+        assert_eq!(ToHelper::parse(&b), Err(ParseError::UnsupportedVersion(1)));
     }
 
     #[test]
@@ -1000,8 +1187,8 @@ mod tests {
         b[6] = 0x00;
         assert_eq!(ToTeno::parse(&b), Err(ParseError::UnknownKind(0x0100)));
         let mut b = ToHelper::Shutdown.encode();
-        b[6] = 0x06;
-        assert_eq!(ToHelper::parse(&b), Err(ParseError::UnknownKind(6)));
+        b[6] = 0x07;
+        assert_eq!(ToHelper::parse(&b), Err(ParseError::UnknownKind(7)));
         b[6] = 0x00;
         assert_eq!(ToHelper::parse(&b), Err(ParseError::UnknownKind(0)));
     }
@@ -1095,6 +1282,37 @@ mod tests {
                 .encode(),
                 (20..24).collect(),
             ),
+            (
+                ToHelper::FramePresented {
+                    serial: 0,
+                    slot: 0,
+                    sequence: 0,
+                    fate: Fate::Presented { time_ns: 0 },
+                }
+                .encode(),
+                (40..44).collect(),
+            ),
+            // Only a presented frame has a time.
+            (
+                ToHelper::FramePresented {
+                    serial: 0,
+                    slot: 0,
+                    sequence: 0,
+                    fate: Fate::Discarded,
+                }
+                .encode(),
+                (32..44).collect(),
+            ),
+            (
+                ToHelper::FramePresented {
+                    serial: 0,
+                    slot: 0,
+                    sequence: 0,
+                    fate: Fate::NotShown,
+                }
+                .encode(),
+                (32..44).collect(),
+            ),
             (ToTeno::PoolReset { serial: 0 }.encode(), (20..24).collect()),
             (
                 ToTeno::Hello {
@@ -1161,6 +1379,21 @@ mod tests {
     }
 
     #[test]
+    fn unknown_fate() {
+        for code in [0u32, 4, u32::MAX] {
+            let mut b = ToHelper::FramePresented {
+                serial: 1,
+                slot: 0,
+                sequence: 1,
+                fate: Fate::NotShown,
+            }
+            .encode();
+            b[20..24].copy_from_slice(&code.to_le_bytes());
+            assert_eq!(ToHelper::parse(&b), Err(ParseError::UnknownFate(code)));
+        }
+    }
+
+    #[test]
     fn plane_count() {
         for n in [0, 5, u32::MAX] {
             let mut f = frame();
@@ -1207,11 +1440,13 @@ mod tests {
 
     #[test]
     fn version_choice() {
-        assert_eq!(choose_version(1, 1), Some(1));
-        assert_eq!(choose_version(1, 9), Some(1));
-        assert_eq!(choose_version(2, 9), None);
+        assert_eq!(choose_version(2, 2), Some(2));
+        assert_eq!(choose_version(1, 9), Some(2));
+        assert_eq!(choose_version(0, 5), Some(2));
+        // Version 1 is no longer spoken.
+        assert_eq!(choose_version(1, 1), None);
+        assert_eq!(choose_version(3, 9), None);
         assert_eq!(choose_version(0, 0), None);
-        assert_eq!(choose_version(0, 5), Some(1));
     }
 
     #[test]

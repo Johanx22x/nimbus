@@ -107,9 +107,9 @@ These were set before the options were compared.
     subsurface alive, are passed on untouched. The hook never waits for
     long: up to 500 ms for the event thread and the state's lock.
     - Residual risk: if the panic happens while GPUI's thread holds the
-      state's lock, the objects cannot be dropped there. The event
-      thread stops once the unwinding frees the lock, which leaves a
-      short race with GPUI's disconnect.
+      Wayland lock (inside a request), or while the event thread waits
+      for the state's lock that GPUI's thread holds, the objects cannot
+      be dropped there. That leaves a short race with GPUI's disconnect.
     - Rejected: `catch_unwind` around GPUI's run loop. GPUI does not
       return to us, and a panic there would still unwind GPUI's own
       frames first.
@@ -135,6 +135,22 @@ These were set before the options were compared.
   - Rejected: attaching the last buffer again on the way back. The
     unmapping commit's release can arrive after that attach, which
     would hand back a buffer that is on screen.
+- **Presentation reports** (spike S5e, frame protocol v2). Each commit
+  that shows a new frame asks for `wp_presentation_feedback` on our
+  subsurface, carrying that frame's `FramePresentation`. The handler takes
+  it without the state's lock: `presented` with the time, `discarded`, or
+  not shown when it is dropped (a frame never committed, an impossible
+  time, a feedback destroyed with the connection). Re-commits of the
+  same buffer ask for nothing. When `wp_presentation`'s clock is not
+  `CLOCK_MONOTONIC`, no report is taken and every frame counts as not
+  shown: the helper's A/V sync then stays off rather than going wrong.
+- **Locks.** The state's lock is never held across a Wayland request. The
+  requests are worked out under it as owned operations (plane fds copied,
+  reports taken), the Wayland objects' own lock is taken, and only then is
+  the state's lock let go. So batches still reach the compositor in the
+  order the machine made them. The order is always state, then Wayland.
+  The event thread dispatches with neither held, and the panic hook needs
+  only the Wayland lock to drop the objects.
 - **The watchdog.** GPUI's drawing asks for presentation feedback on its
   next commit. The helper is killed when that frame has gone unpresented
   for 1 s **and** a buffer on screen is not readable.

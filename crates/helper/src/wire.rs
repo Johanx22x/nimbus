@@ -5,7 +5,7 @@
 //! one module that changes when the protocol does (`session.rs` does not
 //! know the wire).
 
-use frame::{ErrorCode, FrameReady, Plane, Size, ToHelper, ToTeno};
+use frame::{ErrorCode, Fate, FrameReady, Plane, Size, ToHelper, ToTeno};
 use render::BufferLayout;
 
 use crate::session::{Failure, Incoming, Outgoing};
@@ -37,6 +37,21 @@ pub fn incoming(message: ToHelper) -> Incoming {
             sequence: Some(sequence),
         },
         ToHelper::Shutdown => Incoming::Shutdown,
+        // The slot is Teno's business; the A/V sync needs the frame, its
+        // pool and when it was shown.
+        ToHelper::FramePresented {
+            serial,
+            sequence,
+            fate,
+            ..
+        } => Incoming::Presented {
+            serial,
+            sequence,
+            time_ns: match fate {
+                Fate::Presented { time_ns } => Some(time_ns),
+                Fate::Discarded | Fate::NotShown => None,
+            },
+        },
     }
 }
 
@@ -65,13 +80,18 @@ pub fn outgoing(message: &Outgoing) -> ToTeno {
 }
 
 /// The frame message for frame `sequence` in the buffer of `slot` with
-/// `layout`. The render thread knows no presentation time without asking
-/// the core (which it must never wait on), so both times are 0: "as soon
-/// as possible" (pacing is S5e's).
+/// `layout`, to be shown at `pts_ns` (mpv's target time on
+/// `CLOCK_MONOTONIC`, 0 if none). The duration stays 0, unknown: the
+/// render API gives the target time only.
 ///
 /// # Errors
 /// A layout with no planes or more than the protocol carries.
-pub fn frame_ready(slot: u8, sequence: u64, layout: &BufferLayout) -> Result<ToTeno, &'static str> {
+pub fn frame_ready(
+    slot: u8,
+    sequence: u64,
+    pts_ns: u64,
+    layout: &BufferLayout,
+) -> Result<ToTeno, &'static str> {
     let n_planes = layout.planes.len();
     if !(1..=frame::wire::MAX_PLANES).contains(&n_planes) {
         return Err("a buffer of one to four planes");
@@ -96,7 +116,7 @@ pub fn frame_ready(slot: u8, sequence: u64, layout: &BufferLayout) -> Result<ToT
         modifier: layout.modifier.0,
         n_planes: u32::try_from(n_planes).unwrap_or(0),
         planes,
-        pts_ns: 0,
+        pts_ns,
         duration_ns: 0,
         sequence,
     }))
@@ -151,6 +171,45 @@ mod tests {
                 },
             ),
             (ToHelper::Shutdown, Incoming::Shutdown),
+            (
+                ToHelper::FramePresented {
+                    serial: 8,
+                    slot: 1,
+                    sequence: 4,
+                    fate: Fate::Presented { time_ns: 5 },
+                },
+                Incoming::Presented {
+                    serial: 8,
+                    sequence: 4,
+                    time_ns: Some(5),
+                },
+            ),
+            (
+                ToHelper::FramePresented {
+                    serial: 8,
+                    slot: 1,
+                    sequence: 4,
+                    fate: Fate::Discarded,
+                },
+                Incoming::Presented {
+                    serial: 8,
+                    sequence: 4,
+                    time_ns: None,
+                },
+            ),
+            (
+                ToHelper::FramePresented {
+                    serial: 8,
+                    slot: 1,
+                    sequence: 4,
+                    fate: Fate::NotShown,
+                },
+                Incoming::Presented {
+                    serial: 8,
+                    sequence: 4,
+                    time_ns: None,
+                },
+            ),
         ];
         for (wire, session) in cases {
             assert_eq!(incoming(wire), session);
@@ -228,7 +287,7 @@ mod tests {
                 stride: 7680,
             }],
         };
-        let ToTeno::FrameReady(f) = frame_ready(2, 11, &layout).unwrap() else {
+        let ToTeno::FrameReady(f) = frame_ready(2, 11, 0x0102_0304, &layout).unwrap() else {
             panic!("not a frame");
         };
         assert_eq!(f.slot, 2);
@@ -237,15 +296,16 @@ mod tests {
         assert_eq!(f.modifier, 0x0300_0000_00e0_8014);
         assert_eq!(f.n_planes, 1);
         assert_eq!(f.sequence, 11);
+        assert_eq!((f.pts_ns, f.duration_ns), (0x0102_0304, 0));
         assert_eq!((f.planes[0].offset, f.planes[0].stride), (16, 7680));
         assert_eq!((f.planes[1].offset, f.planes[1].stride), (0, 0));
         let wire = ToTeno::FrameReady(f);
         assert_eq!(ToTeno::parse(&wire.encode()).unwrap(), wire);
         let mut none = layout.clone();
         none.planes.clear();
-        assert!(frame_ready(0, 1, &none).is_err());
+        assert!(frame_ready(0, 1, 0, &none).is_err());
         let mut five = layout;
         five.planes = vec![five.planes[0]; 5];
-        assert!(frame_ready(0, 1, &five).is_err());
+        assert!(frame_ready(0, 1, 0, &five).is_err());
     }
 }

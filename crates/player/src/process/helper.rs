@@ -25,9 +25,17 @@
 //!   the descriptors `std` hands a child without `unsafe` code.
 //! - **No protocol here**: the sockets are handed to the caller as they
 //!   are (`HelperMpv` speaks both).
+//! - **Standard error** goes nowhere, unless `TENO_DEBUG_AVSYNC=1` is in
+//!   Teno's environment: the helper then gets that variable and prints
+//!   its A/V sync readout (S5e), and Teno reads its standard error into
+//!   its own log, at `info` under the target `player::helper`. The lines
+//!   are the helper's, so they are cut to [`STDERR_LINE`] bytes, control
+//!   characters are replaced, and after [`STDERR_LINES`] lines the rest
+//!   is read and dropped. A pipe, not Teno's own standard error: that
+//!   may be a terminal, and a sandboxed process must not hold one.
 
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, BufRead, BufReader, Read};
 use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::DirBuilderExt;
@@ -175,6 +183,7 @@ impl HelperProcess {
             .then(|| session.pipewire_socket())
             .flatten();
         let environment = environment(&options.environment, &dirs, sound.as_deref());
+        let readout = debug_avsync(&options.environment);
 
         let args = args(&run_dir);
         let (ours, theirs) = UnixStream::pair().map_err(SpawnError::Socket)?;
@@ -198,7 +207,11 @@ impl HelperProcess {
             .current_dir(run_dir.path())
             .stdin(Stdio::from(OwnedFd::from(theirs)))
             .stdout(Stdio::from(their_frames))
-            .stderr(Stdio::null());
+            .stderr(if readout {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
         let spawned = match &mechanism {
             None => {
                 let spawned = command.args(&args).spawn();
@@ -232,8 +245,19 @@ impl HelperProcess {
             }
         };
         let (granted, spawned) = spawned;
-        let (child, holder) = spawned.map_err(SpawnError::Spawn)?;
+        let (mut child, holder) = spawned.map_err(SpawnError::Spawn)?;
         let pid = child.id();
+        if let Some(stderr) = child.stderr.take() {
+            // Ends at the helper's end (EOF); the log loses nothing it
+            // needs if the thread cannot start.
+            let _ = std::thread::Builder::new()
+                .name("helper-stderr".into())
+                .spawn(move || {
+                    forward_stderr(stderr, |line| {
+                        tracing::info!(target: "player::helper", pid, "{line}");
+                    });
+                });
+        }
         let _ = no_core_dumps(pid);
         Ok(Self {
             socket: ours,
@@ -347,6 +371,62 @@ impl Dirs {
 /// The helper's environment: what `env::helper_allowed` passes of
 /// `vars`, then its folders and the sound socket. Nothing that starts
 /// with `DBUS_` or `WAYLAND_`.
+/// Whether `vars` turn on the helper's A/V sync readout.
+pub(crate) fn debug_avsync(vars: &[(OsString, OsString)]) -> bool {
+    vars.iter()
+        .any(|(name, value)| name == env::DEBUG_AVSYNC && value == "1")
+}
+
+/// The longest helper stderr line logged, in bytes; the rest is cut.
+pub(crate) const STDERR_LINE: usize = 512;
+/// Helper stderr lines logged at most; later ones are read and dropped.
+/// A readout line comes every 2 s or more, so this is hours of them.
+pub(crate) const STDERR_LINES: usize = 10_000;
+
+/// Reads the helper's standard error to its end and hands `log` each
+/// line, made safe for a log: cut to [`STDERR_LINE`] bytes, invalid
+/// UTF-8 and control characters replaced, at most [`STDERR_LINES`].
+pub(crate) fn forward_stderr(stderr: impl Read, mut log: impl FnMut(&str)) {
+    let mut reader = BufReader::new(stderr);
+    let mut line = Vec::new();
+    let mut logged = 0;
+    loop {
+        line.clear();
+        // At most a line's worth plus one byte, so a line with no end
+        // cannot grow the buffer.
+        match (&mut reader)
+            .take(STDERR_LINE as u64 + 1)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let ended = line.last() == Some(&b'\n');
+        if !ended {
+            // Too long: drop the rest of it.
+            let mut rest = Vec::new();
+            loop {
+                rest.clear();
+                match (&mut reader).take(4096).read_until(b'\n', &mut rest) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if rest.last() == Some(&b'\n') => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+        if logged == STDERR_LINES {
+            continue;
+        }
+        logged += 1;
+        let text: String = String::from_utf8_lossy(&line[..line.len().min(STDERR_LINE)])
+            .trim_end_matches('\n')
+            .chars()
+            .map(|c| if c.is_control() && c != '\t' { '?' } else { c })
+            .collect();
+        log(&text);
+    }
+}
+
 pub(crate) fn environment(
     vars: &[(OsString, OsString)],
     dirs: &Dirs,

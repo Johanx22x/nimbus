@@ -15,9 +15,11 @@
 //! [`frame::Session`], which holds what the checks need across frames
 //! (held slots, pinned buffers, serials, the reject cap): hello, then
 //! the formats and the size, then frames. Releases go through it too, so
-//! a slot is handed back once, for the frame it holds. One thread per
-//! helper process ([`run`]) carries it out, polling the non-blocking
-//! socket and the sink's releases together.
+//! a slot is handed back once, for the frame it holds. So do the
+//! frames' fates on screen ([`FramePresentation`]), one per frame, which
+//! the helper uses for A/V sync (spike S5e). One thread per helper
+//! process ([`run`]) carries it out, polling the non-blocking socket and
+//! the sink's releases and reports together.
 
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -28,7 +30,7 @@ use frame::channel::{Channel, ChannelError, TenoEnd};
 use frame::session::SessionError;
 use frame::wire::VERSION;
 use frame::{
-    ErrorCode, Feedback, FormatList, FrameReady, ReceivedFd, Session, Size, ToHelper, ToTeno,
+    ErrorCode, Fate, Feedback, FormatList, FrameReady, ReceivedFd, Session, Size, ToHelper, ToTeno,
     ValidatedFrame,
 };
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
@@ -48,6 +50,15 @@ use rustix::io::Errno;
 ///   [`FrameSink::size`]; never a source rectangle.
 /// - **Stale frames**: a frame received before [`FrameSink::reset`] is
 ///   of the old pool; the session drops those before they get here.
+/// - **Presentation**: request `wp_presentation` feedback for every
+///   commit of a frame and report it through the frame's
+///   [`FramePresentation`] ([`FrameRelease::presentation`]): `presented`
+///   with the time on `CLOCK_MONOTONIC` (the clock `wp_presentation`
+///   announces; report nothing for another clock), `discarded`, or
+///   nothing (drop it) for a frame never committed. The
+///   helper's A/V sync depends on it: without reports the picture stays
+///   late by the compositor's latency (s5e.md). Its
+///   [`ValidatedFrame::present_at`] is when the helper wants it shown.
 pub trait FrameSink: Send {
     /// The compositor's dmabuf feedback for the video surface, with the
     /// main device's exporter ([`frame::channel::main_exporter`]).
@@ -283,6 +294,21 @@ impl Driver {
         }
     }
 
+    /// The sink learnt what became of a frame on screen.
+    pub(crate) fn presented<F>(&mut self, frame: Released, fate: Fate) -> Vec<Step<F>> {
+        if self.ended {
+            return Vec::new();
+        }
+        let Some(session) = self.session.as_mut() else {
+            return Vec::new();
+        };
+        session
+            .presented(frame.serial, frame.slot, frame.sequence, fate)
+            .map(Step::Send)
+            .into_iter()
+            .collect()
+    }
+
     /// The sink let go of a frame.
     pub(crate) fn released<F>(&mut self, release: Released) -> Vec<Step<F>> {
         let Some(session) = self.session.as_mut() else {
@@ -306,14 +332,42 @@ pub(crate) struct Released {
     pub(crate) sequence: u64,
 }
 
+/// What the sink tells the session thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SinkEvent {
+    Released(Released),
+    Presented(Released, Fate),
+}
+
+/// The way back to the session thread: a channel and the eventfd that
+/// wakes its poll.
+#[derive(Clone, Debug)]
+pub(crate) struct Back {
+    pub(crate) to: Sender<SinkEvent>,
+    pub(crate) wake: Arc<OwnedFd>,
+}
+
+impl Back {
+    fn send(&self, event: SinkEvent) {
+        // A session that is over takes no more.
+        if self.to.send(event).is_ok() {
+            let _ = rustix::io::write(&*self.wake, &1u64.to_ne_bytes());
+        }
+    }
+}
+
 /// Hands a frame's slot back to the helper, once: by
 /// [`FrameRelease::release`] or when dropped. The session thread sends
 /// the release; one for a frame of an older pool is dropped there.
+///
+/// If the sink never took the frame's [`FramePresentation`], the frame
+/// counts as not shown when it is released.
 pub struct FrameRelease {
     frame: Released,
-    to: Sender<Released>,
-    wake: Arc<OwnedFd>,
+    back: Back,
     done: bool,
+    /// The presentation report is still here, not taken.
+    report: bool,
 }
 
 impl std::fmt::Debug for FrameRelease {
@@ -325,10 +379,29 @@ impl std::fmt::Debug for FrameRelease {
 }
 
 impl FrameRelease {
+    pub(crate) fn new(frame: Released, back: Back) -> Self {
+        Self {
+            frame,
+            back,
+            done: false,
+            report: true,
+        }
+    }
+
     /// The slot it hands back.
     #[must_use]
     pub fn slot(&self) -> u32 {
         self.frame.slot
+    }
+
+    /// The frame's presentation report, the first time: keep it with the
+    /// commit's `wp_presentation_feedback`, which may outlive the buffer.
+    pub fn presentation(&mut self) -> Option<FramePresentation> {
+        std::mem::take(&mut self.report).then(|| FramePresentation {
+            frame: self.frame,
+            back: self.back.clone(),
+            done: false,
+        })
     }
 
     /// Hands the slot back now.
@@ -339,11 +412,117 @@ impl FrameRelease {
     fn send(&mut self) {
         if !self.done {
             self.done = true;
-            // A session that is over takes no more releases.
-            if self.to.send(self.frame).is_ok() {
-                let _ = rustix::io::write(&*self.wake, &1u64.to_ne_bytes());
+            if std::mem::take(&mut self.report) {
+                self.back
+                    .send(SinkEvent::Presented(self.frame, Fate::NotShown));
             }
+            self.back.send(SinkEvent::Released(self.frame));
         }
+    }
+}
+
+/// Tells the helper what became of a frame on screen, once: by
+/// [`FramePresentation::presented`] or [`FramePresentation::discarded`],
+/// or "not shown" when dropped.
+pub struct FramePresentation {
+    frame: Released,
+    back: Back,
+    done: bool,
+}
+
+impl std::fmt::Debug for FramePresentation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FramePresentation")
+            .field("slot", &self.frame.slot)
+            .field("sequence", &self.frame.sequence)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FramePresentation {
+    /// The compositor showed the frame at `time_ns` on
+    /// `CLOCK_MONOTONIC` (`wp_presentation_feedback.presented`). The
+    /// refresh is not asked for: the helper has no use for it yet.
+    pub fn presented(mut self, time_ns: u64) {
+        self.send(Fate::Presented { time_ns });
+    }
+
+    /// The compositor dropped the frame unseen
+    /// (`wp_presentation_feedback.discarded`).
+    pub fn discarded(mut self) {
+        self.send(Fate::Discarded);
+    }
+
+    fn send(&mut self, fate: Fate) {
+        if !self.done {
+            self.done = true;
+            self.back.send(SinkEvent::Presented(self.frame, fate));
+        }
+    }
+}
+
+impl Drop for FramePresentation {
+    fn drop(&mut self) {
+        self.send(Fate::NotShown);
+    }
+}
+
+/// Frame releases whose reports a test reads, for sinks' tests.
+#[cfg(feature = "test-support")]
+pub mod testing {
+    use std::sync::Arc;
+    use std::sync::mpsc;
+
+    use frame::Fate;
+    use rustix::event::{EventfdFlags, eventfd};
+
+    use super::{Back, FrameRelease, Released, SinkEvent};
+
+    /// What the sink told the helper about a frame.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Told {
+        /// Its slot back.
+        Released,
+        /// Its fate on screen.
+        Presented(Fate),
+    }
+
+    /// The other end of [`release`].
+    #[derive(Debug)]
+    pub struct Reports(mpsc::Receiver<SinkEvent>);
+
+    impl Reports {
+        /// Everything told so far, in order.
+        #[must_use]
+        pub fn told(&self) -> Vec<Told> {
+            self.0
+                .try_iter()
+                .map(|e| match e {
+                    SinkEvent::Released(_) => Told::Released,
+                    SinkEvent::Presented(_, fate) => Told::Presented(fate),
+                })
+                .collect()
+        }
+    }
+
+    /// A release for slot `slot`, whose reports go to [`Reports`].
+    ///
+    /// # Panics
+    /// When no eventfd can be made.
+    #[must_use]
+    pub fn release(slot: u32, sequence: u64) -> (FrameRelease, Reports) {
+        let (to, from) = mpsc::channel();
+        let wake = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("an eventfd");
+        let back = Back {
+            to,
+            wake: Arc::new(wake),
+        };
+        let frame = Released {
+            serial: 0,
+            slot,
+            sequence,
+        };
+        (FrameRelease::new(frame, back), Reports(from))
     }
 }
 
@@ -441,7 +620,11 @@ fn serve(
         return;
     };
     let wake = Arc::new(wake);
-    let (to, releases) = mpsc::channel();
+    let (to, events) = mpsc::channel();
+    let back = Back {
+        to,
+        wake: Arc::clone(&wake),
+    };
     let mut steps = driver.receive::<OwnedFd>(hello, Vec::new(), Instant::now());
     loop {
         while !steps.is_empty() {
@@ -453,16 +636,14 @@ fn serve(
                         }
                     }
                     Step::Frame(frame) => {
-                        let release = FrameRelease {
-                            frame: Released {
+                        let release = FrameRelease::new(
+                            Released {
                                 serial: frame.serial(),
                                 slot: frame.slot(),
                                 sequence: frame.sequence(),
                             },
-                            to: to.clone(),
-                            wake: Arc::clone(&wake),
-                            done: false,
-                        };
+                            back.clone(),
+                        );
                         sink.frame(frame, release);
                     }
                     Step::Reset => sink.reset(),
@@ -491,8 +672,11 @@ fn serve(
         }
         let mut buf = [0u8; 8];
         let _ = rustix::io::read(&*wake, &mut buf);
-        for release in releases.try_iter() {
-            steps.extend(driver.released(release));
+        for event in events.try_iter() {
+            steps.extend(match event {
+                SinkEvent::Released(release) => driver.released(release),
+                SinkEvent::Presented(frame, fate) => driver.presented(frame, fate),
+            });
         }
         // Everything waiting, so one poll serves a burst.
         while !driver.ended() {

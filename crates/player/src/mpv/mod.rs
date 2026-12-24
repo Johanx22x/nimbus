@@ -57,6 +57,13 @@ enum Inbox {
     /// the notices themselves are kept with the process).
     Frames,
     Shutdown,
+    /// A property read for a test; `None` when there is no process or
+    /// the read failed.
+    #[cfg(feature = "test-support")]
+    Get(
+        crate::ipc::Property,
+        std::sync::mpsc::SyncSender<Option<crate::ipc::PropertyValue>>,
+    ),
 }
 
 /// What the handle and the worker share.
@@ -233,6 +240,20 @@ impl HelperPlayer {
     /// As [`MpvPlayer::shutdown`].
     pub fn shutdown(self) {
         self.0.shutdown();
+    }
+
+    /// Reads `property` from the running process over IPC, for tests:
+    /// the worker blocks on it, up to `timeout`.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn property(
+        &self,
+        property: crate::ipc::Property,
+        timeout: std::time::Duration,
+    ) -> Option<crate::ipc::PropertyValue> {
+        let (to, from) = std::sync::mpsc::sync_channel(1);
+        self.0.queue(Inbox::Get(property, to)).ok()?;
+        from.recv_timeout(timeout * 2).ok().flatten()
     }
 }
 

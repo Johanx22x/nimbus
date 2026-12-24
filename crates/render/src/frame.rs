@@ -19,9 +19,9 @@
 //! mpv handle (`render.h`, "Threading"; with
 //! `MPV_RENDER_PARAM_ADVANCED_CONTROL` a blocked render thread deadlocks
 //! the core). What the render API does give the render thread is the
-//! frame's target display time, [`Frame::target_time_us`], on mpv's
-//! clock (`mpv_get_time_us`). A pts, if the protocol wants one, comes
-//! from the core thread's property observer.
+//! frame's target display time, [`Frame::target_time_ns`], on mpv's
+//! clock ([`Core::clock_ns`](crate::Core::clock_ns)). That is what the
+//! frame protocol sends as the frame's presentation time (spike S5e).
 
 use std::os::fd::{BorrowedFd, OwnedFd};
 
@@ -78,10 +78,10 @@ pub struct Frame<'a> {
     /// Counts the frames the pool has submitted, from 1; the consumer's
     /// release names it.
     pub sequence: Sequence,
-    /// When mpv wants the frame on screen, in microseconds of
-    /// `mpv_get_time_us`; `None` when mpv gives none (redraws, display
-    /// sync modes).
-    pub target_time_us: Option<i64>,
+    /// When mpv wants the frame on screen, in nanoseconds of
+    /// [`Core::clock_ns`](crate::Core::clock_ns); `None` when mpv gives
+    /// none (redraws, display sync modes).
+    pub target_time_ns: Option<i64>,
     /// A redraw of the frame before (paused, an option changed), not a
     /// new video frame.
     pub redraw: bool,

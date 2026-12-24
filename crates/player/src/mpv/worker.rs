@@ -267,6 +267,16 @@ impl Worker {
             }
             // Frame notices are read after every item.
             Inbox::Frames | Inbox::Shutdown => {}
+            #[cfg(feature = "test-support")]
+            Inbox::Get(property, reply) => {
+                let value = self.mpv.as_ref().and_then(|m| {
+                    m.process
+                        .client()
+                        .get(property, std::time::Duration::from_secs(2))
+                        .ok()
+                });
+                let _ = reply.send(value);
+            }
         }
     }
 

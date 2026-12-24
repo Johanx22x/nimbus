@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use frame::{Feedback, FormatPair, Size, Tranche, ValidatedFrame};
 use player::process::HelperKill;
-use player::{FrameRelease, FrameSink, is_readable};
+use player::{FramePresentation, FrameRelease, FrameSink, is_readable};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wayland_client::protocol::{
@@ -47,7 +47,7 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
 use wayland_protocols::wp::presentation_time::client::{
-    wp_presentation::WpPresentation,
+    wp_presentation::{self, WpPresentation},
     wp_presentation_feedback::{self, WpPresentationFeedback},
 };
 use wayland_protocols::wp::viewporter::client::{
@@ -56,6 +56,9 @@ use wayland_protocols::wp::viewporter::client::{
 
 use crate::machine::{Action, Machine, POOL, Rect, Stats};
 use crate::{AttachError, buffer_size};
+
+/// `CLOCK_MONOTONIC`'s id, as `wp_presentation.clock_id` gives it.
+const CLOCK_MONOTONIC: u32 = 1;
 
 /// How long to wait for the compositor's dmabuf feedback at attach.
 const FEEDBACK_WAIT: Duration = Duration::from_secs(2);
@@ -68,7 +71,7 @@ const TICK: Duration = Duration::from_millis(20);
 /// to the helper when this is dropped.
 struct Held {
     frame: ValidatedFrame<OwnedFd>,
-    _release: FrameRelease,
+    release: FrameRelease,
 }
 
 impl std::fmt::Debug for Held {
@@ -97,15 +100,15 @@ struct Wl {
     viewport: WpViewport,
     parent: WlSurface,
     buffers: [Option<WlBuffer>; POOL],
+}
+
+/// The machine and its session. Never held across a Wayland call: see
+/// [`run`].
+struct Ctl {
+    machine: Machine<Held>,
     /// Bumped each time the buffers are destroyed: events for older
     /// ones are ignored.
     pool: u64,
-}
-
-struct Ctl {
-    machine: Machine<Held>,
-    /// `None` once shut down.
-    wl: Option<Wl>,
     /// The current helper session, and its helper.
     session: u64,
     kill: Option<HelperKill>,
@@ -118,6 +121,14 @@ struct Ctl {
 
 pub(crate) struct Inner {
     ctl: Mutex<Ctl>,
+    /// The Wayland objects; `None` once shut down. Taken only with the
+    /// state's lock held or after it ([`run`]), never the other way.
+    wl: Mutex<Option<Wl>>,
+    /// `wp_presentation` reports times on `CLOCK_MONOTONIC`, so frames'
+    /// presentations can go to the helper.
+    monotonic: bool,
+    /// Frames reported presented ([`Stats::presented`]).
+    presented: AtomicU64,
     feedback: Feedback,
     render_node: PathBuf,
     stop: AtomicBool,
@@ -130,18 +141,21 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
-    fn new(wl: Option<Wl>, feedback: Feedback, render_node: PathBuf) -> Arc<Self> {
+    fn new(wl: Option<Wl>, monotonic: bool, feedback: Feedback, render_node: PathBuf) -> Arc<Self> {
         let (tell, told) = async_channel::bounded(1);
         Arc::new(Self {
             ctl: Mutex::new(Ctl {
                 machine: Machine::default(),
-                wl,
+                pool: 0,
                 session: 0,
                 kill: None,
                 size: buffer_size(1280),
                 told: (false, false),
                 changed: tell,
             }),
+            wl: Mutex::new(wl),
+            monotonic,
+            presented: AtomicU64::new(0),
             feedback,
             render_node,
             stop: AtomicBool::new(false),
@@ -156,6 +170,15 @@ impl Inner {
         self.ctl.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The buffers' pool now, `None` once shut down.
+    fn pool(&self, ctl: &Ctl) -> Option<u64> {
+        (!self.shut_down.load(Ordering::SeqCst)).then_some(ctl.pool)
+    }
+
+    fn wl(&self) -> MutexGuard<'_, Option<Wl>> {
+        self.wl.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Joins the event thread and drops every Wayland object and the
     /// connection, as [`VideoSurface::shutdown`] says.
     fn shutdown(&self) {
@@ -165,20 +188,21 @@ impl Inner {
             let _ = thread.join();
         }
         let mut ctl = self.lock();
-        let actions = ctl.machine.end();
-        run(&mut ctl, actions);
-        ctl.kill = None;
-        if let Some(wl) = ctl.wl.take() {
-            wl.destroy();
-        }
         // Under the lock: no sink starts a session after this.
         self.shut_down.store(true, Ordering::SeqCst);
+        ctl.kill = None;
+        let actions = ctl.machine.end();
+        run(self, ctl, Vec::new(), actions);
+        if let Some(wl) = self.wl().take() {
+            wl.destroy();
+        }
     }
 
     /// The panic hook's shutdown, on the thread that panicked, which may
-    /// hold the lock: nothing here may wait for long. The event thread
-    /// stops within a tick unless it waits for that lock, and the
-    /// Wayland objects go only if the lock can be had.
+    /// hold a lock: nothing here may wait for long. The event thread
+    /// stops within a tick unless it waits for the state's lock, and the
+    /// Wayland objects go only once it has stopped and if their lock can
+    /// be had.
     pub(crate) fn shutdown_in_panic(&self) {
         self.stop.store(true, Ordering::SeqCst);
         let until = Instant::now() + PANIC_WAIT;
@@ -188,19 +212,23 @@ impl Inner {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+        self.shut_down.store(true, Ordering::SeqCst);
         loop {
-            let locked = match self.ctl.try_lock() {
-                Ok(ctl) => Some(ctl),
+            let locked = match self.wl.try_lock() {
+                Ok(wl) => Some(wl),
                 Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
                 Err(std::sync::TryLockError::WouldBlock) => None,
             };
-            if let Some(mut ctl) = locked {
-                let _ = ctl.machine.end();
-                ctl.kill = None;
-                if let Some(wl) = ctl.wl.take() {
+            if let Some(mut wl) = locked {
+                if let Some(wl) = wl.take() {
                     wl.destroy();
                 }
-                self.shut_down.store(true, Ordering::SeqCst);
+                drop(wl);
+                // The frames go back too, if the state is free.
+                if let Ok(mut ctl) = self.ctl.try_lock() {
+                    let _ = ctl.machine.end();
+                    ctl.kill = None;
+                }
                 return;
             }
             if Instant::now() >= until {
@@ -349,6 +377,8 @@ struct Collect {
 struct State {
     inner: Option<Arc<Inner>>,
     collect: Collect,
+    /// `wp_presentation`'s clock.
+    clock: Option<u32>,
     /// The registry's globals: name, interface, version.
     globals: Vec<(u32, String, u32)>,
 }
@@ -374,6 +404,7 @@ impl VideoSurface {
         let mut state = State {
             inner: None,
             collect: Collect::default(),
+            clock: None,
             globals: Vec::new(),
         };
         let registry = conn.display().get_registry(&qh, ());
@@ -409,7 +440,6 @@ impl VideoSurface {
             viewport,
             parent,
             buffers: Default::default(),
-            pool: 0,
         };
         // Every error from here on destroys what was made on GPUI's
         // surface, so that a failed attach leaves nothing behind.
@@ -442,7 +472,15 @@ impl VideoSurface {
             main_exporter: frame::channel::main_exporter(main_device),
             tranches: std::mem::take(&mut state.collect.tranches),
         };
-        let inner = Inner::new(Some(wl), feedback, render_node);
+        // Linux's CLOCK_MONOTONIC.
+        let monotonic = state.clock == Some(CLOCK_MONOTONIC);
+        if !monotonic {
+            tracing::info!(
+                "the compositor's presentation clock is not CLOCK_MONOTONIC: \
+                 frames' presentations do not go to the player helper"
+            );
+        }
+        let inner = Inner::new(Some(wl), monotonic, feedback, render_node);
         state.inner = Some(Arc::clone(&inner));
         let _ = conn.flush();
         drop(conn);
@@ -479,15 +517,16 @@ impl VideoSurface {
         ctl.kill = None;
         // Shut down: an inert sink, whose frames go straight back, and
         // no session.
-        if !self.inner.shut_down.load(Ordering::SeqCst) {
-            let actions = ctl.machine.begin();
-            run(&mut ctl, actions);
-        }
-        Box::new(Sink {
+        let sink = Box::new(Sink {
             inner: Arc::clone(&self.inner),
             session: ctl.session,
             size: ctl.size,
-        })
+        });
+        if !self.inner.shut_down.load(Ordering::SeqCst) {
+            let actions = ctl.machine.begin();
+            run(&self.inner, ctl, Vec::new(), actions);
+        }
+        sink
     }
 
     /// From the window's drawing: the video goes at `rect`, in the
@@ -506,7 +545,7 @@ impl VideoSurface {
             ctl.size = buffer_size(physical);
         }
         let actions = ctl.machine.place(rect, Instant::now(), &held_readable);
-        run(&mut ctl, actions);
+        run(&self.inner, ctl, Vec::new(), actions);
     }
 
     /// From the window's drawing: GPUI is drawing a frame (the
@@ -514,14 +553,14 @@ impl VideoSurface {
     pub fn painted(&self) {
         let mut ctl = self.inner.lock();
         let actions = ctl.machine.painted(Instant::now());
-        run(&mut ctl, actions);
+        run(&self.inner, ctl, Vec::new(), actions);
     }
 
     /// Whether a helper session is on: a sink is out and its helper has
     /// not been killed.
     #[must_use]
     pub fn live(&self) -> bool {
-        self.inner.lock().machine.live()
+        !self.inner.shut_down.load(Ordering::SeqCst) && self.inner.lock().machine.live()
     }
 
     /// Kills the current session's helper, as the watchdog does, and
@@ -530,7 +569,7 @@ impl VideoSurface {
         let mut ctl = self.inner.lock();
         if ctl.kill.is_some() && ctl.machine.live() {
             let actions = ctl.machine.kill();
-            run(&mut ctl, actions);
+            run(&self.inner, ctl, Vec::new(), actions);
         }
     }
 
@@ -549,14 +588,17 @@ impl VideoSurface {
     /// The counters so far.
     #[must_use]
     pub fn stats(&self) -> Stats {
-        self.inner.lock().machine.stats()
+        Stats {
+            presented: self.inner.presented.load(Ordering::Relaxed),
+            ..self.inner.lock().machine.stats()
+        }
     }
 
     /// The protocol error that ended our connection, if one did.
     #[must_use]
     pub fn protocol_error(&self) -> Option<String> {
-        let ctl = self.inner.lock();
-        let e = ctl.wl.as_ref()?.conn.protocol_error()?;
+        let wl = self.inner.wl();
+        let e = wl.as_ref()?.conn.protocol_error()?;
         Some(format!(
             "{}@{} error {}: {}",
             e.object_interface, e.object_id, e.code, e.message
@@ -603,6 +645,7 @@ impl VideoSurface {
     pub fn without_wayland() -> Self {
         let inner = Inner::new(
             None,
+            true,
             Feedback::default(),
             PathBuf::from("/dev/dri/renderD128"),
         );
@@ -646,113 +689,287 @@ fn for_current_pool(pool: Option<u64>, tag: Tag) -> bool {
     pool == Some(tag.pool)
 }
 
-/// Carries out `actions`, in order.
-fn run(ctl: &mut Ctl, actions: Vec<Action<Held>>) {
+/// A Wayland request to make, with all it needs, so that it can be made
+/// without the state's lock.
+enum Op {
+    /// A `create_params` and `create` for a frame's planes.
+    Import(Tag, Planes),
+    /// A buffer the compositor made, for its slot; the old one goes.
+    Store(usize, WlBuffer),
+    /// Attach the slot's buffer and commit, with the frame's
+    /// presentation to report from the commit's feedback.
+    Show(usize, Option<FramePresentation>),
+    Unmap,
+    SetSync,
+    SetDesync,
+    Place(Rect),
+    Hide(i32, i32),
+    AppliedFeedback(u64),
+    ParentFeedback,
+    DestroyBuffers,
+    /// A frame handed back, in its turn among the requests.
+    Release(Held),
+}
+
+/// A frame's buffer, for `create_params`: copies of its plane fds.
+struct Planes {
+    width: i32,
+    height: i32,
+    fourcc: u32,
+    modifier: (u32, u32),
+    fds: Vec<(OwnedFd, u32, u32)>,
+}
+
+impl Planes {
+    fn of(frame: &ValidatedFrame<OwnedFd>) -> Option<Self> {
+        let planes = frame
+            .planes()
+            .iter()
+            .map(|p| Some((p.fd().try_clone().ok()?, p.offset(), p.stride())))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            width: frame.width(),
+            height: frame.height(),
+            fourcc: frame.fourcc(),
+            modifier: frame.modifier_hi_lo(),
+            fds: planes,
+        })
+    }
+}
+
+/// Carries out `actions`, in order, after `before`. The requests are made
+/// without the state's lock: they are worked out under it, the Wayland
+/// lock is taken, and only then is the state's lock let go, so that
+/// batches still reach the compositor in the order the machine made
+/// them.
+fn run(inner: &Inner, mut ctl: MutexGuard<'_, Ctl>, before: Vec<Op>, actions: Vec<Action<Held>>) {
     let now = (ctl.machine.mapped(), ctl.machine.live());
     if now != ctl.told {
         ctl.told = now;
         let _ = ctl.changed.try_send(());
     }
-    if actions.is_empty() {
+    if actions.is_empty() && before.is_empty() {
         return;
     }
-    let mut kill = false;
-    let Ctl { machine, wl, .. } = ctl;
+    let mut kill = None;
+    let mut ops = before;
     for action in actions {
-        let Some(wl) = wl.as_mut() else {
-            // Shut down: only hand-backs are left to do.
-            drop(action);
-            continue;
-        };
-        match action {
+        ops.push(match action {
             Action::Import(slot) => {
-                if let Some(held) = machine.waiting(slot) {
-                    import(wl, slot, &held.frame);
-                }
+                let tag = Tag {
+                    slot,
+                    pool: ctl.pool,
+                };
+                let Some(planes) = ctl.machine.waiting(slot).and_then(|h| Planes::of(&h.frame))
+                else {
+                    continue;
+                };
+                Op::Import(tag, planes)
             }
             Action::Show(slot) => {
-                if let Some(buffer) = &wl.buffers[slot] {
-                    wl.surface.attach(Some(buffer), 0, 0);
-                    wl.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
-                    wl.surface.commit();
-                }
+                Op::Show(slot, show_report(&mut ctl.machine, slot, inner.monotonic))
             }
-            Action::Unmap => {
-                wl.surface.attach(None, 0, 0);
-                wl.surface.commit();
-            }
-            Action::SetSync => wl.subsurface.set_sync(),
-            Action::SetDesync => wl.subsurface.set_desync(),
-            Action::Place(rect) => {
-                wl.subsurface.set_position(rect.x, rect.y);
-                // The destination only, never a source: a source outside
-                // the buffer is the fatal `out_of_buffer`.
-                wl.viewport.set_destination(rect.width, rect.height);
-                let region = wl.compositor.create_region(&wl.qh, ());
-                region.add(0, 0, rect.width, rect.height);
-                wl.surface.set_opaque_region(Some(&region));
-                region.destroy();
-                wl.surface.commit();
-            }
-            Action::Hide { x, y } => {
-                wl.subsurface.set_position(x, y);
-                wl.surface.attach(None, 0, 0);
-                wl.surface.commit();
-            }
-            Action::AppliedFeedback(generation) => {
-                wl.presentation
-                    .feedback(&wl.parent, &wl.qh, Kind::Applied(generation));
-            }
-            Action::ParentFeedback => {
-                wl.presentation.feedback(&wl.parent, &wl.qh, Kind::Parent);
-            }
+            Action::Unmap => Op::Unmap,
+            Action::SetSync => Op::SetSync,
+            Action::SetDesync => Op::SetDesync,
+            Action::Place(rect) => Op::Place(rect),
+            Action::Hide { x, y } => Op::Hide(x, y),
+            Action::AppliedFeedback(generation) => Op::AppliedFeedback(generation),
+            Action::ParentFeedback => Op::ParentFeedback,
             Action::DestroyBuffers => {
-                for buffer in wl.buffers.iter_mut().filter_map(Option::take) {
-                    buffer.destroy();
-                }
-                wl.pool += 1;
+                ctl.pool += 1;
+                Op::DestroyBuffers
             }
-            Action::Release(held) => drop(held),
-            Action::Kill => kill = true,
-        }
+            Action::Release(held) => Op::Release(held),
+            Action::Kill => {
+                kill = kill.or(ctl.kill.take());
+                continue;
+            }
+        });
     }
-    if let Some(wl) = wl.as_ref() {
+    let mut wl = inner.wl();
+    drop(ctl);
+    if let Some(wl) = wl.as_mut() {
+        for op in ops {
+            request(wl, op);
+        }
         let _ = wl.conn.flush();
     }
-    if kill && let Some(helper) = ctl.kill.take() {
+    // Shut down: the ops are dropped, which hands their frames back.
+    drop(wl);
+    if let Some(helper) = kill {
         tracing::warn!("stopping the player helper: the watchdog, or asked to");
-        // Waiting for the process takes a moment: not under the lock.
+        // Waiting for the process takes a moment: on its own thread.
         let _ = std::thread::Builder::new()
             .name("video-kill".into())
             .spawn(move || helper.kill());
     }
 }
 
+/// Makes one op's requests.
+fn request(wl: &mut Wl, op: Op) {
+    match op {
+        Op::Import(tag, planes) => import(wl, tag, &planes),
+        Op::Store(slot, buffer) => {
+            if let Some(old) = wl.buffers[slot].replace(buffer) {
+                old.destroy();
+            }
+        }
+        Op::Show(slot, report) => {
+            if let Some(buffer) = &wl.buffers[slot] {
+                if let Some(report) = report {
+                    wl.presentation
+                        .feedback(&wl.surface, &wl.qh, Report(Mutex::new(Some(report))));
+                }
+                wl.surface.attach(Some(buffer), 0, 0);
+                wl.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+                wl.surface.commit();
+            }
+        }
+        Op::Unmap => {
+            wl.surface.attach(None, 0, 0);
+            wl.surface.commit();
+        }
+        Op::SetSync => wl.subsurface.set_sync(),
+        Op::SetDesync => wl.subsurface.set_desync(),
+        Op::Place(rect) => {
+            wl.subsurface.set_position(rect.x, rect.y);
+            // The destination only, never a source: a source outside
+            // the buffer is the fatal `out_of_buffer`.
+            wl.viewport.set_destination(rect.width, rect.height);
+            let region = wl.compositor.create_region(&wl.qh, ());
+            region.add(0, 0, rect.width, rect.height);
+            wl.surface.set_opaque_region(Some(&region));
+            region.destroy();
+            wl.surface.commit();
+        }
+        Op::Hide(x, y) => {
+            wl.subsurface.set_position(x, y);
+            wl.surface.attach(None, 0, 0);
+            wl.surface.commit();
+        }
+        Op::AppliedFeedback(generation) => {
+            wl.presentation
+                .feedback(&wl.parent, &wl.qh, Kind::Applied(generation));
+        }
+        Op::ParentFeedback => {
+            wl.presentation.feedback(&wl.parent, &wl.qh, Kind::Parent);
+        }
+        Op::DestroyBuffers => {
+            for buffer in wl.buffers.iter_mut().filter_map(Option::take) {
+                buffer.destroy();
+            }
+        }
+        Op::Release(held) => drop(held),
+    }
+}
+
 /// One params object per buffer, `create` only: a buffer the compositor
 /// cannot import is then `failed`, never a protocol error.
-fn import(wl: &Wl, slot: usize, frame: &ValidatedFrame<OwnedFd>) {
-    let tag = Tag {
-        slot,
-        pool: wl.pool,
-    };
+fn import(wl: &Wl, tag: Tag, planes: &Planes) {
     let params = wl.dmabuf.create_params(&wl.qh, tag);
-    let (hi, lo) = frame.modifier_hi_lo();
-    for (i, plane) in (0u32..).zip(frame.planes()) {
-        params.add(
-            plane.fd().as_fd(),
-            i,
-            plane.offset(),
-            plane.stride(),
-            hi,
-            lo,
-        );
+    let (hi, lo) = planes.modifier;
+    for (i, (fd, offset, stride)) in (0u32..).zip(&planes.fds) {
+        params.add(fd.as_fd(), i, *offset, *stride, hi, lo);
     }
     params.create(
-        frame.width(),
-        frame.height(),
-        frame.fourcc(),
+        planes.width,
+        planes.height,
+        planes.fourcc,
         zwp_linux_buffer_params_v1::Flags::empty(),
     );
+}
+
+/// What holds a frame's presentation report, to take once.
+trait Reported {
+    fn presentation(&mut self) -> Option<FramePresentation>;
+}
+
+impl Reported for Held {
+    fn presentation(&mut self) -> Option<FramePresentation> {
+        self.release.presentation()
+    }
+}
+
+#[cfg(test)]
+impl Reported for FrameRelease {
+    fn presentation(&mut self) -> Option<FramePresentation> {
+        FrameRelease::presentation(self)
+    }
+}
+
+/// The report of the frame an [`Action::Show`] commits, taken for that
+/// commit's feedback. `None` when the compositor's clock is not
+/// `CLOCK_MONOTONIC`: the frame's release then reports it not shown.
+/// Without this the helper never hears of a presentation, and its A/V
+/// sync never starts (spike S5e).
+fn show_report<F: Reported>(
+    machine: &mut Machine<F>,
+    slot: usize,
+    monotonic: bool,
+) -> Option<FramePresentation> {
+    if !monotonic {
+        return None;
+    }
+    machine.shown_mut(slot)?.presentation()
+}
+
+/// A frame's presentation, for the feedback of the commit that shows it.
+/// A feedback destroyed with the connection drops it: "not shown".
+struct Report(Mutex<Option<FramePresentation>>);
+
+/// What a frame's `wp_presentation_feedback` says, for the helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    /// On screen at this `CLOCK_MONOTONIC` time, in ns.
+    Presented {
+        time_ns: u64,
+    },
+    Discarded,
+    /// A time that is not one (nanoseconds past a second, or past what
+    /// 64 bits hold): reported as not shown.
+    Unusable,
+}
+
+/// The fate in a frame feedback's event, if it has one.
+fn fate(event: &wp_presentation_feedback::Event) -> Option<Fate> {
+    match *event {
+        wp_presentation_feedback::Event::Presented {
+            tv_sec_hi,
+            tv_sec_lo,
+            tv_nsec,
+            ..
+        } => {
+            let secs = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+            let time_ns = (tv_nsec < 1_000_000_000)
+                .then(|| {
+                    secs.checked_mul(1_000_000_000)?
+                        .checked_add(u64::from(tv_nsec))
+                })
+                .flatten();
+            Some(time_ns.map_or(Fate::Unusable, |time_ns| Fate::Presented { time_ns }))
+        }
+        wp_presentation_feedback::Event::Discarded => Some(Fate::Discarded),
+        _ => None,
+    }
+}
+
+/// Tells the helper `fate`, once per report.
+fn deliver(report: &Report, fate: Fate) {
+    let taken = report
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let Some(presentation) = taken else {
+        return;
+    };
+    match fate {
+        Fate::Presented { time_ns } => presentation.presented(time_ns),
+        Fate::Discarded => presentation.discarded(),
+        // Dropped: not shown.
+        Fate::Unusable => drop(presentation),
+    }
 }
 
 /// Which buffer: its slot, in which pool.
@@ -816,18 +1033,15 @@ impl FrameSink for Sink {
             return;
         };
         let slot = frame.slot() as usize;
-        let held = Held {
-            frame,
-            _release: release,
-        };
+        let held = Held { frame, release };
         let actions = ctl.machine.frame(slot, held, readable);
-        run(&mut ctl, actions);
+        run(&self.inner, ctl, Vec::new(), actions);
     }
 
     fn reset(&mut self) {
         if let Some(mut ctl) = self.current() {
             let actions = ctl.machine.reset();
-            run(&mut ctl, actions);
+            run(&self.inner, ctl, Vec::new(), actions);
         }
     }
 
@@ -843,7 +1057,7 @@ impl Drop for Sink {
         if let Some(mut ctl) = self.current() {
             ctl.kill = None;
             let actions = ctl.machine.end();
-            run(&mut ctl, actions);
+            run(&self.inner, ctl, Vec::new(), actions);
         }
     }
 }
@@ -883,7 +1097,7 @@ fn serve(mut queue: EventQueue<State>, mut state: State, inner: &Inner) {
         }
         let mut ctl = inner.lock();
         let actions = ctl.machine.tick(Instant::now(), &held_readable);
-        run(&mut ctl, actions);
+        run(inner, ctl, Vec::new(), actions);
     }
 }
 
@@ -974,28 +1188,24 @@ impl Dispatch<ZwpLinuxBufferParamsV1, Tag> for State {
             return;
         };
         let mut ctl = inner.lock();
-        let current = for_current_pool(ctl.wl.as_ref().map(|wl| wl.pool), *tag);
+        let current = for_current_pool(inner.pool(&ctl), *tag);
         match event {
             zwp_linux_buffer_params_v1::Event::Created { buffer } => {
                 if !current {
+                    drop(ctl);
                     buffer.destroy();
                     return;
                 }
                 if let Some(t) = buffer.data::<BufferTag>() {
                     t.set(*tag);
                 }
-                if let Some(wl) = ctl.wl.as_mut()
-                    && let Some(old) = wl.buffers[tag.slot].replace(buffer)
-                {
-                    old.destroy();
-                }
                 let actions = ctl.machine.created(tag.slot, &held_readable);
-                run(&mut ctl, actions);
+                run(inner, ctl, vec![Op::Store(tag.slot, buffer)], actions);
             }
             zwp_linux_buffer_params_v1::Event::Failed if current => {
                 tracing::warn!("the compositor refused a player helper buffer");
                 let actions = ctl.machine.failed(tag.slot);
-                run(&mut ctl, actions);
+                run(inner, ctl, Vec::new(), actions);
             }
             _ => {}
         }
@@ -1020,9 +1230,9 @@ impl Dispatch<WlBuffer, BufferTag> for State {
             return;
         };
         let mut ctl = inner.lock();
-        if for_current_pool(ctl.wl.as_ref().map(|wl| wl.pool), tag) {
+        if for_current_pool(inner.pool(&ctl), tag) {
             let actions = ctl.machine.released(tag.slot);
-            run(&mut ctl, actions);
+            run(inner, ctl, Vec::new(), actions);
         }
     }
 }
@@ -1049,12 +1259,46 @@ impl Dispatch<WpPresentationFeedback, Kind> for State {
             Kind::Parent => ctl.machine.parent_presented(),
             Kind::Applied(generation) => {
                 let actions = ctl.machine.applied(generation);
-                run(&mut ctl, actions);
+                run(inner, ctl, Vec::new(), actions);
             }
         }
     }
 
     wayland_client::event_created_child!(State, WpPresentationFeedback, []);
+}
+
+/// A frame's fate goes to the helper, without the state's lock.
+impl Dispatch<WpPresentationFeedback, Report> for State {
+    fn event(
+        state: &mut Self,
+        _: &WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        report: &Report,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let Some(fate) = fate(&event) {
+            if let (Fate::Presented { .. }, Some(inner)) = (fate, &state.inner) {
+                inner.presented.fetch_add(1, Ordering::Relaxed);
+            }
+            deliver(report, fate);
+        }
+    }
+}
+
+impl Dispatch<WpPresentation, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &WpPresentation,
+        event: wp_presentation::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            state.clock = Some(clk_id);
+        }
+    }
 }
 
 impl Dispatch<WlRegistry, ()> for State {
@@ -1120,7 +1364,6 @@ no_events!(
     WlSurface,
     WpViewporter,
     WpViewport,
-    WpPresentation,
     ZwpLinuxDmabufV1
 );
 

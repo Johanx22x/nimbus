@@ -23,7 +23,7 @@
 //! - **Orientation.** `MPV_RENDER_PARAM_FLIP_Y` is always 0: row 0 of the
 //!   buffer is the top of the picture, as Wayland expects (S5a finding 5).
 //! - **Timing.** [`RenderOptions::block_for_target_time`] off lets the
-//!   caller pace frames itself with [`FrameInfo::target_time_us`].
+//!   caller pace frames itself with [`FrameInfo::target_time_ns`].
 //!
 //! The render context is `!Send` (it holds the EGL context's `Rc`): all
 //! `mpv_render_*` calls happen on the thread whose GL context mpv uses,
@@ -148,8 +148,16 @@ pub struct UpdateFlags {
 /// The next frame, from `MPV_RENDER_PARAM_NEXT_FRAME_INFO`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameInfo {
-    /// Display time in microseconds of `mpv_get_time_us`, if mpv set one.
-    pub target_time_us: Option<i64>,
+    /// Display time in nanoseconds of `mpv_get_time_ns`
+    /// ([`Core::clock_ns`](crate::Core::clock_ns)), if mpv set one.
+    ///
+    /// `render.h` documents `target_time` in `mpv_get_time_us` units,
+    /// but mpv 0.42 fills it with the frame's pts in `mp_time_ns` units
+    /// (`vo_libmpv.c`: `info->target_time = frame->pts`): nanoseconds.
+    /// Spike S5e measured it (read as microseconds, the target was ~1000x
+    /// too far); the GPU tests that play a file (`gpu_tests.rs`,
+    /// `play_and_read_back`) pin it against [`Core::clock_ns`](crate::Core::clock_ns).
+    pub target_time_ns: Option<i64>,
     /// A redraw, not a new frame.
     pub redraw: bool,
 }
@@ -282,7 +290,7 @@ impl RenderContext {
             return Ok(None);
         }
         Ok(Some(FrameInfo {
-            target_time_us: (info.target_time != 0).then_some(info.target_time),
+            target_time_ns: (info.target_time != 0).then_some(info.target_time),
             redraw: info.flags & sys::MPV_RENDER_FRAME_INFO_REDRAW != 0,
         }))
     }
