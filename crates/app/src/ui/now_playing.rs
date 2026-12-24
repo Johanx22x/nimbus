@@ -85,6 +85,9 @@ pub enum NowPlayingEvent {
     ChooseInstead,
     /// Cancel while one-click Play picks: stop picking.
     CancelFind,
+    /// The mini player's button, while video plays in the window: to the
+    /// box, or back to the full view.
+    MiniPlayer,
 }
 
 /// One-click Play picking a release, as the root tells the bar.
@@ -106,6 +109,9 @@ pub struct NowPlayingBar {
     audio_ids: Vec<TrackSelection>,
     subtitle_ids: Vec<TrackSelection>,
     small_window: bool,
+    /// While video plays in the window, whether it is in the mini player;
+    /// `None` while it plays in mpv's window, which has the small window.
+    mini: Option<bool>,
     /// The width of the content column it sits in, as the root last
     /// laid it out.
     column: Pixels,
@@ -185,6 +191,7 @@ impl NowPlayingBar {
             audio_ids: Vec::new(),
             subtitle_ids: Vec::new(),
             small_window: false,
+            mini: None,
             column: px(MAX_WIDTH),
             seen_load: None,
             start_over_until: None,
@@ -293,6 +300,11 @@ impl NowPlayingBar {
     /// margins, up to [`MAX_WIDTH`].
     pub fn set_column(&mut self, width: Pixels) {
         self.column = width;
+    }
+
+    /// Video plays in the window, in the mini player or not; or `None`.
+    pub fn set_mini(&mut self, mini: Option<bool>) {
+        self.mini = mini;
     }
 
     /// The root can open the release list of each of `targets`.
@@ -693,17 +705,25 @@ impl NowPlayingBar {
             .gap(theme.spacing.xs)
             .child(play)
             .children(next_button);
-        let small = self.small_window;
+        let small = self.mini.unwrap_or(self.small_window);
         let small_window = icon_button(
             "now-playing-small",
             Icon::Mini,
-            cx.t("now-playing-small-window"),
+            cx.t(if self.mini.is_some() {
+                "mini-player"
+            } else {
+                "now-playing-small-window"
+            }),
             BUTTON,
             cx,
         )
         .debug_selector(|| "now-playing-small".into())
         .when(small, |b| b.text_color(c.accent))
         .on_click(cx.listener(|this, _, _, cx| {
+            if this.mini.is_some() {
+                cx.emit(NowPlayingEvent::MiniPlayer);
+                return;
+            }
             this.small_window = !this.small_window;
             this.send(Control::SmallWindow(this.small_window), cx);
             cx.notify();
