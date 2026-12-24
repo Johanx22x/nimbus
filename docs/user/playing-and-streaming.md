@@ -45,6 +45,27 @@ notice closes by itself once mpv is found.
 Teno starts mpv the first time you play something, and reuses the same
 window for the next episodes. Closing mpv's window stops playback.
 
+mpv runs in a sandbox. It can read the episode, the video, audio and
+subtitle files beside it, the system's files and your fonts. It can
+reach the display, the sound server and Teno's stream. It cannot reach
+your other files, your accounts or other programs.
+
+Some changes open a new mpv window:
+- an episode from another folder;
+- an episode that arrived in the folder after mpv started;
+- switching between a stream and a file on disk.
+
+Screenshots go to a folder of Teno's own: the screenshot folder itself
+when it is named `Teno` (as the default is), else a `Teno` folder inside
+it. Teno makes that folder if it does not exist yet, because mpv cannot
+make it from inside the sandbox.
+
+The sandbox needs Linux 7.1 or newer, or bubblewrap (`bwrap`, already
+installed with GNOME and Flatpak) on Linux 6.12 or newer. Without
+either, Teno does not start mpv: Settings → Player shows **No sandbox** with what is needed, and
+**Play** opens a notice that leads there. On Ubuntu 24.04, bubblewrap
+needs the AppArmor profile `bwrap-userns-restrict` enabled first.
+
 ## Settings → Player
 
 | Setting | Default | What it does |
@@ -52,7 +73,7 @@ window for the next episodes. Closing mpv's window stops playback.
 | mpv | Found on `PATH` | The mpv program Teno starts |
 | Hardware decoding | On | Lets mpv decode video on the graphics card where it knows that to be safe |
 | Use my mpv configuration | Off | Lets mpv read your own `mpv.conf` and `input.conf`. mpv scripts never run, and Teno's own safety options still apply on top of your file |
-| Screenshot folder | `~/Pictures/Teno` | Where mpv's screenshot key saves |
+| Screenshot folder | `~/Pictures/Teno` | Where mpv's screenshot key saves: in a `Teno` folder inside it, unless it is named `Teno` |
 | **Choosing releases** | | How **Play** picks a release on its own (below) |
 | Subtitles | Follows the app's language | Subtitle languages, most wanted first |
 | Quality | 1080p | The resolution preferred |

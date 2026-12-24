@@ -68,6 +68,12 @@ pub(crate) fn make_mpv(setup: &PlayerSetup) -> (Option<PathBuf>, Result<MadePlay
             return (candidate, Err(PlayerState::Missing(e)));
         }
     };
+    // Checked at each look, so a sandbox made possible since (bubblewrap
+    // installed) is found by "Check again".
+    if let Err(e) = player::process::sandbox::mechanism(player::process::Sandbox::Auto) {
+        tracing::warn!("mpv cannot be sandboxed: {e}");
+        return (candidate, Err(PlayerState::NoSandbox(e)));
+    }
     let version = binary.version();
     let path = binary.path().to_path_buf();
     let options = player::process::LaunchOptions::new(&setup.runtime_dir, &setup.screenshot_dir)
@@ -172,9 +178,10 @@ impl Services {
             // Its answer is for the settings before: taken, it looks
             // again ([`Services::take_player`]).
             PlayerState::Checking => false,
-            PlayerState::Ready { .. } | PlayerState::Missing(_) | PlayerState::Failed => {
-                self.player_idle() && self.make_player_again()
-            }
+            PlayerState::Ready { .. }
+            | PlayerState::Missing(_)
+            | PlayerState::Failed
+            | PlayerState::NoSandbox(_) => self.player_idle() && self.make_player_again(),
         }
     }
 
@@ -215,7 +222,7 @@ impl Services {
     fn recheck(&mut self, why: Recheck) -> bool {
         match self.player_state {
             PlayerState::Checking => return true,
-            PlayerState::Missing(_) | PlayerState::Failed => {}
+            PlayerState::Missing(_) | PlayerState::Failed | PlayerState::NoSandbox(_) => {}
             PlayerState::NotStarted | PlayerState::Ready { .. } => return false,
         }
         let recent = self
@@ -242,7 +249,9 @@ impl Services {
         }
         match self.player_state {
             PlayerState::Checking => true,
-            PlayerState::Missing(_) | PlayerState::Failed => self.recheck(Recheck::Auto),
+            PlayerState::Missing(_) | PlayerState::Failed | PlayerState::NoSandbox(_) => {
+                self.recheck(Recheck::Auto)
+            }
             PlayerState::NotStarted | PlayerState::Ready { .. } => false,
         }
     }

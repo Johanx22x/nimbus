@@ -6,6 +6,8 @@
 //! the temporary folder and removed afterwards. Skipped when mpv or
 //! ffmpeg is missing.
 
+mod support;
+
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -35,7 +37,9 @@ struct Clips {
 }
 
 fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    // Not hidden (`.tmp…`): the sandbox never grants beside a file in a
+    // hidden folder, nor screenshots there.
+    let dir = tempfile::Builder::new().prefix("teno-").tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     dir
 }
@@ -159,6 +163,7 @@ fn rig() -> Option<Rig> {
     ];
     let options = LaunchOptions::new(runtime.path(), shots.path())
         .output(Output::Headless)
+        .sandbox(player::process::sandbox::for_tests())
         .environment(env);
     let player = MpvPlayer::new(binary, options).unwrap();
     let events = player.events();
@@ -223,26 +228,7 @@ fn near(a: Option<MediaTime>, b: f64) -> bool {
 /// `runtime` (mpv's working folder is its run folder): tests in one
 /// process each have their own.
 fn mpv_children(runtime: &Path) -> Vec<u32> {
-    let me = std::process::id();
-    let runtime = fs::canonicalize(runtime).unwrap();
-    fs::read_dir("/proc")
-        .unwrap()
-        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|pid| {
-            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                return false;
-            };
-            // pid (comm) state ppid ...
-            let Some((comm, rest)) = stat.split_once(") ") else {
-                return false;
-            };
-            let ppid = rest.split_whitespace().nth(1).and_then(|p| p.parse().ok());
-            let cwd = fs::read_link(format!("/proc/{pid}/cwd"));
-            comm.ends_with("(mpv")
-                && ppid == Some(me)
-                && cwd.is_ok_and(|cwd| cwd.starts_with(&runtime))
-        })
-        .collect()
+    support::mpv_children(runtime)
 }
 
 fn mkv(clips: &Clips) -> Media {
@@ -433,6 +419,49 @@ fn dropping_the_player_ends_mpv_and_states_come_at_most_four_a_second() {
         assert!(Instant::now() < deadline, "mpv outlived its player");
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The sandbox grants the folder of the file it was started for: the
+/// next episode beside it plays in the same process, a file in another
+/// folder in a new one, started for that folder.
+#[test]
+fn a_file_in_another_folder_gets_an_mpv_of_its_own() {
+    let (Some(clips), Some(rig)) = (clips(), rig()) else {
+        return;
+    };
+    if !matches!(
+        player::process::sandbox::for_tests(),
+        player::process::Sandbox::Auto
+            | player::process::Sandbox::Landlock
+            | player::process::Sandbox::Bubblewrap
+    ) {
+        eprintln!("no sandbox: one process plays everything; skipped");
+        return;
+    }
+    let elsewhere = private_dir();
+    let moved = elsewhere.path().join("Other Show - 01.mkv");
+    fs::copy(&clips.mkv, &moved).unwrap();
+    let play = |path: &Path, title: &str| {
+        let load = rig
+            .player
+            .open(Media::new(Location::file(path).unwrap(), Container::Matroska, title).unwrap())
+            .unwrap();
+        // No exit is reported for a process that was replaced.
+        rig.wait("file-loaded", |e| {
+            assert!(!matches!(e, PlayerEvent::Exited { .. }), "{e:?}");
+            *e == PlayerEvent::FileLoaded { load }
+        });
+        let pids = mpv_children(rig.runtime.path());
+        assert_eq!(pids.len(), 1, "{pids:?}");
+        pids[0]
+    };
+    let first = play(&clips.mkv, "Example Show - 01");
+    assert_eq!(play(&clips.mkv, "Example Show - 01"), first);
+    let other = play(&moved, "Other Show - 01");
+    assert_ne!(other, first);
+    // The process started for the other folder cannot reach the first.
+    let back = play(&clips.mkv, "Example Show - 01");
+    assert_ne!(back, other);
 }
 
 #[test]

@@ -49,6 +49,12 @@ pub enum MpvState {
         /// Where it is.
         path: Option<PathBuf>,
     },
+    /// Found, and this system cannot sandbox it (ADR 0031): it is not
+    /// started.
+    NoSandbox {
+        /// Where it is.
+        path: Option<PathBuf>,
+    },
     /// Found, and refused by a check: who may change it, its execute
     /// bit, or a version it would not say.
     Refused {
@@ -98,6 +104,7 @@ impl MpvState {
             },
             PlayerState::Missing(e) => Self::from_check(Err(*e), candidate),
             PlayerState::Failed => Self::Failed { path: candidate },
+            PlayerState::NoSandbox(_) => Self::NoSandbox { path: candidate },
         }
     }
 
@@ -113,7 +120,11 @@ impl MpvState {
     pub fn blocks_play(&self) -> bool {
         matches!(
             self,
-            Self::Missing | Self::TooOld { .. } | Self::Refused { .. } | Self::Failed { .. }
+            Self::Missing
+                | Self::TooOld { .. }
+                | Self::Refused { .. }
+                | Self::Failed { .. }
+                | Self::NoSandbox { .. }
         )
     }
 
@@ -122,9 +133,10 @@ impl MpvState {
     pub fn path(&self) -> Option<&Path> {
         match self {
             Self::Ready { path, .. } => Some(path),
-            Self::TooOld { path, .. } | Self::Refused { path, .. } | Self::Failed { path } => {
-                path.as_deref()
-            }
+            Self::TooOld { path, .. }
+            | Self::Refused { path, .. }
+            | Self::Failed { path }
+            | Self::NoSandbox { path } => path.as_deref(),
             Self::Unchecked | Self::Checking | Self::Missing => None,
         }
     }

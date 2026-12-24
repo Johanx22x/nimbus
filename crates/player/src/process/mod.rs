@@ -18,6 +18,10 @@
 //!   [`MpvProcess::spawn`] returns; a flag that did not take refuses the
 //!   process.
 //! - **Environment**: cleared, then an allowlist (`env.rs`).
+//! - **Sandbox** ([`Sandbox`], ADR 0031): mpv reaches the system's
+//!   files, the media it plays, its run folder, the screenshot folder,
+//!   the GPU, the display and sound sockets and the stream's port, and
+//!   nothing else (`sandbox/`). Without a sandbox it is not started.
 //! - **IPC**: one end of a `socketpair` is mpv's standard input, and
 //!   mpv is told `--input-ipc-client=fd://0`. Standard input is the one
 //!   descriptor `std` hands a child without `unsafe` (it is `dup2`ed
@@ -37,6 +41,7 @@ mod binary;
 mod env;
 mod flags;
 mod run_dir;
+pub mod sandbox;
 
 #[cfg(test)]
 mod tests;
@@ -56,6 +61,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub use binary::{Checked, FindError, MIN_VERSION, MpvBinary, Version};
+pub use sandbox::{Access, Mechanism, Sandbox, SandboxError};
 
 use crate::ipc::{self, Client, Command, Event, Property, PropertyValue, connect};
 use run_dir::RunDir;
@@ -100,6 +106,8 @@ pub struct LaunchOptions {
     output: Output,
     log_file: bool,
     environment: Vec<(OsString, OsString)>,
+    sandbox: Sandbox,
+    access: Access,
 }
 
 impl std::fmt::Debug for LaunchOptions {
@@ -111,6 +119,8 @@ impl std::fmt::Debug for LaunchOptions {
             .field("hwdec", &self.hwdec)
             .field("output", &self.output)
             .field("log_file", &self.log_file)
+            .field("sandbox", &self.sandbox)
+            .field("access", &self.access)
             .finish_non_exhaustive()
     }
 }
@@ -118,8 +128,9 @@ impl std::fmt::Debug for LaunchOptions {
 impl LaunchOptions {
     /// mpv's run folder goes under `runtime_dir` (normally
     /// `$XDG_RUNTIME_DIR`), and screenshots taken with its keys into
-    /// `screenshot_dir`. The environment is this process's, filtered
-    /// when mpv starts.
+    /// a folder of their own in `screenshot_dir`
+    /// ([`sandbox::screenshot_folder`]). The environment is this
+    /// process's, filtered when mpv starts.
     #[must_use]
     pub fn new(runtime_dir: impl Into<PathBuf>, screenshot_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -130,7 +141,25 @@ impl LaunchOptions {
             output: Output::Window,
             log_file: false,
             environment: std::env::vars_os().collect(),
+            sandbox: Sandbox::Auto,
+            access: Access::new(),
         }
+    }
+
+    /// The sandbox mpv starts in; [`Sandbox::Auto`] by default.
+    #[must_use]
+    pub fn sandbox(mut self, sandbox: Sandbox) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
+    /// What the media to be played needs: fixed for the life of the
+    /// process, so media that needs more needs a new one
+    /// (`MpvProcess::covers`).
+    #[must_use]
+    pub fn access(mut self, access: Access) -> Self {
+        self.access = access;
+        self
     }
 
     /// Reads the user's own mpv configuration (`mpv.conf`,
@@ -197,6 +226,9 @@ pub enum SpawnError {
     /// The reading thread could not be started.
     #[error("the player's reader could not be started")]
     Thread(#[source] io::Error),
+    /// No sandbox could be made, so mpv was not started.
+    #[error("the player cannot be sandboxed")]
+    Sandbox(#[source] SandboxError),
     /// mpv did not answer, or went away, before it was ready.
     #[error("mpv did not answer")]
     NoAnswer(#[source] ipc::Error),
@@ -240,11 +272,23 @@ pub enum Notice {
     Exited(Exit),
 }
 
+/// mpv's own status: through bubblewrap (`wrapped`), an exit code of
+/// `128 + n` is mpv ended by signal `n` (mpv's own exit codes are below 5).
+fn unwrap_status(status: ExitStatus, wrapped: bool) -> ExitStatus {
+    match status.code() {
+        Some(code @ 129..=192) if wrapped => ExitStatus::from_raw(code - 128),
+        _ => status,
+    }
+}
+
 /// The child, and how it ended once it has.
 struct Reaper {
     child: Mutex<Child>,
     exit: OnceLock<Exit>,
     killed: AtomicBool,
+    /// The child is bubblewrap, which exits with `128 + n` when mpv is
+    /// ended by signal `n`.
+    wrapped: bool,
 }
 
 impl Reaper {
@@ -255,9 +299,13 @@ impl Reaper {
         let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
         let status = child.try_wait().ok().flatten()?;
         Some(*self.exit.get_or_init(|| Exit {
-            status,
+            status: self.unwrap(status),
             killed: self.killed.load(Ordering::Relaxed),
         }))
+    }
+
+    fn unwrap(&self, status: ExitStatus) -> ExitStatus {
+        unwrap_status(status, self.wrapped)
     }
 
     /// Waits up to `grace` for the process to exit, then kills it and
@@ -285,7 +333,7 @@ impl Reaper {
         drop(child);
         match status {
             Ok(status) => *self.exit.get_or_init(|| Exit {
-                status,
+                status: self.unwrap(status),
                 killed: true,
             }),
             // Waiting failed: report a kill by SIGKILL.
@@ -306,6 +354,10 @@ pub struct MpvProcess {
     reader: Option<JoinHandle<()>>,
     dropped: Arc<AtomicU64>,
     pid: u32,
+    /// What the sandbox grants; `None` without one.
+    granted: Option<sandbox::Granted>,
+    // Released after the process is gone (bubblewrap dies with it).
+    holder: Option<sandbox::Holder>,
     // Removed after the process is gone (field order: last).
     run_dir: Option<RunDir>,
 }
@@ -342,7 +394,9 @@ impl MpvProcess {
         options: &LaunchOptions,
     ) -> Result<(Self, Receiver<Notice>, Vec<flags::Flag>), SpawnError> {
         utf8_folder(&options.runtime_dir, "runtime")?;
-        let screenshot_dir = utf8_folder(&options.screenshot_dir, "screenshot")?;
+        let screenshot_folder = sandbox::screenshot_folder(&options.screenshot_dir);
+        let screenshot_dir = utf8_folder(&screenshot_folder, "screenshot")?;
+        let mechanism = sandbox::mechanism(options.sandbox).map_err(SpawnError::Sandbox)?;
         let run_dir = RunDir::create(&options.runtime_dir).map_err(SpawnError::RunDir)?;
         let plan = flags::Plan {
             run_dir: &run_dir,
@@ -367,20 +421,40 @@ impl MpvProcess {
         let reader_half = ours.try_clone().map_err(SpawnError::Socket)?;
         let writer_half = ours.try_clone().map_err(SpawnError::Socket)?;
 
-        let mut command = Process::new(program);
+        let environment = env::allowed(options.environment.iter().cloned());
+        let session = sandbox::rules::Session::current(&environment);
+        let mut command = match &mechanism {
+            Some(Mechanism::Bubblewrap(bwrap)) => Process::new(bwrap),
+            _ => Process::new(program),
+        };
         command
-            .args(&args)
             .env_clear()
-            .envs(env::allowed(options.environment.iter().cloned()))
+            .envs(environment)
             .current_dir(run_dir.path())
             .stdin(Stdio::from(OwnedFd::from(theirs)))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let spawned = command.spawn();
-        // Our copy of mpv's end must close, or mpv would never see the
-        // socket close when ours does.
-        drop(command);
-        let child = spawned.map_err(SpawnError::Spawn)?;
+        let (granted, spawned) = match &mechanism {
+            None => {
+                let spawned = command.args(&args).spawn();
+                // Our copy of mpv's end must close, or mpv would never
+                // see the socket close when ours does.
+                drop(command);
+                (None, spawned.map(|c| (c, None)))
+            }
+            Some(mechanism) => {
+                let sandboxed = Sandboxed {
+                    mechanism,
+                    program,
+                    run_dir: run_dir.path(),
+                    screenshot_dir: Path::new(screenshot_dir),
+                    session: &session,
+                };
+                let (granted, spawned) = sandboxed.spawn(command, &args, options);
+                (Some(granted), spawned)
+            }
+        };
+        let (child, holder) = spawned.map_err(SpawnError::Spawn)?;
         let pid = child.id();
         // No core dump: one would keep what mpv held in memory (a stream
         // URL with its token, what played) on disk. Set from outside
@@ -393,6 +467,7 @@ impl MpvProcess {
             child: Mutex::new(child),
             exit: OnceLock::new(),
             killed: AtomicBool::new(false),
+            wrapped: matches!(mechanism, Some(Mechanism::Bubblewrap(_))),
         });
 
         let (client, event_loop) = connect(reader_half, writer_half);
@@ -412,6 +487,8 @@ impl MpvProcess {
             reader: None,
             dropped,
             pid,
+            granted,
+            holder,
             run_dir: Some(run_dir),
         };
         match spawned_reader {
@@ -449,6 +526,13 @@ impl MpvProcess {
         self.dropped.load(Ordering::Relaxed)
     }
 
+    /// Whether the sandbox it runs in already grants what `access`
+    /// needs; always without a sandbox.
+    #[must_use]
+    pub(crate) fn covers(&self, access: &Access) -> bool {
+        self.granted.as_ref().is_none_or(|g| g.covers(access))
+    }
+
     /// The run folder, while the process runs.
     #[must_use]
     pub fn run_dir(&self) -> Option<&Path> {
@@ -476,6 +560,7 @@ impl MpvProcess {
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+        self.holder = None;
         self.run_dir = None;
         exit
     }
@@ -486,6 +571,70 @@ impl Drop for MpvProcess {
         if self.reader.is_some() || self.run_dir.is_some() {
             self.stop();
         }
+    }
+}
+
+/// What starting mpv in a sandbox takes.
+struct Sandboxed<'a> {
+    mechanism: &'a Mechanism,
+    program: &'a Path,
+    run_dir: &'a Path,
+    screenshot_dir: &'a Path,
+    session: &'a sandbox::rules::Session,
+}
+
+impl Sandboxed<'_> {
+    /// Starts `command` (mpv's, or bubblewrap's in its place) with mpv's
+    /// `args`, from a thread restricted to the rules.
+    fn spawn(
+        &self,
+        mut command: Process,
+        args: &[String],
+        options: &LaunchOptions,
+    ) -> (
+        sandbox::Granted,
+        io::Result<(Child, Option<sandbox::Holder>)>,
+    ) {
+        let granted = sandbox::Granted::new(self.session.clone(), &options.access);
+        // mpv cannot make the folder inside the sandbox. A folder that
+        // cannot be made, or whose real path is not safe, is not
+        // granted, and screenshots fail. A folder that is itself a link
+        // is refused too: it could point at a wider folder, such as all
+        // of the user's pictures. Its real path is what is granted.
+        let shots = Some(self.screenshot_dir)
+            .filter(|dir| self.session.folder_is_safe(dir))
+            .filter(|dir| std::fs::create_dir_all(dir).is_ok())
+            .filter(|dir| std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()))
+            .and_then(|dir| std::fs::canonicalize(dir).ok())
+            .filter(|real| self.session.folder_is_safe(real));
+        let gpu = sandbox::gpu_devices();
+        let rules = sandbox::rules::rules(&sandbox::rules::Launch {
+            program: self.program,
+            run_dir: self.run_dir,
+            screenshot_dir: shots.as_deref(),
+            own_config: options.own_config,
+            session: self.session,
+            reads: granted.reads(),
+            ports: options.access.ports(),
+            gpu_devices: &gpu,
+        });
+        let domain = match self.mechanism {
+            Mechanism::Bubblewrap(_) => {
+                command.args(sandbox::bwrap_args(&rules, self.run_dir));
+                // bubblewrap forks mpv before the core file limit set
+                // from outside can reach it: set it inside.
+                if let Some(prlimit) = sandbox::prlimit() {
+                    command.arg(prlimit).arg("--core=0").arg("--");
+                }
+                command.arg(self.program);
+                sandbox::Domain::NetworkOnly
+            }
+            Mechanism::Landlock => sandbox::Domain::Full,
+        };
+        command.args(args);
+        // The command, with mpv's end of the socket, is dropped in the
+        // thread that starts it.
+        (granted, sandbox::spawn(command, rules, domain))
     }
 }
 

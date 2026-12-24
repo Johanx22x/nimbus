@@ -15,7 +15,7 @@ use player::ipc::{
     AddFlag, Command, Demuxers, EndReason, Event, FileOptions, LoadMode, MediaTitle, OptionName,
     Property, PropertyValue, Scalar, Target,
 };
-use player::process::{LaunchOptions, MIN_VERSION, MpvBinary, MpvProcess, Notice, Output};
+use player::process::{Access, LaunchOptions, MIN_VERSION, MpvBinary, MpvProcess, Notice, Output};
 
 const WAIT: Duration = Duration::from_secs(3);
 
@@ -33,7 +33,9 @@ fn installed() -> Option<MpvBinary> {
 }
 
 fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    // Not hidden (`.tmp…`): the sandbox never grants beside a file in a
+    // hidden folder, nor screenshots there.
+    let dir = tempfile::Builder::new().prefix("teno-").tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     dir
 }
@@ -119,6 +121,7 @@ fn real_mpv_starts_locked_down_and_stops_cleanly() {
     ]);
     let options = LaunchOptions::new(runtime.path(), shots.path())
         .output(Output::Headless)
+        .sandbox(player::process::sandbox::for_tests())
         .environment(env);
 
     let started = Instant::now();
@@ -260,6 +263,7 @@ fn the_users_own_configuration_is_read_only_when_asked_and_never_wins() {
     for own_config in [false, true] {
         let options = LaunchOptions::new(runtime.path(), shots.path())
             .output(Output::Headless)
+            .sandbox(player::process::sandbox::for_tests())
             .own_config(own_config)
             .environment(env.clone());
         // `spawn` reads every security flag back: they win either way.
@@ -295,6 +299,7 @@ fn the_log_is_kept_in_the_run_folder_only_when_asked() {
     let shots = private_dir();
     let options = LaunchOptions::new(runtime.path(), shots.path())
         .output(Output::Headless)
+        .sandbox(player::process::sandbox::for_tests())
         .log_file(true)
         .environment(vars(&[]));
     let (process, _notices) = MpvProcess::spawn(&binary, &options).unwrap();
@@ -371,9 +376,17 @@ fn a_session_description_posing_as_media_opens_no_ports() {
     };
     let runtime = private_dir();
     let media = private_dir();
+    let fake = media.path().join("Example Show - 01.mkv");
+    fs::write(&fake, SDP).unwrap();
+    let real = media.path().join("Example Show - 02.mka");
+    write_mka(&binary, &real);
+    // The sandbox grants the media for reading, file by file.
+    let canonical = |p: &Path| fs::canonicalize(p).unwrap();
     let options = LaunchOptions::new(runtime.path(), media.path())
         .output(Output::Headless)
-        .environment(vars(&[]));
+        .sandbox(player::process::sandbox::for_tests())
+        .environment(vars(&[]))
+        .access(Access::new().file(canonical(&fake)).file(canonical(&real)));
     let (process, notices) = MpvProcess::spawn(&binary, &options).unwrap();
     let client = process.client();
     let pid = process.pid();
@@ -387,8 +400,6 @@ fn a_session_description_posing_as_media_opens_no_ports() {
         )
     };
 
-    let fake = media.path().join("Example Show - 01.mkv");
-    fs::write(&fake, SDP).unwrap();
     // Probed freely, and pinned to the Matroska reader: both fail.
     for demuxers in [Demuxers::default(), Demuxers::MATROSKA, Demuxers::MP4] {
         client
@@ -409,8 +420,6 @@ fn a_session_description_posing_as_media_opens_no_ports() {
     }
 
     // As an external subtitle or audio track of a real file.
-    let real = media.path().join("Example Show - 02.mka");
-    write_mka(&binary, &real);
     client
         .run(
             &Command::LoadFile {
