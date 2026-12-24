@@ -635,6 +635,26 @@ pub fn pick_font(preference: &[&str], installed: &[String]) -> SharedString {
 }
 
 #[cfg(test)]
+/// CIE L*, 0 (black) to 100 (white), of an opaque colour.
+pub(crate) fn lightness(c: Rgba) -> f32 {
+    let y = {
+        let channel = |v: f32| {
+            if v <= 0.040_45 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+    };
+    if y > 216.0 / 24389.0 {
+        116.0 * y.cbrt() - 16.0
+    } else {
+        y * 24389.0 / 27.0
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -680,25 +700,6 @@ mod tests {
                 let ratio = contrast(fg, bg);
                 assert!(ratio >= 4.5, "{status:?} on {bg:?}: {ratio:.2}");
             }
-        }
-    }
-
-    /// CIE L*, 0 (black) to 100 (white), of an opaque colour.
-    fn lightness(c: Rgba) -> f32 {
-        let y = {
-            let channel = |v: f32| {
-                if v <= 0.040_45 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
-        };
-        if y > 216.0 / 24389.0 {
-            116.0 * y.cbrt() - 16.0
-        } else {
-            y * 24389.0 / 27.0
         }
     }
 

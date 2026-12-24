@@ -11,6 +11,7 @@
 //! `VACUUM INTO` would do the same; the backup was chosen because it
 //! copies pages as they are, without rebuilding the file.
 
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, backup::NO_PROGRESS};
@@ -28,11 +29,28 @@ use crate::error::{Error, Result};
 /// - [`Error::Corrupt`] if the copy fails SQLite's quick check.
 /// - [`Error::Io`] if the copy cannot be flushed to disk.
 pub fn copy_database(src: &Path, dst: &Path) -> Result<()> {
-    if dst.exists() {
-        return Err(Error::Invalid(format!(
-            "{} exists; a copy never overwrites",
-            dst.display()
-        )));
+    // Made first, private to the user: SQLite would create it with the
+    // umask's mode, readable by others. SQLite gives its `-wal` and `-shm`
+    // files the database's mode.
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dst)
+    {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(Error::Invalid(format!(
+                "{} exists; a copy never overwrites",
+                dst.display()
+            )));
+        }
+        Err(source) => {
+            return Err(Error::Io {
+                path: dst.to_owned(),
+                source,
+            });
+        }
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let source = Connection::open_with_flags(src, flags)?;
@@ -107,6 +125,23 @@ mod tests {
             "the source is never changed"
         );
         drop(writer);
+    }
+
+    #[test]
+    fn the_copy_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("old.sqlite3");
+        Connection::open(&src)
+            .unwrap()
+            .execute_batch("CREATE TABLE t (n INTEGER);")
+            .unwrap();
+        // Whatever the source's mode and the umask allow.
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let dst = dir.path().join("new.sqlite3");
+        copy_database(&src, &dst).unwrap();
+        let mode = std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]
