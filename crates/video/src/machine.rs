@@ -236,6 +236,12 @@ impl<F> Machine<F> {
         self.mapped
     }
 
+    /// Where the video was placed last, and how it is stacked.
+    #[must_use]
+    pub fn geometry(&self) -> Option<(Rect, Stack)> {
+        self.geometry.map(|g| (g, self.stack))
+    }
+
     /// Whether a helper session is on.
     #[must_use]
     pub fn live(&self) -> bool {
