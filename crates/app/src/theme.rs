@@ -44,6 +44,9 @@ pub struct Colors {
     pub accent_hover: Rgba,
     /// Text on the accent colour (`--on`).
     pub on_accent: Rgba,
+    /// A deeper shade of the accent, for decoration only (never under
+    /// text): the far end of the sidebar logo's gradient.
+    pub accent_deep: Rgba,
     /// Done: a read chapter (`--ok`).
     pub success: Rgba,
     /// Fill of an image that has not loaded yet.
@@ -64,8 +67,11 @@ pub struct Colors {
     pub error_border: Rgba,
     /// The fill of a control in the error state.
     pub error_fill: Rgba,
+    /// Waiting on something outside the app: the text and mark of the
+    /// offline state. Amber, so it never reads as the accent.
+    pub warning: Rgba,
     /// The outline of a control that says the app is offline; its text
-    /// is `accent_hover`.
+    /// is `warning`.
     pub offline_border: Rgba,
     /// The fill of a control that says the app is offline.
     pub offline_fill: Rgba,
@@ -100,8 +106,10 @@ pub struct Colors {
 }
 
 /// The colour of each list status. The prototype has none; these are the
-/// project's own, spread round the hue wheel away from the brand amber
-/// and light enough to read on dark glass (a test checks the contrast).
+/// project's own, spread round the hue wheel away from the brand blue,
+/// set apart from it by lightness where the hue is close, and light
+/// enough to read on dark glass (tests check the contrast and the
+/// lightness gap).
 /// A status is never shown by colour alone: its label goes with it.
 #[derive(Clone, Copy, Debug)]
 pub struct StatusColors {
@@ -391,9 +399,11 @@ impl Theme {
                 text: rgb(0x00ec_edee),
                 text_muted: rgb(0x009b_a1a6),
                 text_sub: rgb(0x00c9_cdd1),
-                accent: rgb(0x00f2_a541),
-                accent_hover: rgb(0x00f6_c27a),
-                on_accent: rgb(0x001a_1206),
+                // "Deep Sky", the project's own blue (ADR 0036).
+                accent: rgb(0x004f_b3ec),
+                accent_hover: rgb(0x0086_cbf3),
+                on_accent: rgb(0x000b_1620),
+                accent_deep: rgb(0x002b_8fd6),
                 success: rgb(0x005b_c08a),
                 // The prototype's loading fill: darker than any surface, so
                 // an image arriving brightens the slot instead of flashing.
@@ -404,12 +414,13 @@ impl Theme {
                 progress_track: rgba(0x0000_0073),
                 // The activity design's: a dim red and a dim amber, each a
                 // tint of its text colour over the sidebar.
+                warning: rgb(0x00f6_c27a),
                 error: rgb(0x00f2_7c86),
                 error_border: rgb(0x0047_262a),
                 error_fill: rgb(0x0021_1517),
                 offline_border: rgb(0x003a_3020),
                 offline_fill: rgb(0x001d_1912),
-                download: rgb(0x009c_c9f5),
+                download: rgb(0x00cd_e7fa),
                 backdrop: rgba(0x0000_008c),
                 glass: rgba(0x1011_14b8),
                 glass_hover: rgba(0x1011_14d1),
@@ -418,13 +429,15 @@ impl Theme {
                 banner_shade: rgba(0x1113_1633),
                 reader: rgb(0x000b_0c0e),
                 unread_ring: rgb(0x0055_5c63),
-                anime: (rgb(0x009c_c9f5), rgb(0x0015_263a)),
+                // An ice blue, lighter than the accent so the two never
+                // read as one colour (a test checks the gap).
+                anime: (rgb(0x00cd_e7fa), rgb(0x0015_263a)),
                 manga: (rgb(0x00f6_c27a), rgb(0x002e_2615)),
                 finale: (rgb(0x00c9_a0f0), rgb(0x001d_1226)),
                 status: StatusColors {
                     current: rgb(0x0062_d296),
-                    planning: rgb(0x007d_b9f5),
-                    completed: rgb(0x00b7_9af5),
+                    planning: rgb(0x00c2_cbff),
+                    completed: rgb(0x00c9_b3fa),
                     paused: rgb(0x00e2_d45e),
                     dropped: rgb(0x00f2_7c86),
                     repeating: rgb(0x004f_d1c5),
@@ -668,6 +681,71 @@ mod tests {
                 assert!(ratio >= 4.5, "{status:?} on {bg:?}: {ratio:.2}");
             }
         }
+    }
+
+    /// CIE L*, 0 (black) to 100 (white), of an opaque colour.
+    fn lightness(c: Rgba) -> f32 {
+        let y = {
+            let channel = |v: f32| {
+                if v <= 0.040_45 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+        };
+        if y > 216.0 / 24389.0 {
+            116.0 * y.cbrt() - 16.0
+        } else {
+            y * 24389.0 / 27.0
+        }
+    }
+
+    #[test]
+    fn the_accent_pairs_read() {
+        let c = Theme::shelf_dark("sans-serif".into()).colors;
+        let pairs = [
+            ("on_accent on accent", c.on_accent, c.accent),
+            ("on_accent on accent_hover", c.on_accent, c.accent_hover),
+            ("anime on its fill", c.anime.0, c.anime.1),
+            ("manga on its fill", c.manga.0, c.manga.1),
+            ("download on background", c.download, c.background),
+            ("download on surface", c.download, c.surface),
+            ("warning on offline_fill", c.warning, c.offline_fill),
+            ("accent on background", c.accent, c.background),
+            ("accent on surface", c.accent, c.surface),
+        ];
+        for (what, fg, bg) in pairs {
+            let ratio = contrast(fg, bg);
+            assert!(ratio >= 4.5, "{what}: {ratio:.2}");
+        }
+    }
+
+    #[test]
+    fn the_blues_are_set_apart_from_the_accent_by_lightness() {
+        let c = Theme::shelf_dark("sans-serif".into()).colors;
+        for (what, other) in [
+            ("anime", c.anime.0),
+            ("download", c.download),
+            ("planning", c.status.planning),
+        ] {
+            for (name, accent) in [("accent", c.accent), ("accent_hover", c.accent_hover)] {
+                let gap = (lightness(other) - lightness(accent)).abs();
+                let need = if name == "accent" { 7.0 } else { 3.5 };
+                assert!(gap >= need, "{what} vs {name}: ΔL* {gap:.1}");
+            }
+        }
+        // Offline keeps its amber; it must not turn into the accent.
+        assert!(c.warning != c.accent && c.warning != c.accent_hover);
+    }
+
+    #[test]
+    fn the_lightness_formula_matches_known_values() {
+        assert!(lightness(rgb(0x0000_0000)).abs() < 0.01);
+        assert!((lightness(rgb(0x00ff_ffff)) - 100.0).abs() < 0.01);
+        // Middle grey #777 is L* 50.0.
+        assert!((lightness(rgb(0x0077_7777)) - 50.03).abs() < 0.1);
     }
 
     #[test]

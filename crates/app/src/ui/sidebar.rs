@@ -414,7 +414,7 @@ impl Sidebar {
                     .bg(linear_gradient(
                         135.0,
                         linear_color_stop(c.accent_hover, 0.0),
-                        linear_color_stop(gpui::rgb(0x00e0_862b), 1.0),
+                        linear_color_stop(c.accent_deep, 1.0),
                     )),
             )
             .when(!rail, |d| {

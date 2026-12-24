@@ -274,7 +274,7 @@ fn look(activity: &Activity, theme: &Theme) -> (Rgba, Rgba, Rgba, bool) {
         Activity::Syncing { .. } | Activity::Downloading { .. } => {
             (c.border, c.surface_low, c.text, true)
         }
-        Activity::Offline { .. } => (c.offline_border, c.offline_fill, c.accent_hover, true),
+        Activity::Offline { .. } => (c.offline_border, c.offline_fill, c.warning, true),
         Activity::Error(_) => (c.error_border, c.error_fill, c.error, true),
     }
 }
@@ -506,7 +506,7 @@ impl ActivityIndicator {
                     .size(px(9.0))
                     .rounded_full()
                     .border_2()
-                    .border_color(c.accent_hover),
+                    .border_color(c.warning),
             ),
             Activity::Error(_) => mark.child(div().size(px(8.0)).rounded_full().bg(c.error)),
             Activity::Syncing { .. } => mark
@@ -774,7 +774,7 @@ impl ActivityIndicator {
             },
             Activity::Offline { .. } => Card {
                 tag: cx.t_args("activity-tag-waiting", &count(pending)),
-                tag_color: c.accent_hover,
+                tag_color: c.warning,
                 line: cx.t("activity-line-offline"),
                 action: Some(Action::TryAgain),
                 see_changes: pending > 0,
@@ -997,7 +997,7 @@ impl ActivityIndicator {
         let conflicts = self.conflicts(cx);
         let (net, net_color) = match network {
             Network::Online => (Some(cx.t("activity-online")), c.success),
-            Network::Offline => (Some(cx.t("activity-no-connection")), c.accent_hover),
+            Network::Offline => (Some(cx.t("activity-no-connection")), c.warning),
             Network::Unknown => (None, c.text_muted),
         };
         let bottom = if self.narrow { 48.0 } else { 52.0 };
