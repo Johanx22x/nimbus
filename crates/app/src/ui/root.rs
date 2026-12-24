@@ -1669,8 +1669,7 @@ impl AppRoot {
     /// The undo line, over the screen it belongs to: centred at its foot,
     /// or at its top while the mini reader rests in a bottom corner or
     /// the mini player shows, so it never covers the card, the video, the
-    /// sidebar or its activity. Dialogs and
-    /// the reader draw over it.
+    /// sidebar or its activity. Dialogs and the reader draw over it.
     fn undo_layer(&self, theme: &Theme, cx: &gpui::App) -> Option<gpui::Div> {
         let bar = self.undo.clone()?;
         let video_low =
@@ -1962,8 +1961,7 @@ impl AppRoot {
             .read(cx)
             .now_playing()
             .is_some_and(|n| n.snapshot.paused);
-        let root = cx.entity().downgrade();
-        let expand = root.clone();
+        let expand = cx.entity().downgrade();
         let services = self.services.clone();
         let pausing = self.services.clone();
         let actions = super::mini_player::Actions {
