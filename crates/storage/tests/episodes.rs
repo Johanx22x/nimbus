@@ -811,6 +811,61 @@ fn playback_of_a_file_in_the_engine_is_kept_with_the_file() {
 }
 
 #[test]
+fn a_streamed_episode_queues_its_tracker_update_with_its_playback() {
+    let f = Fixture::new();
+    let id = add(&f.store, 1, DownloadPurpose::Cache);
+    let tracker = TrackerKey::new("example").unwrap();
+    let remote = domain::outbox::OutboxTarget::Remote {
+        kind: MediaKind::Anime,
+        id: RemoteId::new("41").unwrap(),
+    };
+    let queue = |target| Queue {
+        tracker: tracker.clone(),
+        owner: None,
+        update: ProgressUpdate {
+            chapters: 1,
+            volumes: None,
+            status: None,
+        },
+        target,
+    };
+    let watched = played(Some(1_300_000), Some(210), 210);
+    let (changed, queued) = f
+        .store
+        .download_record_playback_and_enqueue(id, 0, watched, Some(queue(Some(remote.clone()))))
+        .unwrap();
+    assert!(changed);
+    assert!(queued.unwrap().applied);
+    let pending = f.store.outbox_dequeue(&tracker, 10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].target, remote);
+    assert_eq!(pending[0].update.chapters, 1);
+    assert_eq!(
+        f.store.download_files(id).unwrap()[0].playback,
+        Some(watched)
+    );
+    // The same write changes nothing and queues nothing.
+    let (changed, queued) = f
+        .store
+        .download_record_playback_and_enqueue(id, 0, watched, Some(queue(Some(remote))))
+        .unwrap();
+    assert!(!changed);
+    assert_eq!(queued, None);
+    // With no target, the download's work; a download of none is refused,
+    // and its playback with it.
+    let later = played(Some(1_400_000), Some(210), 230);
+    assert!(matches!(
+        f.store
+            .download_record_playback_and_enqueue(id, 0, later, Some(queue(None))),
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(
+        f.store.download_files(id).unwrap()[0].playback,
+        Some(watched)
+    );
+}
+
+#[test]
 fn played_time_of_a_file_in_the_engine_only_grows() {
     let f = Fixture::new();
     let id = add(&f.store, 1, DownloadPurpose::Cache);

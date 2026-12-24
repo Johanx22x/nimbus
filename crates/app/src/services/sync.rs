@@ -2028,6 +2028,179 @@ pub fn record_playback(
     Ok(queued.is_some_and(|q| q.applied))
 }
 
+/// Records playback of video `file` of `download`, a stream still in
+/// the engine (ADR 0026), and, when it is watched and the tracker `key`
+/// should hear of it, queues the update in the same transaction (ADR
+/// 0024): for the local work linked to its entry if there is one, else
+/// for the entry by the tracker's id. See [`stream_update_for`]. Returns
+/// whether an update was queued.
+///
+/// # Errors
+///
+/// Database errors, and those of
+/// [`Store::download_record_playback_and_enqueue`].
+pub fn record_stream_playback(
+    store: &Store,
+    key: &TrackerKey,
+    signed: &SignedInAccount,
+    download: domain::ids::DownloadId,
+    file: u32,
+    progress: EpisodeProgress,
+    context: WatchContext<'_>,
+) -> storage::Result<bool> {
+    let queue = if progress.watched.is_some() {
+        stream_update_for(store, key, &signed.get(), download, file, context).unwrap_or_else(|e| {
+            tracing::warn!("cannot work out the tracker update for a streamed episode: {e}");
+            None
+        })
+    } else {
+        None
+    };
+    let (_, queued) =
+        store.download_record_playback_and_enqueue(download, file, progress, queue)?;
+    Ok(queued.is_some_and(|q| q.applied))
+}
+
+/// The update watching video `file` of `download` to the end would
+/// queue. The entry is the one the file selection recorded for that
+/// video, else the one the download was picked for, on `key`'s tracker;
+/// the episode is the single whole episode its name gives, a number of
+/// that entry. Its state is that of the local work linked to the entry,
+/// if any, else the lists last read; the highest watched counts that
+/// work's episodes and the cached episodes of the entry. An episode past
+/// the entry's known count, a file that names no single episode, and a
+/// download of no entry queue nothing.
+fn stream_update_for(
+    store: &Store,
+    key: &TrackerKey,
+    signed: &Signed,
+    download: domain::ids::DownloadId,
+    file: u32,
+    context: WatchContext<'_>,
+) -> storage::Result<Option<Queue>> {
+    use domain::download::FileRole;
+    let Some(d) = store.download(download)? else {
+        return Ok(None);
+    };
+    let Some(target) = d.target.as_ref().filter(|t| t.tracker == *key) else {
+        return Ok(None);
+    };
+    let Some(video) = store
+        .download_files(download)?
+        .into_iter()
+        .find(|f| f.index == file)
+    else {
+        return Ok(None);
+    };
+    let Some(range) = video
+        .anime
+        .filter(|a| a.role == FileRole::Video)
+        .and_then(|a| a.episodes)
+        .filter(|r| r.is_single())
+    else {
+        return Ok(None);
+    };
+    let number = range.start().number();
+    if library::Number::whole(number.floor()) != Some(number) || number.floor() == 0 {
+        return Ok(None);
+    }
+    let this = number.floor();
+    let entry = store
+        .download_entries(download)?
+        .into_iter()
+        .find(|(index, _)| *index == file)
+        .map_or_else(|| target.remote_id.clone(), |(_, e)| e);
+    let Some(remote) = convert::to_remote_id(&entry) else {
+        return Ok(None);
+    };
+    let Some((tag, owner)) = counting_account(store, key, signed)? else {
+        return Ok(None);
+    };
+    let since = owner.as_ref().and_then(|o| o.since);
+    let lists = context.lists.filter(|l| {
+        l.owner
+            .map(account_id)
+            .is_some_and(|o| tag.as_ref() == Some(&o))
+    });
+    let listed = lists.and_then(|l| {
+        l.entries
+            .iter()
+            .find(|e| e.media.kind == MediaKind::Anime && e.media.id == remote)
+    });
+    let total = listed.and_then(|e| e.media.episodes).or_else(|| {
+        context
+            .chain
+            .and_then(|c| c.entries.iter().find(|e| e.work.id == remote))
+            .and_then(|e| e.work.episodes)
+    });
+    if total.is_some_and(|t| t > 0 && this > t) {
+        return Ok(None);
+    }
+    // The cached episodes of the entry watched by this account.
+    let mut highest = super::model::load_cached(store, remote)
+        .iter()
+        .filter(|c| {
+            c.playback
+                .and_then(|p| p.watched)
+                .is_some_and(|w| since.is_none_or(|s| w.at >= s))
+        })
+        .map(|c| c.number)
+        .max()
+        .unwrap_or(0);
+    let linked = match store.works_linked_to(key, &entry)?.first() {
+        Some(work) => store.link(*work, key)?.map(|l| (*work, l)),
+        None => None,
+    };
+    let (state, queue_target) = match linked {
+        Some((work, link)) => {
+            let placement = watched::Placement {
+                linked: remote,
+                linked_total: total,
+                own_season: own_season(store, work)?,
+                seasons: None,
+            };
+            let local = store
+                .watched_episodes(work, since)?
+                .iter()
+                .filter_map(|e| placement.entry_of(e.season.map(Season::get), episode_number(e)))
+                .map(|(_, n)| n)
+                .max()
+                .unwrap_or(0);
+            highest = highest.max(local);
+            (
+                watched::EntryState {
+                    status: link.status,
+                    progress: link.remote_progress,
+                    total,
+                    rewatch: store.rewatches(key)?.contains_key(&work),
+                },
+                OutboxTarget::Work(work),
+            )
+        }
+        None => (
+            watched::EntryState {
+                status: listed.map(|e| convert::to_domain_status(e.status)),
+                progress: listed.map(|e| e.progress.count),
+                total,
+                rewatch: false,
+            },
+            OutboxTarget::Remote {
+                kind: library::MediaKind::Anime,
+                id: entry,
+            },
+        ),
+    };
+    let Some(update) = watched::update(&state, highest, this) else {
+        return Ok(None);
+    };
+    Ok(Some(Queue {
+        tracker: key.clone(),
+        owner: tag,
+        update,
+        target: Some(queue_target),
+    }))
+}
+
 /// The update watching `chapter` to the end would queue, for the entry
 /// it is ([`watched::Placement`]): its highest watched episode, as the
 /// account the watching belongs to counts it ([`update_for`] says whose

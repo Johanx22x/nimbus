@@ -515,3 +515,147 @@ fn a_sequel_taken_off_the_lists_since_they_were_read_is_never_added_back() {
     assert_eq!(report.status.pending, 0, "dropped, not retried");
     assert_eq!(report.status.conflicts, []);
 }
+
+/// A cached download of episode `n` of the entry `remote`, a work not in
+/// the library, as one-click Play adds it (ADR 0026).
+fn cached_stream(
+    f: &Fixture,
+    key: &TrackerKey,
+    remote: u64,
+    n: u32,
+    seed: u8,
+) -> domain::ids::DownloadId {
+    use domain::download::{
+        AnimeFile, DownloadPurpose, DownloadSource, DownloadTarget, FileRole, InfoHash,
+        NewDownload, NewFile,
+    };
+    use domain::episode::{EpisodeNumber, EpisodeRange};
+    f.store
+        .download_add(
+            &NewDownload {
+                info_hash: InfoHash::V1([seed; 20]),
+                kind: Kind::Anime,
+                name: format!("{SHOW} - {n:02}"),
+                source: DownloadSource::Torrent(b"d4:infod4:name1:aee".to_vec()),
+                feed: None,
+                release_title: format!("[Group A] {SHOW} - {n:02}"),
+                target: Some(DownloadTarget {
+                    tracker: key.clone(),
+                    remote_id: convert::to_domain_remote(RemoteId(remote)),
+                }),
+                work: None,
+                work_title: Some(SHOW.into()),
+                added_at: ts(0),
+                purpose: DownloadPurpose::Cache,
+            },
+            vec![NewFile {
+                index: 0,
+                rel_path: PathBuf::from(format!("{SHOW} - {n:02}.mkv")),
+                size: 100,
+                selected: true,
+                volumes: None,
+                anime: Some(AnimeFile {
+                    role: FileRole::Video,
+                    companion_of: None,
+                    season: None,
+                    episodes: Some(EpisodeRange::single(EpisodeNumber::whole(n).unwrap())),
+                }),
+            }],
+        )
+        .unwrap()
+        .id
+}
+
+/// The sink the app plays through, on `e`'s store and tracker.
+fn sink(f: &Fixture, e: &Engine) -> crate::services::playback::SyncSink {
+    crate::services::playback::SyncSink {
+        store: f.store.clone(),
+        key: Some(e.key().clone()),
+        signed: e.signed_in_account(),
+        image_hosts: tracker::DEFAULT_IMAGE_HOSTS,
+        sync: None,
+    }
+}
+
+#[test]
+fn a_streamed_episode_of_a_work_not_in_the_library_reaches_its_entry() {
+    use crate::services::playback::{Episode, ProgressSink as _};
+    let f = fixture();
+    let mut e = linked(&f);
+    let key = e.key().clone();
+    let five = cached_stream(&f, &key, SHOW_ID, 5, 1);
+    let four = cached_stream(&f, &key, SHOW_ID, 4, 2);
+    let sink = sink(&f, &e);
+    let played = |download| Episode::Streamed { download, file: 0 };
+    sink.record(played(five), partway(10));
+    assert_eq!(f.store.outbox_dequeue(&key, 10).unwrap(), [], "short of it");
+    sink.record(played(five), watched(20));
+    let rows = f.store.outbox_dequeue(&key, 10).unwrap();
+    assert_eq!(rows.len(), 1, "queued with the playback");
+    assert_eq!(
+        rows[0].target,
+        OutboxTarget::Remote {
+            kind: library::MediaKind::Anime,
+            id: convert::to_domain_remote(RemoteId(SHOW_ID)),
+        }
+    );
+    assert_eq!(rows[0].update.chapters, 5);
+    assert!(
+        f.store.download_files(five).unwrap()[0]
+            .playback
+            .is_some_and(|p| p.watched.is_some())
+    );
+    // An earlier episode streamed after it adds nothing.
+    sink.record(played(four), watched(30));
+    assert_eq!(f.store.outbox_dequeue(&key, 10).unwrap().len(), 1);
+    e.cycle(now());
+    assert_eq!(pushed(&f), [update(SHOW_ID, 5, None)]);
+}
+
+#[test]
+fn a_streamed_episode_past_the_count_or_of_an_entry_on_no_list_queues_nothing() {
+    use crate::services::playback::{Episode, ProgressSink as _};
+    let f = fixture();
+    let e = linked(&f);
+    let key = e.key().clone();
+    // 13 of a 12-episode entry, and an entry the lists do not show.
+    let past = cached_stream(&f, &key, SHOW_ID, 13, 1);
+    let unlisted = cached_stream(&f, &key, 999, 2, 2);
+    let sink = sink(&f, &e);
+    for download in [past, unlisted] {
+        sink.record(Episode::Streamed { download, file: 0 }, watched(10));
+        assert!(
+            f.store.download_files(download).unwrap()[0]
+                .playback
+                .is_some()
+        );
+    }
+    assert_eq!(f.store.outbox_dequeue(&key, 10).unwrap(), []);
+}
+
+#[test]
+fn a_streamed_episode_of_a_linked_work_goes_to_that_work() {
+    use crate::services::playback::{Episode, ProgressSink as _};
+    let f = fixture();
+    let eps = scan_show(&f, SHOW, &[4], None);
+    let mut e = linked(&f);
+    let key = e.key().clone();
+    assert!(e.record_playback(eps[0], watched(5), None).unwrap());
+    e.cycle(now());
+    let six = cached_stream(&f, &key, SHOW_ID, 6, 1);
+    sink(&f, &e).record(
+        Episode::Streamed {
+            download: six,
+            file: 0,
+        },
+        watched(10),
+    );
+    let rows = f.store.outbox_dequeue(&key, 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0].target, OutboxTarget::Work(_)));
+    e.cycle(now());
+    assert_eq!(
+        pushed(&f),
+        [update(SHOW_ID, 4, None), update(SHOW_ID, 6, None)]
+    );
+}

@@ -119,8 +119,10 @@ impl ProgressSink for StoreSink {
 /// are read only for a write that marks the episode watched. No season
 /// chain is known here yet, so an episode past the linked entry's count
 /// is held (ADR 0024). A streamed episode is recorded on its download's
-/// file only: it is not in the library, so the tracker hears of it once
-/// it is placed there.
+/// file, and its update goes to the entry it was picked for
+/// ([`sync::record_stream_playback`]): a stream of a work not in the
+/// library is never placed there, so waiting for placement would never
+/// send it.
 pub struct SyncSink {
     /// The library.
     pub store: Store,
@@ -149,38 +151,48 @@ impl SyncSink {
 
 impl ProgressSink for SyncSink {
     fn record(&self, episode: Episode, progress: EpisodeProgress) {
-        let Episode::Chapter(chapter) = episode else {
+        let Some(key) = &self.key else {
             StoreSink(self.store.clone()).record(episode, progress);
+            if let Some(sync) = &self.sync {
+                let _ = sync.send(Command::ProgressSaved { queued: false });
+            }
             return;
         };
-        let written = match &self.key {
-            Some(key) => {
-                let lists = progress
-                    .watched
-                    .is_some()
-                    .then(|| self.last_lists(key))
-                    .flatten();
-                sync::record_playback(
-                    &self.store,
-                    key,
-                    &self.signed,
-                    chapter,
-                    progress,
-                    WatchContext {
-                        lists: lists.as_ref(),
-                        chain: None,
-                    },
-                )
+        let lists = progress
+            .watched
+            .is_some()
+            .then(|| self.last_lists(key))
+            .flatten();
+        let context = WatchContext {
+            lists: lists.as_ref(),
+            chain: None,
+        };
+        let written = match episode {
+            Episode::Chapter(chapter) => {
+                sync::record_playback(&self.store, key, &self.signed, chapter, progress, context)
             }
-            None => self
-                .store
-                .record_playback(chapter, progress, None)
-                .map(|_| false),
+            Episode::Streamed { download, file } => sync::record_stream_playback(
+                &self.store,
+                key,
+                &self.signed,
+                download,
+                file,
+                progress,
+                context,
+            ),
         };
         let queued = written.unwrap_or_else(|e| {
-            tracing::warn!("cannot record playback of {chapter}: {e}");
+            tracing::warn!("cannot record playback of {episode:?}: {e}");
             false
         });
+        if queued {
+            tracing::info!(
+                ?episode,
+                "the tracker update for a watched episode is queued"
+            );
+        } else if progress.watched.is_some() {
+            tracing::debug!(?episode, "a watched episode queued no tracker update");
+        }
         if let Some(sync) = &self.sync {
             // A worker gone is quitting: what was written stays written.
             let _ = sync.send(Command::ProgressSaved { queued });
@@ -1402,6 +1414,7 @@ impl Playback {
                 };
                 p.played = progress.played;
                 if p.watched.is_none() {
+                    tracing::info!(episode = ?p.episode, "the episode counts as watched");
                     p.watched = Some(Watched { at: (self.now)() });
                 }
                 let p = p.clone();
@@ -1427,6 +1440,7 @@ impl Playback {
                 if let Some(mut p) = ended {
                     p.played = p.played.max(progress.played);
                     if progress.watched && p.watched.is_none() {
+                        tracing::info!(episode = ?p.episode, "the episode counts as watched as it ends");
                         p.watched = Some(Watched { at: (self.now)() });
                     }
                     // A file mpv never played has nothing to save.
