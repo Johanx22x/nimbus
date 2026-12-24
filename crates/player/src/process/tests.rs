@@ -43,7 +43,9 @@ fn stub(dir: &Path, name: &str, body: &str) -> PathBuf {
 }
 
 fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    // Not hidden (`.tmp…`): the sandbox never grants beside a file in a
+    // hidden folder, nor screenshots there.
+    let dir = tempfile::Builder::new().prefix("teno-").tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     dir
 }
@@ -74,6 +76,7 @@ fn mpv_installed() -> Option<MpvBinary> {
 fn options(runtime: &Path, shots: &Path) -> LaunchOptions {
     LaunchOptions::new(runtime, shots)
         .output(Output::Headless)
+        .sandbox(sandbox::for_tests())
         .environment([(OsString::from("HOME"), runtime.as_os_str().to_owned())])
 }
 
@@ -714,12 +717,11 @@ fn inheritable_fds() -> Vec<u32> {
 fn the_child_gets_the_socket_the_allowlist_and_the_flags() {
     let dir = private_dir();
     let runtime = private_dir();
-    let out = dir.path().join("dump");
     let bin = stub(
         dir.path(),
         "mpv",
         &format!(
-            "exec > '{out}'\n\
+            "exec > dump\n\
              export -p\n\
              echo ARGS\n\
              for a in \"$@\"; do printf '%s\\n' \"$a\"; done\n\
@@ -729,7 +731,6 @@ fn the_child_gets_the_socket_the_allowlist_and_the_flags() {
              echo CWD \"$(pwd)\"\n\
              echo END\n\
              exec {sleep} 30 > /dev/null",
-            out = out.display(),
             sleep = sleep_bin(),
         ),
     );
@@ -748,10 +749,14 @@ fn the_child_gets_the_socket_the_allowlist_and_the_flags() {
     .collect();
     let shots = dir.path().join("shots");
     fs::create_dir(&shots).unwrap();
-    let options = LaunchOptions::new(runtime.path(), &shots).environment(env);
+    let options = LaunchOptions::new(runtime.path(), &shots)
+        .environment(env)
+        .sandbox(sandbox::for_tests());
     let inherited = inheritable_fds();
     let (process, _notices, _checks) = MpvProcess::start(&bin, &options).unwrap();
     let run_dir = process.run_dir().unwrap().to_path_buf();
+    // In the run folder: the one place a sandboxed stub may write.
+    let out = run_dir.join("dump");
 
     let deadline = Instant::now() + WAIT;
     let dump = loop {
@@ -941,4 +946,22 @@ fn real_mpv_quits_when_its_socket_closes() {
     let exit = wait_for_exit(&notices);
     assert!(exit.clean(), "{exit:?}");
     drop(process);
+}
+
+#[test]
+fn bubblewraps_signal_codes_become_mpvs_signals() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+    let exited = |code: i32| ExitStatus::from_raw(code << 8);
+    // SIGKILL through bubblewrap: exit code 137.
+    assert_eq!(unwrap_status(exited(137), true).into_raw(), 9);
+    assert_eq!(unwrap_status(exited(129), true).signal(), Some(1));
+    // mpv's own codes, and anything outside 129..=192, stay as they are.
+    for code in [0, 1, 4, 128, 193, 255] {
+        assert_eq!(unwrap_status(exited(code), true).code(), Some(code));
+    }
+    // Not through bubblewrap, 137 is mpv's own exit code.
+    assert_eq!(unwrap_status(exited(137), false).code(), Some(137));
+    let killed = ExitStatus::from_raw(9);
+    assert_eq!(unwrap_status(killed, true).signal(), Some(9));
 }

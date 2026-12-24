@@ -197,6 +197,10 @@ fn every_language_has_a_label_and_each_refusal_a_message() {
         ),
         (refused(FindError::SetId), "player-mpv-error-set-id"),
         (refused(FindError::NoVersion), "player-mpv-error-no-version"),
+        (
+            MpvState::NoSandbox { path: None },
+            "player-mpv-error-no-sandbox",
+        ),
     ] {
         assert_eq!(mpv_problem(&state), Some(id), "{state:?}");
     }
@@ -539,6 +543,13 @@ fn the_mpv_needed_dialog_says_what_is_missing(cx: &mut TestAppContext) {
     };
     let newer = cx.update(|window, cx| cx.new(|cx| MpvNeeded::new(old, window, cx)));
     assert_eq!(newer.read_with(cx, |d, _| d.title()), "mpv-needed-newer");
+    let unsafe_here = cx.update(|window, cx| {
+        cx.new(|cx| MpvNeeded::new(MpvState::NoSandbox { path: None }, window, cx))
+    });
+    assert_eq!(
+        unsafe_here.read_with(cx, |d, _| d.title()),
+        "mpv-needed-sandbox"
+    );
     dialog.update(cx, |h, cx| {
         h.0 = newer;
         cx.notify();

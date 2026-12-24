@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Spike S5b: frames from the S5a helper, running as its own process, shown
+# on S2's subsurface in a GPUI window. Throwaway code outside the main
+# workspace; findings go to docs/spikes/s5b.md. Run it inside
+# spikes/headless-compositor/run.sh.
+
+[package]
+name = "s5b-cross-process"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+default-run = "s5b"
+
+# Its own workspace, so the main CI never builds it.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "s5b"
+path = "src/main.rs"
+
+[[bin]]
+name = "s5b-helper"
+path = "src/bin/s5b-helper.rs"
+
+[dependencies]
+# S5d's wire format and validator, unchanged.
+s5d-dmabuf-validate = { path = "../s5d-dmabuf-validate" }
+rustix = { version = "1", features = ["net", "fs", "event", "time", "process", "std"] }
+serde_json = "1"
+libc = "0.2"
+ash = "0.38"
+# Teno's side: S2's GPUI and Wayland stack, same versions.
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+env_logger = "0.11"
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+
+[profile.release]
+debug = 0

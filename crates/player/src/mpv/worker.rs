@@ -22,7 +22,7 @@ use crate::ipc::{
     self, AddFlag, Command, Demuxers, Event, FileOptions, FontsDir, HrSeek, LoadMode, Property,
     PropertyValue, SeekPrecision, SeekTarget, Setting, Target, TargetError,
 };
-use crate::process::{Exit, LaunchOptions, MpvBinary, MpvProcess, Notice};
+use crate::process::{Access, Exit, LaunchOptions, MpvBinary, MpvProcess, Notice};
 
 /// How long a reply from mpv may take.
 const REPLY: Duration = Duration::from_secs(5);
@@ -219,13 +219,22 @@ impl Worker {
         }
     }
 
-    /// Starts mpv if it is not running.
-    fn ensure_running(&mut self) -> bool {
+    /// Starts mpv if it is not running, or runs in a sandbox that does
+    /// not grant what `access` needs: one started for another folder or
+    /// stream is stopped first, without a notice (the load it played
+    /// has already ended), and a new one started for `access`.
+    fn ensure_running(&mut self, access: &Access) -> bool {
         self.reap_if_gone();
+        if let Some(running) = self.mpv.take_if(|m| !m.process.covers(access)) {
+            // Its notices carry an old generation and are ignored.
+            let _ = running.process.shutdown();
+            self.mirror.state.running = false;
+        }
         if self.mpv.is_some() {
             return true;
         }
-        let Ok((process, notices)) = MpvProcess::spawn(&self.binary, &self.options) else {
+        let options = self.options.clone().access(access.clone());
+        let Ok((process, notices)) = MpvProcess::spawn(&self.binary, &options) else {
             return false;
         };
         self.generation += 1;
@@ -313,7 +322,7 @@ impl Worker {
                 return self.mirror.refused(load, EndReason::Refused(e));
             }
         };
-        if !self.ensure_running() {
+        if !self.ensure_running(&access(&target, fonts_dir.as_ref(), media)) {
             return self.mirror.refused(load, EndReason::Unavailable);
         }
         let options = FileOptions {
@@ -453,6 +462,23 @@ fn failure(e: &ipc::Error) -> Failure {
         ipc::Error::Timeout | ipc::Error::Busy => Failure::Timeout,
         _ => Failure::Gone,
     }
+}
+
+/// What the sandbox must grant for `media`: the file or stream, its
+/// fonts folder, and each external track that resolves (one that does
+/// not fails when it is added, as without a sandbox).
+fn access(target: &Target, fonts: Option<&FontsDir>, media: &Media) -> Access {
+    let mut access = Access::new();
+    access.target(target);
+    if let Some(fonts) = fonts {
+        access = access.folder(fonts.path());
+    }
+    for track in media.subtitles.iter().chain(&media.audio) {
+        if let Ok(target) = resolve(&track.location) {
+            access.target(&target);
+        }
+    }
+    access
 }
 
 fn resolve(location: &Location) -> Result<Target, TargetError> {

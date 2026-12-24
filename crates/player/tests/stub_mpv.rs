@@ -15,7 +15,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use domain::media::Container;
-use player::process::MpvBinary;
+use player::process::{MpvBinary, Sandbox};
 use player::{Control, EndReason, Location, Media, Player, PlayerEvent};
 use support::{MpvRig, private_dir};
 
@@ -111,7 +111,9 @@ fn a_lost_exit_notice_does_not_wedge_the_worker() {
     let Some((_stub, binary)) = stub() else {
         return;
     };
-    let rig = MpvRig::on(binary, false);
+    // The stub keeps its marker beside itself, which no sandbox lets it
+    // write: this is about the worker, not the sandbox.
+    let rig = MpvRig::sandboxed(binary, false, Sandbox::Off);
     let media_dir = private_dir();
     let file = media_dir.path().join("Example Show - 01.mkv");
     fs::write(&file, b"stub media").unwrap();
