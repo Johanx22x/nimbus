@@ -451,3 +451,23 @@ fn refusals_and_the_process_going_away() {
     assert!(!m.state.running && m.state.idle && m.dirty);
     assert_eq!(m.load(), None);
 }
+
+#[test]
+fn mpvs_pause_outlives_the_file_it_was_set_in() {
+    // `keep-open` pauses at the end; mpv reports no change when the next
+    // file loads, so the mirror must not forget it.
+    let start = Instant::now();
+    let mut m = loaded(start, 100.0, Vec::new());
+    m.event(start, flag(Property::Pause, true));
+    m.event(start, flag(Property::EofReached, true));
+    m.finish(EndReason::Replaced);
+    assert!(m.state.paused, "the load ended, mpv is still paused");
+    m.begin(LoadId(2), None);
+    assert!(m.state.paused, "a new load shows mpv paused until it says");
+    m.event(start, flag(Property::Pause, false));
+    assert!(!m.state.paused);
+    // Buffering, by contrast, is the file's.
+    m.event(start, flag(Property::PausedForCache, true));
+    m.begin(LoadId(3), None);
+    assert!(!m.state.buffering);
+}

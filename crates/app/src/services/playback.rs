@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use domain::episode::{PlaybackPosition, Watched, WatchedThreshold};
 use domain::ids::{ChapterId, DownloadId};
-use domain::library::CompanionRole;
+use domain::library::{CompanionRole, Number};
 use domain::media::{SNIFF_LEN, sniff};
 use domain::playback::{EpisodeProgress, TrackChoice, TrackPrefs, TrackPrefsOwner};
 use domain::time::Timestamp;
@@ -119,8 +119,10 @@ impl ProgressSink for StoreSink {
 /// are read only for a write that marks the episode watched. No season
 /// chain is known here yet, so an episode past the linked entry's count
 /// is held (ADR 0024). A streamed episode is recorded on its download's
-/// file only: it is not in the library, so the tracker hears of it once
-/// it is placed there.
+/// file, and its update goes to the entry it was picked for
+/// ([`sync::record_stream_playback`]): a stream of a work not in the
+/// library is never placed there, so waiting for placement would never
+/// send it.
 pub struct SyncSink {
     /// The library.
     pub store: Store,
@@ -149,38 +151,48 @@ impl SyncSink {
 
 impl ProgressSink for SyncSink {
     fn record(&self, episode: Episode, progress: EpisodeProgress) {
-        let Episode::Chapter(chapter) = episode else {
+        let Some(key) = &self.key else {
             StoreSink(self.store.clone()).record(episode, progress);
+            if let Some(sync) = &self.sync {
+                let _ = sync.send(Command::ProgressSaved { queued: false });
+            }
             return;
         };
-        let written = match &self.key {
-            Some(key) => {
-                let lists = progress
-                    .watched
-                    .is_some()
-                    .then(|| self.last_lists(key))
-                    .flatten();
-                sync::record_playback(
-                    &self.store,
-                    key,
-                    &self.signed,
-                    chapter,
-                    progress,
-                    WatchContext {
-                        lists: lists.as_ref(),
-                        chain: None,
-                    },
-                )
+        let lists = progress
+            .watched
+            .is_some()
+            .then(|| self.last_lists(key))
+            .flatten();
+        let context = WatchContext {
+            lists: lists.as_ref(),
+            chain: None,
+        };
+        let written = match episode {
+            Episode::Chapter(chapter) => {
+                sync::record_playback(&self.store, key, &self.signed, chapter, progress, context)
             }
-            None => self
-                .store
-                .record_playback(chapter, progress, None)
-                .map(|_| false),
+            Episode::Streamed { download, file } => sync::record_stream_playback(
+                &self.store,
+                key,
+                &self.signed,
+                download,
+                file,
+                progress,
+                context,
+            ),
         };
         let queued = written.unwrap_or_else(|e| {
-            tracing::warn!("cannot record playback of {chapter}: {e}");
+            tracing::warn!("cannot record playback of {episode:?}: {e}");
             false
         });
+        if queued {
+            tracing::info!(
+                ?episode,
+                "the tracker update for a watched episode is queued"
+            );
+        } else if progress.watched.is_some() {
+            tracing::debug!(?episode, "a watched episode queued no tracker update");
+        }
         if let Some(sync) = &self.sync {
             // A worker gone is quitting: what was written stays written.
             let _ = sync.send(Command::ProgressSaved { queued });
@@ -381,8 +393,8 @@ struct Playing {
     saved_at: Option<Instant>,
     /// Whose track choices this episode uses and keeps.
     owner: Option<TrackPrefsOwner>,
-    /// The episode of the library after it, and its number.
-    next: Option<(ChapterId, Option<domain::library::Number>)>,
+    /// The episode after it, and where it would play from.
+    next: Option<NextEpisode>,
     /// It started where it was left.
     resumed: bool,
     /// A stream of a download in the cache.
@@ -565,15 +577,48 @@ impl std::fmt::Debug for Playback {
     }
 }
 
+/// The episode after the one playing, and where it plays from (ADR
+/// 0038): a library file if there is one, else a stream already in the
+/// cache, else a release one-click Play picks (ADR 0030).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextEpisode {
+    /// Its number.
+    pub number: Option<domain::library::Number>,
+    /// Its title, when its file gives one.
+    pub title: Option<String>,
+    /// Where it plays from.
+    pub source: NextSource,
+}
+
+/// Where the next episode plays from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextSource {
+    /// A file of the library.
+    Chapter(ChapterId),
+    /// Video `file` of `download`, already in the stream cache.
+    Cached {
+        /// The cached download.
+        download: DownloadId,
+        /// The video's index in its torrent.
+        file: u32,
+        /// Its subtitle and audio files.
+        companions: Vec<StreamedCompanion>,
+        /// What it is titled.
+        title: String,
+    },
+    /// Nowhere yet: one-click Play picks a release of the entry the
+    /// episode playing is of. Only the screens can, so
+    /// [`Playback::play_next`] plays nothing for it.
+    Find,
+}
+
 /// What plays, as the Now playing bar shows it.
 #[derive(Debug, Clone, Default)]
 pub struct NowPlaying {
     /// The episode, while one plays.
     pub episode: Option<Episode>,
-    /// The episode of the library after it, if one is.
-    pub next: Option<ChapterId>,
-    /// That episode's number.
-    pub next_number: Option<domain::library::Number>,
+    /// The episode after it, if one is known.
+    pub next: Option<NextEpisode>,
     /// The load started where the episode was left: Start over offers
     /// the beginning.
     pub resumed: bool,
@@ -670,7 +715,7 @@ impl Playback {
                 .map_or((None, None, false, false, None), |p| {
                     (
                         Some(p.episode),
-                        p.next,
+                        p.next.clone(),
                         p.resumed,
                         p.cached,
                         p.release.clone(),
@@ -683,8 +728,7 @@ impl Playback {
             .and_then(|(_, handles)| handles.first().map(StreamHandle::status));
         NowPlaying {
             episode,
-            next: next.map(|(c, _)| c),
-            next_number: next.and_then(|(_, n)| n),
+            next,
             resumed,
             cached,
             auto_next: self.settings().auto_next,
@@ -1097,13 +1141,11 @@ impl Playback {
         release: Option<Release>,
     ) -> Result<LoadId, PlaybackError> {
         let owner = self.owner(episode);
-        let next = match episode {
-            Episode::Chapter(chapter) => self.next_episode(chapter).ok().flatten().map(|c| {
-                let number = self.store.episode(c).ok().flatten().and_then(|e| e.number);
-                (c, number)
-            }),
-            Episode::Streamed { .. } => None,
-        };
+        let next = self
+            .next_after(episode)
+            .inspect_err(|e| tracing::warn!("cannot work out the next episode: {e}"))
+            .ok()
+            .flatten();
         let resumed = before
             .and_then(|p| p.position)
             .and_then(resume_at)
@@ -1343,20 +1385,141 @@ impl Playback {
         Ok(next.map(|(_, id)| id))
     }
 
-    /// Plays the episode of the library after the one playing, titled
-    /// with its work and number. `None` when nothing plays or there is
-    /// no next one.
+    /// What follows `episode` ([`NextEpisode`]): the library's next file
+    /// ([`Playback::next_episode`]), else, by the number after its own on
+    /// the tracker entry it is of, a file of a local work linked to that
+    /// entry, then a cached stream of it, else one-click Play's pick.
+    /// `None` for an episode with no number, or of no entry and with no
+    /// next file. Whether the entry has that many episodes is the
+    /// screens' to say: they know its count.
     ///
     /// # Errors
     ///
-    /// As [`Playback::play_chapter`].
-    pub fn play_next(&self) -> Result<Option<LoadId>, PlaybackError> {
-        let next = self.lock().as_ref().and_then(|p| p.next).map(|(c, _)| c);
-        let Some(next) = next else {
+    /// [`PlaybackError::Store`].
+    pub fn next_after(&self, episode: Episode) -> Result<Option<NextEpisode>, PlaybackError> {
+        let (entries, number, works) = match episode {
+            Episode::Chapter(chapter) => {
+                if let Some(next) = self.next_episode(chapter)? {
+                    return Ok(Some(self.next_chapter(next)?));
+                }
+                let Some(this) = self.store.episode(chapter)? else {
+                    return Ok(None);
+                };
+                let Some(n) = this.number.filter(|n| Number::whole(n.floor()) == Some(*n)) else {
+                    return Ok(None);
+                };
+                let entries: Vec<_> = self
+                    .store
+                    .links(this.work)?
+                    .into_iter()
+                    .map(|l| (l.tracker, l.remote_id))
+                    .collect();
+                // Its own work has no next file: `next_episode` looked.
+                (entries, n.floor(), Vec::new())
+            }
+            Episode::Streamed { download, file } => {
+                let Some(s) = super::model::streamed_episode(&self.store, download, file)? else {
+                    return Ok(None);
+                };
+                let mut works = self.store.works_linked_to(&s.tracker, &s.entry)?;
+                works.extend(s.work);
+                (vec![(s.tracker, s.entry)], s.number, works)
+            }
+        };
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let Some(after) = number.checked_add(1) else {
             return Ok(None);
         };
-        let title = self.episode_title(next)?;
-        self.play_chapter(next, &title).map(Some)
+        let wanted = Number::whole(after);
+        for work in works {
+            for c in self.store.chapters(work)? {
+                let Some(e) = self.store.episode(c.id)? else {
+                    continue;
+                };
+                if e.number == wanted && e.season.is_none_or(|s| s.get() <= 1) {
+                    return Ok(Some(self.next_chapter(c.id)?));
+                }
+            }
+        }
+        for (_, entry) in &entries {
+            let Some(remote) = super::convert::to_remote_id(entry) else {
+                continue;
+            };
+            if let Some(c) = super::model::load_cached(&self.store, remote)
+                .into_iter()
+                .find(|c| c.number == after)
+            {
+                let work = self
+                    .store
+                    .download(c.download)?
+                    .and_then(|d| d.work_title.or(Some(d.name)))
+                    .unwrap_or_default();
+                return Ok(Some(NextEpisode {
+                    number: wanted,
+                    title: None,
+                    source: NextSource::Cached {
+                        download: c.download,
+                        file: c.file,
+                        companions: c.companions,
+                        title: format!("{work} – {after}"),
+                    },
+                }));
+            }
+        }
+        Ok(Some(NextEpisode {
+            number: wanted,
+            title: None,
+            source: NextSource::Find,
+        }))
+    }
+
+    /// The library file `chapter` as the next episode.
+    fn next_chapter(&self, chapter: ChapterId) -> Result<NextEpisode, PlaybackError> {
+        let found = self.store.chapter(chapter)?;
+        Ok(NextEpisode {
+            number: found.as_ref().and_then(|c| c.number),
+            title: found
+                .and_then(|c| c.title)
+                .map(|t| domain::text::single_line(&t))
+                .filter(|t| !t.trim().is_empty()),
+            source: NextSource::Chapter(chapter),
+        })
+    }
+
+    /// Plays the episode after the one playing ([`Playback::next_after`]):
+    /// a library file titled with its work and number, or a cached
+    /// stream. `None` when nothing plays, there is no next one, or it is
+    /// one-click Play's to pick.
+    ///
+    /// # Errors
+    ///
+    /// As [`Playback::play_chapter`] and [`Playback::play_stream`].
+    pub fn play_next(&self) -> Result<Option<LoadId>, PlaybackError> {
+        let next = self.lock().as_ref().and_then(|p| p.next.clone());
+        match next.map(|n| n.source) {
+            Some(NextSource::Chapter(next)) => {
+                let title = self.episode_title(next)?;
+                self.play_chapter(next, &title).map(Some)
+            }
+            Some(NextSource::Cached {
+                download,
+                file,
+                companions,
+                title,
+            }) => self
+                .play_stream(
+                    download,
+                    usize::try_from(file).unwrap_or(usize::MAX),
+                    &companions,
+                    &title,
+                    None,
+                    &Cancel::new(),
+                )
+                .map(Some),
+            Some(NextSource::Find) | None => Ok(None),
+        }
     }
 
     /// `chapter` as the player titles it: its work, then its number.
@@ -1402,6 +1565,7 @@ impl Playback {
                 };
                 p.played = progress.played;
                 if p.watched.is_none() {
+                    tracing::info!(episode = ?p.episode, "the episode counts as watched");
                     p.watched = Some(Watched { at: (self.now)() });
                 }
                 let p = p.clone();
@@ -1427,6 +1591,7 @@ impl Playback {
                 if let Some(mut p) = ended {
                     p.played = p.played.max(progress.played);
                     if progress.watched && p.watched.is_none() {
+                        tracing::info!(episode = ?p.episode, "the episode counts as watched as it ends");
                         p.watched = Some(Watched { at: (self.now)() });
                     }
                     // A file mpv never played has nothing to save.

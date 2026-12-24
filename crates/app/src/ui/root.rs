@@ -133,6 +133,17 @@ pub struct AppRoot {
     /// What the bar may show Change for, each with the release list its
     /// records give, if any: worked out once for each.
     changes: Vec<(ChangeTarget, Option<OpenFindEpisodes>)>,
+    /// The release list of the episode after the one playing, by the
+    /// episode playing and the next one's number, when one-click Play
+    /// picks it.
+    #[allow(clippy::type_complexity)]
+    next_list: Option<(
+        (
+            crate::services::playback::Episode,
+            Option<domain::library::Number>,
+        ),
+        Option<OpenFindEpisodes>,
+    )>,
     /// The way back from the last removal, while it can be taken back.
     undo: Option<Entity<UndoBar>>,
     palette: Option<Entity<Palette>>,
@@ -579,10 +590,15 @@ impl AppRoot {
     }
 
     /// What one-click Play is picking, while it is: the bar says so.
+    /// Not what it is asked ahead for the next episode: the card says
+    /// that.
     fn finding(&self, cx: &App) -> Option<super::now_playing::Finding> {
         let Some((Finder::Episodes(panel), _)) = &self.find else {
             return None;
         };
+        if panel.read(cx).held().is_some() {
+            return None;
+        }
         self.unattended(cx).then(|| {
             let asked = panel.read(cx).request();
             super::now_playing::Finding {
@@ -590,6 +606,107 @@ impl AppRoot {
                 episode: asked.episode,
             }
         })
+    }
+
+    /// The release list of the episode after the one playing, when it is
+    /// one-click Play's to pick ([`playback::NextSource::Find`]): the list
+    /// of the episode playing ([`super::now_playing::change`]), at the
+    /// number after it, while the entry's known count has it. Worked
+    /// out once per episode.
+    fn next_list(&mut self, cx: &App) -> Option<OpenFindEpisodes> {
+        use crate::services::playback::NextSource;
+        let s = self.services.read(cx);
+        let now = s.now_playing()?;
+        let episode = now.episode?;
+        let next = now.next.as_ref()?;
+        if !matches!(next.source, NextSource::Find) {
+            return None;
+        }
+        let key = (episode, next.number);
+        if self.next_list.as_ref().is_none_or(|(k, _)| *k != key) {
+            let number = next.number.and_then(|n| {
+                (domain::library::Number::whole(n.floor()) == Some(n)).then(|| n.floor())
+            });
+            let list = super::now_playing::change::release_list(ChangeTarget::of(episode), s)
+                .and_then(|mut open| {
+                    let n = number?;
+                    if open.episodes.is_some_and(|total| total > 0 && n > total) {
+                        return None;
+                    }
+                    open.episode = domain::episode::EpisodeNumber::whole(n);
+                    Some(open)
+                });
+            self.next_list = Some((key, list));
+        }
+        self.next_list.as_ref().and_then(|(_, l)| l.clone())
+    }
+
+    /// What one-click Play holds for the next episode, if it was asked
+    /// ahead and is still open.
+    fn held_ahead(&self, cx: &App) -> Option<super::find_episodes::HeldPick> {
+        match &self.find {
+            Some((Finder::Episodes(panel), _)) => panel.read(cx).held(),
+            _ => None,
+        }
+    }
+
+    /// Where one-click Play stands for the next episode, for the card.
+    fn next_pick(&mut self, cx: &App) -> Option<super::now_playing::next::NextPick> {
+        use super::find_episodes::HeldPick;
+        use super::now_playing::next::NextPick;
+        self.next_list(cx)?;
+        Some(match self.held_ahead(cx) {
+            None => NextPick::Unasked,
+            Some(HeldPick::Looking) => NextPick::Looking,
+            Some(HeldPick::Sure) => NextPick::Sure,
+            Some(HeldPick::Unsure) => NextPick::Unsure,
+        })
+    }
+
+    /// The card showed for an episode one-click Play picks: it is asked
+    /// now, and holds what it picks. Not while another list or dialog is
+    /// open, nor when the user always chooses.
+    fn look_ahead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.is_some() || self.files.is_some() {
+            return;
+        }
+        let Some(mut open) = self.next_list(cx) else {
+            return;
+        };
+        let prefs = Prefs::play_prefs(cx);
+        if prefs.always_choose {
+            return;
+        }
+        open.auto = Some(prefs);
+        self.open_find_episodes(open, window, cx);
+        if let Some((Finder::Episodes(panel), _)) = &self.find {
+            panel.update(cx, |p, _| p.hold());
+        }
+        cx.notify();
+    }
+
+    /// The next episode, one-click Play's to pick, is wanted now: to
+    /// `play` it, what was picked ahead plays (or plays once found), else
+    /// one-click Play picks now; or, not to play it, its release list
+    /// opens by hand.
+    fn find_next(&mut self, play: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.held_ahead(cx).is_some()
+            && let Some((Finder::Episodes(panel), _)) = &self.find
+        {
+            if play {
+                panel.update(cx, super::find_episodes::FindEpisodes::let_go);
+            } else {
+                panel.update(cx, FindEpisodes::choose_by_hand);
+            }
+            cx.notify();
+            return;
+        }
+        let Some(mut open) = self.next_list(cx) else {
+            return;
+        };
+        let prefs = Prefs::play_prefs(cx);
+        open.auto = (play && !prefs.always_choose).then_some(prefs);
+        self.open_find_episodes(open, window, cx);
     }
 
     /// One-click Play is picking a release or reading its files on its
@@ -724,6 +841,14 @@ impl AppRoot {
                 }
                 super::now_playing::NowPlayingEvent::ToggleFullscreen => {
                     this.toggle_video_fullscreen(window, cx);
+                }
+                super::now_playing::NowPlayingEvent::LookAhead => this.look_ahead(window, cx),
+                super::now_playing::NowPlayingEvent::PlayNext => this.find_next(true, window, cx),
+                super::now_playing::NowPlayingEvent::FindNext => this.find_next(false, window, cx),
+                super::now_playing::NowPlayingEvent::DropAhead => {
+                    if this.held_ahead(cx).is_some() {
+                        this.close_find(cx);
+                    }
                 }
             },
         )
@@ -890,6 +1015,7 @@ impl AppRoot {
             picked_from: None,
             picked: None,
             changes: Vec::new(),
+            next_list: None,
             undo: None,
             palette: None,
             images,
@@ -2114,14 +2240,16 @@ impl AppRoot {
         let column = window.viewport_size().width - sidebar;
         let change = self.follow_changes(cx);
         let finding = self.finding(cx);
+        let next_pick = self.next_pick(cx);
         let mini = self
             .video(cx)
             .map(|_| self.mini.mode() == super::mini_player::Mode::Mini);
-        self.now_playing.update(cx, |b, _| {
+        self.now_playing.update(cx, |b, cx| {
             b.set_column(column);
             b.set_mini(mini);
             b.set_change(change);
             b.set_finding(finding);
+            b.set_next_pick(next_pick, cx);
         });
         sidebar
     }

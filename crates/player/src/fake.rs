@@ -420,6 +420,8 @@ impl Inner {
             return;
         }
         self.snapshot.new_load(Some(load));
+        // As the worker does: each new load unpauses mpv.
+        self.snapshot.paused = false;
         self.snapshot.running = true;
         self.snapshot.idle = false;
         self.snapshot.loaded = true;

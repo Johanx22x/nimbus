@@ -1404,7 +1404,10 @@ now-playing-phase-buffering = Buffering { $buffered } of { $needed } MiB · { $p
 }
 now-playing-start-over = Start over · { $seconds }
 now-playing-keep = Keep
-now-playing-next-episode = Next: Episode { $number }
+now-playing-episode = Episode { $number }
+now-playing-episode-titled = Episode { $number } · { $title }
+now-playing-next-no-release = No sure release for Episode { $number }
+now-playing-buffering = Buffering
 now-playing-play-now = Play now
 now-playing-change = Change
 now-playing-finding = Finding a release for Episode { $number }

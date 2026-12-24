@@ -319,6 +319,32 @@ pub struct FindEpisodes {
     frames: usize,
     /// Searches started, for tests.
     started: usize,
+    /// One-click Play asked ahead of time, for the next episode while
+    /// one still plays (ADR 0038): what it picks is kept, not played.
+    held: Option<Held>,
+}
+
+/// What one-click Play asked ahead found ([`FindEpisodes::hold`]).
+#[derive(Debug, Clone, PartialEq)]
+enum Held {
+    /// The search is under way.
+    Looking,
+    /// It picked this release.
+    Picked(Box<EpisodePick>),
+    /// It found none it is sure of, for this reason.
+    Unsure(NeedsChoice),
+}
+
+/// Where one-click Play asked ahead stands, as the next-episode card
+/// says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldPick {
+    /// The search is under way.
+    Looking,
+    /// A release is picked: the episode plays once it is let go.
+    Sure,
+    /// No release it is sure of.
+    Unsure,
 }
 
 impl EventEmitter<FindEpisodesEvent> for FindEpisodes {}
@@ -423,6 +449,7 @@ impl FindEpisodes {
             trap,
             frames: 0,
             started: 0,
+            held: None,
         };
         this.read_chain(cx);
         this
@@ -553,6 +580,17 @@ impl FindEpisodes {
             Some(find::play::PlayChoice::NeedsChoice(why)) => Err(why),
             None => Err(NeedsChoice::NoRelease),
         };
+        if self.held.is_some() {
+            if let Err(why) = &pick {
+                tracing::info!(reason = ?why, "one-click play asked ahead found no sure release");
+            }
+            self.held = Some(match pick {
+                Ok(pick) => Held::Picked(Box::new(EpisodePick { auto: true, ..pick })),
+                Err(why) => Held::Unsure(why),
+            });
+            cx.notify();
+            return;
+        }
         match pick {
             Ok(pick) => cx.emit(FindEpisodesEvent::Play(Box::new(EpisodePick {
                 auto: true,
@@ -572,18 +610,57 @@ impl FindEpisodes {
         }
     }
 
+    /// One-click Play asked ahead: once the search ends, what it picks
+    /// is kept until [`FindEpisodes::let_go`], and nothing shows. Only
+    /// before the search ends; without one-click Play it does nothing.
+    pub fn hold(&mut self) {
+        if self.request.auto.is_some() {
+            self.held = Some(Held::Looking);
+        }
+    }
+
+    /// Where one-click Play asked ahead stands; `None` when it was not.
+    #[must_use]
+    pub fn held(&self) -> Option<HeldPick> {
+        self.held.as_ref().map(|h| match h {
+            Held::Looking => HeldPick::Looking,
+            Held::Picked(_) => HeldPick::Sure,
+            Held::Unsure(_) => HeldPick::Unsure,
+        })
+    }
+
+    /// The episode asked ahead is wanted now: the release picked plays,
+    /// one still being looked for plays once found, and with none sure
+    /// the dialog shows, saying why, as one-click Play does.
+    pub fn let_go(&mut self, cx: &mut Context<Self>) {
+        match self.held.take() {
+            Some(Held::Picked(pick)) => cx.emit(FindEpisodesEvent::Play(pick)),
+            Some(Held::Unsure(why)) => {
+                self.request.unsure = Some(why);
+                cx.emit(FindEpisodesEvent::Choose);
+            }
+            Some(Held::Looking) | None => {}
+        }
+        cx.notify();
+    }
+
     /// One-click Play gives way to the user: the dialog shows, and
     /// nothing is picked on its own.
     pub fn choose_by_hand(&mut self, cx: &mut Context<Self>) {
+        if let Some(Held::Unsure(why)) = self.held.take() {
+            self.request.unsure = Some(why);
+        }
+        self.held = None;
         self.request.auto = None;
         cx.emit(FindEpisodesEvent::Choose);
         cx.notify();
     }
 
-    /// One-click Play is still picking a release: the dialog is not shown.
+    /// One-click Play is still picking a release, or holds what it
+    /// picked ahead: the dialog is not shown.
     #[must_use]
     pub fn picking(&self) -> bool {
-        self.request.auto.is_some()
+        self.request.auto.is_some() || self.held.is_some()
     }
 
     /// Stops the search under way, as leaving the page does.

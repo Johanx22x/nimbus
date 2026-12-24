@@ -615,6 +615,13 @@ impl Worker {
             self.unload();
             return self.mirror.refused(load, EndReason::Failed);
         };
+        // A new episode plays: mpv may still be paused from the one
+        // before (the user's pause, or `keep-open` at its end), and
+        // `pause` is not reset per file. After the load, not before: at
+        // the end of a file `keep-open` would pause again at once. A
+        // refused unpause is no reason to refuse the load; the snapshot
+        // shows what mpv reports.
+        let _ = self.run_command(&Command::Set(Setting::Pause(false)));
         let entry = match reply {
             Some(PropertyValue::Entry(entry)) => Some(entry),
             _ => None,

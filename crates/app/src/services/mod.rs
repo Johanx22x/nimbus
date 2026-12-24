@@ -2962,7 +2962,6 @@ mod playback_tests {
                 Event::NowPlaying(Arc::new(playback::NowPlaying {
                     episode: Some(playback::Episode::Chapter(ChapterId::from_raw(3))),
                     next: None,
-                    next_number: None,
                     resumed: false,
                     cached: false,
                     auto_next: true,

@@ -56,7 +56,7 @@ use crate::{
     services::{
         PlayerState, Services,
         downloads::DownloadError,
-        playback::{Episode, Loading, NowPlaying, PlaybackError, Release},
+        playback::{Loading, NextSource, NowPlaying, PlaybackError, Release},
     },
     theme::Theme,
 };
@@ -73,15 +73,15 @@ pub const NARROW_BELOW: f32 = 700.0;
 const BUTTON: f32 = 40.0;
 /// How long Start over is offered after an automatic resume.
 const START_OVER_FOR: Duration = Duration::from_secs(10);
-/// How long the countdown to the next episode runs.
-const NEXT_IN: Duration = Duration::from_secs(5);
 /// How often a running countdown redraws.
 const TICK: Duration = Duration::from_millis(250);
 
 pub mod change;
+pub mod next;
 pub mod seek;
 
 use change::Target;
+use next::{NEXT_IN, NextPick, PlayButton};
 use seek::PendingSeek;
 
 use super::video_controls::{MAX_VOLUME, step_volume};
@@ -105,6 +105,17 @@ pub enum NowPlayingEvent {
     /// The mini player's button, while video plays in the window: to the
     /// box, or back to the full view.
     MiniPlayer,
+    /// The next episode is wanted now, and it is one-click Play's to
+    /// pick: what it picked ahead plays, else it picks now.
+    PlayNext,
+    /// The next-episode card showed for an episode one-click Play picks:
+    /// ask it ahead, holding what it picks.
+    LookAhead,
+    /// Find episodes for the next episode, by hand: one-click Play found
+    /// no release it is sure of.
+    FindNext,
+    /// The card went without playing: drop what was asked ahead.
+    DropAhead,
 }
 
 /// One-click Play picking a release, as the root tells the bar.
@@ -144,6 +155,15 @@ pub struct NowPlayingBar {
     next_at: Option<Instant>,
     /// The countdown was cancelled, or ran, for this load.
     next_done: bool,
+    /// The next-episode card shows.
+    card: bool,
+    /// One-click Play was asked ahead for this card.
+    asked_ahead: bool,
+    /// Where one-click Play stands for the next episode, as the root
+    /// says; `None` when it cannot pick one (no list for it).
+    next_pick: Option<NextPick>,
+    /// When the countdown last ticked: it waits while paused.
+    ticked_at: Option<Instant>,
     /// The question at the end of a cached episode was answered.
     keep_answered: bool,
     /// Redraws the countdowns while one runs.
@@ -237,6 +257,10 @@ impl NowPlayingBar {
             start_over_until: None,
             next_at: None,
             next_done: false,
+            card: false,
+            asked_ahead: false,
+            next_pick: None,
+            ticked_at: None,
             keep_answered: false,
             ticker: None,
             change: Vec::new(),
@@ -281,22 +305,61 @@ impl NowPlayingBar {
             self.next_at = None;
             self.next_done = false;
             self.keep_answered = false;
+            self.end_card(cx);
         }
-        let at_end = playing.as_ref().is_some_and(|n| {
-            n.auto_next
-                && n.snapshot.eof
-                && n.next.is_some()
-                && matches!(n.episode, Some(Episode::Chapter(_)))
-        });
-        if !at_end {
-            // Seeking back from the end ends the countdown, and a later
-            // end starts it again.
-            self.next_at = None;
+        let next = playing
+            .as_ref()
+            .and_then(|n| n.next.as_ref())
+            .filter(|next| next::offered(next, self.next_pick));
+        let due = next.is_some() && playing.as_ref().is_some_and(|n| next::due(&n.snapshot));
+        if !due {
+            // Seeking back out of the credits ends the card, and a later
+            // arrival shows it again.
             self.next_done = false;
-        } else if self.next_at.is_none() && !self.next_done {
-            self.next_at = Some(at + NEXT_IN);
+            self.end_card(cx);
+        } else if !self.next_done {
+            let find = next.is_some_and(|n| matches!(n.source, NextSource::Find));
+            if !self.card {
+                self.card = true;
+                if find && self.next_pick == Some(NextPick::Unasked) {
+                    self.asked_ahead = true;
+                    cx.emit(NowPlayingEvent::LookAhead);
+                }
+            }
+            let auto = playing.as_ref().is_some_and(|n| n.auto_next);
+            let unsure = find && self.next_pick == Some(NextPick::Unsure);
+            if !auto || unsure {
+                self.next_at = None;
+            } else if self.next_at.is_none() {
+                self.next_at = Some(at + NEXT_IN);
+                self.ticked_at = Some(at);
+            }
         }
         self.tick(cx);
+    }
+
+    /// The card goes, without playing: what was asked ahead is dropped.
+    fn end_card(&mut self, cx: &mut Context<Self>) {
+        self.card = false;
+        self.next_at = None;
+        if std::mem::take(&mut self.asked_ahead) {
+            cx.emit(NowPlayingEvent::DropAhead);
+        }
+    }
+
+    /// Where one-click Play stands for the next episode, as the root
+    /// knows it; `None` when it cannot pick one.
+    pub fn set_next_pick(&mut self, pick: Option<NextPick>, cx: &mut Context<Self>) {
+        if self.next_pick != pick {
+            self.next_pick = pick;
+            self.follow_load(cx);
+        }
+    }
+
+    /// Whether the next-episode card shows.
+    #[must_use]
+    pub fn card_shown(&self) -> bool {
+        self.card
     }
 
     /// Redraws while a countdown runs; at its end, plays the next
@@ -313,9 +376,22 @@ impl NowPlayingBar {
                     if bar.start_over_until.is_some_and(|until| at >= until) {
                         bar.start_over_until = None;
                     }
+                    // Paused before the end, the countdown waits.
+                    let waits = bar
+                        .services
+                        .read(cx)
+                        .now_playing()
+                        .is_some_and(|n| n.snapshot.paused && !n.snapshot.eof);
+                    if let (Some(when), Some(last)) = (bar.next_at, bar.ticked_at)
+                        && waits
+                    {
+                        bar.next_at = Some(when + at.saturating_duration_since(last));
+                    }
+                    bar.ticked_at = Some(at);
                     if bar.next_at.is_some_and(|when| at >= when) {
                         bar.next_at = None;
                         bar.next_done = true;
+                        bar.card = false;
                         bar.play_next(cx);
                     }
                     cx.notify();
@@ -390,6 +466,7 @@ impl NowPlayingBar {
     #[must_use]
     pub fn pinned(&self, cx: &App) -> bool {
         self.hovered
+            || self.card
             || self.audio.read(cx).is_open()
             || self.subtitles.read(cx).is_open()
             || self.seek.dragging().is_some()
@@ -595,78 +672,65 @@ impl NowPlayingBar {
         )
     }
 
-    /// The end of an episode with one after it: "Next: Episode 5" and a
-    /// count of the seconds left, Cancel and Play now.
-    fn countdown(now: &NowPlaying, when: Instant, cx: &mut Context<Self>) -> gpui::Div {
-        let theme = Theme::get(cx).clone();
-        let c = theme.colors;
-        let label = next_label(now.next_number, cx);
+    /// The next-episode card ([`next`]): the episode, the countdown while
+    /// it runs, Cancel and Play now; with no release one-click Play is
+    /// sure of, Cancel and Find episodes.
+    fn next_card(&self, now: &NowPlaying, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let next_episode = now.next.as_ref().filter(|_| self.card)?;
+        let unsure = matches!(next_episode.source, NextSource::Find)
+            && self.next_pick == Some(NextPick::Unsure);
         let cancel = super::ghost_button(
             "now-playing-next-cancel",
             cx.t("now-playing-cancel"),
             cx,
             cx.listener(|this, _, _, cx| {
-                this.next_at = None;
                 this.next_done = true;
+                this.end_card(cx);
                 cx.notify();
             }),
-        );
-        let play_now = super::primary_button(
-            "now-playing-next-now",
-            cx.t("now-playing-play-now"),
-            cx,
-            cx.listener(|this, _, _, cx| {
-                this.next_at = None;
-                this.next_done = true;
-                this.play_next(cx);
-            }),
-        );
-        div()
-            .debug_selector(|| "now-playing".into())
-            .w_full()
-            .max_w(px(MAX_WIDTH))
-            .p(theme.spacing.md)
-            .rounded(theme.radii.xl)
-            .bg(c.surface_raised)
-            .shadow(theme.shadows.hero.clone())
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(theme.spacing.md)
-            .child(
-                div()
-                    .debug_selector(|| "now-playing-next-left".into())
-                    .flex_none()
-                    .size(px(BUTTON))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(c.accent)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(theme.text.body)
-                    .font_weight(theme.weights.semibold)
-                    .text_color(c.text)
-                    .child(Self::left(when, cx).to_string()),
+        )
+        .into_any_element();
+        let go = if unsure {
+            super::primary_button(
+                "now-playing-next-find",
+                cx.t("find-ep-title"),
+                cx,
+                cx.listener(|this, _, _, cx| {
+                    this.next_done = true;
+                    this.card = false;
+                    this.asked_ahead = false;
+                    cx.emit(NowPlayingEvent::FindNext);
+                    cx.notify();
+                }),
             )
-            .child(
-                div()
-                    .debug_selector(|| "now-playing-next-title".into())
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(theme.text.body)
-                    .font_weight(theme.weights.semibold)
-                    .text_color(c.text)
-                    .truncate()
-                    .child(label),
+            .into_any_element()
+        } else {
+            super::primary_button(
+                "now-playing-next-now",
+                cx.t("now-playing-play-now"),
+                cx,
+                cx.listener(|this, _, _, cx| this.play_next(cx)),
             )
-            .child(
-                div()
-                    .flex()
-                    .gap(theme.spacing.sm)
-                    .child(cancel)
-                    .child(play_now),
-            )
+            .into_any_element()
+        };
+        let line = if unsure {
+            let mut args = fluent_bundle::FluentArgs::new();
+            args.set(
+                "number",
+                next_episode
+                    .number
+                    .map_or_else(String::new, |n| n.to_string()),
+            );
+            cx.t_args("now-playing-next-no-release", &args)
+        } else {
+            next::label(next_episode, cx)
+        };
+        let card = next::Card {
+            line,
+            left: self.next_at.map(|when| Self::left(when, cx)),
+            unsure,
+        };
+        Some(next::card(card, vec![cancel, go], cx))
     }
 
     /// Whether the end of `now` asks to keep it: a cached episode at its
@@ -909,7 +973,10 @@ impl NowPlayingBar {
     fn bar(&self, now: &NowPlaying, width: Pixels, cx: &mut Context<Self>) -> gpui::Div {
         let snapshot = &now.snapshot;
         let stream = now.stream.as_ref();
-        let next = matches!(now.episode, Some(Episode::Chapter(_))) && now.next.is_some();
+        let next = now
+            .next
+            .as_ref()
+            .is_some_and(|n| next::offered(n, self.next_pick));
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let narrow = width < px(NARROW_BELOW);
@@ -932,20 +999,50 @@ impl NowPlayingBar {
             )
             .children(pick.map(|p| pick_row(p, cx)));
         let change = self.change_button(now.episode.map(Target::of), cx);
-        let paused = snapshot.paused;
+        let button = next::play_button(snapshot);
         let play = icon_button(
             "now-playing-play",
-            if paused { Icon::Play } else { Icon::Pause },
-            if paused {
-                cx.t("now-playing-play")
-            } else {
-                cx.t("now-playing-pause")
+            match button {
+                PlayButton::Play => Icon::Play,
+                PlayButton::Pause | PlayButton::Buffering => Icon::Pause,
+            },
+            match button {
+                PlayButton::Play => cx.t("now-playing-play"),
+                PlayButton::Pause => cx.t("now-playing-pause"),
+                PlayButton::Buffering => cx.t("now-playing-buffering"),
             },
             BUTTON,
             cx,
         )
         .debug_selector(|| "now-playing-play".into())
         .on_click(cx.listener(|this, _, _, cx| this.send(Control::TogglePause, cx)));
+        // The wait for data: a spinner in place of the icon, over the
+        // button, which still pauses.
+        let buffering = button == PlayButton::Buffering;
+        let play = div()
+            .debug_selector(move || {
+                match button {
+                    PlayButton::Play => "now-playing-shows-play",
+                    PlayButton::Pause => "now-playing-shows-pause",
+                    PlayButton::Buffering => "now-playing-shows-buffering",
+                }
+                .into()
+            })
+            .relative()
+            .flex_none()
+            .size(px(BUTTON))
+            .child(play.when(buffering, |b| b.opacity(0.0)))
+            .when(buffering, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(spinner(cx)),
+                )
+            });
         let next_button = next.then(|| {
             icon_button(
                 "now-playing-next",
@@ -1235,8 +1332,28 @@ impl NowPlayingBar {
             ))
     }
 
-    fn play_next(&self, cx: &mut Context<Self>) {
-        self.services.update(cx, |s, cx| s.play_next(cx));
+    /// Plays the next episode now: the countdown's end, Play now, Next
+    /// and Shift+N. One-click Play's pick is the root's to play.
+    pub fn play_next(&mut self, cx: &mut Context<Self>) {
+        let Some(next) = self
+            .services
+            .read(cx)
+            .now_playing()
+            .and_then(|n| n.next.clone())
+            .filter(|n| next::offered(n, self.next_pick))
+        else {
+            return;
+        };
+        self.next_done = true;
+        self.card = false;
+        self.next_at = None;
+        if matches!(next.source, NextSource::Find) {
+            self.asked_ahead = false;
+            cx.emit(NowPlayingEvent::PlayNext);
+        } else {
+            self.services.update(cx, |s, cx| s.play_next(cx));
+        }
+        cx.notify();
     }
 }
 
@@ -1263,10 +1380,24 @@ impl Render for NowPlayingBar {
                 }),
             ) => self.loading(&loading, cx),
             (None, None, Some(now)) if now.episode.is_some() && now.snapshot.loaded => {
-                match self.next_at {
-                    Some(when) => Self::countdown(&now, when, cx),
-                    None if self.asks_keep(&now) => Self::ask_keep(cx),
-                    None => self.bar(&now, width, cx),
+                let card = self.next_card(&now, cx);
+                let bar = if self.asks_keep(&now) {
+                    Self::ask_keep(cx)
+                } else {
+                    self.bar(&now, width, cx)
+                };
+                match card {
+                    // The card over the bar, centred: neither stretches.
+                    Some(card) => div()
+                        .w_full()
+                        .max_w(px(MAX_WIDTH))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(theme.spacing.sm)
+                        .child(card)
+                        .child(bar),
+                    None => bar,
                 }
             }
             _ => return div().into_any_element(),
@@ -1504,19 +1635,6 @@ fn pick_row(line: SharedString, cx: &App) -> gpui::Div {
         .text_color(theme.colors.text_sub)
         .truncate()
         .child(line)
-}
-
-/// The episode the countdown leads to: "Next: Episode 5", or "Next
-/// episode" without a number.
-fn next_label(number: Option<domain::library::Number>, cx: &App) -> SharedString {
-    match number {
-        Some(n) => {
-            let mut args = fluent_bundle::FluentArgs::new();
-            args.set("number", n.to_string());
-            cx.t_args("now-playing-next-episode", &args)
-        }
-        None => cx.t("now-playing-next"),
-    }
 }
 
 /// Where a stream's wait stands, as the loading line says it.

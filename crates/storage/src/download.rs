@@ -63,6 +63,7 @@ use domain::download::{
 use domain::episode::{EpisodeNumber, EpisodeRange, Season, Watched};
 use domain::ids::{DownloadId, WorkId};
 use domain::library::{MediaKind, Number};
+use domain::outbox::OutboxTarget;
 use domain::playback::EpisodeProgress;
 use domain::time::Timestamp;
 use domain::tracker::{RemoteId, TrackerKey};
@@ -73,7 +74,9 @@ use crate::codec::{
     size_from_sql, size_to_sql, to_u32,
 };
 use crate::error::{Error, Result};
+use crate::outbox::{Enqueued, enqueue_target_in, tag_for};
 use crate::playback::{hand_over_in, played_from_sql, position_from_sql, position_to_sql};
+use crate::progress::Queue;
 use crate::store::Store;
 use crate::tracker::require_work;
 
@@ -519,69 +522,61 @@ impl Store {
         index: u32,
         progress: EpisodeProgress,
     ) -> Result<bool> {
+        self.write(move |tx| record_file_playback_in(tx, id, index, progress))
+    }
+
+    /// [`Store::download_record_playback`] and, in the same transaction,
+    /// `queue` for its [target](Queue::target), else the download's work,
+    /// only when something changed: a streamed episode the tracker hears
+    /// of (ADR 0024). Returns whether it did, and what the enqueue did.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::download_record_playback`]; [`Error::Invalid`] for a
+    /// queue with no target on a download of no work; [`Error::NotFound`]
+    /// if the work the queue names does not exist.
+    pub fn download_record_playback_and_enqueue(
+        &self,
+        id: DownloadId,
+        index: u32,
+        progress: EpisodeProgress,
+        queue: Option<Queue>,
+    ) -> Result<(bool, Option<Enqueued>)> {
         self.write(move |tx| {
-            live_state(tx, id)?;
-            let row: Option<PlaybackRow> = tx
-                .query_row(
-                    "SELECT role, selected, position_ms, duration_ms, played_ms, watched_at,
-                            last_played_at
-                     FROM download_files WHERE download_id = ?1 AND file_index = ?2",
-                    params![id.raw(), index],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            let Some((role, selected, position, duration, played_ms, watched, played)) = row else {
-                return Err(Error::NotFound {
-                    what: "download file",
-                    id: i64::from(index),
-                });
+            if !record_file_playback_in(tx, id, index, progress)? {
+                return Ok((false, None));
+            }
+            let Some(queue) = queue else {
+                return Ok((true, None));
             };
-            if role.as_deref() != Some(FileRole::Video.as_str()) || !selected {
-                return Err(Error::Invalid(format!(
-                    "file {index} of {id} is not a selected video"
-                )));
-            }
-            let stored = played.map(|played| {
-                Ok::<_, Error>(EpisodeProgress {
-                    position: position_from_sql(position, duration)?,
-                    played_ms: played_from_sql(played_ms)?,
-                    watched: watched.map(|at| Watched {
-                        at: Timestamp::from_millis(at),
-                    }),
-                    updated_at: Timestamp::from_millis(played),
-                })
-            });
-            let stored = stored.transpose()?;
-            let merged = stored.map_or_else(|| progress.clamped(), |s| s.merge(progress));
-            if stored == Some(merged) {
-                return Ok(false);
-            }
-            let (position, duration) = position_to_sql(merged.position);
-            tx.execute(
-                "UPDATE download_files SET position_ms = ?3, duration_ms = ?4, watched_at = ?5,
-                     last_played_at = ?6, played_ms = ?7
-                 WHERE download_id = ?1 AND file_index = ?2",
-                params![
-                    id.raw(),
-                    index,
-                    position,
-                    duration,
-                    merged.watched.map(|w| w.at.as_millis()),
-                    merged.updated_at.as_millis(),
-                    merged.played_ms
-                ],
+            let Queue {
+                tracker,
+                owner,
+                update,
+                target,
+            } = queue;
+            let target = if let Some(target) = target {
+                target
+            } else {
+                let work: Option<i64> = tx.query_row(
+                    "SELECT work_id FROM downloads WHERE id = ?1",
+                    [id.raw()],
+                    |r| r.get(0),
+                )?;
+                OutboxTarget::Work(WorkId::from_raw(work.ok_or_else(|| {
+                    Error::Invalid(format!("{id} is for no work: the update needs a target"))
+                })?))
+            };
+            let owner = tag_for(tx, &tracker, owner)?;
+            let queued = enqueue_target_in(
+                tx,
+                &target,
+                &tracker,
+                owner.as_ref(),
+                update,
+                progress.updated_at,
             )?;
-            Ok(true)
+            Ok((true, Some(queued)))
         })
     }
 
@@ -1574,4 +1569,76 @@ impl RawDownload {
             purpose: self.purpose.parse().map_err(invalid)?,
         })
     }
+}
+
+/// Records playback of video `index` of download `id`, as
+/// [`Store::download_record_playback`] says.
+fn record_file_playback_in(
+    tx: &rusqlite::Transaction<'_>,
+    id: DownloadId,
+    index: u32,
+    progress: EpisodeProgress,
+) -> Result<bool> {
+    live_state(tx, id)?;
+    let row: Option<PlaybackRow> = tx
+        .query_row(
+            "SELECT role, selected, position_ms, duration_ms, played_ms, watched_at,
+                    last_played_at
+             FROM download_files WHERE download_id = ?1 AND file_index = ?2",
+            params![id.raw(), index],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((role, selected, position, duration, played_ms, watched, played)) = row else {
+        return Err(Error::NotFound {
+            what: "download file",
+            id: i64::from(index),
+        });
+    };
+    if role.as_deref() != Some(FileRole::Video.as_str()) || !selected {
+        return Err(Error::Invalid(format!(
+            "file {index} of {id} is not a selected video"
+        )));
+    }
+    let stored = played.map(|played| {
+        Ok::<_, Error>(EpisodeProgress {
+            position: position_from_sql(position, duration)?,
+            played_ms: played_from_sql(played_ms)?,
+            watched: watched.map(|at| Watched {
+                at: Timestamp::from_millis(at),
+            }),
+            updated_at: Timestamp::from_millis(played),
+        })
+    });
+    let stored = stored.transpose()?;
+    let merged = stored.map_or_else(|| progress.clamped(), |s| s.merge(progress));
+    if stored == Some(merged) {
+        return Ok(false);
+    }
+    let (position, duration) = position_to_sql(merged.position);
+    tx.execute(
+        "UPDATE download_files SET position_ms = ?3, duration_ms = ?4, watched_at = ?5,
+             last_played_at = ?6, played_ms = ?7
+         WHERE download_id = ?1 AND file_index = ?2",
+        params![
+            id.raw(),
+            index,
+            position,
+            duration,
+            merged.watched.map(|w| w.at.as_millis()),
+            merged.updated_at.as_millis(),
+            merged.played_ms
+        ],
+    )?;
+    Ok(true)
 }
