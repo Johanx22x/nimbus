@@ -78,6 +78,7 @@ fn non_utf8_names_are_skipped_and_counted() {
     assert_eq!(source.skipped(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_page_swapped_for_a_fifo_fails_instead_of_hanging() {
     let dir = tempfile::tempdir().unwrap();
@@ -221,8 +222,59 @@ fn pages_are_read_from_the_folder_that_was_opened_even_after_a_swap() {
     write(&book, "1.png", &png(1, 1));
     write(&other, "1.png", &png(3, 3));
     let source = FolderSource::open(&book, BookLimits::default()).unwrap();
-    // Swap the folder for another with the same page names.
-    fs::rename(&book, dir.path().join("moved")).unwrap();
-    fs::rename(&other, &book).unwrap();
+    // Swap the folder for another with the same page names. Windows
+    // refuses to move a folder that is held, which is what keeps its
+    // path naming it there.
+    let moved = fs::rename(&book, dir.path().join("moved"));
+    if cfg!(windows) {
+        assert!(moved.is_err());
+    } else {
+        moved.unwrap();
+        fs::rename(&other, &book).unwrap();
+    }
     assert_eq!(source.read_page(0).unwrap(), png(1, 1));
+}
+
+/// Windows has no `O_NOFOLLOW`: a page swapped for a link is refused
+/// from the opened reparse point, and a link to a book or a folder is
+/// never opened as one. Making links needs an administrator or
+/// Developer Mode, which the CI runner has.
+#[cfg(windows)]
+#[test]
+fn links_are_refused_on_windows() {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    write(outside.path(), "secret.png", &png(2, 2));
+    write(dir.path(), "1.png", &png(1, 1));
+    let source = FolderSource::open(dir.path(), BookLimits::default()).unwrap();
+    fs::remove_file(dir.path().join("1.png")).unwrap();
+    symlink_file(outside.path().join("secret.png"), dir.path().join("1.png")).unwrap();
+    assert!(matches!(
+        source.read_page(0),
+        Err(ReaderError::Symlink { .. })
+    ));
+
+    let book = outside.path().join("book.cbz");
+    write(
+        outside.path(),
+        "book.cbz",
+        &zip(&[stored("1.png", png(1, 1))]),
+    );
+    let link = dir.path().join("link.cbz");
+    symlink_file(&book, &link).unwrap();
+    assert!(reader::open(&book, BookLimits::default()).is_ok());
+    assert!(reader::open(&link, BookLimits::default()).is_err());
+    let folder_link = dir.path().join("pages");
+    symlink_dir(outside.path(), &folder_link).unwrap();
+    assert!(reader::open(&folder_link, BookLimits::default()).is_err());
+    // The folder a user picks may be a link: `FolderSource::open`
+    // follows it.
+    assert_eq!(
+        FolderSource::open(&folder_link, BookLimits::default())
+            .unwrap()
+            .pages()
+            .len(),
+        1
+    );
 }
