@@ -12,7 +12,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::time::{Duration, Instant};
 
 use super::bwrap;
-use super::rules::{Grant, Launch, Reads, Rule, Rules, Session, rules};
+use super::rules::{Grant, Launch, Profile, Reads, Rule, Rules, Session, rules};
 use super::{Access, Granted, SandboxError, gpu_devices, prlimit, probe_within};
 use crate::ipc::Target;
 use crate::process::binary::check_binary;
@@ -168,12 +168,14 @@ fn the_display_and_sound_sockets_follow_the_environment() {
         rules(&Launch {
             program: Path::new("/usr/bin/mpv"),
             run_dir: Path::new("/run/user/1000/teno/player/r"),
-            screenshot_dir: None,
-            own_config: false,
             session: &session,
             reads: &Reads::default(),
             ports: &BTreeSet::new(),
-            gpu_devices: &[],
+            profile: Profile::Window {
+                screenshot_dir: None,
+                own_config: false,
+                gpu_devices: &[],
+            },
         })
     };
     let sockets = |r: &Rules| -> Vec<PathBuf> {
@@ -279,12 +281,14 @@ fn the_rules_grant_what_mpv_needs_and_nothing_of_the_session() {
     let launch = |own_config| Launch {
         program: Path::new("/opt/mpv/bin/mpv"),
         run_dir: Path::new("/run/user/1000/teno/player/r"),
-        screenshot_dir: Some(Path::new("/home/someone/Pictures/Teno")),
-        own_config,
         session: &s,
         reads: &reads,
         ports: &ports,
-        gpu_devices: &gpu,
+        profile: Profile::Window {
+            screenshot_dir: Some(Path::new("/home/someone/Pictures/Teno")),
+            own_config,
+            gpu_devices: &gpu,
+        },
     };
     let r = rules(&launch(false));
     for dir in ["/usr", "/etc", "/bin", "/sbin", "/lib", "/lib32", "/lib64"] {
@@ -362,12 +366,14 @@ fn the_cookie_and_x_authority_default_to_their_usual_files() {
     let r = rules(&Launch {
         program: Path::new("/usr/bin/mpv"),
         run_dir: Path::new("/srv/run"),
-        screenshot_dir: None,
-        own_config: false,
         session: &s,
         reads: &Reads::default(),
         ports: &BTreeSet::new(),
-        gpu_devices: &[],
+        profile: Profile::Window {
+            screenshot_dir: None,
+            own_config: false,
+            gpu_devices: &[],
+        },
     });
     assert!(has(&r, "/home/someone/.config/pulse/cookie", Grant::Read));
     assert!(has(&r, "/home/someone/.Xauthority", Grant::Read));
@@ -378,12 +384,14 @@ fn the_cookie_and_x_authority_default_to_their_usual_files() {
     let r = rules(&Launch {
         program: Path::new("/usr/bin/mpv"),
         run_dir: Path::new("/srv/run"),
-        screenshot_dir: None,
-        own_config: false,
         session: &s,
         reads: &Reads::default(),
         ports: &BTreeSet::new(),
-        gpu_devices: &[],
+        profile: Profile::Window {
+            screenshot_dir: None,
+            own_config: false,
+            gpu_devices: &[],
+        },
     });
     assert!(ungranted(&r, "/home/someone/.Xauthority"));
     // Nor on Wayland.
@@ -396,12 +404,14 @@ fn the_cookie_and_x_authority_default_to_their_usual_files() {
     let r = rules(&Launch {
         program: Path::new("/usr/bin/mpv"),
         run_dir: Path::new("/srv/run"),
-        screenshot_dir: None,
-        own_config: false,
         session: &s,
         reads: &Reads::default(),
         ports: &BTreeSet::new(),
-        gpu_devices: &[],
+        profile: Profile::Window {
+            screenshot_dir: None,
+            own_config: false,
+            gpu_devices: &[],
+        },
     });
     assert!(ungranted(&r, "/home/someone/.Xauthority"));
     assert!(ungranted(&r, "/tmp/.X11-unix/X1"));
@@ -900,4 +910,228 @@ fn each_grant_carries_its_own_rights() {
             "{grant:?}"
         );
     }
+}
+
+/// The helper's rules on a fake NVIDIA GPU, with or without sound.
+fn helper_rules_for(
+    tree: &super::fake::Tree,
+    sound: super::Sound,
+    session: &Session,
+    reads: &Reads,
+) -> Rules {
+    let gpu = super::Gpu::look_up(&tree.dev.join("dri/renderD128"), tree.roots()).unwrap();
+    let grants = super::HelperGrants::new(gpu).sound(sound);
+    rules(&Launch {
+        program: Path::new("/usr/lib/teno/teno-player"),
+        run_dir: Path::new("/run/user/1000/teno/player/r"),
+        session,
+        reads,
+        ports: &[41_000].into(),
+        profile: Profile::Helper(&grants),
+    })
+}
+
+fn full_session() -> Session {
+    Session::from_env(&env(&[
+        ("HOME", "/home/someone"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("WAYLAND_DISPLAY", "wayland-1"),
+        ("DISPLAY", ":1"),
+        ("PULSE_SERVER", "unix:/run/user/1000/pulse/native"),
+    ]))
+}
+
+#[test]
+fn the_helper_gets_one_gpu_and_no_display() {
+    let tree = super::fake::Tree::new();
+    let reads = Reads {
+        files: [PathBuf::from("/srv/library/Example Show/01.mkv")].into(),
+        lists: [PathBuf::from("/srv/library/Example Show/fonts")].into(),
+    };
+    let r = helper_rules_for(&tree, super::Sound::Off, &full_session(), &reads);
+    let p = |path: &Path| path.display().to_string();
+    // What every profile has.
+    for dir in ["/usr", "/etc", "/bin", "/sbin", "/lib", "/lib32", "/lib64"] {
+        assert!(has(&r, dir, Grant::Exec), "{dir}");
+    }
+    assert!(has(&r, "/usr/lib/teno/teno-player", Grant::Exec));
+    assert!(has(&r, "/var/cache/fontconfig", Grant::Read));
+    assert!(has(&r, "/proc", Grant::Kernel));
+    assert!(has(&r, "/dev/null", Grant::Device));
+    assert!(has(&r, "/srv/library/Example Show/01.mkv", Grant::Read));
+    assert!(has(&r, "/srv/library/Example Show/fonts", Grant::List));
+    assert!(has(&r, "/run/user/1000/teno/player/r", Grant::Private));
+    assert_eq!(r.ports, [41_000].into());
+    // The GPU: its nodes, `/dev/dri` to list, its sysfs paths.
+    for node in ["dri/renderD128", "nvidiactl", "nvidia0", "nvidia-uvm"] {
+        assert_eq!(
+            grant_of(&r, &p(&tree.dev.join(node))),
+            [&Grant::Device],
+            "{node}"
+        );
+    }
+    assert_eq!(grant_of(&r, "/dev/dri"), [&Grant::List]);
+    for path in [
+        tree.nvidia_pci.clone(),
+        tree.sys.join("module/nvidia"),
+        tree.sys.join("module/nvidia_uvm"),
+        PathBuf::from("/sys/class/drm"),
+    ] {
+        assert_eq!(
+            grant_of(&r, &p(&path)),
+            [&Grant::Kernel],
+            "{}",
+            path.display()
+        );
+    }
+    // Nothing else of the GPUs or of sysfs.
+    for path in [
+        p(&tree.dev.join("dri/renderD129")),
+        p(&tree.dev.join("nvidia-modeset")),
+        p(&tree.dev.join("nvidia-uvm-tools")),
+        p(&tree.intel_pci),
+        "/sys".to_owned(),
+    ] {
+        assert!(ungranted(&r, &path), "{path}");
+    }
+    let devices: Vec<&Rule> = r
+        .paths
+        .iter()
+        .filter(|r| r.grant == Grant::Device)
+        .collect();
+    assert_eq!(devices.len(), 5 + 4, "{devices:#?}");
+    // No socket at all without sound; nothing of the user's folders; no
+    // screenshots.
+    assert!(!r.paths.iter().any(|r| r.grant == Grant::Socket), "{r:#?}");
+    assert!(!r.paths.iter().any(|r| r.grant == Grant::Shots));
+    // The fake tree itself lives in the temporary folder (`/tmp` on CI), so
+    // its own paths are left out of these two checks.
+    let outside_tree = |r: &&Rule| !r.path.starts_with(&tree.root);
+    assert!(
+        !r.paths
+            .iter()
+            .filter(outside_tree)
+            .any(|r| r.path.starts_with("/home")),
+        "{r:#?}"
+    );
+    assert!(
+        !r.paths
+            .iter()
+            .filter(outside_tree)
+            .any(|r| r.path.starts_with("/tmp")),
+        "{r:#?}"
+    );
+}
+
+#[test]
+fn the_helper_gets_the_pipewire_socket_and_only_that() {
+    let tree = super::fake::Tree::new();
+    let r = helper_rules_for(
+        &tree,
+        super::Sound::PipeWire,
+        &full_session(),
+        &Reads::default(),
+    );
+    let sockets: Vec<&Path> = r
+        .paths
+        .iter()
+        .filter(|r| r.grant == Grant::Socket)
+        .map(|r| r.path.as_path())
+        .collect();
+    assert_eq!(sockets, [Path::new("/run/user/1000/pipewire-0")]);
+    // No runtime folder: no socket can be named.
+    let s = Session::from_env(&env(&[("HOME", "/home/someone")]));
+    let r = helper_rules_for(&tree, super::Sound::PipeWire, &s, &Reads::default());
+    assert!(!r.paths.iter().any(|r| r.grant == Grant::Socket));
+}
+
+#[test]
+fn the_window_profile_keeps_what_the_helper_lacks() {
+    let s = full_session();
+    let gpu = [PathBuf::from("/dev/nvidia-modeset")];
+    let r = rules(&Launch {
+        program: Path::new("/usr/bin/mpv"),
+        run_dir: Path::new("/run/user/1000/teno/player/r"),
+        session: &s,
+        reads: &Reads::default(),
+        ports: &BTreeSet::new(),
+        profile: Profile::Window {
+            screenshot_dir: None,
+            own_config: false,
+            gpu_devices: &gpu,
+        },
+    });
+    assert!(has(&r, "/sys", Grant::Kernel));
+    assert!(has(&r, "/dev/dri", Grant::Device));
+    assert!(has(&r, "/dev/nvidia-modeset", Grant::Device));
+    assert!(has(&r, "/run/user/1000/wayland-1", Grant::Socket));
+    assert!(has(&r, "/run/user/1000/pulse/native", Grant::Socket));
+    assert!(ungranted(&r, "/sys/class/drm"));
+}
+
+#[test]
+fn the_helper_rules_keep_mount_order() {
+    let tree = super::fake::Tree::new();
+    let r = helper_rules_for(
+        &tree,
+        super::Sound::PipeWire,
+        &full_session(),
+        &Reads::default(),
+    );
+    let dri = r.paths.iter().position(|r| r.path == Path::new("/dev/dri"));
+    let dev = r
+        .paths
+        .iter()
+        .position(|r| r.path == Path::new("/dev/null"));
+    let class = r
+        .paths
+        .iter()
+        .position(|r| r.path == Path::new("/sys/class/drm"));
+    assert!(dev.is_some() && dri.is_some() && class.is_some());
+    for (i, rule) in r.paths.iter().enumerate() {
+        for later in &r.paths[i + 1..] {
+            assert!(
+                !rule.path.starts_with(&later.path) || rule.path == later.path,
+                "{} before {}",
+                rule.path.display(),
+                later.path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_socket_grant_that_names_a_folder_is_left_out() {
+    let dir = tempfile::Builder::new()
+        .prefix("teno-socket-")
+        .tempdir()
+        .unwrap();
+    let socket = dir.path().join("pipewire-0");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let rule = |path: &Path, grant| Rule {
+        path: path.to_path_buf(),
+        grant,
+    };
+    assert!(rule(&socket, Grant::Socket).applies());
+    assert!(!rule(dir.path(), Grant::Socket).applies());
+    assert!(!rule(&file, Grant::Socket).applies());
+    assert!(!rule(&dir.path().join("missing"), Grant::Socket).applies());
+    // Other grants are not checked here.
+    assert!(rule(dir.path(), Grant::Read).applies());
+    let rules = Rules {
+        paths: vec![
+            rule(dir.path(), Grant::Socket),
+            rule(&socket, Grant::Socket),
+        ],
+        ..Rules::default()
+    }
+    .applicable();
+    assert_eq!(rules.paths, vec![rule(&socket, Grant::Socket)]);
+    let args = super::bwrap_args(&rules, Path::new("/"));
+    assert!(
+        !args.iter().any(|a| a.as_os_str() == dir.path().as_os_str()),
+        "{args:?}"
+    );
 }

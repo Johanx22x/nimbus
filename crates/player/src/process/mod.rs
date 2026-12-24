@@ -40,6 +40,7 @@
 mod binary;
 mod env;
 mod flags;
+mod helper;
 mod run_dir;
 pub mod sandbox;
 
@@ -61,7 +62,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub use binary::{Checked, FindError, MIN_VERSION, MpvBinary, Version};
-pub use sandbox::{Access, Mechanism, Sandbox, SandboxError};
+pub use helper::{HelperOptions, HelperProcess};
+pub use sandbox::{
+    Access, Driver, Gpu, GpuError, HelperGrants, Mechanism, Sandbox, SandboxError, Sound,
+};
 
 use crate::ipc::{self, Client, Command, Event, Property, PropertyValue, connect};
 use run_dir::RunDir;
@@ -220,6 +224,9 @@ pub enum SpawnError {
     /// The socket pair could not be made.
     #[error("the player's socket could not be made")]
     Socket(#[source] io::Error),
+    /// The helper's binary failed the checks mpv's binary gets.
+    #[error("the helper binary failed its checks")]
+    Binary(#[source] FindError),
     /// The process could not be started.
     #[error("mpv could not be started")]
     Spawn(#[source] io::Error),
@@ -611,13 +618,16 @@ impl Sandboxed<'_> {
         let rules = sandbox::rules::rules(&sandbox::rules::Launch {
             program: self.program,
             run_dir: self.run_dir,
-            screenshot_dir: shots.as_deref(),
-            own_config: options.own_config,
             session: self.session,
             reads: granted.reads(),
             ports: options.access.ports(),
-            gpu_devices: &gpu,
-        });
+            profile: sandbox::rules::Profile::Window {
+                screenshot_dir: shots.as_deref(),
+                own_config: options.own_config,
+                gpu_devices: &gpu,
+            },
+        })
+        .applicable();
         let domain = match self.mechanism {
             Mechanism::Bubblewrap(_) => {
                 command.args(sandbox::bwrap_args(&rules, self.run_dir));
