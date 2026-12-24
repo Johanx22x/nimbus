@@ -593,7 +593,7 @@ fn quit_on_ask(cx: &mut App) {
     quit_on_signals(cx);
 }
 
-/// SIGTERM and SIGINT quit as Ctrl-Q does ([`quit`]): the player and
+/// SIGTERM and SIGINT quit as Ctrl-Q does (`quit`): the player and
 /// its helper's process group are stopped and the video subsurface shut
 /// down by the app's quit handlers, then the process exits. Without
 /// this, a signal ended the process at once, and the helper lived on
