@@ -20,10 +20,10 @@ use frame::validate::{
     AB24, AB30, DMA_BUF_MAGIC, I915_X_TILED, I915_Y_TILED, MAX_DIMENSION, MAX_FRAME_DURATION,
     MAX_LEAD_NS, MOD_INVALID, MOD_LINEAR, XB24,
 };
-use frame::wire::{MAX_FORMATS, MAX_MESSAGE_LEN, MAX_PLANES};
+use frame::wire::{MAX_FORMATS, MAX_MESSAGE_LEN, MAX_PLANES, VERSION};
 use frame::{
-    ErrorCode, FdFacts, Feedback, FileId, FormatList, FormatPair, FrameReady, Plane, ReceivedFd,
-    Request, Size, ToHelper, ToTeno, Tranche, ValidatedFrame, validate,
+    ErrorCode, Fate, FdFacts, Feedback, FileId, FormatList, FormatPair, FrameReady, Plane,
+    ReceivedFd, Request, Size, ToHelper, ToTeno, Tranche, ValidatedFrame, validate,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
@@ -313,6 +313,22 @@ fn to_helper() -> impl Strategy<Value = ToHelper> {
         (any::<u32>(), any::<u64>())
             .prop_map(|(slot, sequence)| ToHelper::FrameReleased { slot, sequence }),
         Just(ToHelper::Shutdown),
+        (
+            any::<u32>(),
+            any::<u32>(),
+            any::<u64>(),
+            prop_oneof![
+                any::<u64>().prop_map(|time_ns| Fate::Presented { time_ns }),
+                Just(Fate::Discarded),
+                Just(Fate::NotShown),
+            ]
+        )
+            .prop_map(|(serial, slot, sequence, fate)| ToHelper::FramePresented {
+                serial,
+                slot,
+                sequence,
+                fate
+            }),
     ]
 }
 
@@ -353,7 +369,8 @@ proptest! {
         body in prop::collection::vec(any::<u8>(), 0..=MAX_MESSAGE_LEN),
     ) {
         // A valid header in front, so the random bytes reach the bodies.
-        let mut b = b"TNFP\x01\x00".to_vec();
+        let mut b = b"TNFP".to_vec();
+        b.extend_from_slice(&VERSION.to_le_bytes());
         b.extend_from_slice(&kind.to_le_bytes());
         b.extend_from_slice(&u32::try_from(16 + body.len()).unwrap().to_le_bytes());
         b.extend_from_slice(&[0; 4]);
@@ -378,7 +395,7 @@ proptest! {
             b[at] ^= x;
         }
         if let Ok(m) = ToTeno::parse(&b) {
-            prop_assert_eq!(m.encode(), b);
+            prop_assert_eq!(m.encode(), one_meaning(b));
         }
     }
 
@@ -394,9 +411,20 @@ proptest! {
             b[at] ^= x;
         }
         if let Ok(m) = ToHelper::parse(&b) {
-            prop_assert_eq!(m.encode(), b);
+            prop_assert_eq!(m.encode(), one_meaning(b));
         }
     }
+}
+
+/// `b` as the message it parsed to re-encodes: a hello parses whatever
+/// its header's version (each peer must read the other's), and is
+/// written with this one.
+fn one_meaning(mut b: Vec<u8>) -> Vec<u8> {
+    let kind = u16::from_le_bytes([b[6], b[7]]);
+    if kind == 0x0001 || kind == 0x0101 {
+        b[4..6].copy_from_slice(&VERSION.to_le_bytes());
+    }
+    b
 }
 
 #[derive(Clone, Debug)]

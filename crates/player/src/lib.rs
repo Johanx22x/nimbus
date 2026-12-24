@@ -27,5 +27,7 @@ pub use contract::{
     MediaError, Player, PlayerError, PlayerEvent, SeekTo, Snapshot, VideoOutput,
 };
 pub use fake::{Call, FAKE_TICK, FakeMedia, FakeOutcome, FakePlayer};
-pub use frames::{FrameNotice, FrameRelease, FrameSink, SessionEnd, is_readable};
+pub use frames::{
+    FrameNotice, FramePresentation, FrameRelease, FrameSink, SessionEnd, is_readable,
+};
 pub use mpv::{HelperPlayer, MpvPlayer, PUBLISH_EVERY};

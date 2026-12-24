@@ -295,6 +295,7 @@ unsafe extern "C" {
     pub fn mpv_free_node_contents(node: *mut mpv_node);
     pub fn mpv_wait_event(h: Ptr, timeout: f64) -> *mut mpv_event;
     pub fn mpv_wakeup(h: Ptr);
+    pub fn mpv_get_time_ns(h: Ptr) -> i64;
     pub fn mpv_request_log_messages(h: Ptr, min_level: *const c_char) -> c_int;
     pub fn mpv_render_context_create(res: *mut Ptr, h: Ptr, params: *mut mpv_render_param)
     -> c_int;

@@ -70,5 +70,5 @@ pub use validate::{
     validate,
 };
 pub use wire::{
-    ErrorCode, FormatList, FormatPair, FrameReady, ParseError, Plane, Size, ToHelper, ToTeno,
+    ErrorCode, Fate, FormatList, FormatPair, FrameReady, ParseError, Plane, Size, ToHelper, ToTeno,
 };

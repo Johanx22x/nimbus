@@ -283,6 +283,20 @@ fn gpu_the_helper_plays_in_the_sandbox_and_its_frames_pass_tenos_checks() {
         assert_eq!(frame.planes().len(), 1);
         // The helper sends a frame once its fence has signalled.
         assert!(is_readable(&frame), "frame {seen} not readable");
+        // It carries its target time on CLOCK_MONOTONIC, near now: the
+        // helper renders up to it. Missing (0), or mpv's clock taken for
+        // microseconds, it would be clamped to the earliest time asked.
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        let now =
+            u64::try_from(t.tv_sec).unwrap() * 1_000_000_000 + u64::try_from(t.tv_nsec).unwrap();
+        let earliest = now - 500_000_000;
+        let at = frame.present_at(earliest);
+        if seen > 10 {
+            assert!(
+                at > earliest && at < now + 500_000_000,
+                "frame {seen}: shown at {at}, now {now}"
+            );
+        }
         format = Some((frame.fourcc(), frame.modifier()));
         // The first frames may be black, before the first decoded one.
         if seen >= 10 && seen % 10 == 0 && is_quad(&quadrants(&read_back(&display, &frame))) {
@@ -348,7 +362,7 @@ fn gpu_the_helper_exits_when_its_frame_socket_closes() {
     assert_eq!(
         greeted.hello(),
         &ToTeno::Hello {
-            version: 1,
+            version: frame::wire::VERSION,
             pool_slots: 4
         }
     );

@@ -305,6 +305,7 @@ fn play_and_read_back(strategy: fn(&BufferLayout) -> Option<Strategy>) {
         drm_render_fd: None,
     };
     let mut rc = RenderContext::new(&mpv.core(), &ctx, params).unwrap();
+    let clock = mpv.core();
 
     // The core thread: load, then read hwdec-current once decoding runs.
     // The render thread never calls into the core (advanced control).
@@ -346,6 +347,7 @@ fn play_and_read_back(strategy: fn(&BufferLayout) -> Option<Strategy>) {
     let mut frames = 0u64;
     let mut checked = false;
     let mut pending_at_dup = 0;
+    let mut timed = 0;
     let mut hwdec = None;
     while !(checked && hwdec.is_some() && frames >= 30) {
         assert!(
@@ -365,6 +367,17 @@ fn play_and_read_back(strategy: fn(&BufferLayout) -> Option<Strategy>) {
             .acquire()
             .expect("every frame is released before the next");
         let info = rc.next_frame_info().unwrap();
+        // The target time is on the nanosecond clock, within a second of
+        // now: read as the microseconds render.h documents, it would be
+        // ~1000x off (spike S5e).
+        if let Some(target) = info.and_then(|i| i.target_time_ns) {
+            let now = clock.clock_ns();
+            assert!(
+                (target - now).abs() < 1_000_000_000,
+                "target {target} ns, clock {now} ns"
+            );
+            timed += 1;
+        }
         rc.render(pool.target(slot).unwrap(), RenderOptions::default())
             .unwrap();
         // GL reads are ordered after the render in the same context.
@@ -432,6 +445,7 @@ fn play_and_read_back(strategy: fn(&BufferLayout) -> Option<Strategy>) {
     // and load (5 to 15 of 30 in one hour on the same machine), so one is
     // the bar: a stub fence is never pending.
     assert!(pending_at_dup > 0, "{pending_at_dup} of {frames} pending");
+    assert!(timed > 0, "no frame had a target time");
     // Teardown order is the types' job: render context, then the core.
     drop(rc);
     drop(mpv);
