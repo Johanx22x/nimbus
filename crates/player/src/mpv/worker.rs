@@ -908,12 +908,16 @@ mod tests {
         let (greeted, helper) = greeted();
         let (wake, inbox) = mpsc::sync_channel(1);
         wake.try_send(Inbox::Stop).unwrap();
-        let frames = frames_thread(greeted, Box::new(Drop0), &wake).unwrap();
+        let mut frames = frames_thread(greeted, Box::new(Drop0), &wake).unwrap();
         drop(helper);
         assert_eq!(
             frames.notices.recv_timeout(Duration::from_secs(2)).unwrap(),
             FrameNotice::Ended(crate::frames::SessionEnd::Closed)
         );
+        // The nudge comes right after the notice: once the thread is
+        // over, it was tried on the full inbox, never on the room the
+        // first read below makes.
+        frames.thread.take().unwrap().join().unwrap();
         // The nudge was dropped, the notice was not.
         assert!(matches!(inbox.try_recv(), Ok(Inbox::Stop)));
         assert!(inbox.try_recv().is_err());

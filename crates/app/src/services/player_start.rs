@@ -402,8 +402,14 @@ impl Services {
         playback.set_settings(self.play_settings.clone());
         self.player_quit = Some(cx.on_app_quit({
             let playback = Arc::clone(&playback);
-            move |_, _| {
-                playback.quit();
+            move |_, cx| {
+                // What plays is saved as mpv reports its end, which may
+                // take longer than GPUI waits: the app waits for it once
+                // the event loop is over.
+                match cx.try_global::<super::quit::QuitWork>() {
+                    Some(work) => playback.quit_saving(work.begin("the player")),
+                    None => playback.quit(),
+                }
                 async {}
             }
         }));

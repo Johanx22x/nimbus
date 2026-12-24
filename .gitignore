@@ -3,6 +3,8 @@
 
 # Build output
 target/
+# Release tarballs (scripts/package-linux.sh)
+/dist/
 
 # Local data must never be committed: databases, logs, user config, tokens.
 *.db

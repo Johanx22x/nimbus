@@ -77,3 +77,20 @@ keeping the session on Linux. Four of its findings change ADR-0002:
 - It licenses its schema.
 - GPUI gains URL-scheme or credential support on Linux.
 - A distribution we target has no Secret Service and no portal.
+
+## 2026-12-24: the client ids are compiled in
+
+The "Client id" row is now built: the two client id variables
+(`ENV_CLIENT_ID` and `ENV_PIN_CLIENT_ID` in the adapter, under
+`crates/tracker/src/`), set when building, are read with `option_env!`
+and become the build's defaults. A malformed value (not 1 to 32
+digits) fails the build. At run time the same variables, or their
+deprecated former names (ADR 0036), override the defaults when they hold
+a valid id, so development setups and forks keep working. A build
+without them has no default, as before.
+
+- The release workflow sets both from repository variables. They are not
+  secrets: an id is public in every authorize URL.
+- The release uses a new client registered for the release, whose
+  redirect is `nimbus://auth`, and a second one for the PIN page. The
+  development clients stay in the developers' environments.

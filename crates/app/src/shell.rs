@@ -4,7 +4,7 @@
 //! Start-up: single instance, settings, globals, key bindings and the main
 //! window.
 
-use std::{path::PathBuf, process::ExitCode, sync::Arc};
+use std::{cell::RefCell, path::PathBuf, process::ExitCode, rc::Rc, sync::Arc};
 
 use domain::product;
 use gpui::{
@@ -19,10 +19,12 @@ use crate::{
     },
     i18n::Translate,
     images::{DEFAULT_BUDGET, ImageCache, Lanes},
+    logfile::{self, LogSink},
     prefs::{self, Prefs},
     services::{
         self, Services,
         covers::{CoverMode, Covers},
+        quit::{QUIT_WAIT, QuitWork},
         session::LazyKeyring,
     },
     settings::{Settings, SettingsStore, WindowGeometry},
@@ -164,12 +166,13 @@ fn no_wire_trace() -> tracing_subscriber::filter::FilterFn<impl Fn(&tracing::Met
     tracing_subscriber::filter::filter_fn(|meta| !is_wire_trace(meta) && !is_engine_target(meta))
 }
 
-/// Logs to stderr, as `RUST_LOG` says (warnings, and the app's own
-/// information, by default), never the HTTP wire traces nor anything
-/// the download engine logs. The player helper's own lines
+/// Logs to stderr and to `file`, as `RUST_LOG` says (warnings, and the
+/// app's own information, by default), never the HTTP wire traces nor
+/// anything the download engine logs. The player helper's own lines
 /// (`player::helper`) show by default too: there are none unless
-/// `NIMBUS_DEBUG_AVSYNC=1` asks for its A/V sync readout.
-fn init_logging() {
+/// `NIMBUS_DEBUG_AVSYNC=1` asks for its A/V sync readout. The file side
+/// writes nothing until [`start_log_file`] attaches a file.
+fn init_logging(file: LogSink) {
     use tracing_subscriber::util::SubscriberInitExt as _;
     subscriber(
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -177,54 +180,78 @@ fn init_logging() {
         }),
         std::io::stderr,
         std::io::IsTerminal::is_terminal(&std::io::stderr()),
+        move || file.clone(),
     )
     .init();
 }
 
+/// Starts this run's log file (`crate::logfile`). Only the primary
+/// instance calls it: a launch that hands its request over must not
+/// shift the running one's file away.
+fn start_log_file(sink: &LogSink) {
+    let Some(dir) = logfile::default_dir() else {
+        return;
+    };
+    match logfile::open(&dir, logfile::KEEP) {
+        Ok(file) => {
+            let _ = sink.attach(file, logfile::MAX_BYTES);
+            tracing::info!("{}", crate::cli::version_line());
+        }
+        Err(err) => tracing::warn!("no log file in {}: {err}", dir.display()),
+    }
+}
+
 /// The app's log subscriber: `filter` as `RUST_LOG` says, then
-/// [`no_wire_trace`] whatever it says. The tests build theirs here too.
-fn subscriber<W>(
+/// [`no_wire_trace`] whatever it says, written to `writer` (in colour
+/// when `ansi`) and to `file` (never in colour). The tests build theirs
+/// here too.
+fn subscriber<W, F>(
     filter: tracing_subscriber::EnvFilter,
     writer: W,
     ansi: bool,
+    file: F,
 ) -> impl tracing::Subscriber + Send + Sync + 'static
 where
     W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+    F: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
 {
-    use tracing_subscriber::layer::SubscriberExt as _;
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(writer)
-        .with_ansi(ansi)
-        .finish()
+    use tracing_subscriber::{fmt, layer::SubscriberExt as _};
+    tracing_subscriber::registry()
+        .with(filter)
         .with(no_wire_trace())
+        .with(fmt::layer().with_writer(writer).with_ansi(ansi))
+        .with(fmt::layer().with_writer(file).with_ansi(false))
 }
 
 /// Runs the app. Returns when the last window closes, or at once when
 /// another instance took over.
 pub fn run() -> ExitCode {
-    init_logging();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(text) = crate::cli::answer(&args) {
+        print!("{text}");
+        return ExitCode::SUCCESS;
+    }
+    let log_file = LogSink::default();
+    init_logging(log_file.clone());
+    start(args, &log_file)
+}
 
-    let request = parse_args(std::env::args().skip(1));
+/// [`run`] past the flags that print and exit, with the log set up.
+fn start(args: Vec<String>, log_file: &LogSink) -> ExitCode {
+    let request = parse_args(args);
     // Before any thread starts: creating the platform takes the activation
     // token out of the environment (`remove_var`, sound only while this is
     // the sole thread). The zbus and socket threads come after it.
     // The icons are built in; `svg().path(..)` reads them from here.
     let application = gpui_platform::application().with_assets(crate::ui::icons::Assets);
     let (sink, events_rx) = event_channel();
-    let config = InstanceConfig {
-        app_id: product::APP_ID.to_owned(),
-        bus: Bus::Session,
-        runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+    let primary = match become_primary(request, &sink) {
+        Ok(primary) => primary,
+        Err(code) => return code,
     };
-    let primary = match instance::start(&config, request, &sink) {
-        Ok(Startup::Primary(primary)) => primary,
-        Ok(Startup::HandedOff) => return ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("{}: {err}", product::BINARY);
-            return ExitCode::FAILURE;
-        }
-    };
+    // After the instance check, so a launch that hands off never rotates
+    // the running instance's log.
+    start_log_file(log_file);
     tracing::info!(
         bus_name = primary.owns_bus_name(),
         socket = primary.serves_socket(),
@@ -243,9 +270,14 @@ pub fn run() -> ExitCode {
     let store =
         SettingsStore::default_path().map_or_else(SettingsStore::memory, SettingsStore::load);
 
+    let quit_work = QuitWork::default();
+    let quitting: Rc<RefCell<Option<InstanceGuard>>> = Rc::default();
+    let (work, kept) = (quit_work.clone(), Rc::clone(&quitting));
     application.run(move |cx: &mut App| {
         // The handoff must outlive the window: it owns the bus name.
         cx.set_global(InstanceGuard(primary, writer));
+        cx.set_global(work);
+        keep_the_instance_for_the_quit(kept, cx);
         cx.set_global(Prefs::new(store));
         // Opened on first use: the file and the keyring are read off the
         // UI thread by the screens that need them.
@@ -320,7 +352,59 @@ pub fn run() -> ExitCode {
         })
         .detach();
     });
+    finish_quit(quitting.take(), &quit_work);
     ExitCode::SUCCESS
+}
+
+/// Becomes the running instance, or hands `request` to the one that is:
+/// then `Err` with the code to exit with.
+fn become_primary(
+    request: Request,
+    sink: &instance::EventSink,
+) -> Result<instance::PrimaryInstance, ExitCode> {
+    let config = InstanceConfig {
+        app_id: product::APP_ID.to_owned(),
+        bus: Bus::Session,
+        runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+    };
+    let primary = match instance::start(&config, request, sink) {
+        Ok(Startup::Primary(primary)) => primary,
+        Ok(Startup::HandedOff) => return Err(ExitCode::SUCCESS),
+        Err(err) => {
+            eprintln!("{}: {err}", product::BINARY);
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    Ok(primary)
+}
+
+/// On quit, takes the running instance's bus name and writer lock out of
+/// the app into `kept`, for [`finish_quit`] to let go of in order.
+fn keep_the_instance_for_the_quit(kept: Rc<RefCell<Option<InstanceGuard>>>, cx: &mut App) {
+    cx.on_app_quit(move |cx| {
+        if cx.has_global::<InstanceGuard>() {
+            *kept.borrow_mut() = Some(cx.remove_global::<InstanceGuard>());
+        }
+        async {}
+    })
+    .detach();
+}
+
+/// The end of a quit, once the event loop is over and the window gone:
+/// the bus name goes at once, so a launch now becomes the running
+/// instance, while the writer lock stays until the work the quit started
+/// is over or [`QUIT_WAIT`] passed; that launch waits for it
+/// ([`LOCK_WAIT`]).
+fn finish_quit(guard: Option<InstanceGuard>, work: &QuitWork) {
+    let lock = guard.map(|InstanceGuard(instance, lock)| {
+        drop(instance);
+        lock
+    });
+    let late = work.wait(QUIT_WAIT);
+    if !late.is_empty() {
+        tracing::warn!(?late, "quitting before this work ended");
+    }
+    drop(lock);
 }
 
 /// Starts the download service on the folders the settings name.
@@ -495,9 +579,10 @@ fn follow_scale<T: 'static>(
 }
 
 /// How long a launch waits for the writer lock: a copy that is quitting
-/// gives up its bus name before its lock, so a launch right then finds
-/// the lock still held for a moment.
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// gives up its bus name before its lock, which it keeps until the work
+/// its quit started is over, at most [`QUIT_WAIT`] ([`finish_quit`]); a
+/// launch right then finds the lock still held for that long.
+const LOCK_WAIT: std::time::Duration = QUIT_WAIT.saturating_add(std::time::Duration::from_secs(1));
 
 /// The pause between tries for the writer lock.
 const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
@@ -844,15 +929,57 @@ mod tests {
                 Ok(())
             }
         }
-        let sink = Sink::default();
-        let writer = sink.clone();
+        let (stderr, file) = (Sink::default(), Sink::default());
+        let (to_stderr, to_file) = (stderr.clone(), file.clone());
         let subscriber = subscriber(
             tracing_subscriber::EnvFilter::new("trace,librqbit=trace,reqwest=trace,ureq=trace"),
-            move || writer.clone(),
-            false,
+            move || to_stderr.clone(),
+            true,
+            move || to_file.clone(),
         );
         tracing::subscriber::with_default(subscriber, f);
-        String::from_utf8(sink.0.lock().unwrap().clone()).unwrap()
+        let text = |sink: &Sink| String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        let (stderr, file) = (text(&stderr), text(&file));
+        assert!(
+            !file.contains('\x1b'),
+            "the file is never in colour: {file:?}"
+        );
+        // Each side reads the clock itself: compare the lines without it.
+        let untimed = |text: &str| -> Vec<String> {
+            text.lines()
+                .map(|l| l.split_once(' ').map_or(l, |(_, rest)| rest).to_owned())
+                .collect()
+        };
+        assert_eq!(
+            untimed(&strip_ansi(&stderr)),
+            untimed(&file),
+            "the file gets the lines stderr gets"
+        );
+        file
+    }
+
+    /// `text` without its ANSI escape sequences (`ESC [ ... letter`).
+    fn strip_ansi(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_log_file_gets_the_app_lines_in_plain_text() {
+        let log = capture(|| tracing::info!(target: "app::x", "FICTIONAL-line"));
+        assert!(log.contains("FICTIONAL-line"), "{log}");
     }
 
     #[test]
