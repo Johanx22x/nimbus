@@ -3,7 +3,8 @@
 
 //! Interface icons: the vendored SVG files in `crates/app/assets/icons/`
 //! (see `docs/third-party.md`), built into the binary and served to GPUI
-//! through [`Assets`].
+//! through [`Assets`], with the product's own mark ([`LOGO`]) from
+//! `crates/app/assets/brand/`.
 //!
 //! Every icon is a 24 × 24 stroke drawing. GPUI paints an SVG as an alpha
 //! mask tinted with the element's text colour, so an icon takes the colour
@@ -290,6 +291,25 @@ pub fn icon(icon: Icon, size: f32, color: impl Into<gpui::Hsla>) -> Svg {
         .text_color(color)
 }
 
+/// Where GPUI loads the product's mark from: the Open halo, an open ring
+/// around a bright core. It is the monochrome file of the three in
+/// `crates/app/assets/brand/`, since GPUI paints an svg as a mask in the
+/// element's text colour anyway; [`logo`] gives it the accent.
+pub const LOGO: &str = "brand/nimbus-symbolic.svg";
+
+/// The bytes of [`LOGO`], built into the binary.
+const LOGO_BYTES: &[u8] = include_bytes!("../../assets/brand/nimbus-symbolic.svg");
+
+/// The product's mark at `size` pixels square, tinted with `color`.
+#[must_use]
+pub fn logo(size: f32, color: impl Into<gpui::Hsla>) -> Svg {
+    svg()
+        .path(LOGO)
+        .size(px(size))
+        .flex_none()
+        .text_color(color)
+}
+
 /// A square icon button, `size` pixels a side, with `label` as its
 /// tooltip and as its name for a screen reader: the prototype's `.ib`,
 /// no fill until hovered. Add `on_click`.
@@ -320,13 +340,16 @@ pub fn icon_button(
     super::focusable(el, theme).child(icon(glyph, (size * 0.45).round().max(15.0), c.text))
 }
 
-/// The app's built-in assets: the icons. Hand it to
+/// The app's built-in assets: the icons and the logo. Hand it to
 /// `Application::with_assets`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Assets;
 
 impl gpui::AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if path == LOGO {
+            return Ok(Some(Cow::Borrowed(LOGO_BYTES)));
+        }
         Ok(Icon::ALL
             .iter()
             .find(|i| i.path() == path)
@@ -337,6 +360,7 @@ impl gpui::AssetSource for Assets {
         Ok(Icon::ALL
             .iter()
             .map(|i| i.path())
+            .chain([LOGO])
             .filter(|p| p.starts_with(path))
             .map(SharedString::from)
             .collect())
@@ -382,6 +406,18 @@ mod tests {
     fn unknown_paths_are_not_found_and_the_folder_lists_every_icon() {
         assert!(Assets.load("icons/none.svg").unwrap().is_none());
         assert_eq!(Assets.list("icons/").unwrap().len(), Icon::ALL.len());
+    }
+
+    #[test]
+    fn the_logo_is_served_and_listed() {
+        let bytes = Assets.load(LOGO).unwrap().expect("built in");
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains("viewBox=\"0 0 64 64\""));
+        assert!(text.contains("currentColor"), "a mask GPUI can tint");
+        assert_eq!(
+            Assets.list("brand/").unwrap(),
+            vec![SharedString::from(LOGO)]
+        );
     }
 
     #[test]
