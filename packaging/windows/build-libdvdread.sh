@@ -13,35 +13,38 @@
 # (libdvdread would still load one at run time if a user put it beside
 # mpv.exe; Nimbus never ships it.)
 #
-# Usage: packaging/windows/build-libdvdread.sh --source FILE --toolchain DIR --out FILE
+# Usage: packaging/windows/build-libdvdread.sh --source FILE --sysroot DIR
+#                                              --toolchain DIR --out DIR
 #
 #   --source     mingw-w64-libdvdread-<version>.src.tar.zst, as fetch-mpv.sh
 #                checked it
 #   --toolchain  an llvm-mingw UCRT toolchain for x86_64 (the release
 #                workflow pins one by SHA-256)
-#   --out        where to write the DLL
+#   --sysroot    unused: libdvdread needs nothing but Windows (it is the
+#                interface every rebuild script takes, fetch-mpv.sh)
+#   --out        the folder to write the DLL to
 #
 # Needs bsdtar, meson and ninja.
 
 set -euo pipefail
 
-source="" toolchain="" out=""
+source="" sysroot="" toolchain="" out=""
 while (($#)); do
     case "$1" in
-    --source | --toolchain | --out)
+    --source | --sysroot | --toolchain | --out)
         [[ $# -ge 2 ]] || { echo "$1 needs a value" >&2; exit 2; }
         declare "${1#--}=$2"
         shift
         ;;
     *)
-        echo "usage: $0 --source FILE --toolchain DIR --out FILE" >&2
+        echo "usage: $0 --source FILE --sysroot DIR --toolchain DIR --out DIR" >&2
         exit 2
         ;;
     esac
     shift
 done
-if [[ -z "$source" || -z "$toolchain" || -z "$out" ]]; then
-    echo "usage: $0 --source FILE --toolchain DIR --out FILE" >&2
+if [[ -z "$source" || -z "$sysroot" || -z "$toolchain" || -z "$out" ]]; then
+    echo "usage: $0 --source FILE --sysroot DIR --toolchain DIR --out DIR" >&2
     exit 2
 fi
 toolchain=$(cd "$toolchain" && pwd)
@@ -109,6 +112,6 @@ if grep -q dvdcss <<<"$imports"; then
     echo "error: the rebuilt libdvdread still imports libdvdcss" >&2
     exit 1
 fi
-mkdir -p "$(dirname "$out")"
-cp "${dll[0]}" "$out"
-echo "$out (${dll[0]##*/}, without libdvdcss)"
+mkdir -p "$out"
+cp "${dll[0]}" "$out/"
+echo "$out/${dll[0]##*/}"

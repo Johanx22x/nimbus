@@ -17,6 +17,7 @@ without the owner's approval.
 | `nimbus-<version>-windows-x86_64-setup.exe` | From beta.2: the Windows installer, for the current user |
 | `nimbus-<version>-windows-x86_64.zip` | From beta.2: the portable Windows copy |
 | `nimbus-<version>-windows-mpv-source.tar` | From beta.2: the source of the mpv build the Windows files bundle |
+| `nimbus-<version>-windows-mpv-build-source.tar` | From beta.2: the source of what its two rebuilt packages compiled against |
 | `SHA256SUMS` | The SHA-256 of every other file |
 
 Each file also carries a build-provenance attestation, stored by GitHub
@@ -102,13 +103,17 @@ doc/mpv/licenses/              their licence files
 - **mpv** is MSYS2's UCRT64 build, pinned with every DLL it loads and
   their source packages in `packaging/windows/mpv.lock` (see
   docs/third-party.md for the licences). `packaging/windows/fetch-mpv.sh`
-  downloads them and checks each SHA-256. It rebuilds one DLL,
-  libdvdread, from its MSYS2 source package without libdvdcss
-  (`packaging/windows/build-libdvdread.sh`, with the llvm-mingw toolchain
-  the lock pins), so that nothing in the bundle circumvents DVD
-  encryption. The release publishes the source packages and the build
-  script as `nimbus-<version>-windows-mpv-source.tar`, which is the
-  corresponding source the GPL asks for.
+  downloads them and checks each SHA-256. It rebuilds two packages from
+  their MSYS2 source packages, with the llvm-mingw toolchain the lock
+  pins: libdvdread without libdvdcss (`build-libdvdread.sh`) and FFmpeg
+  without librtmp (`build-ffmpeg.sh`), so that nothing in the bundle
+  circumvents encryption. Then it checks that every import of every
+  bundled file is bundled or Windows's own. The release publishes the
+  source packages, the lock and the scripts as
+  `nimbus-<version>-windows-mpv-source.tar` and
+  `nimbus-<version>-windows-mpv-build-source.tar`, the corresponding
+  source the GPL asks for. Their run artifact is kept for 7 days: approve
+  the publish job within that time, or run the release again.
 - **Unsigned** during the beta. Windows SmartScreen warns about the
   installer and about `nimbus.exe` from the zip: "Windows protected your
   PC". Users who have verified the download (below) choose **More info**,
@@ -123,9 +128,12 @@ git diff packaging/windows/mpv.lock
 
 The script takes the current MSYS2 mpv package, follows `mpv.exe`'s
 imports to the DLLs it needs, and pins each package and its source
-package (over a gigabyte to download). Review the diff, especially new
-packages and their licences, in a pull request, and run a dry run with
-`windows: stub` to check the result.
+package (a few gigabytes to download), and for the two rebuilt packages
+the exact versions MSYS2 built them against. If MSYS2's FFmpeg PKGBUILD
+changes its options, `build-ffmpeg.sh` follows it, but a new library
+that brings back an import the release drops fails the import check.
+Review the diff, especially new packages and their licences, in a pull
+request, and run a dry run with `windows: stub` to check the result.
 
 ### Dry runs on Windows
 
@@ -142,8 +150,8 @@ Actions → Release → Run workflow takes a `windows` input:
 
 ### Building the Windows files locally
 
-As the workflow does: the first two steps on Linux, with bsdtar, meson
-and ninja, and the rest on Windows, in Git Bash, with NSIS 3 (its zip
+As the workflow does: the first two steps on Linux, with bsdtar and
+the build tools `fetch-mpv.sh` lists, and the rest on Windows, in Git Bash, with NSIS 3 (its zip
 is enough), once the mpv folder and the notice are copied over.
 
 ```sh
@@ -236,8 +244,9 @@ Before anything is published, on the tagged commit:
   licences, `nimbus --version`) and removed without leftovers
   (`packaging/linux/test-install.sh`).
 - **Windows** (when enabled): the pinned mpv packages, source packages
-  and toolchain match their SHA-256, and the rebuilt libdvdread imports
-  no libdvdcss; `nimbus.exe` is built on `windows-2025`
+  and toolchain match their SHA-256; libdvdread and FFmpeg are rebuilt,
+  and no bundled file imports libdvdcss, librtmp or anything that is
+  neither bundled nor Windows's; `nimbus.exe` is built on `windows-2025`
   with `+crt-static` and imports no Visual C++ runtime; `nimbus.exe
   --version` names the version and the bundled `mpv.exe --version` runs;
   the installer is installed silently for the runner's user, checked

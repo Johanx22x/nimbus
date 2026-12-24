@@ -212,7 +212,8 @@ into Nimbus.
 
 - **Which build**: MSYS2's UCRT64 `mpv` package (0.42.0 when this was
   written) and the packages of the DLLs that `mpv.exe` imports, taken
-  unchanged from the MSYS2 repository, but for libdvdread (below).
+  unchanged from the MSYS2 repository, but for libdvdread and FFmpeg
+  (below).
   `packaging/windows/mpv.lock` pins every one, and its source package,
   by SHA-256; it is written by
   `packaging/windows/update-mpv-lock.py` and fetched and checked by
@@ -234,7 +235,10 @@ into Nimbus.
   `nimbus-<version>-windows-mpv-source.tar`: the MSYS2 source package
   (`makepkg --allsource`: PKGBUILD, patches and upstream sources) of every
   bundled package, which is the exact corresponding source of the
-  binaries, plus the lock and the libdvdread build script. It is
+  binaries, plus the lock and the rebuild scripts. A second asset,
+  `nimbus-<version>-windows-mpv-build-source.tar`, holds the source
+  packages of what the rebuilds compiled against (below) that the first
+  does not already hold, since their headers are compiled in. Both are
   covered by `SHA256SUMS` and the build attestation like the other
   files.
 - **No DVD decryption**: MSYS2's libdvdread links libdvdcss, which
@@ -246,16 +250,29 @@ into Nimbus.
   bundle. The rebuild exports the same symbols and imports only Windows's
   DLLs. Upstream libdvdread still tries to load a libdvdcss DLL at run
   time if one is put beside it; Nimbus never ships one and never opens
-  DVDs. The compiler is llvm-mingw (Apache-2.0 WITH LLVM-exception, its
-  runtime under the same exception and the mingw-w64 runtime's public
-  domain and ZPL terms), pinned by SHA-256 in the lock.
+  DVDs.
 - **Blu-ray**: libbluray (LGPL-2.1-or-later) is bundled because FFmpeg and
   mpv import it. It reads unencrypted discs only; it would load the
   separate libaacs and libbdplus at run time, which are not bundled.
-- **RTMP**: FFmpeg imports librtmp (rtmpdump, GPL-2.0-or-later and
-  LGPL-2.1-or-later), which also implements the RTMPE handshake. It is
-  a hard import of FFmpeg's avformat, so it stays; Nimbus only plays
-  local files and its own stream.
+- **No librtmp**: MSYS2's FFmpeg links librtmp (rtmpdump), which
+  implements the encrypted RTMPE handshake that has been treated as
+  circumvention; some distributions keep it out of their main
+  repositories for that reason. Nimbus never plays RTMP. The release
+  rebuilds FFmpeg's seven DLLs from MSYS2's own source package of the
+  pinned version, with MSYS2's patches and its configure options read
+  from its PKGBUILD, minus `--enable-librtmp`
+  (`packaging/windows/build-ffmpeg.sh`); FFmpeg's own RTMP code stays,
+  unused. The rebuild exports the same symbols as MSYS2's DLLs, and the
+  release checks that no bundled file imports librtmp or libdvdcss.
+- **How the two rebuilds are built**: in the release run itself, on
+  Linux, in a few minutes, so that the attestation covers them and no
+  prebuilt binary has to be trusted. They compile against the exact
+  package versions MSYS2 built the originals with, read from the
+  original package's `.BUILDINFO` and pinned in the lock as `sysroot`
+  packages. The compiler is llvm-mingw for UCRT, pinned by SHA-256 in
+  the lock: Apache-2.0 WITH LLVM-exception, whose C++ runtime is linked
+  into avfilter under the same exception, and the mingw-w64 runtime's
+  public-domain and ZPL terms.
 
 ## Web services
 

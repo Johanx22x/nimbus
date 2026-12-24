@@ -9,8 +9,15 @@ mpv.exe, the script follows the PE import tables through the packages'
 DLLs: only the DLLs mpv.exe really loads are bundled, not the whole
 dependency tree. A DLL that no package ships is Windows's own; so is
 opengl32.dll, which the Mesa package also ships but which must stay the
-system's (the GPU driver's), or mpv would draw on the CPU. libdvdread is
-rebuilt without libdvdcss (REBUILT below), so libdvdcss is not bundled.
+system's (the GPU driver's), or mpv would draw on the CPU.
+
+Two packages are rebuilt from their MSYS2 source package instead (REBUILT
+below), to leave out a library that circumvents encryption: libdvdread
+without libdvdcss, and FFmpeg without librtmp. The walk skips those two
+libraries (DROPPED). A rebuild compiles against the packages MSYS2 itself
+built that package with, read from its .BUILDINFO; the lock pins those as
+`sysroot` packages, with their source packages too, since their headers
+are compiled in.
 
 For every package that contributes a file, the lock pins the binary
 package and its source package (`makepkg --allsource`, the exact
@@ -43,12 +50,22 @@ ROOT = PREFIX + "mpv"
 ENTRY = "mpv.exe"
 # Names a package ships but Windows must provide (see the module comment).
 SYSTEM = {"opengl32.dll"}
-# DLLs rebuilt from their MSYS2 source package rather than taken as built
-# (packaging/windows/build-libdvdread.sh): MSYS2's libdvdread links
-# libdvdcss, which circumvents DVD encryption. The rebuild imports only
-# Windows's DLLs, so the walk does not follow this one's imports.
-REBUILT = {"libdvdread-8.dll"}
-# The llvm-mingw UCRT toolchain the rebuild uses, pinned by SHA-256.
+# Imports the rebuilds remove, and so never bundled: libdvdcss circumvents
+# DVD encryption; librtmp implements an encrypted RTMP handshake that has
+# been treated as circumvention, and Nimbus never plays RTMP.
+DROPPED = {"libdvdcss-2.dll", "librtmp-1.dll"}
+# Packages rebuilt from their source package: name -> (build script, the
+# makedepends whose headers the build needs).
+REBUILT = {
+    PREFIX + "libdvdread": ("build-libdvdread.sh", []),
+    PREFIX + "ffmpeg": (
+        "build-ffmpeg.sh",
+        [PREFIX + n for n in ("vulkan-headers", "amf-headers", "ffnvcodec-headers", "dlfcn")],
+    ),
+}
+# Packages a rebuild must not compile against (the libraries it drops).
+NOT_IN_SYSROOT = {PREFIX + "libdvdcss", PREFIX + "rtmpdump"}
+# The llvm-mingw UCRT toolchain the rebuilds use, pinned by SHA-256.
 TOOLCHAIN = (
     "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/"
     "llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz",
@@ -113,7 +130,7 @@ def load_database(work):
     return packages, dlls
 
 
-def closure(packages, root):
+def closure(packages, root, skip=frozenset()):
     """The names of root's runtime dependencies, itself included."""
     provides = {}
     for name, desc in packages.items():
@@ -122,7 +139,7 @@ def closure(packages, root):
     seen, todo = set(), [root]
     while todo:
         name = todo.pop()
-        if name in seen:
+        if name in seen or name in skip:
             continue
         seen.add(name)
         for dep in packages[name].get("DEPENDS", []):
@@ -184,13 +201,17 @@ def main():
     wanted = closure(packages, ROOT)
 
     used = {}  # package name -> [paths in it]
+    system = set()
     seen, todo = set(), [ENTRY]
     while todo:
         dll = todo.pop()
         if dll in seen:
             continue
         seen.add(dll)
+        if dll in DROPPED:
+            continue
         if dll in SYSTEM or dll not in dlls:
+            system.add(dll)
             continue
         candidates = [c for c in dlls[dll] if c[0] in wanted] or dlls[dll]
         if len(candidates) != 1:
@@ -201,8 +222,7 @@ def main():
                            work / "pkg" / desc["FILENAME"][0], desc["SHA256SUM"][0])
         run("bsdtar", "-xf", str(archive), "-C", str(work / "bin"), path)
         used.setdefault(name, []).append(path)
-        if dll not in REBUILT:
-            todo.extend(imports(work / "bin" / path))
+        todo.extend(imports(work / "bin" / path))
 
     lines = []
     for name in sorted(used):
@@ -212,8 +232,10 @@ def main():
         source_path = download(f"{MIRROR}/sources/{source}", work / "src" / source)
         lines.append(f"pkg {REPO}/{binary} {desc['SHA256SUM'][0]} sources/{source} {sha256(source_path)}")
         for path in sorted(used[name]):
-            kind = "rebuild" if path.rsplit("/", 1)[-1].lower() in REBUILT else "file"
-            lines.append(f"{kind} {REPO}/{binary} {path}")
+            if name in REBUILT:
+                lines.append(f"rebuild {REPO}/{binary} {path} {REBUILT[name][0]}")
+            else:
+                lines.append(f"file {REPO}/{binary} {path}")
         listing = run("bsdtar", "-tf", str(work / "pkg" / binary))
         if f"{REPO}/share/licenses/" not in listing:
             members = licence_members(source_path, desc["BASE"][0])
@@ -222,20 +244,53 @@ def main():
             for inner, member in members:
                 lines.append(f"licence {REPO}/{binary} sources/{source} {inner} {member}")
 
+    # What each rebuild compiles against: the versions its .BUILDINFO says
+    # MSYS2 built it with, of its dependencies and the header packages.
+    sysroot = {}
+    for name, (_, headers) in REBUILT.items():
+        if name not in used:
+            sys.exit(f"error: {name} is to be rebuilt but mpv.exe does not load it")
+        binary = work / "pkg" / packages[name]["FILENAME"][0]
+        installed = set(re.findall(r"^installed = (\S+)$", run("bsdtar", "-xOf", str(binary), ".BUILDINFO"), re.M))
+        names = set()
+        for root in [name, *headers]:
+            names |= closure(packages, root, NOT_IN_SYSROOT)
+        names.discard(name)
+        for dep in sorted(names):
+            match = [i for i in installed if re.fullmatch(re.escape(dep) + r"-[^-]+-[^-]+-any", i)]
+            if not match:
+                continue  # not there when MSYS2 built it, so not needed
+            sysroot[match[0] + ".pkg.tar.zst"] = dep
+    for filename in sorted(sysroot):
+        path = download(f"{MIRROR}/{REPO}/{filename}", work / "pkg" / filename)
+        info = run("bsdtar", "-xOf", str(path), ".PKGINFO")
+        base = re.search(r"^pkgbase = (\S+)$", info, re.M).group(1)
+        version = re.search(r"^pkgver = (\S+)$", info, re.M).group(1)
+        source = f"{base}-{version}.src.tar.zst"
+        source_path = download(f"{MIRROR}/sources/{source}", work / "src" / source)
+        lines.append(f"sysroot {REPO}/{filename} {sha256(path)} sources/{source} {sha256(source_path)}")
+    for dll in sorted(system):
+        lines.append(f"system {dll}")
+
     mpv = packages[ROOT]["VERSION"][0]
     header = f"""\
 # SPDX-FileCopyrightText: 2026 The Nimbus contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # The mpv build the Windows release bundles: MSYS2's UCRT64 mpv {mpv}
-# and the libraries mpv.exe loads, unchanged, pinned by SHA-256 together
-# with their source packages (docs/release.md). Written by
+# and the libraries mpv.exe loads, pinned by SHA-256 together with their
+# source packages; unchanged, except libdvdread and FFmpeg, rebuilt
+# without libdvdcss and librtmp (docs/release.md). Written by
 # packaging/windows/update-mpv-lock.py; do not edit by hand.
 #
 #   mirror  <base URL>
 #   pkg     <binary package> <sha256> <source package> <sha256>
 #   file    <binary package> <file in it to bundle>
-#   rebuild <binary package> <file rebuilt from its source package instead>
+#   rebuild <binary package> <file> <script>   (the file is built from the
+#           package's source package by packaging/windows/<script> instead)
+#   sysroot <binary package> <sha256> <source package> <sha256>
+#           (a package the rebuilds compile against; not bundled)
+#   system  <DLL>   (a Windows DLL the bundle may import)
 #   toolchain <URL> <sha256>   (the compiler for the rebuilds)
 #   licence <binary package> <source package> <archive in it> <licence file in that>
 #           (for a package that ships no licence file of its own; a git

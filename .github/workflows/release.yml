@@ -205,16 +205,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # bsdtar for the packages; meson and ninja for the libdvdread rebuild.
-      - name: Install bsdtar, meson and ninja
+      # bsdtar for the packages; the rest for the libdvdread and FFmpeg
+      # rebuilds (packaging/windows/build-*.sh), a few minutes each run.
+      - name: Install bsdtar and the build tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends libarchive-tools meson ninja-build
-      - name: Download and check the pinned mpv build and its source
+          sudo apt-get install -y -qq --no-install-recommends libarchive-tools \
+            meson ninja-build make patch nasm pkg-config gcc
+      - name: Download and check the pinned mpv build and its source, and rebuild two of its packages
         run: |
           packaging/windows/fetch-mpv.sh --out "$RUNNER_TEMP/inputs/mpv" \
-            --source-tar "nimbus-$VERSION-windows-mpv-source.tar"
-          rm -rf "$RUNNER_TEMP/inputs/mpv/source"
+            --source-tar "nimbus-$VERSION-windows-mpv-source.tar" \
+            --build-source-tar "nimbus-$VERSION-windows-mpv-build-source.tar"
+          rm -rf "$RUNNER_TEMP/inputs/mpv/source" "$RUNNER_TEMP/inputs/mpv/build-source"
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-about@0.9.3
@@ -231,12 +234,15 @@ jobs:
             ${{ runner.temp }}/inputs
             !${{ runner.temp }}/inputs/mpv/*.tar
           if-no-files-found: error
-      # Already compressed; over a gigabyte.
+      # Already compressed; a few gigabytes.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-mpv-source
-          path: ${{ runner.temp }}/inputs/mpv/nimbus-${{ env.VERSION }}-windows-mpv-source.tar
+          path: |
+            ${{ runner.temp }}/inputs/mpv/nimbus-${{ env.VERSION }}-windows-mpv-source.tar
+            ${{ runner.temp }}/inputs/mpv/nimbus-${{ env.VERSION }}-windows-mpv-build-source.tar
           compression-level: 0
+          retention-days: 7
           if-no-files-found: error
 
   build-windows:
@@ -374,8 +380,8 @@ jobs:
         run: |
           shopt -s nullglob
           files=(*.tar.gz *.exe *.zip *.tar)
-          if [[ "$WINDOWS" == build ]] && ((${#files[@]} != 4)); then
-            echo "::error::expected the Linux tarball and three Windows files, found: ${files[*]}"
+          if [[ "$WINDOWS" == build ]] && ((${#files[@]} != 5)); then
+            echo "::error::expected the Linux tarball and four Windows files, found: ${files[*]}"
             exit 1
           fi
           sha256sum -- "${files[@]}" >SHA256SUMS
