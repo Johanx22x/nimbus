@@ -1,0 +1,324 @@
+# SPDX-FileCopyrightText: 2026 The Nimbus contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The mpv build the Windows release bundles: MSYS2's UCRT64 mpv 0.42.0-2
+# and the libraries mpv.exe loads, unchanged, pinned by SHA-256 together
+# with their source packages (docs/release.md). Written by
+# packaging/windows/update-mpv-lock.py; do not edit by hand.
+#
+#   mirror  <base URL>
+#   pkg     <binary package> <sha256> <source package> <sha256>
+#   file    <binary package> <file in it to bundle>
+#   licence <binary package> <source package> <archive in it> <licence file in that>
+#           (for a package that ships no licence file of its own; a git
+#           source is named git:<bare repository>@<commit>)
+mirror https://repo.msys2.org/mingw
+pkg ucrt64/mingw-w64-ucrt-x86_64-aom-3.15.3-1-any.pkg.tar.zst 0fcdc93058a9b937e4f4faa0d6b03aa901c2ef568f5bb68ed88bd9c05a7a33f7 sources/mingw-w64-aom-3.15.3-1.src.tar.zst a5f213d508c47c0bf0ccd013fd338614d69e8c7610e54d2e06e616ecb340d1c8
+file ucrt64/mingw-w64-ucrt-x86_64-aom-3.15.3-1-any.pkg.tar.zst ucrt64/bin/libaom.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-brotli-1.2.1-2-any.pkg.tar.zst bbb3902c8d814bb32e8dee71859ec8742f74ed94ef3e8d2da23518caf329e168 sources/mingw-w64-brotli-1.2.1-2.src.tar.zst 44b8240951571f703c4429b4742374dc4eb389f94351cc223efa8edd56deb304
+file ucrt64/mingw-w64-ucrt-x86_64-brotli-1.2.1-2-any.pkg.tar.zst ucrt64/bin/libbrotlicommon.dll
+file ucrt64/mingw-w64-ucrt-x86_64-brotli-1.2.1-2-any.pkg.tar.zst ucrt64/bin/libbrotlidec.dll
+file ucrt64/mingw-w64-ucrt-x86_64-brotli-1.2.1-2-any.pkg.tar.zst ucrt64/bin/libbrotlienc.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-bzip2-1.0.8-4-any.pkg.tar.zst f03a2174034ddd2d96cecd34f617c5f8e2ef86c812b8d2bb3b8875257f2c8bfa sources/mingw-w64-bzip2-1.0.8-4.src.tar.zst fd9360917314d1cbccb3cb15ed8450d1e56b8a9f733b606504aba52c52159e54
+file ucrt64/mingw-w64-ucrt-x86_64-bzip2-1.0.8-4-any.pkg.tar.zst ucrt64/bin/libbz2-1.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-cairo-1.18.6-2-any.pkg.tar.zst 021c0a4d1df463d08d0cac170818a7cbaccaa5b09ac6edc7948e461cb5a46e85 sources/mingw-w64-cairo-1.18.6-2.src.tar.zst ff7124c2155b1169fe102a1dcba1cd7a21f69dace3adf88f1dd8f85ef7ad1e19
+file ucrt64/mingw-w64-ucrt-x86_64-cairo-1.18.6-2-any.pkg.tar.zst ucrt64/bin/libcairo-2.dll
+file ucrt64/mingw-w64-ucrt-x86_64-cairo-1.18.6-2-any.pkg.tar.zst ucrt64/bin/libcairo-gobject-2.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-curl-8.24.0-1-any.pkg.tar.zst e0d2d2a3b89cc3b61e7fd19199ba22fd0754279058fc35fb20ac5a73c515f653 sources/mingw-w64-curl-8.24.0-1.src.tar.zst d018d9caf82229399e57e1e1abf685b37ce8196619667e0502e7ab9d34ade5ed
+file ucrt64/mingw-w64-ucrt-x86_64-curl-8.24.0-1-any.pkg.tar.zst ucrt64/bin/libcurl-4.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-dav1d-1.5.5-1-any.pkg.tar.zst 9c52b6d0beb6f1b82107be11d7f98be5b8132b00c787949eba59d5cddc415b84 sources/mingw-w64-dav1d-1.5.5-1.src.tar.zst 6d1b95af045758d4266ed0accd97a1822b12dd98ed9df1fb5ae19f07c0fb18e5
+file ucrt64/mingw-w64-ucrt-x86_64-dav1d-1.5.5-1-any.pkg.tar.zst ucrt64/bin/libdav1d-7.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-expat-2.11.0-1-any.pkg.tar.zst 7bdbb4069fa5540252e03dd91e4914278d1f3735514da7adf45396fba071e7a7 sources/mingw-w64-expat-2.11.0-1.src.tar.zst afc302f73fc25cde665ba49ab43f266d7943a86f57016bb7ac52e42548aca8ec
+file ucrt64/mingw-w64-ucrt-x86_64-expat-2.11.0-1-any.pkg.tar.zst ucrt64/bin/libexpat-1.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-ffmpeg-9.1-3-any.pkg.tar.zst bab3d20a1fe44f160fc6bf270e393c71857f486b7b341b3398003a5c8e781df5 sources/mingw-w64-ffmpeg-9.1-3.src.tar.zst 72c67b3a9461d9c1a6e5df0c886b756e117f0dbcca83c53747fd1be5f6103a1f
+file ucrt64/mingw-w64-ucrt-x86_64-ffmpeg-9.1-3-any.pkg.tar.zst ucrt64/bin/avcodec-63.dll
+file ucrt64/mingw-w64-ucrt-x86_64-ffmpeg-9.1-3-any.pkg.tar.zst ucrt64/bin/avdevice-63.dll
+file ucrt64/mingw-w64-ucrt-x86_64-ffmpeg-9.1-3-any.pkg.tar.zst ucrt64/bin/avfilter-12.dll
+file ucrt64/mingw-w64-ucrt-x86_64-ffmpeg-9.1-3-any.pkg.tar.zst ucrt64/bin/avformat-63.dll
+file ucrt64/mingw-w64-ucrt-x86_64-ffmpeg-9.1-3-any.pkg.tar.zst ucrt64/bin/avutil-61.dll
+file ucrt64/mingw-w64-ucrt-x86_64-ffmpeg-9.1-3-any.pkg.tar.zst ucrt64/bin/swresample-7.dll
+file ucrt64/mingw-w64-ucrt-x86_64-ffmpeg-9.1-3-any.pkg.tar.zst ucrt64/bin/swscale-10.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-ffmpeg-9.1-3-any.pkg.tar.zst sources/mingw-w64-ffmpeg-9.1-3.src.tar.zst mingw-w64-ffmpeg/ffmpeg-9.1.tar.xz ffmpeg-9.1/COPYING.LGPLv2.1
+licence ucrt64/mingw-w64-ucrt-x86_64-ffmpeg-9.1-3-any.pkg.tar.zst sources/mingw-w64-ffmpeg-9.1-3.src.tar.zst mingw-w64-ffmpeg/ffmpeg-9.1.tar.xz ffmpeg-9.1/COPYING.GPLv2
+licence ucrt64/mingw-w64-ucrt-x86_64-ffmpeg-9.1-3-any.pkg.tar.zst sources/mingw-w64-ffmpeg-9.1-3.src.tar.zst mingw-w64-ffmpeg/ffmpeg-9.1.tar.xz ffmpeg-9.1/COPYING.LGPLv3
+licence ucrt64/mingw-w64-ucrt-x86_64-ffmpeg-9.1-3-any.pkg.tar.zst sources/mingw-w64-ffmpeg-9.1-3.src.tar.zst mingw-w64-ffmpeg/ffmpeg-9.1.tar.xz ffmpeg-9.1/COPYING.GPLv3
+licence ucrt64/mingw-w64-ucrt-x86_64-ffmpeg-9.1-3-any.pkg.tar.zst sources/mingw-w64-ffmpeg-9.1-3.src.tar.zst mingw-w64-ffmpeg/ffmpeg-9.1.tar.xz ffmpeg-9.1/LICENSE.md
+pkg ucrt64/mingw-w64-ucrt-x86_64-fftw-3.3.11-2-any.pkg.tar.zst 8bcffc286600ae011726e9356f19ea8afba0a622427c77e89b5a09ecce252d95 sources/mingw-w64-fftw-3.3.11-2.src.tar.zst a2ff0d734d5a699e8d1beb5c1cd2740197dd254c5666704177cfb9b48017dfc4
+file ucrt64/mingw-w64-ucrt-x86_64-fftw-3.3.11-2-any.pkg.tar.zst ucrt64/bin/libfftw3-3.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-fftw-3.3.11-2-any.pkg.tar.zst sources/mingw-w64-fftw-3.3.11-2.src.tar.zst mingw-w64-fftw/fftw-3.3.11.tar.gz fftw-3.3.11/AUTHORS
+licence ucrt64/mingw-w64-ucrt-x86_64-fftw-3.3.11-2-any.pkg.tar.zst sources/mingw-w64-fftw-3.3.11-2.src.tar.zst mingw-w64-fftw/fftw-3.3.11.tar.gz fftw-3.3.11/COPYING
+licence ucrt64/mingw-w64-ucrt-x86_64-fftw-3.3.11-2-any.pkg.tar.zst sources/mingw-w64-fftw-3.3.11-2.src.tar.zst mingw-w64-fftw/fftw-3.3.11.tar.gz fftw-3.3.11/COPYRIGHT
+pkg ucrt64/mingw-w64-ucrt-x86_64-fontconfig-2.18.4-1-any.pkg.tar.zst 27e97626d0c9198f4967a8256c98f3ed4f46ec82956dc671cbc2c1de631e45de sources/mingw-w64-fontconfig-2.18.4-1.src.tar.zst 7168fb268671f92ab62864302aaec737c93dbeff514509c31dbff38a717745b6
+file ucrt64/mingw-w64-ucrt-x86_64-fontconfig-2.18.4-1-any.pkg.tar.zst ucrt64/bin/libfontconfig-1.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-freetype-2.15.0-1-any.pkg.tar.zst a9a691f71d1a553099c54ca666e611abfb2b4ff08dae24f2a5af72e22a7e5feb sources/mingw-w64-freetype-2.15.0-1.src.tar.zst 2f09c60b72bd249642d055aa5a34edf2577392e592415f3f4730dd37990b47ad
+file ucrt64/mingw-w64-ucrt-x86_64-freetype-2.15.0-1-any.pkg.tar.zst ucrt64/bin/libfreetype-6.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-fribidi-1.0.18-1-any.pkg.tar.zst 4837d3626349c617aaa2db3d116f9b7ea208b11644f507a6a83eab36bb3ac920 sources/mingw-w64-fribidi-1.0.18-1.src.tar.zst 7cd0b6290516a7d61b1508d79c18d2661170a0e3189582ded99bd9879cc159b2
+file ucrt64/mingw-w64-ucrt-x86_64-fribidi-1.0.18-1-any.pkg.tar.zst ucrt64/bin/libfribidi-0.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-gdk-pixbuf2-2.44.8-2-any.pkg.tar.zst a89691022c3ffc33c426b9756eb51c9cc63ed4b3a687138c3cf8eb764dfc3286 sources/mingw-w64-gdk-pixbuf2-2.44.8-2.src.tar.zst a38e3d05d633d199190343f036ecc6491264d224bad33e3002c83b371472347d
+file ucrt64/mingw-w64-ucrt-x86_64-gdk-pixbuf2-2.44.8-2-any.pkg.tar.zst ucrt64/bin/libgdk_pixbuf-2.0-0.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-gettext-runtime-1.0-1-any.pkg.tar.zst ba693dda4ac375af76ce481ff3a6e7481286546cc7dc6d56c7021dae34084157 sources/mingw-w64-gettext-1.0-1.src.tar.zst cca0d0c8f60353faccc5ad40405240014e4a7ccc8b1c6ca9f4626aef3097d26e
+file ucrt64/mingw-w64-ucrt-x86_64-gettext-runtime-1.0-1-any.pkg.tar.zst ucrt64/bin/libintl-8.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-ggml-1.3.0-1-any.pkg.tar.zst 17681989183522d56f81045e43dfee75f35705c005b00e11af2a8088890b3a79 sources/mingw-w64-ggml-1.3.0-1.src.tar.zst 5b6560ee44709a2f3fff81ab7d22b3e87eb428882112a0926f3172a938d0c7e4
+file ucrt64/mingw-w64-ucrt-x86_64-ggml-1.3.0-1-any.pkg.tar.zst ucrt64/bin/ggml-1.dll
+file ucrt64/mingw-w64-ucrt-x86_64-ggml-1.3.0-1-any.pkg.tar.zst ucrt64/bin/ggml-base-1.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-glib2-2.90.3-1-any.pkg.tar.zst 4ac92b7196ad96467ce4606133bcc116dc22de52035bba3f1979ed9780105701 sources/mingw-w64-glib2-2.90.3-1.src.tar.zst 36e77695c1eae8ea6c507b4121004e040c1adc754f5965e3a051b6da84dd86b4
+file ucrt64/mingw-w64-ucrt-x86_64-glib2-2.90.3-1-any.pkg.tar.zst ucrt64/bin/libgio-2.0-0.dll
+file ucrt64/mingw-w64-ucrt-x86_64-glib2-2.90.3-1-any.pkg.tar.zst ucrt64/bin/libglib-2.0-0.dll
+file ucrt64/mingw-w64-ucrt-x86_64-glib2-2.90.3-1-any.pkg.tar.zst ucrt64/bin/libgmodule-2.0-0.dll
+file ucrt64/mingw-w64-ucrt-x86_64-glib2-2.90.3-1-any.pkg.tar.zst ucrt64/bin/libgobject-2.0-0.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-gmp-6.3.0-3-any.pkg.tar.zst c9b9a57e997e450ce420adc8878aac8a5625b918f40eba399a38b0d2cbc5aa91 sources/mingw-w64-gmp-6.3.0-3.src.tar.zst b6c3b65a1d7139fd143b1bc5dd210e59cf5ec8b846692a044732bddfcfe24770
+file ucrt64/mingw-w64-ucrt-x86_64-gmp-6.3.0-3-any.pkg.tar.zst ucrt64/bin/libgmp-10.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-gmp-6.3.0-3-any.pkg.tar.zst sources/mingw-w64-gmp-6.3.0-3.src.tar.zst mingw-w64-gmp/gmp-6.3.0.tar.xz gmp-6.3.0/COPYING
+licence ucrt64/mingw-w64-ucrt-x86_64-gmp-6.3.0-3-any.pkg.tar.zst sources/mingw-w64-gmp-6.3.0-3.src.tar.zst mingw-w64-gmp/gmp-6.3.0.tar.xz gmp-6.3.0/COPYING.LESSERv3
+licence ucrt64/mingw-w64-ucrt-x86_64-gmp-6.3.0-3-any.pkg.tar.zst sources/mingw-w64-gmp-6.3.0-3.src.tar.zst mingw-w64-gmp/gmp-6.3.0.tar.xz gmp-6.3.0/AUTHORS
+pkg ucrt64/mingw-w64-ucrt-x86_64-gnutls-3.8.14-3-any.pkg.tar.zst 21b88a6c28596cdfcfe569cc51cf6eacdbaae31d1e3090fcffb81599be980d73 sources/mingw-w64-gnutls-3.8.14-3.src.tar.zst 09cd7711b79ed420f941f249c37d1034394f9aba132065a98f90213f4593754c
+file ucrt64/mingw-w64-ucrt-x86_64-gnutls-3.8.14-3-any.pkg.tar.zst ucrt64/bin/libgnutls-30.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-gnutls-3.8.14-3-any.pkg.tar.zst sources/mingw-w64-gnutls-3.8.14-3.src.tar.zst mingw-w64-gnutls/gnutls-3.8.14.tar.xz gnutls-3.8.14/AUTHORS
+licence ucrt64/mingw-w64-ucrt-x86_64-gnutls-3.8.14-3-any.pkg.tar.zst sources/mingw-w64-gnutls-3.8.14-3.src.tar.zst mingw-w64-gnutls/gnutls-3.8.14.tar.xz gnutls-3.8.14/COPYING
+licence ucrt64/mingw-w64-ucrt-x86_64-gnutls-3.8.14-3-any.pkg.tar.zst sources/mingw-w64-gnutls-3.8.14-3.src.tar.zst mingw-w64-gnutls/gnutls-3.8.14.tar.xz gnutls-3.8.14/COPYING.LESSERv2
+pkg ucrt64/mingw-w64-ucrt-x86_64-graphite2-1.3.15-1-any.pkg.tar.zst 34ca1f88bff10ef182a6b1c8e5622d5029f13b05748e361af13b552b422ea849 sources/mingw-w64-graphite2-1.3.15-1.src.tar.zst eb76ce274c68ea6bad0883144c21e44a803ec94fed9dc0f6584feb0a8415a1d6
+file ucrt64/mingw-w64-ucrt-x86_64-graphite2-1.3.15-1-any.pkg.tar.zst ucrt64/bin/libgraphite2.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-gsm-1.0.24-1-any.pkg.tar.zst 13a27cb11190c7c7c75fa9d1b227bad9044c70a2430ea87931773daca32a13b1 sources/mingw-w64-gsm-1.0.24-1.src.tar.zst 623729958cd0ca08e15ff6a51a54aa1bb73fe0356c29a42fc35342087497d61a
+file ucrt64/mingw-w64-ucrt-x86_64-gsm-1.0.24-1-any.pkg.tar.zst ucrt64/bin/libgsm.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-harfbuzz-15.2.0-3-any.pkg.tar.zst 0d6a8f5154759e8f16c2ab7ec1b45905459d12a73a14db3ccdf23e21b4a7117f sources/mingw-w64-harfbuzz-15.2.0-3.src.tar.zst 2b9f832b14ac4d5343b7bb10a8d5149e8c6f54af3b7c84dfbdab30852a7468c7
+file ucrt64/mingw-w64-ucrt-x86_64-harfbuzz-15.2.0-3-any.pkg.tar.zst ucrt64/bin/libharfbuzz-0.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-highway-1.4.0-3-any.pkg.tar.zst 4d2ed7c528c2323e1bf05921963181412b7a33eee1cde798fdd7e613f59b2ab3 sources/mingw-w64-highway-1.4.0-3.src.tar.zst ce2cbf7c1c2af92796a35250a3e3e5669968446656dc78b278d89ac650ed14bb
+file ucrt64/mingw-w64-ucrt-x86_64-highway-1.4.0-3-any.pkg.tar.zst ucrt64/bin/libhwy.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-jbigkit-2.2-1-any.pkg.tar.zst 19cca297cc393036972d6cef1c42e63271241a3334df4e573c980f05b2a825ad sources/mingw-w64-jbigkit-2.2-1.src.tar.zst e178cb1bc49ff50d9a8d4040b61f9a4784baf0b25618e8a3a03c09b83f42c0cb
+file ucrt64/mingw-w64-ucrt-x86_64-jbigkit-2.2-1-any.pkg.tar.zst ucrt64/bin/libjbig-0.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-lame-4.1-1-any.pkg.tar.zst 62680c16fdcc8f1498551c9fca8996852de020af3e6294ee291781214a9520c0 sources/mingw-w64-lame-4.1-1.src.tar.zst 3b8abb843ced7923663bb98d51ac2303298196582d1c01c2b78e95e12880f4f9
+file ucrt64/mingw-w64-ucrt-x86_64-lame-4.1-1-any.pkg.tar.zst ucrt64/bin/libmp3lame-0.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-lame-4.1-1-any.pkg.tar.zst sources/mingw-w64-lame-4.1-1.src.tar.zst mingw-w64-lame/lame-4.1.tar.gz lame-4.1/COPYING
+licence ucrt64/mingw-w64-ucrt-x86_64-lame-4.1-1-any.pkg.tar.zst sources/mingw-w64-lame-4.1-1.src.tar.zst mingw-w64-lame/lame-4.1.tar.gz lame-4.1/LICENSE
+pkg ucrt64/mingw-w64-ucrt-x86_64-lcms2-2.20-1-any.pkg.tar.zst 4e1d12047e72c63832f2b50c2fc87c7ec9d2e5a8bd40ce6e820ccbeedf2e7b8f sources/mingw-w64-lcms2-2.20-1.src.tar.zst bd64f180388f8389be37b6c1191b8f8d4d624affed963fc453c0fe2a3700d942
+file ucrt64/mingw-w64-ucrt-x86_64-lcms2-2.20-1-any.pkg.tar.zst ucrt64/bin/liblcms2-2.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-leancrypto-1.9.1-1-any.pkg.tar.zst d47538da711595db411e2c218d913a61a43da3cfd95da3728c6aed0005ead648 sources/mingw-w64-leancrypto-1.9.1-1.src.tar.zst 36985fa99f9468095c1e73cdf3f315538ea78be3a2f29a0b577fb088c074e20c
+file ucrt64/mingw-w64-ucrt-x86_64-leancrypto-1.9.1-1-any.pkg.tar.zst ucrt64/bin/libleancrypto-1.9.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-lerc-4.3.1-1-any.pkg.tar.zst 80336f65b73bf6eaa3e84581dc1ddfce8b6bdba2f53031c128bb764501bf9ed0 sources/mingw-w64-lerc-4.3.1-1.src.tar.zst b85a1351c54c9611e7ffe437ea5bd89e103f35335759b56f8eda4d72cadc1796
+file ucrt64/mingw-w64-ucrt-x86_64-lerc-4.3.1-1-any.pkg.tar.zst ucrt64/bin/libLerc.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libarchive-3.8.12-1-any.pkg.tar.zst 5392691337c2073d5d06f6180b492b5f184c93e07ea201ecdda0ef87911e68db sources/mingw-w64-libarchive-3.8.12-1.src.tar.zst ff983a967c459b2d1e1ccf8197e433817dca43ba4b8a432506289fbee5a26083
+file ucrt64/mingw-w64-ucrt-x86_64-libarchive-3.8.12-1-any.pkg.tar.zst ucrt64/bin/libarchive-13.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libass-0.17.5-1-any.pkg.tar.zst 4385fd47a77784478878f0f03f2d9afa59a5ac71facb7cad1dfe19c555e75762 sources/mingw-w64-libass-0.17.5-1.src.tar.zst 4a68edae2c1454ffcf7cf0a6fccf6930c876caa5fe2422cdb0b34d1fc0f5fb03
+file ucrt64/mingw-w64-ucrt-x86_64-libass-0.17.5-1-any.pkg.tar.zst ucrt64/bin/libass-9.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-libass-0.17.5-1-any.pkg.tar.zst sources/mingw-w64-libass-0.17.5-1.src.tar.zst mingw-w64-libass/libass-0.17.5.tar.xz libass-0.17.5/COPYING
+pkg ucrt64/mingw-w64-ucrt-x86_64-libb2-0.98.1-3-any.pkg.tar.zst dfb554635119d3c46adb00c9d0c589bb38d1cb0781b10ecf31de07ce388bd0c0 sources/mingw-w64-libb2-0.98.1-3.src.tar.zst 2069710882bfe0b70872b32c558af9895a37f742a11e0cb15f80dd7eedaf5717
+file ucrt64/mingw-w64-ucrt-x86_64-libb2-0.98.1-3-any.pkg.tar.zst ucrt64/bin/libb2-1.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libbluray-1.5.0-1-any.pkg.tar.zst 1713a92076608db29c6d67dab95da04150d671dbdddf010ed9ee90049bd2e2ed sources/mingw-w64-libbluray-1.5.0-1.src.tar.zst 4dcdf8ceb22b2f249bccd06c7572b3e5edb4e6efd101ab440bf479b40ec60dcc
+file ucrt64/mingw-w64-ucrt-x86_64-libbluray-1.5.0-1-any.pkg.tar.zst ucrt64/bin/libbluray-4.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libcaca-0.99.beta20-8-any.pkg.tar.zst fd2e0dd4f64179155aee7f6ef814ad1ccf460c775713025ab896e2df4769e712 sources/mingw-w64-libcaca-0.99.beta20-8.src.tar.zst 09b0b6f08a58ddb4ffd16d43641ccae526094ac48687109ff2c2b503cf9c5b3f
+file ucrt64/mingw-w64-ucrt-x86_64-libcaca-0.99.beta20-8-any.pkg.tar.zst ucrt64/bin/libcaca-0.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-libcaca-0.99.beta20-8-any.pkg.tar.zst sources/mingw-w64-libcaca-0.99.beta20-8.src.tar.zst mingw-w64-libcaca/libcaca-0.99.beta20.tar.gz libcaca-0.99.beta20/COPYING.GPL
+licence ucrt64/mingw-w64-ucrt-x86_64-libcaca-0.99.beta20-8-any.pkg.tar.zst sources/mingw-w64-libcaca-0.99.beta20-8.src.tar.zst mingw-w64-libcaca/libcaca-0.99.beta20.tar.gz libcaca-0.99.beta20/AUTHORS
+licence ucrt64/mingw-w64-ucrt-x86_64-libcaca-0.99.beta20-8-any.pkg.tar.zst sources/mingw-w64-libcaca-0.99.beta20-8.src.tar.zst mingw-w64-libcaca/libcaca-0.99.beta20.tar.gz libcaca-0.99.beta20/COPYING.ISC
+licence ucrt64/mingw-w64-ucrt-x86_64-libcaca-0.99.beta20-8-any.pkg.tar.zst sources/mingw-w64-libcaca-0.99.beta20-8.src.tar.zst mingw-w64-libcaca/libcaca-0.99.beta20.tar.gz libcaca-0.99.beta20/COPYING
+licence ucrt64/mingw-w64-ucrt-x86_64-libcaca-0.99.beta20-8-any.pkg.tar.zst sources/mingw-w64-libcaca-0.99.beta20-8.src.tar.zst mingw-w64-libcaca/libcaca-0.99.beta20.tar.gz libcaca-0.99.beta20/COPYING.LGPL
+pkg ucrt64/mingw-w64-ucrt-x86_64-libcdio-2.4.0-1-any.pkg.tar.zst f5df42828e1520a99d05823ef498dacdeb52d44e1fdd745def5cf6f0646c129a sources/mingw-w64-libcdio-2.4.0-1.src.tar.zst 9e56942d5abe0064284d462d38cacd2c5d9293d5de43a136231a69d0b4e75fb6
+file ucrt64/mingw-w64-ucrt-x86_64-libcdio-2.4.0-1-any.pkg.tar.zst ucrt64/bin/libcdio-21.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-libcdio-2.4.0-1-any.pkg.tar.zst sources/mingw-w64-libcdio-2.4.0-1.src.tar.zst mingw-w64-libcdio/libcdio-2.4.0.tar.bz2 libcdio-2.4.0/AUTHORS
+licence ucrt64/mingw-w64-ucrt-x86_64-libcdio-2.4.0-1-any.pkg.tar.zst sources/mingw-w64-libcdio-2.4.0-1.src.tar.zst mingw-w64-libcdio/libcdio-2.4.0.tar.bz2 libcdio-2.4.0/COPYING
+pkg ucrt64/mingw-w64-ucrt-x86_64-libcdio-paranoia-10.2+2.0.2-2-any.pkg.tar.zst 2ea5cae8fd178a6df14b22cd4cf7aa489ac83b4aaf9229ed103e6248fa5ba278 sources/mingw-w64-libcdio-paranoia-10.2+2.0.2-2.src.tar.zst 55042c7b2085083e2819804079b11dda96b86f4a658b71284b5476806bfac503
+file ucrt64/mingw-w64-ucrt-x86_64-libcdio-paranoia-10.2+2.0.2-2-any.pkg.tar.zst ucrt64/bin/libcdio_cdda-2.dll
+file ucrt64/mingw-w64-ucrt-x86_64-libcdio-paranoia-10.2+2.0.2-2-any.pkg.tar.zst ucrt64/bin/libcdio_paranoia-2.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-libcdio-paranoia-10.2+2.0.2-2-any.pkg.tar.zst sources/mingw-w64-libcdio-paranoia-10.2+2.0.2-2.src.tar.zst mingw-w64-libcdio-paranoia/libcdio-paranoia-10.2+2.0.2.tar.bz2 libcdio-paranoia-10.2+2.0.2/COPYING
+licence ucrt64/mingw-w64-ucrt-x86_64-libcdio-paranoia-10.2+2.0.2-2-any.pkg.tar.zst sources/mingw-w64-libcdio-paranoia-10.2+2.0.2-2.src.tar.zst mingw-w64-libcdio-paranoia/libcdio-paranoia-10.2+2.0.2.tar.bz2 libcdio-paranoia-10.2+2.0.2/AUTHORS
+pkg ucrt64/mingw-w64-ucrt-x86_64-libdatrie-0.2.14-1-any.pkg.tar.zst ea92777801ad325278193a362967540752ae37035016df2f6bcee2d89928a195 sources/mingw-w64-libdatrie-0.2.14-1.src.tar.zst da58ca439051a8cfb1d7f15cdd82af104e1ea1eeefdb090e608d2305a747df7d
+file ucrt64/mingw-w64-ucrt-x86_64-libdatrie-0.2.14-1-any.pkg.tar.zst ucrt64/bin/libdatrie-1.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libdeflate-1.27-1-any.pkg.tar.zst eb22af2c0fa5c4873073fbc5f3741cc153a494d9e39fbadf33f0d8983f69bbe4 sources/mingw-w64-libdeflate-1.27-1.src.tar.zst e876e2f3e00b852e4516db6cf7f83c8c314de98c55c8d90c9d449bbdf35a1912
+file ucrt64/mingw-w64-ucrt-x86_64-libdeflate-1.27-1-any.pkg.tar.zst ucrt64/bin/libdeflate.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libdovi-3.4.0-1-any.pkg.tar.zst fd683eb03572f56db2cbdf0ffc2131bb93a21a0edbbda44862e3ef7eb98ebf00 sources/mingw-w64-libdovi-3.4.0-1.src.tar.zst 50e7303249bd57b9bb543e87e5de4b6331d744b22d2d26861bc8968ee60a70a3
+file ucrt64/mingw-w64-ucrt-x86_64-libdovi-3.4.0-1-any.pkg.tar.zst ucrt64/bin/libdovi.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libdvdcss-1.6.0-1-any.pkg.tar.zst 7f1ef10e14db4aa96976689540a6742857f3ca62192d4e7e7748d1ee4629df41 sources/mingw-w64-libdvdcss-1.6.0-1.src.tar.zst cc180aa06504341ebda02d64aae90cc9b9d8bcea60d003dbef2d1a61fe0e96ab
+file ucrt64/mingw-w64-ucrt-x86_64-libdvdcss-1.6.0-1-any.pkg.tar.zst ucrt64/bin/libdvdcss-2.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libdvdnav-7.0.0-2-any.pkg.tar.zst 73fe3183674ca63187c9f0b2d40c9f181213e88cb48ddaf8dc4e2a1e9cf13e3f sources/mingw-w64-libdvdnav-7.0.0-2.src.tar.zst 961e34401d8e33593cee3eaf4c6c7745f4767e9a170f73a6bec64ee5554c1ebd
+file ucrt64/mingw-w64-ucrt-x86_64-libdvdnav-7.0.0-2-any.pkg.tar.zst ucrt64/bin/libdvdnav-4.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libdvdread-7.1.1-1-any.pkg.tar.zst 416b316f562fcaea29744a559e446ea9bc490f90085bbc925bc9a9e2767cdd41 sources/mingw-w64-libdvdread-7.1.1-1.src.tar.zst f5928433f1572f2996bf7f2fe49b2ce4148c603e6e9672919c811fcfe8e359cb
+file ucrt64/mingw-w64-ucrt-x86_64-libdvdread-7.1.1-1-any.pkg.tar.zst ucrt64/bin/libdvdread-8.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libffi-3.8.3-1-any.pkg.tar.zst b34142533d04a900377450afd19f634a520cb2bd22d44ab42bdd6de4c35191f5 sources/mingw-w64-libffi-3.8.3-1.src.tar.zst 3739a70984138b1c3e87672d43320de2d7363f89f6d857c1fdf51786f7f64e42
+file ucrt64/mingw-w64-ucrt-x86_64-libffi-3.8.3-1-any.pkg.tar.zst ucrt64/bin/libffi-8.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libgcc-16.2.0-8-any.pkg.tar.zst 433e7e569d38ceae215c996aa60ed3c0a554c83e021799d942895ab2bf47f517 sources/mingw-w64-gcc-16.2.0-8.src.tar.zst e259e3dcb45fa7bc91cc1012c4f1f3b3f39a7e30e7b6113bb3d332797b4557ec
+file ucrt64/mingw-w64-ucrt-x86_64-libgcc-16.2.0-8-any.pkg.tar.zst ucrt64/bin/libgcc_s_seh-1.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libgme-0.6.6-1-any.pkg.tar.zst 79203e019c0a65f0672dc8104d28aad9e900eb5212eae0f4a2b3eaa043f12c55 sources/mingw-w64-libgme-0.6.6-1.src.tar.zst 3e43e6ca9673f210de3d19e6b686ea188985f914456633fd6e6b9b60024d5f90
+file ucrt64/mingw-w64-ucrt-x86_64-libgme-0.6.6-1-any.pkg.tar.zst ucrt64/bin/libgme.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libgomp-16.2.0-8-any.pkg.tar.zst 6b0b0fd93348bdfcb2d297599751c9f196fe620d95bfb784f7b45d4168fc9a3b sources/mingw-w64-gcc-16.2.0-8.src.tar.zst e259e3dcb45fa7bc91cc1012c4f1f3b3f39a7e30e7b6113bb3d332797b4557ec
+file ucrt64/mingw-w64-ucrt-x86_64-libgomp-16.2.0-8-any.pkg.tar.zst ucrt64/bin/libgomp-1.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libiconv-1.19.1-1-any.pkg.tar.zst 8a45dc317a285a036bddd79e01505d67b79e44ff49fc3f6e7177a5ea98d098cf sources/mingw-w64-libiconv-1.19.1-1.src.tar.zst ed46bb1b524ad9bd9d843091bf7b18ab23e5cd21fef6de743c8c943bdc11dabe
+file ucrt64/mingw-w64-ucrt-x86_64-libiconv-1.19.1-1-any.pkg.tar.zst ucrt64/bin/libiconv-2.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libidn2-2.3.8-5-any.pkg.tar.zst 64d0be239a20c841919f5f3d085c77cb9c631e4ecbfcfb14ba7ca668b5026ebc sources/mingw-w64-libidn2-2.3.8-5.src.tar.zst 0d8c964fc0a203bd982070c736e0fad9ca53db409c95e215b907f8a384d2e3ec
+file ucrt64/mingw-w64-ucrt-x86_64-libidn2-2.3.8-5-any.pkg.tar.zst ucrt64/bin/libidn2-0.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-libidn2-2.3.8-5-any.pkg.tar.zst sources/mingw-w64-libidn2-2.3.8-5.src.tar.zst mingw-w64-libidn2/libidn2-2.3.8.tar.gz libidn2-2.3.8/AUTHORS
+licence ucrt64/mingw-w64-ucrt-x86_64-libidn2-2.3.8-5-any.pkg.tar.zst sources/mingw-w64-libidn2-2.3.8-5.src.tar.zst mingw-w64-libidn2/libidn2-2.3.8.tar.gz libidn2-2.3.8/COPYING
+licence ucrt64/mingw-w64-ucrt-x86_64-libidn2-2.3.8-5-any.pkg.tar.zst sources/mingw-w64-libidn2-2.3.8-5.src.tar.zst mingw-w64-libidn2/libidn2-2.3.8.tar.gz libidn2-2.3.8/COPYING.LESSERv3
+licence ucrt64/mingw-w64-ucrt-x86_64-libidn2-2.3.8-5-any.pkg.tar.zst sources/mingw-w64-libidn2-2.3.8-5.src.tar.zst mingw-w64-libidn2/libidn2-2.3.8.tar.gz libidn2-2.3.8/COPYING.unicode
+pkg ucrt64/mingw-w64-ucrt-x86_64-libjpeg-turbo-3.2.2-1-any.pkg.tar.zst 9506260ab33fe5dcee87ae6832d8308f5978863ca968a2fdc6f8c5ceec434953 sources/mingw-w64-libjpeg-turbo-3.2.2-1.src.tar.zst b2726e49b7dec8a57767b13e1e2787d97097ff1a86bb0f2cf67b0bc2542f6c3a
+file ucrt64/mingw-w64-ucrt-x86_64-libjpeg-turbo-3.2.2-1-any.pkg.tar.zst ucrt64/bin/libjpeg-8.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libjxl-0.13.0-1-any.pkg.tar.zst 85c7c2d81b153a3219072cca8a9fd331a0829a8ecc15b891df995460d4e4ffee sources/mingw-w64-libjxl-0.13.0-1.src.tar.zst 5577890f3ca710db4fddad191c1a9673f82fbb57ddd3cabc0056b3a26b912bea
+file ucrt64/mingw-w64-ucrt-x86_64-libjxl-0.13.0-1-any.pkg.tar.zst ucrt64/bin/libjxl.dll
+file ucrt64/mingw-w64-ucrt-x86_64-libjxl-0.13.0-1-any.pkg.tar.zst ucrt64/bin/libjxl_cms.dll
+file ucrt64/mingw-w64-ucrt-x86_64-libjxl-0.13.0-1-any.pkg.tar.zst ucrt64/bin/libjxl_threads.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-liblc3-1.1.3-1-any.pkg.tar.zst e97b0b2f9d7b9e5452f883e01cbad504624f4fb036fe889ddd3ba6cec254c5aa sources/mingw-w64-liblc3-1.1.3-1.src.tar.zst 20e74ad319fd5da576e071a8b54dbb2c9891e7ddcf6f16a557a33011c2dc7262
+file ucrt64/mingw-w64-ucrt-x86_64-liblc3-1.1.3-1-any.pkg.tar.zst ucrt64/bin/liblc3-1.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libmodplug-0.8.9.2-1-any.pkg.tar.zst 216f8bae02098c2ed6f9ce8cb63bc2e2cccc0ee0dc676c778649975f656e6372 sources/mingw-w64-libmodplug-0.8.9.2-1.src.tar.zst 87fba59a310a45ca921a616380a2c19a0e5d2c99f42ab995edf5efeec88e7374
+file ucrt64/mingw-w64-ucrt-x86_64-libmodplug-0.8.9.2-1-any.pkg.tar.zst ucrt64/bin/libmodplug-1.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libogg-1.3.6-1-any.pkg.tar.zst 110a34239e8f122da15e041b2601e2f3c6d4c909d738bdf978700601e0f64449 sources/mingw-w64-libogg-1.3.6-1.src.tar.zst af94ea3c4011694b7a68904144ec1ab73c6c649152c78cb93a7df2a6c386b351
+file ucrt64/mingw-w64-ucrt-x86_64-libogg-1.3.6-1-any.pkg.tar.zst ucrt64/bin/libogg-0.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libplacebo-7.387.0-1-any.pkg.tar.zst e30ab96249a06a18012d93b88318fe0ddb04e815fda0310bcf3d5dc0f4ba0131 sources/mingw-w64-libplacebo-7.387.0-1.src.tar.zst 524698cf028391134e1ce199fe47ebbefb4e26b2d4cb68273365448103031942
+file ucrt64/mingw-w64-ucrt-x86_64-libplacebo-7.387.0-1-any.pkg.tar.zst ucrt64/bin/libplacebo-387.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libpng-1.6.59-2-any.pkg.tar.zst 6cc296f5029220e1a226c4bc50294212b20ab8fcabeb00b5a002667f4a882edc sources/mingw-w64-libpng-1.6.59-2.src.tar.zst 7f7c029d119427fe7b36be8a79228f831062bedadee1f49c9e0919fe6d7a459a
+file ucrt64/mingw-w64-ucrt-x86_64-libpng-1.6.59-2-any.pkg.tar.zst ucrt64/bin/libpng16-16.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libpsl-0.23.3-1-any.pkg.tar.zst 3e7ff095afb0443626e3b8496d78431429675c6af683c3610268a92600ad5b22 sources/mingw-w64-libpsl-0.23.3-1.src.tar.zst be6c1c3e87945fbd2b2cc0df57a00410540fb2cea435968c82b67fa2ccc7b528
+file ucrt64/mingw-w64-ucrt-x86_64-libpsl-0.23.3-1-any.pkg.tar.zst ucrt64/bin/libpsl-5.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-librsvg-2.63.5-1-any.pkg.tar.zst c8c9555e4d8d5b9a98eb95e16215f7f51700b3fa7ace2657462cc3e3ff188765 sources/mingw-w64-librsvg-2.63.5-1.src.tar.zst 2e2365ac429e8578c50f6414b3d6596d2f8352dd9f5c105229cae73c43b90882
+file ucrt64/mingw-w64-ucrt-x86_64-librsvg-2.63.5-1-any.pkg.tar.zst ucrt64/bin/librsvg-2-2.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libsamplerate-0.2.2-1-any.pkg.tar.zst 05a678fb77cc8787e4073907b36357dd985fe06788adc8cc3216a851ee243bf8 sources/mingw-w64-libsamplerate-0.2.2-1.src.tar.zst 7528af70b04da314fd5adc8c4ffe63d4bdc2f616ac7d3ac0d28876a1ac4eae52
+file ucrt64/mingw-w64-ucrt-x86_64-libsamplerate-0.2.2-1-any.pkg.tar.zst ucrt64/bin/libsamplerate-0.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libsixel-1.8.7_r2-1-any.pkg.tar.zst ba7bdb2946862b266a9ddbd3702f8f4e56ac1458d40e650fad2fbf13151b3489 sources/mingw-w64-libsixel-1.8.7_r2-1.src.tar.zst f6efcf33cb3edb0cd4863a3e58cd1a83f7c87577be7e8ba1cf09960d9f403fd4
+file ucrt64/mingw-w64-ucrt-x86_64-libsixel-1.8.7_r2-1-any.pkg.tar.zst ucrt64/bin/libsixel-1.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libsoxr-0.1.3-6-any.pkg.tar.zst 29ace511f4ca8c2f58a218837478eb15b99246690849ef8e6d679cc7fc70fe69 sources/mingw-w64-libsoxr-0.1.3-6.src.tar.zst f6808c093eb32c771268933e3f23ab41ba3780a32fa6a07b7f8116e637fd8b69
+file ucrt64/mingw-w64-ucrt-x86_64-libsoxr-0.1.3-6-any.pkg.tar.zst ucrt64/bin/libsoxr.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libssh-0.12.2-2-any.pkg.tar.zst 94792281ae1291582ad84e39a6c67eae1982ba8e46012af6ddaeeb4f67bf2e0e sources/mingw-w64-libssh-0.12.2-2.src.tar.zst e2c0bb2713326729e301333e6203dee061bfae4e36be02e04d774939dcea251a
+file ucrt64/mingw-w64-ucrt-x86_64-libssh-0.12.2-2-any.pkg.tar.zst ucrt64/bin/libssh.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-libssh-0.12.2-2-any.pkg.tar.zst sources/mingw-w64-libssh-0.12.2-2.src.tar.zst mingw-w64-libssh/libssh-0.12.2.tar.xz libssh-0.12.2/AUTHORS
+licence ucrt64/mingw-w64-ucrt-x86_64-libssh-0.12.2-2-any.pkg.tar.zst sources/mingw-w64-libssh-0.12.2-2.src.tar.zst mingw-w64-libssh/libssh-0.12.2.tar.xz libssh-0.12.2/COPYING
+pkg ucrt64/mingw-w64-ucrt-x86_64-libssh2-1.11.1-4-any.pkg.tar.zst ee2cff90a12579e42cc3fd1362097f46b32b1f61b19a9137c70d4afe0251f3a9 sources/mingw-w64-libssh2-1.11.1-4.src.tar.zst 454e838ede47a28229f32ec41f0a95ad39c328b4a1ca4ddd9af418a2200652c7
+file ucrt64/mingw-w64-ucrt-x86_64-libssh2-1.11.1-4-any.pkg.tar.zst ucrt64/bin/libssh2-1.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libstdc++-16.2.0-8-any.pkg.tar.zst 6da2ca3989e0f9c35ba9e7caad102a4d616d579985c68dd0f03169c950a524af sources/mingw-w64-gcc-16.2.0-8.src.tar.zst e259e3dcb45fa7bc91cc1012c4f1f3b3f39a7e30e7b6113bb3d332797b4557ec
+file ucrt64/mingw-w64-ucrt-x86_64-libstdc++-16.2.0-8-any.pkg.tar.zst ucrt64/bin/libstdc++-6.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libtasn1-4.21.0-2-any.pkg.tar.zst 3aebc3458de49f6c8bc22aabcc9f8eddec643d8d01bd56f683aa1074b0998f6f sources/mingw-w64-libtasn1-4.21.0-2.src.tar.zst 05f997ad59b7416a575be33e7cd5b1a1d0d46b4cb2872fc1eb4ce5eaf92ec324
+file ucrt64/mingw-w64-ucrt-x86_64-libtasn1-4.21.0-2-any.pkg.tar.zst ucrt64/bin/libtasn1-6.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libthai-0.1.30-1-any.pkg.tar.zst c90ebbca3e7b4c34f4b3ffa501ba8d00cdaf6340cff7db3c46d79d5e01ef207c sources/mingw-w64-libthai-0.1.30-1.src.tar.zst e4f8d840fca132eb47aed311fc2c36dc59604b9ecd0aa310161b9d1e2cee4d03
+file ucrt64/mingw-w64-ucrt-x86_64-libthai-0.1.30-1-any.pkg.tar.zst ucrt64/bin/libthai-0.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libtheora-1.2.0-2-any.pkg.tar.zst c02d4c2dd88103e1689e4b873b1d1b0f8550378717dcee1a6044f9986b8f99a5 sources/mingw-w64-libtheora-1.2.0-2.src.tar.zst 932ce8332b49f1ba1390db9324258d212004e1bb07b6a4846eeed64157d78b63
+file ucrt64/mingw-w64-ucrt-x86_64-libtheora-1.2.0-2-any.pkg.tar.zst ucrt64/bin/libtheoradec-2.dll
+file ucrt64/mingw-w64-ucrt-x86_64-libtheora-1.2.0-2-any.pkg.tar.zst ucrt64/bin/libtheoraenc-2.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-libtheora-1.2.0-2-any.pkg.tar.zst sources/mingw-w64-libtheora-1.2.0-2.src.tar.zst mingw-w64-libtheora/libtheora-1.2.0.tar.gz libtheora-1.2.0/LICENSE
+licence ucrt64/mingw-w64-ucrt-x86_64-libtheora-1.2.0-2-any.pkg.tar.zst sources/mingw-w64-libtheora-1.2.0-2.src.tar.zst mingw-w64-libtheora/libtheora-1.2.0.tar.gz libtheora-1.2.0/COPYING
+licence ucrt64/mingw-w64-ucrt-x86_64-libtheora-1.2.0-2-any.pkg.tar.zst sources/mingw-w64-libtheora-1.2.0-2.src.tar.zst mingw-w64-libtheora/libtheora-1.2.0.tar.gz libtheora-1.2.0/AUTHORS
+pkg ucrt64/mingw-w64-ucrt-x86_64-libtiff-4.7.2-2-any.pkg.tar.zst 258e08a91e6b1703d41730ffe6080c2a40968fe90896b45716c1b41042775076 sources/mingw-w64-libtiff-4.7.2-2.src.tar.zst a4d55d313764640aaa2ba7b4b377af855877d31fe6fa040d63dc3647cc45622d
+file ucrt64/mingw-w64-ucrt-x86_64-libtiff-4.7.2-2-any.pkg.tar.zst ucrt64/bin/libtiff-6.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libunibreak-7.0-1-any.pkg.tar.zst de657828b41248a2fd67fa6e8348402a61ef130b0444f1f006c6545c43ad86d8 sources/mingw-w64-libunibreak-7.0-1.src.tar.zst 3d51ed18b20deb475c6947ea8fdabb7d6107962e2e6e690de90e5227537728ad
+file ucrt64/mingw-w64-ucrt-x86_64-libunibreak-7.0-1-any.pkg.tar.zst ucrt64/bin/libunibreak-7.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libunistring-1.5-1-any.pkg.tar.zst 4e95c884bba699a77973645ea39a106708c68011e40d793088a72e58ebbc25f5 sources/mingw-w64-libunistring-1.5-1.src.tar.zst fb3b29814966cc85ae2e44a4e66f59336d38fa597f3262de960d20e3984756ea
+file ucrt64/mingw-w64-ucrt-x86_64-libunistring-1.5-1-any.pkg.tar.zst ucrt64/bin/libunistring-5.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libva-2.24.1-1-any.pkg.tar.zst bd3c2aabe37534f17aaa11a5d846034b56b6890767abcbfb2e8c3fd9153a1a6f sources/mingw-w64-libva-2.24.1-1.src.tar.zst 7854d48806606fd1503444f3aba96a7aa19a3c6c07f74f4b0f50257dac9a1469
+file ucrt64/mingw-w64-ucrt-x86_64-libva-2.24.1-1-any.pkg.tar.zst ucrt64/bin/libva.dll
+file ucrt64/mingw-w64-ucrt-x86_64-libva-2.24.1-1-any.pkg.tar.zst ucrt64/bin/libva_win32.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libvorbis-1.3.7-3-any.pkg.tar.zst d013d2c7489b175299f9ea8bd9b70cf456337943b0f13e6eb470beb6c3fc251f sources/mingw-w64-libvorbis-1.3.7-3.src.tar.zst 429f3219de93435cbaa7737627b3b548ba8917d09c525f2005b9283ac5b39142
+file ucrt64/mingw-w64-ucrt-x86_64-libvorbis-1.3.7-3-any.pkg.tar.zst ucrt64/bin/libvorbis-0.dll
+file ucrt64/mingw-w64-ucrt-x86_64-libvorbis-1.3.7-3-any.pkg.tar.zst ucrt64/bin/libvorbisenc-2.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-libvorbis-1.3.7-3-any.pkg.tar.zst sources/mingw-w64-libvorbis-1.3.7-3.src.tar.zst mingw-w64-libvorbis/libvorbis-1.3.7.tar.gz libvorbis-1.3.7/COPYING
+licence ucrt64/mingw-w64-ucrt-x86_64-libvorbis-1.3.7-3-any.pkg.tar.zst sources/mingw-w64-libvorbis-1.3.7-3.src.tar.zst mingw-w64-libvorbis/libvorbis-1.3.7.tar.gz libvorbis-1.3.7/AUTHORS
+pkg ucrt64/mingw-w64-ucrt-x86_64-libvpl-2.17.0-1-any.pkg.tar.zst ae9c80f22fa62e533fbef09d4650e1152588e905b9a42b8f7ae4a2c12c27ae77 sources/mingw-w64-libvpl-2.17.0-1.src.tar.zst 4bd392447f4a5f986462cfc412ab7ace3dfaa980e53b41f35d08c44b8b31cc9d
+file ucrt64/mingw-w64-ucrt-x86_64-libvpl-2.17.0-1-any.pkg.tar.zst ucrt64/bin/libvpl-2.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libvpx-1.17.0-1-any.pkg.tar.zst 8ff6919dbb88ea26ce28d22fd81d6f0d6e200cf56a4dd81ffc2d33124fe98024 sources/mingw-w64-libvpx-1.17.0-1.src.tar.zst 7b322fffe50501d26bbbb489135e5001f6096da2529ad992c712c00c94bb38dd
+file ucrt64/mingw-w64-ucrt-x86_64-libvpx-1.17.0-1-any.pkg.tar.zst ucrt64/bin/libvpx-1.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-libvpx-1.17.0-1-any.pkg.tar.zst sources/mingw-w64-libvpx-1.17.0-1.src.tar.zst mingw-w64-libvpx/libvpx-1.17.0.tar.gz libvpx-1.17.0/AUTHORS
+licence ucrt64/mingw-w64-ucrt-x86_64-libvpx-1.17.0-1-any.pkg.tar.zst sources/mingw-w64-libvpx-1.17.0-1.src.tar.zst mingw-w64-libvpx/libvpx-1.17.0.tar.gz libvpx-1.17.0/LICENSE
+pkg ucrt64/mingw-w64-ucrt-x86_64-libwebp-1.6.0-1-any.pkg.tar.zst 34ff8396c403d484c8777ad49ad0fc06dfb94fadf6f14bcf84d50c45bc6fd17e sources/mingw-w64-libwebp-1.6.0-1.src.tar.zst c8c63f98e018a7595d22e8a3e65b7caf83345fed666866a6e67d153b16f48141
+file ucrt64/mingw-w64-ucrt-x86_64-libwebp-1.6.0-1-any.pkg.tar.zst ucrt64/bin/libsharpyuv-0.dll
+file ucrt64/mingw-w64-ucrt-x86_64-libwebp-1.6.0-1-any.pkg.tar.zst ucrt64/bin/libwebp-7.dll
+file ucrt64/mingw-w64-ucrt-x86_64-libwebp-1.6.0-1-any.pkg.tar.zst ucrt64/bin/libwebpmux-3.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libwinpthread-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst 521ff237e112e56378d0a29457e88dabdccc1d8d1718d26cd813ab22e25ea875 sources/mingw-w64-winpthreads-14.0.0.r777.g38da246f8-2.src.tar.zst 7d9ae822487749732b49471da08490e239f3d690ff23faf6e18fe4faa5913c7a
+file ucrt64/mingw-w64-ucrt-x86_64-libwinpthread-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst ucrt64/bin/libwinpthread-1.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-libx264-0.165.r3222.b35605a-3-any.pkg.tar.zst 10d3817153fc05832643ebc5da9aec940b4ae2d9dadb6643ac3c282985880434 sources/mingw-w64-x264-0.165.r3222.b35605a-3.src.tar.zst 6a4d3620201074edec84681aeb25ffa1eceaa9451f7347ca1448f532634eed55
+file ucrt64/mingw-w64-ucrt-x86_64-libx264-0.165.r3222.b35605a-3-any.pkg.tar.zst ucrt64/bin/libx264-165.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-libx264-0.165.r3222.b35605a-3-any.pkg.tar.zst sources/mingw-w64-x264-0.165.r3222.b35605a-3.src.tar.zst git:mingw-w64-x264/x264@b35605ace3ddf7c1a5d67a2eb553f034aef41d55 AUTHORS
+licence ucrt64/mingw-w64-ucrt-x86_64-libx264-0.165.r3222.b35605a-3-any.pkg.tar.zst sources/mingw-w64-x264-0.165.r3222.b35605a-3.src.tar.zst git:mingw-w64-x264/x264@b35605ace3ddf7c1a5d67a2eb553f034aef41d55 COPYING
+pkg ucrt64/mingw-w64-ucrt-x86_64-libxml2-2.15.4-3-any.pkg.tar.zst e774c85139c004ce9b4085474d6b3450526c718d2e8c555a87e47adc11f376b1 sources/mingw-w64-libxml2-2.15.4-3.src.tar.zst a92f2956c25bf7250bb0271dad267fdc142d7c46b932664497c381f68136bba2
+file ucrt64/mingw-w64-ucrt-x86_64-libxml2-2.15.4-3-any.pkg.tar.zst ucrt64/bin/libxml2-16.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-lua51-5.1.5-6-any.pkg.tar.zst 82dd46f4f8a16b065cb0731ec650ef49044f8605d3f89e4cb5d41c0c511a76ff sources/mingw-w64-lua51-5.1.5-6.src.tar.zst edc6b25d0ca9095f32912550594d0a6c947400be8ae192b41d7801df12e42805
+file ucrt64/mingw-w64-ucrt-x86_64-lua51-5.1.5-6-any.pkg.tar.zst ucrt64/bin/lua51.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-lz4-1.11.1-3-any.pkg.tar.zst 0ecc9880b20cf7a1d82bf079a1b4272d9093abfa1a40a299cef4dd9bcf364d4e sources/mingw-w64-lz4-1.11.1-3.src.tar.zst e2cf26dbb3163198e0dc24966fc8ab1b7265ed052256675931a9f961da17d512
+file ucrt64/mingw-w64-ucrt-x86_64-lz4-1.11.1-3-any.pkg.tar.zst ucrt64/bin/liblz4.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-mpg123-1.34.1-1-any.pkg.tar.zst 1525d88d026995ca728e402e44077ed44617cc67d3234f56e81993ccd0401571 sources/mingw-w64-mpg123-1.34.1-1.src.tar.zst 0738455cb4c4f59c2981b7049987937aa6da0902f71e2b81f99d0ae8e23aa827
+file ucrt64/mingw-w64-ucrt-x86_64-mpg123-1.34.1-1-any.pkg.tar.zst ucrt64/bin/libmpg123-0.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-mpv-0.42.0-2-any.pkg.tar.zst 6dfc8a3c7d81218a225619466dc2d533747a10d3b940dbf31c7198a7a3584692 sources/mingw-w64-mpv-0.42.0-2.src.tar.zst 5bc92114d62c9a8d1bb7d2100b928aaa827ebbb347ee7772a5cda9a04ae8e9d1
+file ucrt64/mingw-w64-ucrt-x86_64-mpv-0.42.0-2-any.pkg.tar.zst ucrt64/bin/mpv.exe
+licence ucrt64/mingw-w64-ucrt-x86_64-mpv-0.42.0-2-any.pkg.tar.zst sources/mingw-w64-mpv-0.42.0-2.src.tar.zst mingw-w64-mpv/mpv-0.42.0.tar.gz mpv-0.42.0/Copyright
+licence ucrt64/mingw-w64-ucrt-x86_64-mpv-0.42.0-2-any.pkg.tar.zst sources/mingw-w64-mpv-0.42.0-2.src.tar.zst mingw-w64-mpv/mpv-0.42.0.tar.gz mpv-0.42.0/LICENSE.GPL
+licence ucrt64/mingw-w64-ucrt-x86_64-mpv-0.42.0-2-any.pkg.tar.zst sources/mingw-w64-mpv-0.42.0-2.src.tar.zst mingw-w64-mpv/mpv-0.42.0.tar.gz mpv-0.42.0/LICENSE.LGPL
+pkg ucrt64/mingw-w64-ucrt-x86_64-mujs-1.3.11-1-any.pkg.tar.zst e4669ffa2b916fb27c97bc31f9aba534d0864f9909db045a99579c570c23dc7e sources/mingw-w64-mujs-1.3.11-1.src.tar.zst 622816e128c987cb96059c99b9c0ded2a70712ee9d07362d57bb769dcd7987b1
+file ucrt64/mingw-w64-ucrt-x86_64-mujs-1.3.11-1-any.pkg.tar.zst ucrt64/bin/libmujs.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-nettle-4.0-1-any.pkg.tar.zst 47b49f1723ef2c75ff3042b6e463910c47cdffa3342e175b6409fb9d630e64ed sources/mingw-w64-nettle-4.0-1.src.tar.zst 453187e86139bce3c5b94542cc709ead7f523f0fc33ce4cc2b8fe9d5a9719cdd
+file ucrt64/mingw-w64-ucrt-x86_64-nettle-4.0-1-any.pkg.tar.zst ucrt64/bin/libhogweed-7.dll
+file ucrt64/mingw-w64-ucrt-x86_64-nettle-4.0-1-any.pkg.tar.zst ucrt64/bin/libnettle-9.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-nettle-4.0-1-any.pkg.tar.zst sources/mingw-w64-nettle-4.0-1.src.tar.zst mingw-w64-nettle/nettle-4.0.tar.gz nettle-4.0/AUTHORS
+licence ucrt64/mingw-w64-ucrt-x86_64-nettle-4.0-1-any.pkg.tar.zst sources/mingw-w64-nettle-4.0-1.src.tar.zst mingw-w64-nettle/nettle-4.0.tar.gz nettle-4.0/COPYING.LESSERv3
+pkg ucrt64/mingw-w64-ucrt-x86_64-nghttp2-1.72.0-1-any.pkg.tar.zst 040113a6fde57ce4f5891f5c7c1d96cca3df4576e6d6d3f285949e328c460ebc sources/mingw-w64-nghttp2-1.72.0-1.src.tar.zst c4003f14ed13298499752f8ddee4aedf4aae2b8fcc65e709e4a7963def550a29
+file ucrt64/mingw-w64-ucrt-x86_64-nghttp2-1.72.0-1-any.pkg.tar.zst ucrt64/bin/libnghttp2-14.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-nghttp3-1.20.0-1-any.pkg.tar.zst b90c9c0b7c61499dd45170d77d78be32919754b44dc7cd21c4e3ac310cab0e41 sources/mingw-w64-nghttp3-1.20.0-1.src.tar.zst 0c11dd36170935b4fce5ef98f8e668235f0e30c9efdd45b5e59df2db1d0a50df
+file ucrt64/mingw-w64-ucrt-x86_64-nghttp3-1.20.0-1-any.pkg.tar.zst ucrt64/bin/libnghttp3-9.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-ngtcp2-1.27.0-1-any.pkg.tar.zst 8352209adf87aa4f4c27166c1c9061798274d2ed6347a2b8463e2ddecfda5f80 sources/mingw-w64-ngtcp2-1.27.0-1.src.tar.zst e2bb8335fa8eb9e21f7e6a41a52c8030b3ea5bcf1cb8dc41c6011c222cbd699b
+file ucrt64/mingw-w64-ucrt-x86_64-ngtcp2-1.27.0-1-any.pkg.tar.zst ucrt64/bin/libngtcp2-16.dll
+file ucrt64/mingw-w64-ucrt-x86_64-ngtcp2-1.27.0-1-any.pkg.tar.zst ucrt64/bin/libngtcp2_crypto_ossl-0.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-openal-1.25.2-1-any.pkg.tar.zst fc08e781610b08503b17fbb60c24a64a801938b4a28ba6838164b6e9fe2db0e3 sources/mingw-w64-openal-1.25.2-1.src.tar.zst 303b60d2a227b97a667449e607991c74243a2f1225ad2e954b4c8d8e35172c10
+file ucrt64/mingw-w64-ucrt-x86_64-openal-1.25.2-1-any.pkg.tar.zst ucrt64/bin/libopenal-1.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-openal-1.25.2-1-any.pkg.tar.zst sources/mingw-w64-openal-1.25.2-1.src.tar.zst mingw-w64-openal/openal-1.25.2.tar.gz openal-soft-1.25.2/COPYING
+licence ucrt64/mingw-w64-ucrt-x86_64-openal-1.25.2-1-any.pkg.tar.zst sources/mingw-w64-openal-1.25.2-1.src.tar.zst mingw-w64-openal/openal-1.25.2.tar.gz openal-soft-1.25.2/LICENSE-pffft
+pkg ucrt64/mingw-w64-ucrt-x86_64-opencore-amr-0.1.6-1-any.pkg.tar.zst 65c6b5a2795ff12fd1839fa52b59785210ca1c2154fcbb73d7ea39767ea11fc4 sources/mingw-w64-opencore-amr-0.1.6-1.src.tar.zst 359bb4bcea1f8f49f875898887c25ab5c3c95af5b34afeca00fffd7256e5bccb
+file ucrt64/mingw-w64-ucrt-x86_64-opencore-amr-0.1.6-1-any.pkg.tar.zst ucrt64/bin/libopencore-amrnb-0.dll
+file ucrt64/mingw-w64-ucrt-x86_64-opencore-amr-0.1.6-1-any.pkg.tar.zst ucrt64/bin/libopencore-amrwb-0.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-opencore-amr-0.1.6-1-any.pkg.tar.zst sources/mingw-w64-opencore-amr-0.1.6-1.src.tar.zst mingw-w64-opencore-amr/opencore-amr-0.1.6.tar.gz opencore-amr-0.1.6/LICENSE
+pkg ucrt64/mingw-w64-ucrt-x86_64-openjpeg2-2.5.4-2-any.pkg.tar.zst 2a4c148052b6f8e47abe5e98b29fd8942e2e3c17722ff00f172b1630897a10b9 sources/mingw-w64-openjpeg2-2.5.4-2.src.tar.zst 88be024421b79a557ea9cc94932806f5daddcae5d917895d81ac974df7f38b24
+file ucrt64/mingw-w64-ucrt-x86_64-openjpeg2-2.5.4-2-any.pkg.tar.zst ucrt64/bin/libopenjp2-7.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-openssl-4.1.1-3-any.pkg.tar.zst 1359ca71bb15cabd8104a0421eaf88af72e3fbaec56c8789fcb28678908e9a12 sources/mingw-w64-openssl-4.1.1-3.src.tar.zst cdbbfa5700321b894940e6c1c6f7d4012fa872f180b8b12cf18bbeaec595d366
+file ucrt64/mingw-w64-ucrt-x86_64-openssl-4.1.1-3-any.pkg.tar.zst ucrt64/bin/libcrypto-4-x64.dll
+file ucrt64/mingw-w64-ucrt-x86_64-openssl-4.1.1-3-any.pkg.tar.zst ucrt64/bin/libssl-4-x64.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-opus-1.6.1-2-any.pkg.tar.zst bb114bcf26225f50f874497ebfd6b8224fff2a20bda3f8ee45cd07ce5f02657b sources/mingw-w64-opus-1.6.1-2.src.tar.zst 65af241b547b36a0b1b07561b41f35ea6f8825712a22707005b9e783bd9afc72
+file ucrt64/mingw-w64-ucrt-x86_64-opus-1.6.1-2-any.pkg.tar.zst ucrt64/bin/libopus-0.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-p11-kit-0.26.6-1-any.pkg.tar.zst 837ec9421987bc663bcac1bdc6bb4d3250e1449bc5cc406cdb769d2a89d6df6f sources/mingw-w64-p11-kit-0.26.6-1.src.tar.zst 88422fd04de790924798e82133e56dc6731b29d785f4e694b7a086d50f7c6ae2
+file ucrt64/mingw-w64-ucrt-x86_64-p11-kit-0.26.6-1-any.pkg.tar.zst ucrt64/bin/libp11-kit-0.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-p11-kit-0.26.6-1-any.pkg.tar.zst sources/mingw-w64-p11-kit-0.26.6-1.src.tar.zst mingw-w64-p11-kit/p11-kit-0.26.6.tar.xz p11-kit-0.26.6/AUTHORS
+licence ucrt64/mingw-w64-ucrt-x86_64-p11-kit-0.26.6-1-any.pkg.tar.zst sources/mingw-w64-p11-kit-0.26.6-1.src.tar.zst mingw-w64-p11-kit/p11-kit-0.26.6.tar.xz p11-kit-0.26.6/COPYING
+pkg ucrt64/mingw-w64-ucrt-x86_64-pango-1.59.0-1-any.pkg.tar.zst 28358ded1df195f4c9838f4be0de12a5762299709a97c5850b160399899316ed sources/mingw-w64-pango-1.59.0-1.src.tar.zst 99421bcb6c201325352833da83685fb94ffcab52073646ba9fcdb060ef808e31
+file ucrt64/mingw-w64-ucrt-x86_64-pango-1.59.0-1-any.pkg.tar.zst ucrt64/bin/libpango-1.0-0.dll
+file ucrt64/mingw-w64-ucrt-x86_64-pango-1.59.0-1-any.pkg.tar.zst ucrt64/bin/libpangocairo-1.0-0.dll
+file ucrt64/mingw-w64-ucrt-x86_64-pango-1.59.0-1-any.pkg.tar.zst ucrt64/bin/libpangoft2-1.0-0.dll
+file ucrt64/mingw-w64-ucrt-x86_64-pango-1.59.0-1-any.pkg.tar.zst ucrt64/bin/libpangowin32-1.0-0.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-pcre2-10.50-2-any.pkg.tar.zst 27d024ddb232d43f899f7f0e858a27606d4948b97b206d9cd1046b0bffc3e9c2 sources/mingw-w64-pcre2-10.50-2.src.tar.zst b0f7d8e35e348dae41eca74ac31b98cf68eac55393c594ed1cd812710d57d9cc
+file ucrt64/mingw-w64-ucrt-x86_64-pcre2-10.50-2-any.pkg.tar.zst ucrt64/bin/libpcre2-8-0.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-pixman-0.46.4-3-any.pkg.tar.zst 4c01b986563d2b5f7ad6fcec2d0ec9915d2f242ddac5eacddc19971964241cc5 sources/mingw-w64-pixman-0.46.4-3.src.tar.zst 2661cb135a6448f6d594e4642a643b2dec6fa0d773ac046aa786987a719160ed
+file ucrt64/mingw-w64-ucrt-x86_64-pixman-0.46.4-3-any.pkg.tar.zst ucrt64/bin/libpixman-1-0.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-rav1e-0.8.1-1-any.pkg.tar.zst 00a03a734f96f66405ad79bae2ffb1c5cf2b050ef90a4ffa508ddbfdb64c0fb1 sources/mingw-w64-rav1e-0.8.1-1.src.tar.zst 4a991f3a7d0e4ef23bc5e7eaae9ea0c83d16a18c48a3e621f1f3dfb10464b49d
+file ucrt64/mingw-w64-ucrt-x86_64-rav1e-0.8.1-1-any.pkg.tar.zst ucrt64/bin/librav1e.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-rtmpdump-2.6-2-any.pkg.tar.zst a62df12a96f6a7c5945bd2e3c437af6c04503475e897d437e772ff153fe4acba sources/mingw-w64-rtmpdump-2.6-2.src.tar.zst 1f2b4eb1886b9934e60728cbe4b60fffa5a316b339e8ccae4b1eef9180d32cb5
+file ucrt64/mingw-w64-ucrt-x86_64-rtmpdump-2.6-2-any.pkg.tar.zst ucrt64/bin/librtmp-1.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-rtmpdump-2.6-2-any.pkg.tar.zst sources/mingw-w64-rtmpdump-2.6-2.src.tar.zst git:mingw-w64-rtmpdump/rtmpdump@138fdb258d9fc26f1843fd1b891180416c9dc575 COPYING
+pkg ucrt64/mingw-w64-ucrt-x86_64-rubberband-4.0.0-1-any.pkg.tar.zst 80048ed28f1ee343dae736f463995044cfbbc9a47e11f110d7fbaf3f9d1c1bf8 sources/mingw-w64-rubberband-4.0.0-1.src.tar.zst c9e7d72f81d3a83168e0266a18537a6ed6637ae51b101d1698f32412fa621de1
+file ucrt64/mingw-w64-ucrt-x86_64-rubberband-4.0.0-1-any.pkg.tar.zst ucrt64/bin/librubberband-3.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-shaderc-2026.5-1-any.pkg.tar.zst 44a4d187c4bc5040ab69e0750af53acf620ea783b71d67bf7d720d590bbc1979 sources/mingw-w64-shaderc-2026.5-1.src.tar.zst 7770057cc1e661530b2dc3be1ba70c154c80cfcac882f97b29a4a86dffd032e9
+file ucrt64/mingw-w64-ucrt-x86_64-shaderc-2026.5-1-any.pkg.tar.zst ucrt64/bin/libshaderc_shared.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-speex-1.2.1-1-any.pkg.tar.zst bed78c12555879a6463a6585b01fea72746143c0e98d7015ae99b8e9bb8daba4 sources/mingw-w64-speex-1.2.1-1.src.tar.zst e1a419b525ee19d808c47fce97890a4cae610627c5a74e533a1c322d596f11ef
+file ucrt64/mingw-w64-ucrt-x86_64-speex-1.2.1-1-any.pkg.tar.zst ucrt64/bin/libspeex-1.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-spirv-cross-1~1.4.370.0-1-any.pkg.tar.zst bccfe270317f6be77c5975362258bcd74c46c975a7a62dc8e99393b4430c47dd sources/mingw-w64-spirv-cross-1~1.4.370.0-1.src.tar.zst 7c1f460768dbb3adc9ad714e753ca3939fca4d3c53a44e30767a7c65a0d1f7c8
+file ucrt64/mingw-w64-ucrt-x86_64-spirv-cross-1~1.4.370.0-1-any.pkg.tar.zst ucrt64/bin/libspirv-cross-c-shared.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-srt-1.5.7-2-any.pkg.tar.zst 92ebd6aa062f7285f23435b8fd0607e6d6e18a5e807327a18aba1fc4fd8df46d sources/mingw-w64-srt-1.5.7-2.src.tar.zst bf2ab2a87f695c0e9c1c9ab13a9634a78c219d79fd2e34670abe2d584a06cdde
+file ucrt64/mingw-w64-ucrt-x86_64-srt-1.5.7-2-any.pkg.tar.zst ucrt64/bin/libsrt.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-svt-av1-4.3.1-1-any.pkg.tar.zst ee06ad6b0d5bd4539ed7404fb2adb307e8323e50cb2387d33bb394268945335d sources/mingw-w64-svt-av1-4.3.1-1.src.tar.zst c9f4258741fdc80575cc59be9f9b74095d77e9bb9501300dffea1c27db9c4c6d
+file ucrt64/mingw-w64-ucrt-x86_64-svt-av1-4.3.1-1-any.pkg.tar.zst ucrt64/bin/libSvtAv1Enc-4.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-uchardet-0.0.8-2-any.pkg.tar.zst 06e007036a2188fde355311d75a67195d9a53d8ea92d56a481991db579436f2c sources/mingw-w64-uchardet-0.0.8-2.src.tar.zst 6c2636d95eb9b74a248469eb142da431d5b6543ca107fc08f196c73cd81a577c
+file ucrt64/mingw-w64-ucrt-x86_64-uchardet-0.0.8-2-any.pkg.tar.zst ucrt64/bin/libuchardet.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-vid.stab-1.1.2-1-any.pkg.tar.zst fc41ab627a97fe11dd53ccfd3feea9e0cd859f59c11aec929d13d1f84393ed06 sources/mingw-w64-vid.stab-1.1.2-1.src.tar.zst 92ae7fc02dc582a9a40e6d02657c9579116d8fd8632b633a2082476363701a8d
+file ucrt64/mingw-w64-ucrt-x86_64-vid.stab-1.1.2-1-any.pkg.tar.zst ucrt64/bin/libvidstab.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-vulkan-loader-1~1.4.370.0-1-any.pkg.tar.zst da83d84bfc81bc2399eb5e0b7f3db3a83a713f6cd079738dd2e2c3d14a771393 sources/mingw-w64-vulkan-loader-1~1.4.370.0-1.src.tar.zst 2fa4bca860e9bad9dfa243f07ccdfb7936eee370f9543be5e83af48e2914fa5b
+file ucrt64/mingw-w64-ucrt-x86_64-vulkan-loader-1~1.4.370.0-1-any.pkg.tar.zst ucrt64/bin/vulkan-1.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-whisper.cpp-1~1.9.6.r305.gc331e9ca3-1-any.pkg.tar.zst 447fe0376dac1e398a42cbaf29428546cb86bfe76316e5661b541593a2186c1e sources/mingw-w64-whisper.cpp-1~1.9.6.r305.gc331e9ca3-1.src.tar.zst 84fd9877d023b095f0974c53390846e7a83b2aa3720e531cdd1218baa0c78f1b
+file ucrt64/mingw-w64-ucrt-x86_64-whisper.cpp-1~1.9.6.r305.gc331e9ca3-1-any.pkg.tar.zst ucrt64/bin/libwhisper-1.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-x265-4.4-1-any.pkg.tar.zst 1ad04233ceaed4d46a4047ad0c81ea06bf4016ad487f6c3a3e39c60f18ba3721 sources/mingw-w64-x265-4.4-1.src.tar.zst 98c99d4f06a5a40c92d9831dfcd06c1972ba2609c3358a2d184715f0a92e78da
+file ucrt64/mingw-w64-ucrt-x86_64-x265-4.4-1-any.pkg.tar.zst ucrt64/bin/libx265-224.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-x265-4.4-1-any.pkg.tar.zst sources/mingw-w64-x265-4.4-1.src.tar.zst mingw-w64-x265/x265-4.4.tar.gz x265_4.4/COPYING
+pkg ucrt64/mingw-w64-ucrt-x86_64-xvidcore-1.3.7-5-any.pkg.tar.zst 4aa825b97f073dafc328e0c1f6e7d2574b42dc0c0e91eb71f908ded6926a1284 sources/mingw-w64-xvidcore-1.3.7-5.src.tar.zst 400fb6859dcfbfa3f416098a3ff0cde2ca89daaae587b59dc34d150175d4841a
+file ucrt64/mingw-w64-ucrt-x86_64-xvidcore-1.3.7-5-any.pkg.tar.zst ucrt64/bin/xvidcore.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-xvidcore-1.3.7-5-any.pkg.tar.zst sources/mingw-w64-xvidcore-1.3.7-5.src.tar.zst mingw-w64-xvidcore/xvidcore-1.3.7.tar.bz2 xvidcore/AUTHORS
+licence ucrt64/mingw-w64-ucrt-x86_64-xvidcore-1.3.7-5-any.pkg.tar.zst sources/mingw-w64-xvidcore-1.3.7-5.src.tar.zst mingw-w64-xvidcore/xvidcore-1.3.7.tar.bz2 xvidcore/LICENSE
+pkg ucrt64/mingw-w64-ucrt-x86_64-xz-5.8.5-1-any.pkg.tar.zst 7e4c5483916e2e8419c0804a570ddc1cf1e437f4ec88e245d8c4ebad8e30102d sources/mingw-w64-xz-5.8.5-1.src.tar.zst 6282f600288c6bcc476881abe892b47f3f8a5b17bec0f78eef4e17978a4935bc
+file ucrt64/mingw-w64-ucrt-x86_64-xz-5.8.5-1-any.pkg.tar.zst ucrt64/bin/liblzma-5.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-zimg-3.0.6-3-any.pkg.tar.zst add647f0b898696b7369098a0779e6df4499de20080b6888ada565ac987cef26 sources/mingw-w64-zimg-3.0.6-3.src.tar.zst 0e6026b3899ff49d109b89cbd51b9768b475f7c1b29c7655517da9c1a564a41e
+file ucrt64/mingw-w64-ucrt-x86_64-zimg-3.0.6-3-any.pkg.tar.zst ucrt64/bin/libzimg-2.dll
+licence ucrt64/mingw-w64-ucrt-x86_64-zimg-3.0.6-3-any.pkg.tar.zst sources/mingw-w64-zimg-3.0.6-3.src.tar.zst mingw-w64-zimg/zimg-3.0.6.tar.gz zimg-release-3.0.6/COPYING
+pkg ucrt64/mingw-w64-ucrt-x86_64-zlib-1.4-3-any.pkg.tar.zst 6fdf77245cf360cb487e5494178092fc6108fdc6271f8c058af84cf679be9356 sources/mingw-w64-zlib-1.4-3.src.tar.zst eb1622b2b3d51f1f9e9ad763a681338730a2a2b8c1adafdd4f3a5bd5388dca65
+file ucrt64/mingw-w64-ucrt-x86_64-zlib-1.4-3-any.pkg.tar.zst ucrt64/bin/libz-1.dll
+file ucrt64/mingw-w64-ucrt-x86_64-zlib-1.4-3-any.pkg.tar.zst ucrt64/bin/zlib1.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-zstd-1.6.0-1-any.pkg.tar.zst d3595d9ea9f2f8dc40c497c7386a4a666479833d9b46cc3a4ea8b70cf524e0e5 sources/mingw-w64-zstd-1.6.0-1.src.tar.zst cbb7c46ed61864321b58e272f7330d8c9926d19697d79398d24c91c05e8d459d
+file ucrt64/mingw-w64-ucrt-x86_64-zstd-1.6.0-1-any.pkg.tar.zst ucrt64/bin/libzstd.dll
+pkg ucrt64/mingw-w64-ucrt-x86_64-zvbi-0.2.46-1-any.pkg.tar.zst 310c6ca10acdb65f0ac974216a0476b29ae97e2ed138128ca17bea1263263f7e sources/mingw-w64-zvbi-0.2.46-1.src.tar.zst 31eb2f5c92d50ef03e47dc96d9cf29b46089a3b86edbbcaf91097e44887cc937
+file ucrt64/mingw-w64-ucrt-x86_64-zvbi-0.2.46-1-any.pkg.tar.zst ucrt64/bin/libzvbi-0.dll
