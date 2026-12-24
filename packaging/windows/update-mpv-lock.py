@@ -9,7 +9,8 @@ mpv.exe, the script follows the PE import tables through the packages'
 DLLs: only the DLLs mpv.exe really loads are bundled, not the whole
 dependency tree. A DLL that no package ships is Windows's own; so is
 opengl32.dll, which the Mesa package also ships but which must stay the
-system's (the GPU driver's), or mpv would draw on the CPU.
+system's (the GPU driver's), or mpv would draw on the CPU. libdvdread is
+rebuilt without libdvdcss (REBUILT below), so libdvdcss is not bundled.
 
 For every package that contributes a file, the lock pins the binary
 package and its source package (`makepkg --allsource`, the exact
@@ -42,6 +43,17 @@ ROOT = PREFIX + "mpv"
 ENTRY = "mpv.exe"
 # Names a package ships but Windows must provide (see the module comment).
 SYSTEM = {"opengl32.dll"}
+# DLLs rebuilt from their MSYS2 source package rather than taken as built
+# (packaging/windows/build-libdvdread.sh): MSYS2's libdvdread links
+# libdvdcss, which circumvents DVD encryption. The rebuild imports only
+# Windows's DLLs, so the walk does not follow this one's imports.
+REBUILT = {"libdvdread-8.dll"}
+# The llvm-mingw UCRT toolchain the rebuild uses, pinned by SHA-256.
+TOOLCHAIN = (
+    "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/"
+    "llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz",
+    "7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be",
+)
 LICENCE_NAME = re.compile(r"(copying|licen[cs]e|copyright|notice|authors)([._-].*)?", re.I)
 INNER_ARCHIVE = re.compile(r".*\.(tar(\.(gz|xz|bz2|zst|lz|lzma))?|tgz|tbz2?|txz|zip)$")
 
@@ -189,7 +201,8 @@ def main():
                            work / "pkg" / desc["FILENAME"][0], desc["SHA256SUM"][0])
         run("bsdtar", "-xf", str(archive), "-C", str(work / "bin"), path)
         used.setdefault(name, []).append(path)
-        todo.extend(imports(work / "bin" / path))
+        if dll not in REBUILT:
+            todo.extend(imports(work / "bin" / path))
 
     lines = []
     for name in sorted(used):
@@ -199,7 +212,8 @@ def main():
         source_path = download(f"{MIRROR}/sources/{source}", work / "src" / source)
         lines.append(f"pkg {REPO}/{binary} {desc['SHA256SUM'][0]} sources/{source} {sha256(source_path)}")
         for path in sorted(used[name]):
-            lines.append(f"file {REPO}/{binary} {path}")
+            kind = "rebuild" if path.rsplit("/", 1)[-1].lower() in REBUILT else "file"
+            lines.append(f"{kind} {REPO}/{binary} {path}")
         listing = run("bsdtar", "-tf", str(work / "pkg" / binary))
         if f"{REPO}/share/licenses/" not in listing:
             members = licence_members(source_path, desc["BASE"][0])
@@ -221,10 +235,13 @@ def main():
 #   mirror  <base URL>
 #   pkg     <binary package> <sha256> <source package> <sha256>
 #   file    <binary package> <file in it to bundle>
+#   rebuild <binary package> <file rebuilt from its source package instead>
+#   toolchain <URL> <sha256>   (the compiler for the rebuilds)
 #   licence <binary package> <source package> <archive in it> <licence file in that>
 #           (for a package that ships no licence file of its own; a git
 #           source is named git:<bare repository>@<commit>)
 mirror {MIRROR}
+toolchain {TOOLCHAIN[0]} {TOOLCHAIN[1]}
 """
     args.out.write_text(header + "\n".join(lines) + "\n")
     print(f"{args.out}: mpv {mpv}, {len(used)} packages, {sum(map(len, used.values()))} files")

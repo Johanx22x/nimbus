@@ -9,10 +9,13 @@
 #   mirror  <base URL>
 #   pkg     <binary package> <sha256> <source package> <sha256>
 #   file    <binary package> <file in it to bundle>
+#   rebuild <binary package> <file rebuilt from its source package instead>
+#   toolchain <URL> <sha256>   (the compiler for the rebuilds)
 #   licence <binary package> <source package> <archive in it> <licence file in that>
 #           (for a package that ships no licence file of its own; a git
 #           source is named git:<bare repository>@<commit>)
 mirror https://repo.msys2.org/mingw
+toolchain https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz 7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be
 pkg ucrt64/mingw-w64-ucrt-x86_64-aom-3.15.3-1-any.pkg.tar.zst 0fcdc93058a9b937e4f4faa0d6b03aa901c2ef568f5bb68ed88bd9c05a7a33f7 sources/mingw-w64-aom-3.15.3-1.src.tar.zst a5f213d508c47c0bf0ccd013fd338614d69e8c7610e54d2e06e616ecb340d1c8
 file ucrt64/mingw-w64-ucrt-x86_64-aom-3.15.3-1-any.pkg.tar.zst ucrt64/bin/libaom.dll
 pkg ucrt64/mingw-w64-ucrt-x86_64-brotli-1.2.1-2-any.pkg.tar.zst bbb3902c8d814bb32e8dee71859ec8742f74ed94ef3e8d2da23518caf329e168 sources/mingw-w64-brotli-1.2.1-2.src.tar.zst 44b8240951571f703c4429b4742374dc4eb389f94351cc223efa8edd56deb304
@@ -127,12 +130,10 @@ pkg ucrt64/mingw-w64-ucrt-x86_64-libdeflate-1.27-1-any.pkg.tar.zst eb22af2c0fa5c
 file ucrt64/mingw-w64-ucrt-x86_64-libdeflate-1.27-1-any.pkg.tar.zst ucrt64/bin/libdeflate.dll
 pkg ucrt64/mingw-w64-ucrt-x86_64-libdovi-3.4.0-1-any.pkg.tar.zst fd683eb03572f56db2cbdf0ffc2131bb93a21a0edbbda44862e3ef7eb98ebf00 sources/mingw-w64-libdovi-3.4.0-1.src.tar.zst 50e7303249bd57b9bb543e87e5de4b6331d744b22d2d26861bc8968ee60a70a3
 file ucrt64/mingw-w64-ucrt-x86_64-libdovi-3.4.0-1-any.pkg.tar.zst ucrt64/bin/libdovi.dll
-pkg ucrt64/mingw-w64-ucrt-x86_64-libdvdcss-1.6.0-1-any.pkg.tar.zst 7f1ef10e14db4aa96976689540a6742857f3ca62192d4e7e7748d1ee4629df41 sources/mingw-w64-libdvdcss-1.6.0-1.src.tar.zst cc180aa06504341ebda02d64aae90cc9b9d8bcea60d003dbef2d1a61fe0e96ab
-file ucrt64/mingw-w64-ucrt-x86_64-libdvdcss-1.6.0-1-any.pkg.tar.zst ucrt64/bin/libdvdcss-2.dll
 pkg ucrt64/mingw-w64-ucrt-x86_64-libdvdnav-7.0.0-2-any.pkg.tar.zst 73fe3183674ca63187c9f0b2d40c9f181213e88cb48ddaf8dc4e2a1e9cf13e3f sources/mingw-w64-libdvdnav-7.0.0-2.src.tar.zst 961e34401d8e33593cee3eaf4c6c7745f4767e9a170f73a6bec64ee5554c1ebd
 file ucrt64/mingw-w64-ucrt-x86_64-libdvdnav-7.0.0-2-any.pkg.tar.zst ucrt64/bin/libdvdnav-4.dll
 pkg ucrt64/mingw-w64-ucrt-x86_64-libdvdread-7.1.1-1-any.pkg.tar.zst 416b316f562fcaea29744a559e446ea9bc490f90085bbc925bc9a9e2767cdd41 sources/mingw-w64-libdvdread-7.1.1-1.src.tar.zst f5928433f1572f2996bf7f2fe49b2ce4148c603e6e9672919c811fcfe8e359cb
-file ucrt64/mingw-w64-ucrt-x86_64-libdvdread-7.1.1-1-any.pkg.tar.zst ucrt64/bin/libdvdread-8.dll
+rebuild ucrt64/mingw-w64-ucrt-x86_64-libdvdread-7.1.1-1-any.pkg.tar.zst ucrt64/bin/libdvdread-8.dll
 pkg ucrt64/mingw-w64-ucrt-x86_64-libffi-3.8.3-1-any.pkg.tar.zst b34142533d04a900377450afd19f634a520cb2bd22d44ab42bdd6de4c35191f5 sources/mingw-w64-libffi-3.8.3-1.src.tar.zst 3739a70984138b1c3e87672d43320de2d7363f89f6d857c1fdf51786f7f64e42
 file ucrt64/mingw-w64-ucrt-x86_64-libffi-3.8.3-1-any.pkg.tar.zst ucrt64/bin/libffi-8.dll
 pkg ucrt64/mingw-w64-ucrt-x86_64-libgcc-16.2.0-8-any.pkg.tar.zst 433e7e569d38ceae215c996aa60ed3c0a554c83e021799d942895ab2bf47f517 sources/mingw-w64-gcc-16.2.0-8.src.tar.zst e259e3dcb45fa7bc91cc1012c4f1f3b3f39a7e30e7b6113bb3d332797b4557ec

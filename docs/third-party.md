@@ -188,6 +188,21 @@ crate's two are checked by hand here.
 | bubblewrap (`bwrap`) | LGPL-2.1-or-later | Optional. Runs `bsdtar` with no network, no home and only the archive visible, when it is installed and works (ADR 0028). The player's sandbox on Linux 6.12 to 7.0 (ADR 0031): found only at `/usr/bin/bwrap` or `/bin/bwrap`, checked as mpv's binary is, never bundled; without it on such a kernel, video does not play | in use (app, placement, `player`) |
 | ffmpeg | LGPL-2.1-or-later or GPL, by build | Generates the test media of the `player` crate's tests at test time; never used by the app. Tests that need it are skipped when it is not installed | in use (`player` tests) |
 
+### The Windows installer
+
+NSIS 3.13 builds the installer (`packaging/windows/nimbus.nsi`), pinned
+by SHA-256 in the release workflow. NSIS is under the zlib/libpng
+licence: free for any use, commercial included, with no fee. The
+installer carries NSIS's own stub and its bzip2 module (bzip2 licence,
+also permissive); its LZMA module, under the CPL, is not used. The
+licence was read at <https://nsis.sourceforge.io/License> on 2026-12-24.
+Neither alternative is free of conditions for commercial users: Inno
+Setup's licence permits commercial use, but its site asks every
+commercial user to buy a licence and its 6.7 compiler reports
+"Non-commercial use only"; WiX Toolset 4 and later (MS-RL) asks users
+with US$10,000 or more of annual revenue for an Open Source Maintenance
+Fee for its binary releases (both read on 2026-12-24).
+
 ### mpv in the Windows release
 
 The Windows installer and zip (from beta.2) ship `mpv.exe` beside
@@ -197,8 +212,9 @@ into Nimbus.
 
 - **Which build**: MSYS2's UCRT64 `mpv` package (0.42.0 when this was
   written) and the packages of the DLLs that `mpv.exe` imports, taken
-  unchanged from the MSYS2 repository. `packaging/windows/mpv.lock` pins
-  every one, and its source package, by SHA-256; it is written by
+  unchanged from the MSYS2 repository, but for libdvdread (below).
+  `packaging/windows/mpv.lock` pins every one, and its source package,
+  by SHA-256; it is written by
   `packaging/windows/update-mpv-lock.py` and fetched and checked by
   `packaging/windows/fetch-mpv.sh` (docs/release.md). Mesa's
   `opengl32.dll` is left out on purpose: mpv must use the system's.
@@ -218,10 +234,28 @@ into Nimbus.
   `nimbus-<version>-windows-mpv-source.tar`: the MSYS2 source package
   (`makepkg --allsource`: PKGBUILD, patches and upstream sources) of every
   bundled package, which is the exact corresponding source of the
-  binaries, plus the lock. It is covered by `SHA256SUMS` and the build
-  attestation like the other files.
-- The bundle includes libdvdcss, which MSYS2's libdvdread links; Nimbus
-  never opens DVDs.
+  binaries, plus the lock and the libdvdread build script. It is
+  covered by `SHA256SUMS` and the build attestation like the other
+  files.
+- **No DVD decryption**: MSYS2's libdvdread links libdvdcss, which
+  circumvents DVD encryption, and `mpv.exe` imports libdvdread directly
+  (no delay load), so neither can just be left out. The release rebuilds
+  `libdvdread-8.dll` from MSYS2's own source package of the pinned
+  version, as MSYS2 configures it but with `-Dlibdvdcss=disabled`
+  (`packaging/windows/build-libdvdread.sh`), and libdvdcss is not in the
+  bundle. The rebuild exports the same symbols and imports only Windows's
+  DLLs. Upstream libdvdread still tries to load a libdvdcss DLL at run
+  time if one is put beside it; Nimbus never ships one and never opens
+  DVDs. The compiler is llvm-mingw (Apache-2.0 WITH LLVM-exception, its
+  runtime under the same exception and the mingw-w64 runtime's public
+  domain and ZPL terms), pinned by SHA-256 in the lock.
+- **Blu-ray**: libbluray (LGPL-2.1-or-later) is bundled because FFmpeg and
+  mpv import it. It reads unencrypted discs only; it would load the
+  separate libaacs and libbdplus at run time, which are not bundled.
+- **RTMP**: FFmpeg imports librtmp (rtmpdump, GPL-2.0-or-later and
+  LGPL-2.1-or-later), which also implements the RTMPE handshake. It is
+  a hard import of FFmpeg's avformat, so it stays; Nimbus only plays
+  local files and its own stream.
 
 ## Web services
 

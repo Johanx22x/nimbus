@@ -11,14 +11,20 @@
 #   <out>/doc/mpv/NOTICE.txt  each package, its version, its licence and
 #                             its source package
 #   <out>/doc/mpv/licenses/   each package's licence files
-#   <out>/source/             the source packages and the lock
+#   <out>/source/             the source packages, the lock and the
+#                             build scripts of the rebuilt DLLs
+#
+# A `rebuild` line in the lock names a DLL that is built from its source
+# package instead (packaging/windows/build-<name>.sh), with the lock's
+# pinned toolchain: libdvdread, without libdvdcss (docs/third-party.md).
 #
 # With --source-tar NAME it also writes <out>/NAME, a tar of source/: the
 # release asset that carries mpv's corresponding source.
 #
 # Usage: packaging/windows/fetch-mpv.sh --out DIR [--source-tar NAME]
 #
-# Needs curl, bsdtar (libarchive), git and sha256sum. MPV_MIRROR replaces the
+# Needs curl, bsdtar (libarchive), git and sha256sum, and meson and ninja
+# for the rebuilds. MPV_MIRROR replaces the
 # lock's mirror, for an MSYS2 mirror that holds the same files.
 
 set -euo pipefail
@@ -120,15 +126,54 @@ pkginfo() {
         END { print values }'
 }
 
-# Pass 2: the files to bundle, each from its checked package.
+# Pass 2: the files to bundle, each from its checked package, or rebuilt
+# from its checked source package.
+declare -A source_of=()
+for entry in "${packages[@]}"; do
+    read -r binary source <<<"$entry"
+    source_of[$binary]=$source
+done
+toolchain=""
+read -r _ toolchain_url toolchain_sum _ < <(awk '$1 == "toolchain"' "$lock") || true
 files=0
+rebuilt=()
 while read -r kind binary path _; do
-    [[ "$kind" == file ]] || continue
+    [[ "$kind" == file || "$kind" == rebuild ]] || continue
     if [[ "$path" != ucrt64/bin/* || "$path" == *..* || "$path" == */*/*/* ]]; then
         echo "error: $lock lists $path, outside ucrt64/bin/" >&2
         exit 1
     fi
-    bsdtar -xOf "$cache/${binary##*/}" "$path" >"$out/bin/${path##*/}"
+    dll=${path##*/}
+    if [[ "$kind" == file ]]; then
+        bsdtar -xOf "$cache/${binary##*/}" "$path" >"$out/bin/$dll"
+    else
+        script="packaging/windows/build-${dll%%-[0-9]*}.sh"
+        if [[ ! -x "$script" || -z "${source_of[$binary]:-}" ]]; then
+            echo "error: $lock rebuilds $dll, but there is no $script or no source package" >&2
+            exit 1
+        fi
+        if [[ -z "$toolchain" ]]; then
+            url=${toolchain_url:-} sum=${toolchain_sum:-}
+            if [[ -z "${url:-}" || ! "${sum:-}" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "error: $lock pins no toolchain for the rebuilds" >&2
+                exit 1
+            fi
+            echo "fetching ${url##*/}"
+            curl -fsSL --retry 5 --retry-all-errors -o "$cache/${url##*/}" "$url"
+            if ! echo "$sum  $cache/${url##*/}" | sha256sum --check --status; then
+                echo "error: ${url##*/} does not match its SHA-256 in $lock" >&2
+                exit 1
+            fi
+            mkdir -p "$cache/toolchain"
+            bsdtar -xf "$cache/${url##*/}" -C "$cache/toolchain" --strip-components 1
+            toolchain="$cache/toolchain"
+        fi
+        echo "rebuilding $dll"
+        "$script" --source "$out/source/${source_of[$binary]##*/}" --toolchain "$toolchain" \
+            --out "$out/bin/$dll"
+        cp "$script" "$out/source/"
+        rebuilt+=("$binary")
+    fi
     files=$((files + 1))
 done <"$lock"
 if [[ ! -s "$out/bin/mpv.exe" ]]; then
@@ -142,11 +187,13 @@ mpv_version=$(pkginfo "$(awk '$1 == "pkg" && $2 ~ /-mpv-[0-9]/ { print $2 }' "$l
 {
     echo "mpv for Windows, bundled with Nimbus"
     echo
-    echo "mpv.exe (mpv $mpv_version) and the DLLs beside it are MSYS2 UCRT64"
-    echo "packages, unchanged. Each one's exact corresponding source is its MSYS2"
-    echo "source package, published with the same Nimbus release in the asset"
-    echo "whose name ends in -windows-mpv-source.tar. The licence files of each"
-    echo "package are in licenses/<package>/. The packages:"
+    echo "mpv.exe (mpv $mpv_version) and the DLLs beside it come from MSYS2 UCRT64"
+    echo "packages, unchanged, except the ones marked \"rebuilt\" below, which"
+    echo "Nimbus builds from the same MSYS2 source package with the script beside"
+    echo "it in the source asset. Each one's exact corresponding source is its"
+    echo "MSYS2 source package, published with the same Nimbus release in the"
+    echo "asset whose name ends in -windows-mpv-source.tar. The licence files of"
+    echo "each package are in licenses/<package>/. The packages:"
     echo
     printf '%-50s %-28s %s\n' "Package" "Version" "Licence"
 } >"$notice"
@@ -157,6 +204,11 @@ for entry in "${packages[@]}"; do
     licence=$(pkginfo "$binary" license)
     printf '%-50s %-28s %s\n' "$name" "$version" "$licence" >>"$notice"
     printf '%-50s source: %s\n' "" "${source##*/}" >>"$notice"
+    for done_binary in "${rebuilt[@]}"; do
+        if [[ "$done_binary" == "$binary" ]]; then
+            printf '%-50s rebuilt by Nimbus from that source, without libdvdcss\n' "" >>"$notice"
+        fi
+    done
     dest="$out/doc/mpv/licenses/$name"
     mkdir -p "$dest"
     if grep -q '^ucrt64/share/licenses/.*[^/]$' < <(bsdtar -tf "$cache/${binary##*/}"); then
@@ -195,7 +247,9 @@ The exact corresponding source of the mpv build bundled with Nimbus for
 Windows: one MSYS2 source package (makepkg --allsource) for each binary
 package listed in mpv.lock, which pins both by SHA-256. Each holds the
 PKGBUILD, the patches and the upstream sources it was built from; see
-https://www.msys2.org/ for how to rebuild one.
+https://www.msys2.org/ for how to rebuild one. The build-*.sh scripts
+rebuild the DLLs mpv.lock marks "rebuild" from those source packages, as
+the Windows release does.
 EOF
 
 if [[ -n "$source_tar" ]]; then

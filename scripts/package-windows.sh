@@ -5,7 +5,7 @@
 # Builds the two Windows release files (docs/release.md):
 #
 #   nimbus-<version>-windows-x86_64-setup.exe  the per-user installer
-#                                              (packaging/windows/nimbus.iss)
+#                                              (packaging/windows/nimbus.nsi)
 #   nimbus-<version>-windows-x86_64.zip        the portable copy
 #
 # Both hold the same files:
@@ -20,30 +20,30 @@
 #                                    every mpv package
 #
 # Usage: scripts/package-windows.sh --exe FILE --mpv DIR --crates FILE
-#                                   [--out DIR] [--iscc COMMAND] [--no-installer]
+#                                   [--out DIR] [--makensis COMMAND] [--no-installer]
 #
 #   --exe     the nimbus.exe to ship
 #   --mpv     the folder packaging/windows/fetch-mpv.sh wrote
 #   --crates  THIRD-PARTY-CRATES.txt, from cargo-about for the Windows
 #             target (docs/release.md)
-#   --iscc    Inno Setup 6's compiler, ISCC.exe (default: iscc on PATH)
+#   --makensis  NSIS 3's compiler, makensis.exe (default: makensis on PATH)
 #
 # It runs in Git Bash on Windows, where it converts the paths it gives
-# ISCC.exe with cygpath; elsewhere --iscc must take the same paths, or
-# --no-installer skips the installer.
+# makensis.exe with cygpath; elsewhere --makensis must take the same
+# paths, or --no-installer skips the installer.
 
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 usage() {
-    echo "usage: $0 --exe FILE --mpv DIR --crates FILE [--out DIR] [--iscc COMMAND] [--no-installer]" >&2
+    echo "usage: $0 --exe FILE --mpv DIR --crates FILE [--out DIR] [--makensis COMMAND] [--no-installer]" >&2
     exit 2
 }
 
-exe="" mpv="" crates="" out=dist iscc=iscc installer=1
+exe="" mpv="" crates="" out=dist makensis=makensis installer=1
 while (($#)); do
     case "$1" in
-    --exe | --mpv | --crates | --out | --iscc)
+    --exe | --mpv | --crates | --out | --makensis)
         [[ $# -ge 2 ]] || usage
         declare "${1#--}=$2"
         shift
@@ -110,20 +110,49 @@ else
 fi
 echo "$zip"
 
+# $INSTDIR and ${STAGE} in the lists are NSIS's, not the shell's.
+# shellcheck disable=SC2016
 if ((installer)); then
     winpath() {
         if command -v cygpath >/dev/null; then cygpath -w "$1"; else printf '%s\n' "$1"; fi
     }
-    # Git Bash would rewrite the /switches as paths.
-    MSYS2_ARG_CONV_EXCL='*' "$iscc" /Q \
-        "/DAppVersion=$version" \
-        "/DAppNumericVersion=$numeric" \
-        "/DStageDir=$(winpath "$root")" \
-        "/DOutputDir=$(winpath "$out")" \
-        "/DOutputName=$name-setup" \
-        "$(winpath "$PWD/packaging/windows/nimbus.iss")"
+    # Every staged file by name, for the installer and the uninstaller: the
+    # uninstaller removes those files, then the folders if they are empty.
+    files="$stage/files.nsh"
+    unfiles="$stage/unfiles.nsh"
+    : >"$files"
+    : >"$unfiles"
+    while IFS= read -r dir; do
+        rel=${dir#"$root"}
+        sub=${rel//\//\\}
+        printf 'SetOutPath "$INSTDIR%s"\n' "$sub" >>"$files"
+        while IFS= read -r file; do
+            base=${file##*/}
+            if [[ "$base" == *[\"\$\`]* ]]; then
+                echo "error: $file has a name NSIS cannot quote" >&2
+                exit 1
+            fi
+            printf 'File "${STAGE}%s\\%s"\n' "$sub" "$base" >>"$files"
+            printf 'Delete "$INSTDIR%s\\%s"\n' "$sub" "$base" >>"$unfiles"
+        done < <(find "$dir" -mindepth 1 -maxdepth 1 -type f | LC_ALL=C sort)
+    done < <(find "$root" -type d | LC_ALL=C sort)
+    # Folders deepest first; the install folder itself is the uninstall
+    # section's.
+    while IFS= read -r dir; do
+        rel=${dir#"$root"}
+        printf 'RMDir "$INSTDIR%s"\n' "${rel//\//\\}" >>"$unfiles"
+    done < <(find "$root" -mindepth 1 -type d | LC_ALL=C sort -r)
+
+    "$makensis" -V2 \
+        "-DVERSION=$version" \
+        "-DNUMERIC=$numeric" \
+        "-DSTAGE=$(winpath "$root")" \
+        "-DFILES=$(winpath "$files")" \
+        "-DUNFILES=$(winpath "$unfiles")" \
+        "-DOUTFILE=$(winpath "$out/$name-setup.exe")" \
+        "$(winpath "$PWD/packaging/windows/nimbus.nsi")"
     if [[ ! -s "$out/$name-setup.exe" ]]; then
-        echo "error: iscc wrote no $out/$name-setup.exe" >&2
+        echo "error: makensis wrote no $out/$name-setup.exe" >&2
         exit 1
     fi
     echo "$out/$name-setup.exe"

@@ -53,7 +53,7 @@ jobs:
           scripts/changelog-section.sh packaging/linux/install.sh
           packaging/linux/test-install.sh packaging/aur/update-pkgbuild.sh
           scripts/package-windows.sh packaging/windows/fetch-mpv.sh
-          packaging/windows/test-install.sh
+          packaging/windows/test-install.sh packaging/windows/build-libdvdread.sh
       - name: install.sh installs, updates and removes a package in a temporary HOME
         run: packaging/linux/test-install.sh
 

@@ -84,23 +84,31 @@ doc/mpv/NOTICE.txt             each mpv package, its version, licence
 doc/mpv/licenses/              their licence files
 ```
 
-- **The installer** (Inno Setup 6, `packaging/windows/nimbus.iss`)
-  installs for the current user without administrator rights, in
-  `%LOCALAPPDATA%\Programs\Nimbus`. It adds a Start menu shortcut and
-  registers the `nimbus://` link scheme under
-  `HKCU\Software\Classes\nimbus`, which the tracker sign-in returns to.
-  Running a newer installer updates the install in place. Uninstalling
-  (Settings → Apps) removes the files, the shortcut and the scheme, and
-  leaves the user's data alone.
+- **The installer** (NSIS 3, `packaging/windows/nimbus.nsi`) installs
+  for the current user without administrator rights, in
+  `%LOCALAPPDATA%\Programs\Nimbus`. It adds a Start menu shortcut and an
+  entry in Settings → Apps, and registers the `nimbus://` link scheme
+  under `HKCU\Software\Classes\nimbus`, which the tracker sign-in returns
+  to. It speaks English or Spanish, after Windows's display language.
+  Running a newer installer first runs the old uninstaller, then installs.
+  The uninstaller removes exactly the files the package script listed,
+  then the shortcut, the entry and the scheme, and leaves the user's data
+  alone. NSIS is under the zlib/libpng licence, free for any use; the
+  installer uses its bzip2 compressor, whose licence is as permissive,
+  rather than its LZMA one, which is under the CPL.
 - **The zip** runs from any folder the user owns. It registers nothing,
   so the browser sign-in cannot return to it: it signs in with the PIN
   instead.
 - **mpv** is MSYS2's UCRT64 build, pinned with every DLL it loads and
   their source packages in `packaging/windows/mpv.lock` (see
   docs/third-party.md for the licences). `packaging/windows/fetch-mpv.sh`
-  downloads them and checks each SHA-256; the release publishes the
-  source packages as `nimbus-<version>-windows-mpv-source.tar`, which
-  is the corresponding source the GPL asks for.
+  downloads them and checks each SHA-256. It rebuilds one DLL,
+  libdvdread, from its MSYS2 source package without libdvdcss
+  (`packaging/windows/build-libdvdread.sh`, with the llvm-mingw toolchain
+  the lock pins), so that nothing in the bundle circumvents DVD
+  encryption. The release publishes the source packages and the build
+  script as `nimbus-<version>-windows-mpv-source.tar`, which is the
+  corresponding source the GPL asks for.
 - **Unsigned** during the beta. Windows SmartScreen warns about the
   installer and about `nimbus.exe` from the zip: "Windows protected your
   PC". Users who have verified the download (below) choose **More info**,
@@ -134,9 +142,9 @@ Actions → Release → Run workflow takes a `windows` input:
 
 ### Building the Windows files locally
 
-As the workflow does: the first two steps on Linux, which has bsdtar,
-and the rest on Windows, in Git Bash, with Inno Setup 6, once the
-mpv folder and the notice are copied over.
+As the workflow does: the first two steps on Linux, with bsdtar, meson
+and ninja, and the rest on Windows, in Git Bash, with NSIS 3 (its zip
+is enough), once the mpv folder and the notice are copied over.
 
 ```sh
 # Linux
@@ -146,7 +154,7 @@ cargo about generate --workspace --all-features --target x86_64-pc-windows-msvc 
 # Windows
 RUSTFLAGS='-C target-feature=+crt-static' cargo build --release --locked -p app --bin nimbus
 scripts/package-windows.sh --exe target/release/nimbus.exe --mpv /tmp/mpv \
-    --crates /tmp/THIRD-PARTY-CRATES.txt --iscc "/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+    --crates /tmp/THIRD-PARTY-CRATES.txt --makensis /c/nsis-3.13/makensis.exe
 ```
 
 `packaging/windows/test-install.sh` installs, runs and removes the result for the current user; it is meant
@@ -227,13 +235,14 @@ Before anything is published, on the tagged commit:
   temporary prefix, installed again, checked (links, Exec lines, icons,
   licences, `nimbus --version`) and removed without leftovers
   (`packaging/linux/test-install.sh`).
-- **Windows** (when enabled): the pinned mpv packages and source
-  packages match their SHA-256; `nimbus.exe` is built on `windows-2025`
+- **Windows** (when enabled): the pinned mpv packages, source packages
+  and toolchain match their SHA-256, and the rebuilt libdvdread imports
+  no libdvdcss; `nimbus.exe` is built on `windows-2025`
   with `+crt-static` and imports no Visual C++ runtime; `nimbus.exe
   --version` names the version and the bundled `mpv.exe --version` runs;
   the installer is installed silently for the runner's user, checked
-  (files, shortcut, the `nimbus://` command), run and uninstalled without
-  leftovers, and the zip is unpacked and run
+  (files, shortcut, Settings → Apps entry, the `nimbus://` command), run,
+  installed again over itself and uninstalled without leftovers, and the zip is unpacked and run
   (`packaging/windows/test-install.sh`).
 - **Publish**: only from a tag, only after the owner's approval, with
   `contents: write` and the attestation permissions given to that job

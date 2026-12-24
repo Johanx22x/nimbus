@@ -14,7 +14,7 @@
 # - The installer, run silently: the files are in
 #   %LOCALAPPDATA%\Programs\Nimbus, the Start menu shortcut exists, the
 #   nimbus:// scheme opens the installed nimbus.exe, and the installed
-#   copy runs.
+#   copy runs, also after installing over it.
 # - The uninstaller, run silently: the files, the shortcut and the scheme
 #   are gone.
 
@@ -67,6 +67,7 @@ check_runs() {
 }
 
 key='HKCU\Software\Classes\nimbus'
+apps='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Nimbus'
 app=$(cygpath -u "$LOCALAPPDATA")/Programs/Nimbus
 shortcut=$(cygpath -u "$APPDATA")"/Microsoft/Windows/Start Menu/Programs/Nimbus.lnk"
 if [[ -e "$app" ]] || native reg query "$key" >/dev/null 2>&1; then
@@ -85,12 +86,8 @@ done
 check_runs "${unpacked[0]%/}"
 
 # 2. The installer.
-native "$setup" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER \
-    "/LOG=$(cygpath -w "$tmp/setup.log")" || {
-    cat "$tmp/setup.log" >&2 || true
-    fail "the installer failed"
-}
-for file in nimbus.exe mpv.exe unins000.exe doc/LICENSE doc/mpv/NOTICE.txt; do
+native "$setup" /S || fail "the installer failed"
+for file in nimbus.exe mpv.exe uninstall.exe doc/LICENSE doc/mpv/NOTICE.txt; do
     [[ -s "$app/$file" ]] || fail "the install has no $file"
 done
 [[ -f "$shortcut" ]] || fail "no Start menu shortcut at $shortcut"
@@ -98,14 +95,20 @@ command=$(native reg query "$key\\shell\\open\\command" /ve) || fail "$key has n
 want="\"$(cygpath -w "$app")\\nimbus.exe\" \"%1\""
 [[ "$command" == *"$want"* ]] || fail "the open command is not $want: $command"
 native reg query "$key" /v "URL Protocol" >/dev/null || fail "$key is not marked as a URL protocol"
+native reg query "$apps" /v UninstallString >/dev/null || fail "no entry in Settings > Apps ($apps)"
 echo "ok: installed in $app, with the shortcut and the nimbus:// scheme"
 check_runs "$app"
 
+# Again over the first: an update in place runs the old uninstaller first.
+native "$setup" /S || fail "installing over the first install failed"
+check_runs "$app"
+native reg query "$apps" /v UninstallString >/dev/null || fail "the update lost the Settings > Apps entry"
+
 # 3. The uninstaller. It copies itself away and returns at once, so wait
 # for it to finish.
-native "$app/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART || fail "the uninstaller failed"
+native "$app/uninstall.exe" /S || fail "the uninstaller failed"
 for _ in $(seq 120); do
-    if [[ ! -e "$app/nimbus.exe" && ! -e "$app/unins000.exe" ]] &&
+    if [[ ! -e "$app/nimbus.exe" && ! -e "$app/uninstall.exe" ]] &&
         ! native reg query "$key" >/dev/null 2>&1; then
         break
     fi
@@ -113,9 +116,11 @@ for _ in $(seq 120); do
 done
 [[ ! -e "$app/nimbus.exe" ]] || fail "the uninstaller left $app/nimbus.exe"
 [[ ! -e "$shortcut" ]] || fail "the uninstaller left the shortcut"
-if native reg query "$key" >/dev/null 2>&1; then
-    fail "the uninstaller left $key"
-fi
+for left in "$key" "$apps"; do
+    if native reg query "$left" >/dev/null 2>&1; then
+        fail "the uninstaller left $left"
+    fi
+done
 leftover=$(find "$app" -type f 2>/dev/null | head -5 || true)
 [[ -z "$leftover" ]] || fail "the uninstaller left files: $leftover"
 echo "ok: uninstalled without leftovers"

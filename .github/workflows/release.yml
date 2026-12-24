@@ -205,10 +205,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install bsdtar
+      # bsdtar for the packages; meson and ninja for the libdvdread rebuild.
+      - name: Install bsdtar, meson and ninja
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends libarchive-tools
+          sudo apt-get install -y -qq --no-install-recommends libarchive-tools meson ninja-build
       - name: Download and check the pinned mpv build and its source
         run: |
           packaging/windows/fetch-mpv.sh --out "$RUNNER_TEMP/inputs/mpv" \
@@ -251,9 +252,9 @@ jobs:
       AWS_LC_SYS_PREBUILT_NASM: 1
       # The C runtime linked in: no Visual C++ redistributable to install.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
-      # Inno Setup 6, pinned. Free for non-commercial use, as here.
-      INNO_SETUP_URL: https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe
-      INNO_SETUP_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
+      # NSIS 3, pinned: zlib/libpng licence, free for any use.
+      NSIS_URL: https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip
+      NSIS_SHA256: ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -301,18 +302,17 @@ jobs:
             echo "::error::mpv.exe --version printed no version"
             exit 1
           fi
-      - name: Install Inno Setup
+      - name: Unpack NSIS
         run: |
-          curl -fsSL --retry 5 -o "$RUNNER_TEMP/innosetup.exe" "$INNO_SETUP_URL"
-          echo "$INNO_SETUP_SHA256  $RUNNER_TEMP/innosetup.exe" | sha256sum --check
-          MSYS2_ARG_CONV_EXCL='*' "$RUNNER_TEMP/innosetup.exe" /VERYSILENT /SUPPRESSMSGBOXES \
-            /NORESTART /SP- /CURRENTUSER "/DIR=$(cygpath -w "$RUNNER_TEMP/innosetup")"
-          test -f "$RUNNER_TEMP/innosetup/ISCC.exe"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/nsis.zip" "$NSIS_URL"
+          echo "$NSIS_SHA256  $RUNNER_TEMP/nsis.zip" | sha256sum --check
+          7z x -bd -bso0 -o"$RUNNER_TEMP" "$RUNNER_TEMP/nsis.zip"
+          test -f "$RUNNER_TEMP/nsis-3.13/makensis.exe"
       - name: Package the installer and the zip
         run: |
           scripts/package-windows.sh --exe target/release/nimbus.exe \
             --mpv "$RUNNER_TEMP/inputs/mpv" --crates "$RUNNER_TEMP/inputs/THIRD-PARTY-CRATES.txt" \
-            --out dist --iscc "$RUNNER_TEMP/innosetup/ISCC.exe"
+            --out dist --makensis "$RUNNER_TEMP/nsis-3.13/makensis.exe"
       - name: Install, run and remove it for this user
         run: |
           packaging/windows/test-install.sh "dist/nimbus-$VERSION-windows-x86_64-setup.exe" \
