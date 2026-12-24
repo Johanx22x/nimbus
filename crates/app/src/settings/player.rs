@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Lenient, Stored, lenient_off, lenient_on};
 use crate::feeds::find::anime::play::{DEFAULT_MIN_SEEDERS, PlayPrefs};
+use crate::ui::video_controls::MAX_VOLUME;
 
 /// The most seeders "Minimum seeders" takes: more than any swarm needs,
 /// so a typo cannot make Play never pick.
@@ -130,6 +131,14 @@ pub struct PlayerSettings {
     /// "Always let me choose": Play always opens the release list.
     #[serde(deserialize_with = "lenient_off")]
     pub always_choose: bool,
+    /// The volume last set in the Now playing bar, 0 to
+    /// [`MAX_VOLUME`]; `None` until it is, for mpv's own. Each file
+    /// starts at it.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_volume"
+    )]
+    pub volume: Option<u8>,
 }
 
 impl Default for PlayerSettings {
@@ -149,6 +158,7 @@ impl Default for PlayerSettings {
             quality: prefs.quality,
             min_seeders: prefs.min_seeders,
             always_choose: prefs.always_choose,
+            volume: None,
         }
     }
 }
@@ -324,6 +334,23 @@ fn lenient_path<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PathBuf
 /// Where video plays; anything but a known place reads as none chosen.
 fn lenient_video<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<VideoPlace>, D::Error> {
     Ok(Lenient::<VideoPlace>::deserialize(d)?.0)
+}
+
+/// A volume, held to [`MAX_VOLUME`]; anything that is not a number
+/// reads as none saved.
+fn lenient_volume<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    Ok(match Stored::deserialize(d)? {
+        Stored::Number(n) if n.is_finite() => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped to the range first"
+            )]
+            let volume = n.clamp(0.0, f64::from(MAX_VOLUME)).round() as u8;
+            Some(volume)
+        }
+        _ => None,
+    })
 }
 
 /// A seeder count, held to [`MAX_MIN_SEEDERS`]; a negative number or

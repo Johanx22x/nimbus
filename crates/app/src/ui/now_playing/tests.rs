@@ -1407,15 +1407,17 @@ fn tab_walks_a_wide_bar_as_drawn(cx: &mut TestAppContext) {
     let (services, _player, _dir, cx) = shell(1440.0, cx);
     report(&services, with(|n| n.cached = true), cx);
     assert_eq!(
-        tab_order(cx, 8),
+        tab_order(cx, 10),
         [
             "now-playing-play",
             "now-playing-next",
             "now-playing-keep",
             "now-playing-audio",
             "now-playing-subtitles",
-            "now-playing-small",
+            "now-playing-mute",
+            "now-playing-volume-thumb",
             "now-playing-stop",
+            "now-playing-small",
             "now-playing-seek-thumb",
         ]
     );
@@ -1428,15 +1430,17 @@ fn tab_walks_a_narrow_bar_as_drawn(cx: &mut TestAppContext) {
     let (services, _player, _dir, cx) = shell(880.0, cx);
     report(&services, playing(true), cx);
     assert_eq!(
-        tab_order(cx, 7),
+        tab_order(cx, 9),
         [
             "now-playing-play",
             "now-playing-next",
             "now-playing-seek-thumb",
             "now-playing-audio",
             "now-playing-subtitles",
-            "now-playing-small",
+            "now-playing-mute",
+            "now-playing-volume-thumb",
             "now-playing-stop",
+            "now-playing-small",
         ]
     );
 }
@@ -1987,3 +1991,6 @@ fn change_follows_the_entry_recorded_for_the_video(cx: &mut TestAppContext) {
     assert_eq!(open.remote.map(|k| k.id), Some(tracker::RemoteId(2)));
     assert_eq!(open.title, "Example Anime Second Season");
 }
+
+#[path = "tests/video.rs"]
+mod video;

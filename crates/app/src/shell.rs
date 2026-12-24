@@ -66,6 +66,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", CloseReading, None),
     ];
     bindings.extend(crate::reader_view::key_bindings());
+    bindings.extend(crate::ui::video_controls::key_bindings());
     bindings.extend(crate::ui::focus_key_bindings());
     bindings
 }
@@ -252,7 +253,7 @@ pub fn run() -> ExitCode {
         prefs::apply(cx);
         install_theme(cx);
         cx.bind_keys(key_bindings());
-        cx.on_action(|_: &Quit, cx| quit(cx));
+        quit_on_ask(cx);
 
         // The portal answers in milliseconds, but may need starting first.
         let motion = cx
@@ -584,6 +585,44 @@ fn services_config(settings: &Settings, locked: bool) -> services::Config {
         backup_dir: backup_dir.unwrap_or_default(),
         debounce: services::worker::DEBOUNCE,
     }
+}
+
+/// Ctrl-Q, SIGTERM and SIGINT quit.
+fn quit_on_ask(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| quit(cx));
+    quit_on_signals(cx);
+}
+
+/// SIGTERM and SIGINT quit as Ctrl-Q does (`quit`): the player and
+/// its helper's process group are stopped and the video subsurface shut
+/// down by the app's quit handlers, then the process exits. Without
+/// this, a signal ended the process at once, and the helper lived on
+/// until it saw its pipe close. A second signal while quitting exits
+/// at once.
+///
+/// The signals reach GPUI's loop through `async-signal`'s self-pipe.
+/// Rejected: `signal-hook`, a new dependency for the same pipe; a
+/// handler of our own, which needs `unsafe` code the app crate forbids.
+pub fn quit_on_signals(cx: &mut App) {
+    use async_signal::{Signal, Signals};
+    use futures_lite::StreamExt as _;
+    let mut signals = match Signals::new([Signal::Term, Signal::Int]) {
+        Ok(signals) => signals,
+        Err(err) => {
+            tracing::warn!("cannot catch SIGTERM and SIGINT: {err}");
+            return;
+        }
+    };
+    cx.spawn(async move |cx| {
+        if let Some(Ok(signal)) = signals.next().await {
+            tracing::info!("quitting on {signal:?}");
+            cx.update(quit);
+            if signals.next().await.is_some() {
+                std::process::exit(1);
+            }
+        }
+    })
+    .detach();
 }
 
 /// Saves the window geometry, then quits. Quitting skips the close handler,
