@@ -214,7 +214,8 @@ impl HelperProcess {
                     reads: granted.reads(),
                     ports: options.access.ports(),
                     profile: sandbox::rules::Profile::Helper(&options.grants),
-                });
+                })
+                .applicable();
                 let domain = match mechanism {
                     Mechanism::Bubblewrap(_) => {
                         command.args(sandbox::bwrap_args(&rules, run_dir.path()));
