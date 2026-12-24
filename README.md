@@ -43,7 +43,7 @@ tracker account.
 - A **Wayland or X11** desktop. Video plays inside Nimbus's window on
   Wayland when the GPU allows it; otherwise, and on X11, it plays in
   mpv's own window.
-- **mpv 0.42.0 or newer** and its library, libmpv (most distributions
+- **mpv 0.41.0 or newer** and its library, libmpv (most distributions
   install both with the `mpv` package).
 - A kernel that can sandbox mpv: **Linux 7.1 or newer** (Landlock ABI 9),
   or **Linux 6.12 or newer with bubblewrap** (`/usr/bin/bwrap` or
