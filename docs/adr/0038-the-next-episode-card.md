@@ -73,6 +73,10 @@ that is not on disk.
   With "Always let me choose" nothing is asked ahead; Next opens the list.
 - **Next** in the bar shows whenever a next episode is offered; Shift+N
   plays it over the video.
+- **The play button** shows mpv's own `pause`, kept across loads; a new
+  load unpauses. Not paused, it shows a spinner while mpv waits for data
+  or for a seek: a seek past what a stream has received waits with only
+  `seeking` set (found by the in-window test).
 
 ## Consequences
 

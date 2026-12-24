@@ -79,18 +79,20 @@ pub enum PlayButton {
     Play,
     /// mpv plays: the button pauses.
     Pause,
-    /// mpv is not paused but waits for data (`paused-for-cache`): a
-    /// spinner; the button still pauses.
+    /// mpv is not paused but waits for data (`paused-for-cache`, or a
+    /// seek not done: a seek past what a stream has received waits with
+    /// only `seeking` set): a spinner; the button still pauses.
     Buffering,
 }
 
 /// The play button for `snapshot`: mpv's own `pause`, and its wait for
-/// data when not paused.
+/// data or for a seek when not paused. A seek in a local file shows the
+/// spinner only as long as it takes.
 #[must_use]
 pub fn play_button(snapshot: &Snapshot) -> PlayButton {
     if snapshot.paused {
         PlayButton::Play
-    } else if snapshot.buffering {
+    } else if snapshot.buffering || snapshot.seeking {
         PlayButton::Buffering
     } else {
         PlayButton::Pause
@@ -245,6 +247,11 @@ mod tests {
             s.buffering = buffering;
             s
         };
+        let mut seeking = s(false, false);
+        seeking.seeking = true;
+        assert_eq!(play_button(&seeking), PlayButton::Buffering, "a seek waits");
+        seeking.paused = true;
+        assert_eq!(play_button(&seeking), PlayButton::Play);
         assert_eq!(play_button(&s(false, false)), PlayButton::Pause);
         assert_eq!(play_button(&s(true, false)), PlayButton::Play);
         assert_eq!(play_button(&s(false, true)), PlayButton::Buffering);
