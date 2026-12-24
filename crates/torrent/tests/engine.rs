@@ -860,8 +860,10 @@ fn seeding_overrides_and_stop(kind: Kind) {
         time: None,
     };
     engine.set_seeding(partial, Some(own)).expect("own limits");
+    // Added paused, the session still checks its files first: Checking
+    // for a moment, longer on a busy machine, then Paused.
     let stats = wait_for(&*engine, partial, SHORT, "own limits", |s| {
-        s.seed_limits == own
+        s.seed_limits == own && s.state != TorrentState::Checking
     });
     assert_eq!(stats.state, TorrentState::Paused);
     assert_eq!(engine.set_seeding(a, None), Err(EngineError::Finished));
