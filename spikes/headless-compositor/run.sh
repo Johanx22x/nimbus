@@ -28,13 +28,14 @@
 #   --capture       take a PNG of the target's outputs after the test
 #                   (grim, wlr-screencopy), into DIR/frame.png
 #   --udmabuf       also expose /dev/udmabuf in the sandbox
+#   --scale F       niri's output scale, e.g. 1.25 (default: niri's own)
+#   --backdrop HEX  niri's backdrop colour, e.g. ff00ff, so that a test
+#                   can tell it from its own pixels (default: niri's own)
 #   --poison-guard  test only: record the instance's own labwc socket as
 #                   one of the owner's, so the socket guard must refuse
 #   --labwc-mode M  set labwc's output to M (WxH@HZ, e.g. 1280x720@165)
 #                   before niri starts, with hc-mode (wlr-output-management);
 #                   HC_MODE_BIN overrides target/release/hc-mode
-#   --scale S       niri's output scale (e.g. 1.25): a copy of niri.kdl
-#                   with an output "winit" block, in DIR
 #   --quiet         no debug logs from labwc, and niri at warn unless
 #                   HC_RUST_LOG says otherwise: for timing runs (the debug
 #                   logs can stall the stack on disk writeback, s5b.md)
@@ -63,9 +64,10 @@ target=niri
 capture=0
 udmabuf=0
 poison=0
+scale=""
+backdrop=""
 labwc_mode=""
 quiet=0
-scale=""
 while (($#)); do
     case "$1" in
     --out) out="$2"; shift 2 ;;
@@ -74,10 +76,11 @@ while (($#)); do
     --target) target="$2"; shift 2 ;;
     --capture) capture=1; shift ;;
     --udmabuf) udmabuf=1; shift ;;
+    --scale) scale="$2"; shift 2 ;;
+    --backdrop) backdrop="$2"; shift 2 ;;
     --poison-guard) poison=1; shift ;;
     --labwc-mode) labwc_mode="$2"; shift 2 ;;
     --quiet) quiet=1; shift ;;
-    --scale) scale="$2"; shift 2 ;;
     --) shift; break ;;
     -*) die "unknown option $1" ;;
     *) break ;;
@@ -91,6 +94,8 @@ if [[ -n $labwc_mode ]]; then
         die "hc-mode not found; build it (cargo build --release) or set HC_MODE_BIN"
 fi
 case "$target" in niri | labwc) ;; *) die "--target must be niri or labwc" ;; esac
+[[ -z $scale || $scale =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--scale must be a number, like 1.25"
+[[ -z $backdrop || $backdrop =~ ^[0-9a-fA-F]{6}$ ]] || die "--backdrop must be six hex digits, like ff00ff"
 
 for tool in bwrap labwc niri; do
     command -v "$tool" >/dev/null || die "$tool is not installed"
@@ -134,12 +139,23 @@ if [[ -d "$owner_rt" ]]; then
 fi
 find /tmp/.X11-unix -maxdepth 1 -type s -printf '%D:%i %p\n' 2>/dev/null >>"$out/owner-sockets" || true
 
+# The config, with --scale and --backdrop written in: a copy in $out,
+# so the checked-in file never changes. niri's nested (winit) output is
+# named "winit".
 niri_config="$here/niri.kdl"
-if [[ -n $scale ]]; then
-    [[ $scale =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--scale must be a number"
+if [[ -n $scale || -n $backdrop ]]; then
     niri_config="$out/niri.kdl"
-    { cat "$here/niri.kdl"; printf '\noutput "winit" {\n    scale %s\n}\n' "$scale"; } >"$niri_config"
+    cp "$here/niri.kdl" "$niri_config"
+    if [[ -n $backdrop ]]; then
+        grep -q '^layout {$' "$niri_config" ||
+            die "niri.kdl has no 'layout {' line to put the backdrop in"
+        sed -i "s/^layout {\$/layout {\n    background-color \"#$backdrop\"/" "$niri_config"
+    fi
+    if [[ -n $scale ]]; then
+        printf '\noutput "winit" {\n    scale %s\n}\n' "$scale" >>"$niri_config"
+    fi
 fi
+
 niri validate -c "$niri_config" >"$out/niri-validate.log" 2>&1 ||
     die "niri.kdl does not validate (niri would fall back to its default config); see $out/niri-validate.log"
 
