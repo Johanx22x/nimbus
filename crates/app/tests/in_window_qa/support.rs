@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use app::in_window::InWindow;
-use app::ui::mini_player::{Actions, Placement, band, placement};
+use app::ui::mini_player::{Actions, Placement, card, placement};
 use app::ui::video_area::{Hole, paint_around, video_area};
 use gpui::{
     App, AppContext as _, Bounds, Context, IntoElement, ParentElement as _, Render, Styled as _,
@@ -52,6 +52,8 @@ pub struct Shared {
     pub mini: AtomicBool,
     /// Where the box was laid out last, while `mini` is set.
     pub placement: Mutex<Option<Placement>>,
+    /// The box's expand action ran (a click on the video).
+    pub clicked: AtomicBool,
 }
 
 impl Shared {
@@ -108,28 +110,34 @@ impl Render for View {
             );
             *self.shared.placement.lock().unwrap() = Some(at);
             let nothing: app::ui::mini_player::Action = Rc::new(|_, _| {});
+            let shared = Arc::clone(&self.shared);
             let actions = Actions {
-                expand: nothing.clone(),
+                expand: Rc::new(move |_, _| {
+                    shared.clicked.store(true, Ordering::SeqCst);
+                    shared.mini.store(false, Ordering::SeqCst);
+                }),
                 close: nothing.clone(),
                 toggle_pause: nothing,
             };
-            // A page, the band, and a bar, as the app's root.
+            // As the app's root: the window opaque, the page in all its
+            // room, the box floating over it, and the bar.
+            window.set_background_appearance(WindowBackgroundAppearance::Opaque);
             div()
                 .flex_1()
                 .h_full()
                 .flex()
                 .flex_col()
-                .child(div().flex_1().min_h_0().bg(rgb(PAGE)))
-                .child(band(
-                    at,
-                    self.surface.clone(),
-                    self.hole.clone(),
-                    false,
-                    actions,
-                    cx,
-                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .relative()
+                        .bg(rgb(PAGE))
+                        .child(card(at, self.surface.clone(), false, actions, cx)),
+                )
                 .child(div().h(px(BAR)).flex_none().bg(rgb(BAR_COLOUR)))
         } else {
+            window.set_background_appearance(WindowBackgroundAppearance::Transparent);
             div()
                 .flex_1()
                 .h_full()

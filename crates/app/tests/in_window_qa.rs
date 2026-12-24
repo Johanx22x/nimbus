@@ -1907,8 +1907,9 @@ fn qa_plays_in_a_hurry_leave_one_helper() {
 
 // --- The mini player ------------------------------------------------
 
-/// The mini player's box, in physical px (x0, y0, x1, y1): the band's
-/// bottom right, above the bar, or the whole band for a strip.
+/// The mini player's video, in physical px (x0, y0, x1, y1): at the
+/// column's bottom right, above its buttons and the bar, or along the
+/// column's foot for a strip.
 fn mini_box(shared: &Shared) -> Result<support::Box4, String> {
     let at = shared
         .placement
@@ -1919,7 +1920,7 @@ fn mini_box(shared: &Shared) -> Result<support::Box4, String> {
     #[expect(clippy::cast_precision_loss)]
     let panel = shared.panel.load(Ordering::SeqCst) as f32;
     let right = w - at.margin;
-    let bottom = h - support::BAR - at.margin;
+    let bottom = h - support::BAR - at.margin - app::ui::mini_player::CONTROLS;
     let left = if at.strip { panel } else { right - at.width };
     let scale = shared.scale();
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1927,32 +1928,32 @@ fn mini_box(shared: &Shared) -> Result<support::Box4, String> {
     Ok((px(left), px(bottom - at.height), px(right), px(bottom)))
 }
 
-/// The video fills the box, nothing of it shows outside, and around it
-/// are GPUI's own pixels: the page, the band's background, the bar.
-fn video_in_box(shared: &Shared, when: &str) -> Result<(), String> {
-    let mut last = String::new();
-    for _ in 0..10 {
-        match capture().and_then(|c| check_box(shared, &c)) {
-            Ok(()) => return Ok(()),
-            Err(e) => last = format!("{when}: {e}"),
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    Err(last)
+/// A capture's pixel at (x, y).
+fn pixel(c: &support::Capture, x: usize, y: usize) -> [u8; 3] {
+    let i = (y * c.width + x) * 3;
+    [c.rgb[i], c.rgb[i + 1], c.rgb[i + 2]]
 }
 
+fn rgb(v: u32) -> [u8; 3] {
+    let [_, r, g, b] = v.to_be_bytes();
+    [r, g, b]
+}
+
+fn like(p: [u8; 3], want: [u8; 3]) -> bool {
+    (0..3).all(|k| p[k].abs_diff(want[k]) <= 6)
+}
+
+const VIDEO: [[u8; 3]; 4] = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
+
+/// The video fills the box, nothing of it shows outside, and around it
+/// the page shows in all its room: beside the box and above it. The
+/// buttons' strip is under the video, and the bar under that.
 fn check_box(shared: &Shared, c: &support::Capture) -> Result<(), String> {
     let (x0, y0, x1, y1) = mini_box(shared)?;
     quadrants(c)?;
     let (red, _) = support::find(c, [255, 0, 0]).ok_or("no red")?;
     let (white, _) = support::find(c, [255, 255, 255]).ok_or("no white")?;
-    // The picture is the box, fitted: within a few pixels of its edges.
     let near = |a: usize, b: usize| a.abs_diff(b) <= 4;
-    eprintln!(
-        "the video at {:?}, the box at {:?}",
-        (red.0, red.1, white.2, white.3),
-        (x0, y0, x1, y1)
-    );
     if !(near(red.0, x0) && near(red.1, y0) && near(white.2, x1) && near(white.3, y1)) {
         return Err(format!(
             "the video is at {:?}, the box at {:?}",
@@ -1960,23 +1961,11 @@ fn check_box(shared: &Shared, c: &support::Capture) -> Result<(), String> {
             (x0, y0, x1, y1)
         ));
     }
-    // Outside the box (and a pixel of overlap), none of the video, and
-    // GPUI's colours where they belong.
-    let at = |x: usize, y: usize| {
-        let i = (y * c.width + x) * 3;
-        [c.rgb[i], c.rgb[i + 1], c.rgb[i + 2]]
-    };
-    let rgb = |v: u32| {
-        let [_, r, g, b] = v.to_be_bytes();
-        [r, g, b]
-    };
-    let like = |p: [u8; 3], want: [u8; 3]| (0..3).all(|k| p[k].abs_diff(want[k]) <= 6);
-    let video = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
     let mut leaks = 0;
     for y in 0..c.height {
         for x in 0..c.width {
             let inside = x + 2 >= x0 && x < x1 + 2 && y + 2 >= y0 && y < y1 + 2;
-            if !inside && video.iter().any(|&v| like(at(x, y), v)) {
+            if !inside && VIDEO.iter().any(|&v| like(pixel(c, x, y), v)) {
                 leaks += 1;
             }
         }
@@ -1990,15 +1979,18 @@ fn check_box(shared: &Shared, c: &support::Capture) -> Result<(), String> {
     let px = |v: f32| (v * scale).round() as usize;
     #[expect(clippy::cast_precision_loss)]
     let panel = shared.panel.load(Ordering::SeqCst) as f32;
-    let margin = shared.placement.lock().unwrap().map_or(0.0, |p| p.margin);
-    // The band starts a margin above the box.
-    let page_bottom = y0 - px(margin);
-    let checks = [
-        // The page, above the band, right and left, high and low.
-        (px(panel + 10.0), page_bottom / 2, support::PAGE, "the page"),
-        (px(width - 10.0), page_bottom / 2, support::PAGE, "the page"),
-        (px(panel + 10.0), page_bottom - 3, support::PAGE, "the page"),
-        (px(width - 10.0), page_bottom - 3, support::PAGE, "the page"),
+    let (mid_x, mid_y) = (usize::midpoint(x0, x1), usize::midpoint(y0, y1));
+    let strip_y = y1 + px(app::ui::mini_player::CONTROLS / 2.0);
+    let mut checks = vec![
+        // The page above the box, at both ends of the column.
+        (px(panel + 10.0), y0 / 2, support::PAGE, "the page"),
+        (px(width - 10.0), y0 / 2, support::PAGE, "the page"),
+        (
+            mid_x,
+            y0.saturating_sub(px(40.0)),
+            support::PAGE,
+            "the page",
+        ),
         // The bar.
         (
             px(width - 10.0),
@@ -2007,19 +1999,86 @@ fn check_box(shared: &Shared, c: &support::Capture) -> Result<(), String> {
             "the bar",
         ),
     ];
+    if x0 > px(panel + 20.0) {
+        // Beside the box, at its height: the page, not a band.
+        checks.push((px(panel + 10.0), mid_y, support::PAGE, "the page beside"));
+        checks.push((x0 - px(40.0), mid_y, support::PAGE, "the page beside"));
+    }
     for (x, y, want, what) in checks {
-        if !like(at(x, y), rgb(want)) {
-            return Err(format!("{what} at ({x}, {y}) is {:?}", at(x, y)));
+        if !like(pixel(c, x, y), rgb(want)) {
+            return Err(format!("{what} at ({x}, {y}) is {:?}", pixel(c, x, y)));
         }
     }
-    // Beside a box (not a strip), the band's own background.
-    if x0 > px(panel + 20.0) {
-        let (x, y) = (px(panel + 10.0), usize::midpoint(y0, y1));
-        if !like(at(x, y), rgb(support::BACKGROUND)) {
-            return Err(format!("the band at ({x}, {y}) is {:?}", at(x, y)));
-        }
+    // The buttons' strip, under the video: GPUI's card, neither the
+    // page nor the video.
+    let strip = pixel(c, mid_x, strip_y);
+    if like(strip, rgb(support::PAGE)) || VIDEO.iter().any(|&v| like(strip, v)) {
+        return Err(format!(
+            "no buttons' strip under the video at ({mid_x}, {strip_y}): {strip:?}"
+        ));
     }
     Ok(())
+}
+
+/// The full view, as before the box: the video at the area's size and
+/// none of the page.
+fn check_full(shared: &Shared, c: &support::Capture) -> Result<(), String> {
+    let seen = quadrants(c)?;
+    support::check_size(seen, support::expected(shared, PANEL), "full")?;
+    let page = support::count(c, rgb(support::PAGE));
+    if page > 0 {
+        return Err(format!("{page} pixels of the page in the full view"));
+    }
+    Ok(())
+}
+
+/// Within a few tries (a frame may be on its way), `check` holds.
+fn settles(
+    shared: &Shared,
+    when: &str,
+    check: impl Fn(&Shared, &support::Capture) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut last = String::new();
+    for _ in 0..10 {
+        match capture().and_then(|c| check(shared, &c)) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = format!("{when}: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(last)
+}
+
+/// From the moment `change` runs, every capture for `span` shows either
+/// the full view or the box, whole: never the page over the video where
+/// the box is, nor the video through the page. Returns how many were
+/// taken of each.
+fn transition(
+    shared: &Shared,
+    when: &str,
+    span: Duration,
+    change: impl FnOnce(),
+) -> Result<(usize, usize), String> {
+    change();
+    let start = Instant::now();
+    let (mut full, mut mini) = (0, 0);
+    while start.elapsed() < span {
+        let c = capture()?;
+        let as_full = check_full(shared, &c);
+        let as_box = check_box(shared, &c);
+        match (as_full, as_box) {
+            (Ok(()), _) => full += 1,
+            (_, Ok(())) => mini += 1,
+            (Err(f), Err(b)) => {
+                return Err(format!(
+                    "{when}: a capture after {:?} is neither view: full: {f}; box: {b}",
+                    start.elapsed()
+                ));
+            }
+        }
+    }
+    eprintln!("{when}: {full} captures of the full view, {mini} of the box");
+    Ok((full, mini))
 }
 
 /// Each geometry change since `before` went through the sync hold, and
@@ -2049,13 +2108,93 @@ fn held(surface: &video::VideoSurface, before: video::Stats, changes: u64) -> Re
     Ok(())
 }
 
-/// The video goes into the mini player's box over a page and comes
-/// back; the panel beside it, and then the window, are resized while it
-/// is in the box. The video is always in the box, nothing of it outside,
-/// and every change goes through the sync hold.
+/// A left click at (x, y), logical px of the output, through the
+/// harness compositor's virtual pointer (the harness's own niri, which
+/// `support::guard` checked). The window fills the output.
+fn click(x: f32, y: f32, output: (f32, f32)) -> Result<(), String> {
+    use wayland_client::protocol::wl_registry;
+    use wayland_client::{Connection, Dispatch, QueueHandle};
+    use wayland_protocols_wlr::virtual_pointer::v1::client::{
+        zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+        zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+    };
+
+    #[derive(Default)]
+    struct Globals(Option<ZwlrVirtualPointerManagerV1>);
+    impl Dispatch<wl_registry::WlRegistry, ()> for Globals {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            (): &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name, interface, ..
+            } = event
+                && interface == "zwlr_virtual_pointer_manager_v1"
+            {
+                state.0 = Some(registry.bind(name, 1, qh, ()));
+            }
+        }
+    }
+    wayland_client::delegate_noop!(Globals: ignore ZwlrVirtualPointerManagerV1);
+    wayland_client::delegate_noop!(Globals: ignore ZwlrVirtualPointerV1);
+
+    const BTN_LEFT: u32 = 0x110;
+    let conn = Connection::connect_to_env().map_err(|e| format!("connect: {e}"))?;
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut globals = Globals::default();
+    queue
+        .roundtrip(&mut globals)
+        .map_err(|e| format!("roundtrip: {e}"))?;
+    let manager = globals
+        .0
+        .clone()
+        .ok_or("no virtual pointer in the compositor")?;
+    let pointer = manager.create_virtual_pointer(None, &qh, ());
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let at = |v: f32| v.round() as u32;
+    let mut time = 1;
+    let mut step = |f: &dyn Fn(u32)| {
+        f(time);
+        pointer.frame();
+        time += 20;
+    };
+    step(&|t| pointer.motion_absolute(t, at(x), at(y), at(output.0), at(output.1)));
+    step(&|t| {
+        pointer.button(
+            t,
+            BTN_LEFT,
+            wayland_client::protocol::wl_pointer::ButtonState::Pressed,
+        );
+    });
+    step(&|t| {
+        pointer.button(
+            t,
+            BTN_LEFT,
+            wayland_client::protocol::wl_pointer::ButtonState::Released,
+        );
+    });
+    pointer.destroy();
+    queue
+        .roundtrip(&mut globals)
+        .map_err(|e| format!("roundtrip: {e}"))?;
+    Ok(())
+}
+
+/// The video goes into the floating box over a page and comes back,
+/// with no capture in between showing neither view whole. The panel
+/// beside it, and then the window, are resized while it is in the box.
+/// A click on the video, over the subsurface, reaches GPUI and expands.
+/// Every change goes through the sync hold.
 #[test]
 #[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
-fn qa_mini_player_shrinks_resizes_and_expands() {
+#[expect(clippy::too_many_lines, reason = "one flow, step by step")]
+fn qa_mini_player_floats_resizes_and_expands() {
     support::guard();
     let setup = |cx: &mut gpui::App| {
         cx.set_global(app::theme::Theme::shelf_dark("sans-serif".into()));
@@ -2072,32 +2211,54 @@ fn qa_mini_player_shrinks_resizes_and_expands() {
         )?;
         rig.play(shared, 0)?;
         std::thread::sleep(Duration::from_millis(500));
-        video_in_place(shared, PANEL, "full, at first")?;
+        settles(shared, "full, at first", check_full)?;
         let surface = shared.in_window()?.surface;
 
-        // Into the box.
+        // Into the box: each capture, one view or the other.
         let before = surface.stats();
-        shared.mini.store(true, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(600));
-        video_in_box(shared, "in the box")?;
+        let (_, boxed) = transition(shared, "into the box", Duration::from_millis(1200), || {
+            shared.mini.store(true, Ordering::SeqCst);
+        })?;
+        if boxed == 0 {
+            return Err("the box never showed".into());
+        }
+        settles(shared, "in the box", check_box)?;
         held(&surface, before, 1)?;
+        if surface.stats().restacked != before.restacked + 1 {
+            return Err("the subsurface was not stacked above".into());
+        }
+
+        // In and out, a capture at a different moment after each change,
+        // from at once to a few frames later: grim takes longer than a
+        // frame, so one transition alone is sampled only a few times.
+        let before = surface.stats();
+        for delay in [0u64, 8, 16, 25, 40, 60, 90] {
+            for (mini, what) in [(false, "out of the box"), (true, "into the box")] {
+                shared.mini.store(mini, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(delay));
+                let c = capture()?;
+                if let (Err(f), Err(b)) = (check_full(shared, &c), check_box(shared, &c)) {
+                    return Err(format!(
+                        "{what}, {delay} ms after: neither view: full: {f}; box: {b}"
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+        held(&surface, before, 14)?;
+        settles(shared, "in the box after the flips", check_box)?;
 
         // The panel beside it grows and shrinks: the box keeps its corner
         // and its size.
-        let before = surface.stats();
-        for panel in [420, PANEL, 420] {
+        for panel in [420, PANEL, 420, PANEL] {
             shared.panel.store(panel, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(400));
-            video_in_box(shared, &format!("beside a panel of {panel}"))?;
+            settles(shared, &format!("beside a panel of {panel}"), check_box)?;
         }
-        shared.panel.store(PANEL, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(400));
-        video_in_box(shared, "the panel back")?;
         let at = shared.placement.lock().unwrap().ok_or("no box")?;
         if at.strip || (at.width - app::ui::mini_player::WIDTH).abs() > 0.5 {
             return Err(format!("the box changed size: {at:?}"));
         }
-        held(&surface, before, 0)?;
 
         // The window narrows under the strip width, and widens back.
         let wide = shared.viewport();
@@ -2109,18 +2270,57 @@ fn qa_mini_player_shrinks_resizes_and_expands() {
         if !at.strip {
             return Err(format!("a narrow window has a box: {at:?}"));
         }
-        video_in_box(shared, "a strip in a narrow window")?;
+        settles(shared, "a strip in a narrow window", check_box)?;
         support::niri(&["action", "set-column-width", "100%"])?;
         wait_for("the wide window", || shared.viewport() == wide)?;
         std::thread::sleep(Duration::from_millis(600));
-        video_in_box(shared, "the window wide again")?;
+        settles(shared, "the window wide again", check_box)?;
         held(&surface, before, 2)?;
 
-        // Back to the full view.
+        // Back to the full view, and into the box again.
         let before = surface.stats();
-        shared.mini.store(false, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(600));
-        video_in_place(shared, PANEL, "expanded")?;
+        let (full, _) = transition(shared, "back to full", Duration::from_millis(1200), || {
+            shared.mini.store(false, Ordering::SeqCst);
+        })?;
+        if full == 0 {
+            return Err("the full view never came back".into());
+        }
+        settles(shared, "expanded", check_full)?;
+        held(&surface, before, 1)?;
+        transition(
+            shared,
+            "into the box again",
+            Duration::from_millis(800),
+            || {
+                shared.mini.store(true, Ordering::SeqCst);
+            },
+        )?;
+        settles(shared, "in the box again", check_box)?;
+
+        // A click on the video: GPUI hears it through the subsurface,
+        // which takes no input, and expands.
+        let (x0, y0, x1, y1) = mini_box(shared)?;
+        let scale = shared.scale();
+        #[expect(clippy::cast_precision_loss)]
+        let logical = |v: usize| v as f32 / scale;
+        let before = surface.stats();
+        transition(
+            shared,
+            "a click on the video",
+            Duration::from_millis(1200),
+            || {
+                let _ = click(
+                    logical(usize::midpoint(x0, x1)),
+                    logical(usize::midpoint(y0, y1)),
+                    shared.viewport(),
+                )
+                .map_err(|e| eprintln!("click: {e}"));
+            },
+        )?;
+        if !shared.clicked.load(Ordering::SeqCst) {
+            return Err("the click on the video never reached GPUI".into());
+        }
+        settles(shared, "expanded by the click", check_full)?;
         held(&surface, before, 1)?;
         no_protocol_error(shared)?;
         rig.finish()?;

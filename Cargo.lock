@@ -237,6 +237,8 @@ dependencies = [
  "unic-langid",
  "url",
  "video",
+ "wayland-client",
+ "wayland-protocols-wlr",
  "zbus 5.19.0",
  "zeroize",
  "zip",

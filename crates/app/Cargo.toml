@@ -66,6 +66,10 @@ zeroize = "1"
 
 [dev-dependencies]
 video = { path = "../video", features = ["test-support"] }
+# A click through the harness compositor's virtual pointer, in the
+# mini player's end-to-end test; both already in the tree through GPUI.
+wayland-client = "0.31.15"
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 # The helper's audio-delay, read in the in-window test.
 player = { path = "../player", features = ["test-support"] }
 gpui = { version = "=0.3.0", features = ["test-support"] }
