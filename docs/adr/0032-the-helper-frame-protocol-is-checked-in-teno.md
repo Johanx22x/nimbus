@@ -126,9 +126,9 @@ for each kind.
     allow-list, so exactly what the validator accepts;
   - frame released, echoing the frame's sequence;
   - shutdown;
-  - frame presented (version 2, spike S5e): the frame's slot and
-    sequence and its fate, which is one of:
-    - presented, with the time on `CLOCK_MONOTONIC` and the refresh;
+  - frame presented (version 2, spike S5e): the frame's pool serial,
+    slot and sequence and its fate, which is one of:
+    - presented, with the time on `CLOCK_MONOTONIC`;
     - discarded;
     - not shown.
 
@@ -154,7 +154,10 @@ future version is never misread as this one:
 
 The two directions use disjoint kinds, so a message sent back the way
 it came does not parse. Both hellos keep their layout in every future
-version, so peers of different versions can always negotiate. Any
+version, and a hello parses whatever version its header says, so
+peers of different versions can always negotiate: the reader judges
+the versions in the body, and Teno ends a session whose helper picked
+another version as a protocol error. Any
 parse error ends the helper session.
 
 What a frame **cannot** express matters as much: plane indices,
@@ -252,9 +255,11 @@ keep writing to.
   pool, and a release frees the slot only when its sequence is that of
   the frame the slot holds: a late duplicate release is stale and
   frees nothing (agreed with the render crate's review, PR #62);
-- one frame-presented report per accepted frame of the current pool,
-  in sequence order per slot: a second report, an older pool's frame or
-  a frame the slot never had sends nothing (`Session::presented`);
+- one frame-presented report per frame accepted in the current pool:
+  a report goes out only for a frame the slot was handed in this pool
+  and that has had none yet. Each slot remembers its four latest
+  unreported frames (a report may come after the buffer's release);
+  an older one is forgotten (`Session::presented`);
 - more than 8 rejects within a second end the session.
 
 ### The importer's rules (for the code that uses this crate)
@@ -271,8 +276,8 @@ keep writing to.
   the session.
 - Report every frame's `wp_presentation` feedback through its
   `FramePresentation` (`player::frames`): presented (time on
-  `CLOCK_MONOTONIC`, the refresh), discarded, or dropped for a frame
-  never committed.
+  `CLOCK_MONOTONIC`), discarded, or dropped for a frame never
+  committed.
 
 ### The channel
 
@@ -336,9 +341,14 @@ keep writing to.
 
 - 2026-12-23, version 2 (spike S5e, `docs/spikes/s5e.md`):
   - FramePresented (0x0006, 48 bytes: slot, fate, sequence, time,
-    refresh, reserved). Only a presented frame may carry a time and a
-    refresh; any other fate with either set is a parse error, like an
-    unknown fate.
+    reserved, serial). Only a presented frame may carry a time; any
+    other fate with one is a parse error, like an unknown fate. The
+    serial lets the helper drop a report that crossed a pool reset
+    (sequences start again with each pool).
+  - The output's refresh is not sent: nothing in the helper uses it,
+    and the less Teno tells the helper about the output the better.
+    Display-sync modes would need it (a new version).
+  - Hellos parse at any version (above).
   - FrameReady's `pts_ns` carries mpv's target time on
     `CLOCK_MONOTONIC`; still only a hint, clamped as before.
   - Version 1 is no longer spoken (`choose_version` picks 2 or

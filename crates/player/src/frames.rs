@@ -54,8 +54,8 @@ use rustix::io::Errno;
 ///   commit of a frame and report it through the frame's
 ///   [`FramePresentation`] ([`FrameRelease::presentation`]): `presented`
 ///   with the time on `CLOCK_MONOTONIC` (the clock `wp_presentation`
-///   announces; report nothing for another clock) and the refresh,
-///   `discarded`, or nothing (drop it) for a frame never committed. The
+///   announces; report nothing for another clock), `discarded`, or
+///   nothing (drop it) for a frame never committed. The
 ///   helper's A/V sync depends on it: without reports the picture stays
 ///   late by the compositor's latency (s5e.md). Its
 ///   [`ValidatedFrame::present_at`] is when the helper wants it shown.
@@ -434,13 +434,10 @@ impl std::fmt::Debug for FramePresentation {
 
 impl FramePresentation {
     /// The compositor showed the frame at `time_ns` on
-    /// `CLOCK_MONOTONIC`, on an output refreshing every `refresh_ns`
-    /// (0 if unknown): `wp_presentation_feedback.presented`.
-    pub fn presented(mut self, time_ns: u64, refresh_ns: u32) {
-        self.send(Fate::Presented {
-            time_ns,
-            refresh_ns,
-        });
+    /// `CLOCK_MONOTONIC` (`wp_presentation_feedback.presented`). The
+    /// refresh is not asked for: the helper has no use for it yet.
+    pub fn presented(mut self, time_ns: u64) {
+        self.send(Fate::Presented { time_ns });
     }
 
     /// The compositor dropped the frame unseen

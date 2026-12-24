@@ -122,9 +122,14 @@ the importer can use it.
 - **A/V sync:** Teno reports each frame's presentation
   (FramePresented, protocol version 2). The render thread's `AvSync`
   (`crates/helper/src/pacing.rs`) takes the median of presented minus
-  `pts` over at least 60 presentations and 2 s, and when it moves by
-  more than 8 ms, hands it to the core thread as `audio-delay` (bounded
-  to −100..500 ms). S5e measured the picture 9 ms late on a 160 Hz
+  `pts` over at least 60 presentations and 2 s, and when it is more
+  than 8 ms from the delay mpv last accepted, hands it to the core
+  thread as `audio-delay` (bounded to −100..500 ms); a refused set is
+  asked for again at the next window. Redraws go out with `pts` 0 (mpv
+  gives them none), and frames that left more than 50 ms after their
+  target (a seek, a load, a stall) are not measured: they would measure
+  the helper, not the compositor. Reports of another pool are dropped
+  by their serial. S5e measured the picture 9 ms late on a 160 Hz
   output and 25 ms on a 61 Hz one without it, and about 0 ms with it.
   `audio-delay` is the helper's: a user A/V offset, if Teno ever offers
   one, must come to the helper as a term to add.
@@ -266,7 +271,7 @@ test job also builds the app and checks that its `NEEDED` entries
 - A frame-protocol version with a fence fd: the helper stops waiting.
 - The real desktop measuring a presentation latency below one
   refresh: display-sync with the swap at the presentation could then
-  be tried again (the refresh is already in FramePresented).
+  be tried again, with the refresh added to FramePresented.
 - A user A/V offset in Teno: it must be added to the helper's
   `audio-delay`, not set over IPC beside it.
 - A helper that can fail per file rather than per machine: a failure

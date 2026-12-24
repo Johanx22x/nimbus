@@ -37,12 +37,18 @@ pub fn incoming(message: ToHelper) -> Incoming {
             sequence: Some(sequence),
         },
         ToHelper::Shutdown => Incoming::Shutdown,
-        // The slot and the refresh are Teno's business; the A/V sync
-        // needs the frame and when it was shown.
-        ToHelper::FramePresented { sequence, fate, .. } => Incoming::Presented {
+        // The slot is Teno's business; the A/V sync needs the frame, its
+        // pool and when it was shown.
+        ToHelper::FramePresented {
+            serial,
+            sequence,
+            fate,
+            ..
+        } => Incoming::Presented {
+            serial,
             sequence,
             time_ns: match fate {
-                Fate::Presented { time_ns, .. } => Some(time_ns),
+                Fate::Presented { time_ns } => Some(time_ns),
                 Fate::Discarded | Fate::NotShown => None,
             },
         },
@@ -167,36 +173,39 @@ mod tests {
             (ToHelper::Shutdown, Incoming::Shutdown),
             (
                 ToHelper::FramePresented {
+                    serial: 8,
                     slot: 1,
                     sequence: 4,
-                    fate: Fate::Presented {
-                        time_ns: 5,
-                        refresh_ns: 6,
-                    },
+                    fate: Fate::Presented { time_ns: 5 },
                 },
                 Incoming::Presented {
+                    serial: 8,
                     sequence: 4,
                     time_ns: Some(5),
                 },
             ),
             (
                 ToHelper::FramePresented {
+                    serial: 8,
                     slot: 1,
                     sequence: 4,
                     fate: Fate::Discarded,
                 },
                 Incoming::Presented {
+                    serial: 8,
                     sequence: 4,
                     time_ns: None,
                 },
             ),
             (
                 ToHelper::FramePresented {
+                    serial: 8,
                     slot: 1,
                     sequence: 4,
                     fate: Fate::NotShown,
                 },
                 Incoming::Presented {
+                    serial: 8,
                     sequence: 4,
                     time_ns: None,
                 },

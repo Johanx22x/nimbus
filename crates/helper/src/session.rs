@@ -56,6 +56,8 @@ pub enum Incoming {
     /// What became of the frame `sequence` on screen: shown at `time_ns`
     /// (`CLOCK_MONOTONIC`), or `None` when it was not shown.
     Presented {
+        /// The size serial of the frame's pool.
+        serial: u32,
         /// The frame's sequence.
         sequence: u64,
         /// When it was shown.
@@ -175,6 +177,8 @@ pub struct Session {
     size: Option<(u32, u32, u32)>,
     /// The serial the pool being built answers.
     building: Option<u32>,
+    /// The serial of the pool frames come from now, once built.
+    serving: Option<u32>,
     ready: bool,
     /// Rendered, its fence not signalled yet: (slot, sequence, pts).
     in_flight: Option<(u8, u64, u64)>,
@@ -197,6 +201,7 @@ impl Session {
             formats: None,
             size: None,
             building: None,
+            serving: None,
             ready: false,
             in_flight: None,
             sent: BTreeMap::new(),
@@ -267,9 +272,17 @@ impl Session {
                 Ok(self.rebuild())
             }
             (_, Incoming::Released { slot, sequence }) => Ok(self.released(slot, sequence)),
-            (_, Incoming::Presented { sequence, time_ns }) => {
-                Ok(vec![Action::Presented { sequence, time_ns }])
-            }
+            // Only the current pool's frames: an older pool's sequences
+            // start again and would be taken for new frames.
+            (
+                _,
+                Incoming::Presented {
+                    serial,
+                    sequence,
+                    time_ns,
+                },
+            ) if self.serving == Some(serial) => Ok(vec![Action::Presented { sequence, time_ns }]),
+            (_, Incoming::Presented { .. }) => Ok(Vec::new()),
             (_, Incoming::Shutdown) => unreachable!("handled above"),
         }
     }
@@ -299,6 +312,7 @@ impl Session {
             return Vec::new();
         };
         self.building = Some(serial);
+        self.serving = None;
         self.ready = false;
         self.in_flight = None;
         self.sent.clear();
@@ -318,6 +332,7 @@ impl Session {
         match result {
             Ok(()) => {
                 self.ready = true;
+                self.serving = Some(serial);
                 vec![Action::Send(Outgoing::PoolReset { serial })]
             }
             Err(failure) => vec![Action::Send(Outgoing::Error { failure, detail: 0 })],
@@ -574,32 +589,42 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_report_goes_to_the_av_sync_and_only_after_the_hello() {
-        let report = Incoming::Presented {
-            sequence: 3,
-            time_ns: Some(9),
+    fn a_frame_report_goes_to_the_av_sync_and_only_for_the_current_pool() {
+        let report = |serial, sequence, time_ns| Incoming::Presented {
+            serial,
+            sequence,
+            time_ns,
         };
         let mut s = Session::new((1, 1), 3);
-        assert_eq!(s.receive(report.clone()), Err(Violation::NoHello));
+        assert_eq!(s.receive(report(7, 3, Some(9))), Err(Violation::NoHello));
         let mut s = running();
         assert_eq!(
-            s.receive(report).unwrap(),
+            s.receive(report(7, 3, Some(9))).unwrap(),
             [Action::Presented {
                 sequence: 3,
                 time_ns: Some(9)
             }]
         );
         assert_eq!(
-            s.receive(Incoming::Presented {
-                sequence: 4,
-                time_ns: None
-            })
-            .unwrap(),
+            s.receive(report(7, 4, None)).unwrap(),
             [Action::Presented {
                 sequence: 4,
                 time_ns: None
             }]
         );
+        // Another pool's.
+        assert_eq!(s.receive(report(6, 5, Some(9))).unwrap(), []);
+        // While the next pool is built, neither the old one's nor the
+        // new one's; then the new one's only.
+        assert!(matches!(
+            s.receive(size(8)).unwrap().as_slice(),
+            [Action::BuildPool { .. }]
+        ));
+        assert_eq!(s.receive(report(7, 5, Some(9))).unwrap(), []);
+        assert_eq!(s.receive(report(8, 1, Some(9))).unwrap(), []);
+        let _ = s.pool_built(Ok(()));
+        assert_eq!(s.receive(report(7, 1, Some(9))).unwrap(), []);
+        assert_eq!(s.receive(report(8, 1, Some(9))).unwrap().len(), 1);
     }
 
     #[test]

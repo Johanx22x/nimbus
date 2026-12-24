@@ -29,7 +29,7 @@
 //!   0x0004 FrameReleased  32   16 slot u32, 20 reserved u32, 24 sequence u64
 //!   0x0005 Shutdown       16   (header only)
 //!   0x0006 FramePresented 48   16 slot u32, 20 fate u32, 24 sequence u64,
-//!                              32 time_ns u64, 40 refresh_ns u32, 44 reserved u32
+//!                              32 time_ns u64, 40 reserved u32, 44 serial u32
 //! helper -> Teno
 //!   0x0101 Hello          24   16 version u16, 18 reserved u16, 20 pool_slots u32
 //!   0x0102 FrameReady    104   16 slot, 20 width, 24 height, 28 fourcc (u32 each),
@@ -49,7 +49,10 @@
 //! [`validate`](mod@crate::validate)'s job.
 //!
 //! **Versions.** Both hellos keep this layout in every future version,
-//! so peers of different versions can always read each other's hello.
+//! so peers of different versions can always read each other's hello:
+//! a hello parses whatever version its header says, and the peer that
+//! reads it judges the versions in its body. Any other message of
+//! another version is [`ParseError::UnsupportedVersion`].
 //! Teno says which versions it speaks; the helper answers with the one
 //! it picked ([`choose_version`]), and both use it from then on. Only
 //! version 2 exists: it added [`ToHelper::FramePresented`] and gave
@@ -210,6 +213,9 @@ pub enum ToHelper {
     /// once known. The helper uses it for A/V sync (spike S5e); a frame
     /// of an older pool is ignored there.
     FramePresented {
+        /// The size serial of the frame's pool, from its
+        /// [`ToTeno::PoolReset`].
+        serial: u32,
         /// The pool slot.
         slot: u32,
         /// The frame's [`FrameReady::sequence`].
@@ -225,9 +231,11 @@ pub enum Fate {
     /// The compositor showed it (`wp_presentation_feedback.presented`).
     Presented {
         /// When it was shown, in nanoseconds on `CLOCK_MONOTONIC`.
+        ///
+        /// The refresh period is not sent: nothing in the helper uses it
+        /// yet (display-sync modes would), and the less Teno tells it
+        /// about the output the better.
         time_ns: u64,
-        /// The output's refresh period in nanoseconds; 0 if unknown.
-        refresh_ns: u32,
     },
     /// The compositor dropped it (`discarded`): another commit replaced
     /// it before it was shown.
@@ -479,8 +487,11 @@ impl Reader<'_> {
 /// Checks the header and the size, and returns the kind and a reader at
 /// the start of the body. `size_of` gives a kind's size, `None` for a
 /// kind the direction does not have.
+/// `hello` is the direction's hello kind, whose layout every version
+/// keeps: it parses whatever its version.
 fn header(
     bytes: &[u8],
+    hello: u16,
     size_of: fn(u16) -> Option<usize>,
 ) -> Result<(u16, Reader<'_>), ParseError> {
     if bytes.len() < HEADER_LEN {
@@ -491,10 +502,10 @@ fn header(
         return Err(ParseError::BadMagic);
     }
     let version = r.u16();
-    if version != VERSION {
+    let kind = r.u16();
+    if version != VERSION && kind != hello {
         return Err(ParseError::UnsupportedVersion(version));
     }
-    let kind = r.u16();
     let expected = size_of(kind).ok_or(ParseError::UnknownKind(kind))?;
     let length = r.u32();
     if usize::try_from(length) != Ok(expected) {
@@ -556,6 +567,7 @@ impl ToHelper {
             }
             ToHelper::Shutdown => Writer::new(kind::SHUTDOWN, SHUTDOWN_LEN).finish(),
             ToHelper::FramePresented {
+                serial,
                 slot,
                 sequence,
                 fate,
@@ -564,16 +576,12 @@ impl ToHelper {
                 w.u32(*slot);
                 w.u32(fate.code());
                 w.u64(*sequence);
-                let (time_ns, refresh_ns) = match *fate {
-                    Fate::Presented {
-                        time_ns,
-                        refresh_ns,
-                    } => (time_ns, refresh_ns),
-                    Fate::Discarded | Fate::NotShown => (0, 0),
-                };
-                w.u64(time_ns);
-                w.u32(refresh_ns);
+                w.u64(match *fate {
+                    Fate::Presented { time_ns } => time_ns,
+                    Fate::Discarded | Fate::NotShown => 0,
+                });
                 w.zeros(4);
+                w.u32(*serial);
                 w.finish()
             }
         }
@@ -586,7 +594,7 @@ impl ToHelper {
     /// A [`ParseError`] for anything that is not a well-formed message
     /// of this version going to the helper.
     pub fn parse(bytes: &[u8]) -> Result<ToHelper, ParseError> {
-        let (kind, mut r) = header(bytes, |k| match k {
+        let (kind, mut r) = header(bytes, kind::HELPER_HELLO, |k| match k {
             kind::HELPER_HELLO => Some(HELLO_LEN),
             kind::SET_SIZE => Some(SET_SIZE_LEN),
             kind::FORMATS => Some(FORMATS_LEN),
@@ -647,17 +655,10 @@ impl ToHelper {
                 let code = r.u32();
                 let sequence = r.u64();
                 let fate = match code {
-                    1 => {
-                        let time_ns = r.u64();
-                        let refresh_ns = r.u32();
-                        Fate::Presented {
-                            time_ns,
-                            refresh_ns,
-                        }
-                    }
-                    // Only a presented frame has a time and a refresh.
+                    1 => Fate::Presented { time_ns: r.u64() },
+                    // Only a presented frame has a time.
                     2 | 3 => {
-                        r.zeros(12)?;
+                        r.zeros(8)?;
                         if code == 2 {
                             Fate::Discarded
                         } else {
@@ -668,6 +669,7 @@ impl ToHelper {
                 };
                 r.zeros(4)?;
                 ToHelper::FramePresented {
+                    serial: r.u32(),
                     slot,
                     sequence,
                     fate,
@@ -736,7 +738,7 @@ impl ToTeno {
     /// A [`ParseError`] for anything that is not a well-formed message
     /// of this version going to Teno.
     pub fn parse(bytes: &[u8]) -> Result<ToTeno, ParseError> {
-        let (kind, mut r) = header(bytes, |k| match k {
+        let (kind, mut r) = header(bytes, kind::TENO_HELLO, |k| match k {
             kind::TENO_HELLO => Some(HELLO_LEN),
             kind::FRAME_READY => Some(FRAME_READY_LEN),
             kind::POOL_RESET => Some(POOL_RESET_LEN),
@@ -871,19 +873,21 @@ mod tests {
             },
             ToHelper::Shutdown,
             ToHelper::FramePresented {
+                serial: 0x0a0b_0c0d,
                 slot: 2,
                 sequence: 12,
                 fate: Fate::Presented {
                     time_ns: 0x0102_0304_0506_0708,
-                    refresh_ns: 6_060_606,
                 },
             },
             ToHelper::FramePresented {
+                serial: 1,
                 slot: 1,
                 sequence: 13,
                 fate: Fate::Discarded,
             },
             ToHelper::FramePresented {
+                serial: u32::MAX,
                 slot: 0,
                 sequence: 14,
                 fate: Fate::NotShown,
@@ -1038,11 +1042,11 @@ mod tests {
     #[test]
     fn the_presented_layout_is_the_documented_one() {
         let presented = ToHelper::FramePresented {
+            serial: 0x0809,
             slot: 3,
             sequence: 0x0102,
             fate: Fate::Presented {
                 time_ns: 0x0a0b_0c0d,
-                refresh_ns: 0x0607,
             },
         }
         .encode();
@@ -1050,18 +1054,20 @@ mod tests {
             &presented[6..],
             [
                 6, 0, 48, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0,
-                0x0d, 0x0c, 0x0b, 0x0a, 0, 0, 0, 0, 7, 6, 0, 0, 0, 0, 0, 0
+                0x0d, 0x0c, 0x0b, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0, 9, 8, 0, 0
             ]
         );
         for (fate, code) in [(Fate::Discarded, 2), (Fate::NotShown, 3)] {
             let b = ToHelper::FramePresented {
+                serial: 0x0809,
                 slot: 3,
                 sequence: 0x0102,
                 fate,
             }
             .encode();
             assert_eq!(&b[16..24], [3, 0, 0, 0, code, 0, 0, 0]);
-            assert!(b[32..].iter().all(|&x| x == 0));
+            assert!(b[32..44].iter().all(|&x| x == 0));
+            assert_eq!(&b[44..], [9, 8, 0, 0]);
         }
     }
 
@@ -1126,6 +1132,36 @@ mod tests {
             ToHelper::parse(&b),
             Err(ParseError::UnsupportedVersion(0x0102))
         );
+    }
+
+    #[test]
+    fn a_hello_of_any_version_parses() {
+        // Peers of other versions read each other's hello, and judge
+        // the versions in its body.
+        for v in [0u16, 1, 3, u16::MAX] {
+            let hello = ToTeno::Hello {
+                version: 1,
+                pool_slots: 2,
+            };
+            let mut b = hello.encode();
+            b[4..6].copy_from_slice(&v.to_le_bytes());
+            assert_eq!(ToTeno::parse(&b), Ok(hello), "{v}");
+            let hello = ToHelper::Hello {
+                min_version: 1,
+                max_version: 3,
+            };
+            let mut b = hello.encode();
+            b[4..6].copy_from_slice(&v.to_le_bytes());
+            assert_eq!(ToHelper::parse(&b), Ok(hello), "{v}");
+        }
+        // Only its own direction's hello.
+        let mut b = ToTeno::Hello {
+            version: 1,
+            pool_slots: 2,
+        }
+        .encode();
+        b[4] = 1;
+        assert_eq!(ToHelper::parse(&b), Err(ParseError::UnsupportedVersion(1)));
     }
 
     #[test]
@@ -1248,34 +1284,34 @@ mod tests {
             ),
             (
                 ToHelper::FramePresented {
+                    serial: 0,
                     slot: 0,
                     sequence: 0,
-                    fate: Fate::Presented {
-                        time_ns: 0,
-                        refresh_ns: 0,
-                    },
+                    fate: Fate::Presented { time_ns: 0 },
                 }
                 .encode(),
-                (44..48).collect(),
+                (40..44).collect(),
             ),
-            // Only a presented frame has a time and a refresh.
+            // Only a presented frame has a time.
             (
                 ToHelper::FramePresented {
+                    serial: 0,
                     slot: 0,
                     sequence: 0,
                     fate: Fate::Discarded,
                 }
                 .encode(),
-                (32..48).collect(),
+                (32..44).collect(),
             ),
             (
                 ToHelper::FramePresented {
+                    serial: 0,
                     slot: 0,
                     sequence: 0,
                     fate: Fate::NotShown,
                 }
                 .encode(),
-                (32..48).collect(),
+                (32..44).collect(),
             ),
             (ToTeno::PoolReset { serial: 0 }.encode(), (20..24).collect()),
             (
@@ -1346,6 +1382,7 @@ mod tests {
     fn unknown_fate() {
         for code in [0u32, 4, u32::MAX] {
             let mut b = ToHelper::FramePresented {
+                serial: 1,
                 slot: 0,
                 sequence: 1,
                 fate: Fate::NotShown,

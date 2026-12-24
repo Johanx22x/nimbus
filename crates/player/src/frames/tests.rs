@@ -389,10 +389,7 @@ fn the_thread_speaks_the_protocol_over_a_socket_and_hands_back_what_it_drops() {
 fn a_frames_fate_is_reported_once_and_only_in_its_pool() {
     let mut d = running();
     let _ = d.receive(ToTeno::FrameReady(frame(0, 1, 64)), dmabuf(0), now());
-    let shown = Fate::Presented {
-        time_ns: 7,
-        refresh_ns: 8,
-    };
+    let shown = Fate::Presented { time_ns: 7 };
     let f = Released {
         serial: 1,
         slot: 0,
@@ -401,21 +398,45 @@ fn a_frames_fate_is_reported_once_and_only_in_its_pool() {
     assert!(matches!(
         d.presented::<()>(f, shown).as_slice(),
         [Step::Send(ToHelper::FramePresented {
+            serial: 1,
             slot: 0,
             sequence: 1,
-            fate: Fate::Presented { time_ns: 7, .. }
+            fate: Fate::Presented { time_ns: 7 }
         })]
     ));
     // Once.
     assert!(d.presented::<()>(f, Fate::NotShown).is_empty());
-    // Not for an older pool's frame, nor for one never accepted.
-    assert!(
-        d.presented::<()>(Released { serial: 0, ..f }, shown)
-            .is_empty()
-    );
+    // Not for one never accepted.
     assert!(
         d.presented::<()>(Released { sequence: 2, ..f }, shown)
             .is_empty()
+    );
+    // A frame accepted before a pool reset gets none after it.
+    let _ = d.receive(ToTeno::FrameReady(frame(1, 2, 64)), dmabuf(1), now());
+    let old = Released {
+        serial: 1,
+        slot: 1,
+        sequence: 2,
+    };
+    let next = d.session.as_mut().unwrap().set_size(SIZE);
+    assert!(matches!(next, Some(ToHelper::SetSize { serial: 2, .. })));
+    assert!(matches!(
+        d.receive::<()>(ToTeno::PoolReset { serial: 2 }, vec![], now())
+            .as_slice(),
+        [Step::Reset]
+    ));
+    assert!(d.presented::<()>(old, shown).is_empty());
+    assert!(
+        d.presented::<()>(Released { serial: 2, ..old }, shown)
+            .is_empty()
+    );
+    // Not even when the new pool's frame in that slot has its sequence.
+    let _ = d.receive(ToTeno::FrameReady(frame(1, 2, 64)), dmabuf(1), now());
+    assert!(d.presented::<()>(old, shown).is_empty());
+    assert_eq!(
+        d.presented::<()>(Released { serial: 2, ..old }, shown)
+            .len(),
+        1
     );
 }
 
@@ -450,11 +471,8 @@ fn a_frame_not_reported_counts_as_not_shown_and_a_report_goes_once() {
     let report = r.presentation().expect("the first time");
     assert!(r.presentation().is_none(), "once");
     drop(r);
-    report.presented(5, 6);
-    let shown = Fate::Presented {
-        time_ns: 5,
-        refresh_ns: 6,
-    };
+    report.presented(5);
+    let shown = Fate::Presented { time_ns: 5 };
     assert_eq!(
         events.try_iter().collect::<Vec<_>>(),
         [
@@ -624,16 +642,14 @@ fn an_accepted_frame_reaches_the_sink_and_its_release_reaches_the_helper() {
         assert_eq!((slot, sequence), (3, 9));
         // Shown: the report reaches the helper.
         let mut release = release;
-        release.presentation().unwrap().presented(1_000, 6_060_606);
+        release.presentation().unwrap().presented(1_000);
         assert_eq!(
             helper.recv().unwrap(),
             ToHelper::FramePresented {
+                serial: 1,
                 slot: 3,
                 sequence: 9,
-                fate: Fate::Presented {
-                    time_ns: 1_000,
-                    refresh_ns: 6_060_606
-                }
+                fate: Fate::Presented { time_ns: 1_000 }
             }
         );
         // Held: nothing goes back until the sink lets go.
