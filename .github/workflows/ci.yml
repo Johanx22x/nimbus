@@ -151,7 +151,7 @@ jobs:
       # that make symbolic links need an administrator, which the runner
       # is.
       - name: The file-system tests
-        run: cargo nextest run --locked -p winsys -p platform -p torrent -p reader
+        run: cargo nextest run --locked --no-fail-fast -p winsys -p platform -p torrent -p reader
       - name: The whole workspace
         continue-on-error: true
         run: cargo check --workspace --all-targets --locked
