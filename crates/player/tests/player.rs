@@ -772,3 +772,34 @@ fn an_open_right_after_quit_is_not_ended_by_the_old_process() {
     assert!(s.running && s.loaded && s.load == Some(next), "{s:?}");
     rig.player.shutdown();
 }
+
+/// The play button follows mpv's `pause`: the end of a file pauses mpv
+/// (`keep-open`), and the next episode, or one opened while paused,
+/// plays, with the snapshot saying so.
+#[test]
+fn the_next_file_plays_and_says_so_after_the_end_or_a_pause() {
+    let (Some(clips), Some(rig)) = (clips(), rig()) else {
+        return;
+    };
+    let first = rig.player.open(mkv(&clips)).unwrap();
+    rig.wait("file-loaded", |e| {
+        *e == PlayerEvent::FileLoaded { load: first }
+    });
+    rig.player.control(seek(19.5)).unwrap();
+    rig.wait("the end", |e| *e == PlayerEvent::EndReached { load: first });
+    let s = rig.state("paused at the end", |s| s.eof && s.paused);
+    assert_eq!(s.load, Some(first));
+    for round in ["after the end", "after a pause"] {
+        let next = rig.player.open(mkv(&clips)).unwrap();
+        rig.wait("file-loaded", |e| {
+            *e == PlayerEvent::FileLoaded { load: next }
+        });
+        let s = rig.state(round, |s| {
+            s.load == Some(next) && s.position.is_some_and(|p| p.as_secs() >= 1.5)
+        });
+        assert!(!s.paused, "{round}: {s:?}");
+        rig.player.control(Control::Pause).unwrap();
+        rig.state("paused", |s| s.load == Some(next) && s.paused);
+    }
+    rig.player.shutdown();
+}

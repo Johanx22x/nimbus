@@ -569,13 +569,21 @@ impl Default for Snapshot {
 }
 
 impl Snapshot {
-    /// Clears what belongs to one load, keeping the process state and
-    /// the volume, mute and speed.
+    /// Clears what belongs to one load, keeping the process state, the
+    /// volume, mute and speed, and pause.
+    ///
+    /// `pause` is mpv's, not the file's: `keep-open` sets it at the end
+    /// of a file, and it stays set through the next `loadfile`. mpv
+    /// reports a property only when it changes, so a snapshot that
+    /// cleared it here would show a paused mpv as playing until the
+    /// user pressed the button. The worker unpauses mpv for each new
+    /// load instead, and the change comes back as any other.
     pub(crate) fn new_load(&mut self, load: Option<LoadId>) {
         *self = Self {
             load,
             running: self.running,
             idle: self.idle,
+            paused: self.paused,
             speed: self.speed,
             volume: self.volume,
             muted: self.muted,
