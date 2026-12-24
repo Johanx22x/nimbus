@@ -115,6 +115,23 @@ fn trending_meta(card: &MediaCard, cx: &App) -> SharedString {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenTrending;
 
+/// Asks to open the Library on a media tab's list in progress (watching
+/// or reading): "Show all" of "Anime in progress" or "Manga in progress".
+/// The app picks that tab and list, then shows the Library.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenInProgress(pub MediaKind);
+
+/// Where a section heading's link goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HeaderLink {
+    /// A page as it was left.
+    Page(Route),
+    /// Discover's trending list.
+    Trending,
+    /// The Library's list in progress of a media tab.
+    InProgress(MediaKind),
+}
+
 /// The Spotlight's state: which slide shows, how long it has shown, and
 /// the timers that move it on.
 struct Carousel {
@@ -192,6 +209,7 @@ fn today() -> Option<Date> {
 
 impl EventEmitter<Navigate> for HomeView {}
 impl EventEmitter<OpenTrending> for HomeView {}
+impl EventEmitter<OpenInProgress> for HomeView {}
 
 fn motion(cx: &App) -> bool {
     !cx.reduce_motion()
@@ -835,7 +853,7 @@ impl HomeView {
     /// prototype's `.sh`.
     fn section_header(
         title: SharedString,
-        link: Option<(&'static str, SharedString, Route)>,
+        link: Option<(&'static str, SharedString, HeaderLink)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx).clone();
@@ -846,7 +864,7 @@ impl HomeView {
             .items_baseline()
             .gap(theme.spacing.md)
             .child(super::section_title(title, cx))
-            .when_some(link, |d, (id, label, route)| {
+            .when_some(link, |d, (id, label, target)| {
                 d.child(
                     super::focusable(
                         div()
@@ -858,13 +876,14 @@ impl HomeView {
                             .text_color(c.accent)
                             .hover(move |s| s.text_color(c.accent_hover))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                if route == Route::Discover {
-                                    // The root shows Discover's trending
-                                    // list, nothing narrowing it.
-                                    Self::open_trending(cx);
-                                } else {
-                                    cx.emit(Navigate(route));
+                            .on_click(cx.listener(move |_, _, _, cx| match target {
+                                HeaderLink::Page(route) => cx.emit(Navigate(route)),
+                                // The root shows Discover's trending list,
+                                // nothing narrowing it.
+                                HeaderLink::Trending => Self::open_trending(cx),
+                                HeaderLink::InProgress(tab) => {
+                                    cx.emit(OpenInProgress(tab));
+                                    cx.emit(Navigate(Route::Library));
                                 }
                             })),
                         &theme,
@@ -1415,7 +1434,11 @@ impl HomeView {
             .gap(px(14.0))
             .child(Self::section_header(
                 cx.t("home-week"),
-                Some(("home-week-open", cx.t("home-week-open"), Route::Schedule)),
+                Some((
+                    "home-week-open",
+                    cx.t("home-week-open"),
+                    HeaderLink::Page(Route::Schedule),
+                )),
                 cx,
             ))
             .child(body)
@@ -1470,7 +1493,11 @@ impl HomeView {
                 .gap(px(14.0))
                 .child(Self::section_header(
                     cx.t("home-recent"),
-                    Some(("home-recent-open", cx.t("home-recent-open"), Route::Library)),
+                    Some((
+                        "home-recent-open",
+                        cx.t("home-recent-open"),
+                        HeaderLink::Page(Route::Library),
+                    )),
                     cx,
                 ))
                 .child(smooth_scroll(
@@ -1526,7 +1553,7 @@ impl HomeView {
                     Some((
                         "home-trending-open",
                         cx.t("home-trending-open"),
-                        Route::Discover,
+                        HeaderLink::Trending,
                     )),
                     cx,
                 ))
@@ -2885,6 +2912,46 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.0, [Route::Discover]);
         assert_eq!(seen.1, 1);
+    }
+
+    /// "Show all" of each grid in progress asks for its own tab's list,
+    /// then the Library: manga's never opens anime's.
+    #[gpui::test]
+    fn show_all_in_progress_asks_for_its_own_tab(cx: &mut TestAppContext) {
+        let wall = SystemTime::now();
+        let entries = vec![
+            entry(RKind::Anime, 1, ListStatus::Current, 3),
+            entry(RKind::Manga, 4, ListStatus::Current, 12),
+        ];
+        let (view, cx) = arranged(entries, Vec::new(), wall, 1600.0, cx);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (a, b) = (seen.clone(), seen.clone());
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, OpenInProgress(tab), _| {
+                a.lock().unwrap().push(format!("{tab:?}"));
+            })
+            .detach();
+            cx.subscribe(&view, move |_, Navigate(route), _| {
+                b.lock().unwrap().push(format!("{route:?}"));
+            })
+            .detach();
+        });
+        for (link, tab) in [
+            ("home-manga-progress-all", MediaKind::Manga),
+            ("home-anime-progress-all", MediaKind::Anime),
+        ] {
+            let at = cx
+                .debug_bounds(link)
+                .unwrap_or_else(|| panic!("{link} is drawn"));
+            cx.simulate_click(at.center(), Modifiers::none());
+            let mut seen = seen.lock().unwrap();
+            assert_eq!(
+                *seen,
+                [format!("{tab:?}"), format!("{:?}", Route::Library)],
+                "{link}"
+            );
+            seen.clear();
+        }
     }
 
     /// Signs `services` in as account 7 and gives them the lists of

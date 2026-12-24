@@ -35,7 +35,7 @@ use super::{
     find_volumes::{FindEvent, FindVolumes, OpenFindVolumes},
     first_run::{Finished, FirstRunView},
     folders::FoldersView,
-    home::{HomeView, OpenTrending},
+    home::{HomeView, OpenInProgress, OpenTrending},
     library::LibraryView,
     lists::{DialogEvent, ListDialog, OpenListDialog},
     login::LoginView,
@@ -914,6 +914,16 @@ impl AppRoot {
         // screen sends next shows it.
         cx.subscribe(&home, |this, _, _: &OpenTrending, cx| {
             this.discover.update(cx, DiscoverView::show_trending);
+        })
+        .detach();
+        // "Show all" of Home's "Anime in progress" and "Manga in progress":
+        // the Library on that tab's list being watched or read. The
+        // Navigate the screen sends next shows it.
+        cx.subscribe(&home, |this, _, OpenInProgress(tab), cx| {
+            let tab = *tab;
+            this.library.update(cx, |library, cx| {
+                library.select_list(tab, ListSel::Status(tracker::ListStatus::Current), cx);
+            });
         })
         .detach();
         Self::follow_navigation(&library, cx);
@@ -4540,6 +4550,41 @@ mod tests {
             assert_eq!(d.filters(), Filters::default(), "nothing narrows it");
             assert_eq!(d.filters().sort, DiscoverSort::Trending);
         });
+    }
+
+    #[gpui::test]
+    fn show_all_in_progress_opens_the_library_on_that_tabs_list(cx: &mut TestAppContext) {
+        use crate::{nav::MediaKind, ui::home::OpenInProgress};
+        init(cx);
+        let services = cx.new(|_| Services::detached());
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
+        cx.run_until_parked();
+        let watching = ListSel::Status(tracker::ListStatus::Current);
+        for tab in [MediaKind::Manga, MediaKind::Anime, MediaKind::Manga] {
+            // Left on another list of the other tab first.
+            root.update(cx, |r, cx| {
+                let other = match tab {
+                    MediaKind::Anime => MediaKind::Manga,
+                    MediaKind::Manga => MediaKind::Anime,
+                };
+                r.library.update(cx, |l, cx| {
+                    l.select_list(other, ListSel::Status(tracker::ListStatus::Planning), cx);
+                });
+                r.home.update(cx, |_, cx| {
+                    cx.emit(OpenInProgress(tab));
+                    cx.emit(Navigate(Route::Library));
+                });
+            });
+            cx.run_until_parked();
+            root.read_with(cx, |r, cx| {
+                assert_eq!(r.history().current(), Route::Library);
+                let l = r.library.read(cx);
+                assert_eq!(l.tab(), tab);
+                assert_eq!(l.list(), watching, "{tab:?}");
+            });
+        }
     }
 
     #[gpui::test]
