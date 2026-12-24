@@ -19,6 +19,7 @@ use crate::{
     },
     i18n::Translate,
     images::{DEFAULT_BUDGET, ImageCache, Lanes},
+    logfile::{self, LogSink},
     prefs::{self, Prefs},
     services::{
         self, Services,
@@ -164,12 +165,13 @@ fn no_wire_trace() -> tracing_subscriber::filter::FilterFn<impl Fn(&tracing::Met
     tracing_subscriber::filter::filter_fn(|meta| !is_wire_trace(meta) && !is_engine_target(meta))
 }
 
-/// Logs to stderr, as `RUST_LOG` says (warnings, and the app's own
-/// information, by default), never the HTTP wire traces nor anything
-/// the download engine logs. The player helper's own lines
+/// Logs to stderr and to `file`, as `RUST_LOG` says (warnings, and the
+/// app's own information, by default), never the HTTP wire traces nor
+/// anything the download engine logs. The player helper's own lines
 /// (`player::helper`) show by default too: there are none unless
-/// `NIMBUS_DEBUG_AVSYNC=1` asks for its A/V sync readout.
-fn init_logging() {
+/// `NIMBUS_DEBUG_AVSYNC=1` asks for its A/V sync readout. The file side
+/// writes nothing until [`start_log_file`] attaches a file.
+fn init_logging(file: LogSink) {
     use tracing_subscriber::util::SubscriberInitExt as _;
     subscriber(
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -177,35 +179,65 @@ fn init_logging() {
         }),
         std::io::stderr,
         std::io::IsTerminal::is_terminal(&std::io::stderr()),
+        move || file.clone(),
     )
     .init();
 }
 
+/// Starts this run's log file (`crate::logfile`). Only the primary
+/// instance calls it: a launch that hands its request over must not
+/// shift the running one's file away.
+fn start_log_file(sink: &LogSink) {
+    let Some(dir) = logfile::default_dir() else {
+        return;
+    };
+    match logfile::open(&dir, logfile::KEEP) {
+        Ok(file) => {
+            let _ = sink.attach(file, logfile::MAX_BYTES);
+            tracing::info!("{}", crate::cli::version_line());
+        }
+        Err(err) => tracing::warn!("no log file in {}: {err}", dir.display()),
+    }
+}
+
 /// The app's log subscriber: `filter` as `RUST_LOG` says, then
-/// [`no_wire_trace`] whatever it says. The tests build theirs here too.
-fn subscriber<W>(
+/// [`no_wire_trace`] whatever it says, written to `writer` (in colour
+/// when `ansi`) and to `file` (never in colour). The tests build theirs
+/// here too.
+fn subscriber<W, F>(
     filter: tracing_subscriber::EnvFilter,
     writer: W,
     ansi: bool,
+    file: F,
 ) -> impl tracing::Subscriber + Send + Sync + 'static
 where
     W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+    F: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
 {
-    use tracing_subscriber::layer::SubscriberExt as _;
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(writer)
-        .with_ansi(ansi)
-        .finish()
+    use tracing_subscriber::{fmt, layer::SubscriberExt as _};
+    tracing_subscriber::registry()
+        .with(filter)
         .with(no_wire_trace())
+        .with(fmt::layer().with_writer(writer).with_ansi(ansi))
+        .with(fmt::layer().with_writer(file).with_ansi(false))
 }
 
 /// Runs the app. Returns when the last window closes, or at once when
 /// another instance took over.
 pub fn run() -> ExitCode {
-    init_logging();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(text) = crate::cli::answer(&args) {
+        print!("{text}");
+        return ExitCode::SUCCESS;
+    }
+    let log_file = LogSink::default();
+    init_logging(log_file.clone());
+    start(args, &log_file)
+}
 
-    let request = parse_args(std::env::args().skip(1));
+/// [`run`] past the flags that print and exit, with the log set up.
+fn start(args: Vec<String>, log_file: &LogSink) -> ExitCode {
+    let request = parse_args(args);
     // Before any thread starts: creating the platform takes the activation
     // token out of the environment (`remove_var`, sound only while this is
     // the sole thread). The zbus and socket threads come after it.
@@ -225,6 +257,7 @@ pub fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    start_log_file(log_file);
     tracing::info!(
         bus_name = primary.owns_bus_name(),
         socket = primary.serves_socket(),
@@ -844,15 +877,57 @@ mod tests {
                 Ok(())
             }
         }
-        let sink = Sink::default();
-        let writer = sink.clone();
+        let (stderr, file) = (Sink::default(), Sink::default());
+        let (to_stderr, to_file) = (stderr.clone(), file.clone());
         let subscriber = subscriber(
             tracing_subscriber::EnvFilter::new("trace,librqbit=trace,reqwest=trace,ureq=trace"),
-            move || writer.clone(),
-            false,
+            move || to_stderr.clone(),
+            true,
+            move || to_file.clone(),
         );
         tracing::subscriber::with_default(subscriber, f);
-        String::from_utf8(sink.0.lock().unwrap().clone()).unwrap()
+        let text = |sink: &Sink| String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        let (stderr, file) = (text(&stderr), text(&file));
+        assert!(
+            !file.contains('\x1b'),
+            "the file is never in colour: {file:?}"
+        );
+        // Each side reads the clock itself: compare the lines without it.
+        let untimed = |text: &str| -> Vec<String> {
+            text.lines()
+                .map(|l| l.split_once(' ').map_or(l, |(_, rest)| rest).to_owned())
+                .collect()
+        };
+        assert_eq!(
+            untimed(&strip_ansi(&stderr)),
+            untimed(&file),
+            "the file gets the lines stderr gets"
+        );
+        file
+    }
+
+    /// `text` without its ANSI escape sequences (`ESC [ ... letter`).
+    fn strip_ansi(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_log_file_gets_the_app_lines_in_plain_text() {
+        let log = capture(|| tracing::info!(target: "app::x", "FICTIONAL-line"));
+        assert!(log.contains("FICTIONAL-line"), "{log}");
     }
 
     #[test]

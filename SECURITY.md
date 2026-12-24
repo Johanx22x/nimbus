@@ -16,12 +16,32 @@ public.
 
 ## Supported versions
 
-Nimbus is pre-alpha. Only the latest `master` is supported.
+Nimbus is in beta. Only the latest beta release is supported, and fixes
+go into the next one; there are no backports to older betas.
+
+| Version | Supported |
+|---|---|
+| Latest `0.1.0-beta.N` | Yes |
+| Older betas | No |
+| `master` | Yes, for reports against the code |
 
 ## Scope
 
 Nimbus handles untrusted input: torrent metadata and peers, feed documents,
-archives, images and subtitles. It also runs a local stream server and
-stores a tracker token. Issues in any of these are in scope. The controls
+archives, images, PDF files, video files and subtitles. It also runs a
+local stream server, runs mpv and the player helper in a sandbox, and
+stores a tracker token and feed API keys. In scope:
+
+- anything that lets that input read, write or run something it should
+  not, or crash or hang the app;
+- a way out of the player's sandbox, or past its limits;
+- the stream server answering anything but the player on this machine;
+- a token or key leaking into a file, a log or the network;
+- the release artifacts not matching the published checksums or
+  attestations.
+
+Out of scope: bugs in mpv, libmpv, the kernel or other system components
+themselves (report those upstream), and the content of feeds or torrents
+a user adds. The controls
 the project applies are listed under "Security baseline" in
 [docs/process.md](docs/process.md).
