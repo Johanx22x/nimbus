@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use domain::magnet::Magnet;
 use torrent::metainfo::MetainfoError;
+#[cfg(unix)]
 use torrent::names::NameError;
 use torrent::{
     AddRequest, Engine, EngineError, InspectOptions, NetworkSettings, RateLimits, Ratio, RootKind,
@@ -341,7 +342,9 @@ fn slow_a_volume_after_an_empty_file_counts_in_full() {
 
 /// Metadata fetched for a magnet link goes through our validator, not
 /// only librqbit's: a raw librqbit seeder offers a torrent with a newline
-/// in a file name, which librqbit accepts (spike S3, finding 8).
+/// in a file name, which librqbit accepts (spike S3, finding 8). Not on
+/// Windows, where the seeder cannot make a file of that name.
+#[cfg(unix)]
 #[test]
 fn slow_fetched_metadata_is_validated() {
     let temp = tempfile::tempdir().expect("temp");

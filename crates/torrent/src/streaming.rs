@@ -665,29 +665,31 @@ fn read_exact_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> io::Result<()
     file.read_exact_at(buf, at)
 }
 
-/// Not yet on Windows (`FileExt::seek_read`): nothing streams there.
+/// Fills `buf` from `file` at byte `at`: `seek_read` until it is full,
+/// as `read_exact_at` does on Unix. It moves the file's cursor, which
+/// nothing else uses: each read opens the file anew.
 #[cfg(not(unix))]
-fn read_exact_at(_file: &std::fs::File, _buf: &mut [u8], _at: u64) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
+fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut at: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt as _;
+    while !buf.is_empty() {
+        match file.seek_read(buf, at) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                at += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
-/// Opens a file for reading, refusing a symbolic link in its place.
-#[cfg(unix)]
+/// Opens a file for reading, refusing a symbolic link in its place
+/// (`O_NOFOLLOW`; on Windows a link or a junction,
+/// [`platform::fs::open_no_follow`]).
 fn open_no_follow(path: &Path) -> io::Result<std::fs::File> {
-    use rustix::fs::{Mode, OFlags};
-    let fd = rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    Ok(std::fs::File::from(fd))
-}
-
-/// Not yet on Windows, where std cannot refuse a link in the file's
-/// place: nothing streams there.
-#[cfg(not(unix))]
-fn open_no_follow(_path: &Path) -> io::Result<std::fs::File> {
-    Err(io::ErrorKind::Unsupported.into())
+    platform::fs::open_no_follow(path)
 }
 
 /// A wait for the engine to hold a piece.
@@ -1166,7 +1168,6 @@ mod tests {
         assert_eq!(n("no extension"), "stream");
     }
 
-    #[cfg(unix)]
     #[test]
     fn disk_bytes_span_files_and_padding() {
         let temp = tempfile::tempdir().unwrap();
@@ -1219,10 +1220,18 @@ mod tests {
         // A link in a file's place is not followed.
         std::fs::remove_file(temp.path().join("a.bin")).unwrap();
         std::fs::write(temp.path().join("elsewhere"), b"abcde").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(temp.path().join("elsewhere"), temp.path().join("a.bin"))
             .unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(
+            temp.path().join("elsewhere"),
+            temp.path().join("a.bin"),
+        )
+        .unwrap();
         let mut buf = [0u8; 2];
-        assert!(bytes.read_at(0, &mut buf).is_err());
+        let refused = bytes.read_at(0, &mut buf).unwrap_err();
+        assert!(platform::fs::is_link_refused(&refused), "{refused:?}");
     }
 
     struct Memory(Vec<u8>);

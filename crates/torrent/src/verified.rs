@@ -59,7 +59,14 @@
 //! to the raw device, the disk's own corruption, or a write within the
 //! same clock tick as the stamp (a few milliseconds; kernels with
 //! multigrain timestamps, Linux 6.13 on, give a change right after a
-//! stat a finer time). The digest is no
+//! stat a finer time). On Windows the stamp is the volume serial
+//! number, the file index, the size and the last write and change
+//! times, and that is weaker: any process that may write a file's
+//! attributes can set its change time back
+//! (`SetFileInformationByHandle` with `FILE_BASIC_INFO`), so a write
+//! followed by restoring both times goes unseen by the record. What
+//! follows still holds there: a record decides nothing the player gets,
+//! and librqbit's sample check still reads the files. The digest is no
 //! signature: someone who can write the root (ours, 0700, S3 finding 15)
 //! can forge a record, as they could the saved metainfo. A record
 //! therefore never decides what the player gets: the stream server hashes
@@ -113,13 +120,64 @@ impl Stamp {
         })
     }
 
-    /// No stamp on Windows yet (the volume and file index would do):
-    /// with none, no record matches, and every piece is checked again
-    /// at each start, as before records existed.
+    /// The file at `path`, if it is a regular file, not a link. On
+    /// Windows: the volume's serial number for the device, the file index
+    /// for the inode, and the last write and change times (`ChangeTime`,
+    /// the counterpart of `ctime`), each split into seconds and
+    /// nanoseconds of their 100 ns ticks since 1601.
     #[cfg(not(unix))]
-    fn of(_path: &Path) -> Option<Self> {
-        None
+    fn of(path: &Path) -> Option<Self> {
+        let file = open_attributes(path)?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return None;
+        }
+        let id = platform::fs::identity(&file).ok()?;
+        let split = |ticks: i64| {
+            (
+                ticks.div_euclid(10_000_000),
+                ticks.rem_euclid(10_000_000) * 100,
+            )
+        };
+        Some(Self {
+            len: id.len,
+            dev: id.volume,
+            ino: id.index,
+            mtime: split(id.last_write),
+            ctime: split(id.change),
+        })
     }
+}
+
+/// Flushes the file at `path` to disk.
+#[cfg(unix)]
+fn sync_file(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+/// Flushes the file at `path` to disk. `FlushFileBuffers` needs a
+/// handle open for writing on Windows; opening one changes nothing in
+/// the file, its times included.
+#[cfg(not(unix))]
+fn sync_file(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()
+}
+
+/// Opens `path` for its attributes only, the link itself if it is one,
+/// never in the way of the engine's own handles.
+#[cfg(not(unix))]
+fn open_attributes(path: &Path) -> Option<File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()
 }
 
 /// The torrent's files that the set bits of `bits` touch, in order, with
@@ -199,7 +257,7 @@ pub(crate) fn record(
             return None;
         }
         // What is synced cannot be lost to a power cut after the stamp.
-        File::open(&path).and_then(|f| f.sync_all()).ok()?;
+        sync_file(&path).ok()?;
         let s = Stamp::of(&path)?;
         let _ = writeln!(
             text,
@@ -345,12 +403,10 @@ impl librqbit::VerifiedBitfields for Records {
     }
 }
 
-// The tests rewrite files in place and compare stamps: Unix only.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::FileExt as _;
 
     const PIECE: usize = 16 * 1024;
 
@@ -544,7 +600,13 @@ mod tests {
             .write(true)
             .open(&file)
             .expect("open");
-        f.write_all_at(&[9], 100).expect("write");
+        #[cfg(unix)]
+        std::os::unix::fs::FileExt::write_all_at(&f, &[9], 100).expect("write");
+        #[cfg(windows)]
+        assert_eq!(
+            std::os::windows::fs::FileExt::seek_write(&f, &[9], 100).expect("write"),
+            1
+        );
         f.set_modified(before.modified().expect("mtime"))
             .expect("touch back");
         drop(f);
@@ -574,7 +636,11 @@ mod tests {
                 2 => fs::remove_file(&file).expect("rm"),
                 _ => {
                     fs::remove_file(&file).expect("rm");
+                    #[cfg(unix)]
                     std::os::unix::fs::symlink(s.folder.join("Example 01.mkv"), &file)
+                        .expect("link");
+                    #[cfg(windows)]
+                    std::os::windows::fs::symlink_file(s.folder.join("Example 01.mkv"), &file)
                         .expect("link");
                 }
             }

@@ -5556,6 +5556,7 @@ version = "0.0.0"
 dependencies = [
  "rustix",
  "tempfile",
+ "winsys",
 ]
 
 [[package]]
@@ -6214,6 +6215,7 @@ dependencies = [
  "image",
  "libc",
  "memchr",
+ "platform",
  "proptest",
  "quick-xml 0.42.0",
  "rbook",
@@ -9115,6 +9117,7 @@ dependencies = [
 name = "winsys"
 version = "0.0.0"
 dependencies = [
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 

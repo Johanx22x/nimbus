@@ -141,16 +141,18 @@ jobs:
       - name: The crates ported so far
         run: >-
           cargo check --all-targets --locked
-          -p platform -p domain -p parser -p pixels -p sources -p reader
-          -p storage -p fetch -p torrent -p tracker -p frame -p render
-          -p winsys -p player
+          -p platform -p winsys -p domain -p parser -p pixels -p sources
+          -p reader -p storage -p fetch -p torrent -p tracker -p frame
+          -p render -p player
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest
-      # The Win32 wrappers and the Windows process layer (job object,
-      # private pipe, binary and run-folder checks) run only here.
-      - name: The player's tests
-        run: cargo nextest run --locked -p winsys -p player
+      # The Win32 wrappers, the file-system port (ADR 0041) and the Windows
+      # process layer (job object, private pipe, binary and run-folder
+      # checks), tested where they run. The tests that make symbolic links
+      # need an administrator, which the runner is.
+      - name: The Windows tests
+        run: cargo nextest run --locked --no-fail-fast -p winsys -p platform -p torrent -p reader -p player
       - name: The whole workspace
         continue-on-error: true
         run: cargo check --workspace --all-targets --locked
