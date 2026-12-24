@@ -28,6 +28,9 @@
 #   --capture       take a PNG of the target's outputs after the test
 #                   (grim, wlr-screencopy), into DIR/frame.png
 #   --udmabuf       also expose /dev/udmabuf in the sandbox
+#   --scale F       niri's output scale, e.g. 1.25 (default: niri's own)
+#   --backdrop HEX  niri's backdrop colour, e.g. ff00ff, so that a test
+#                   can tell it from its own pixels (default: niri's own)
 #   --poison-guard  test only: record the instance's own labwc socket as
 #                   one of the owner's, so the socket guard must refuse
 #
@@ -55,6 +58,8 @@ target=niri
 capture=0
 udmabuf=0
 poison=0
+scale=""
+backdrop=""
 while (($#)); do
     case "$1" in
     --out) out="$2"; shift 2 ;;
@@ -63,6 +68,8 @@ while (($#)); do
     --target) target="$2"; shift 2 ;;
     --capture) capture=1; shift ;;
     --udmabuf) udmabuf=1; shift ;;
+    --scale) scale="$2"; shift 2 ;;
+    --backdrop) backdrop="$2"; shift 2 ;;
     --poison-guard) poison=1; shift ;;
     --) shift; break ;;
     -*) die "unknown option $1" ;;
@@ -71,6 +78,8 @@ while (($#)); do
 done
 (($#)) || die "usage: run.sh [options] [--] <test-binary> [args...]"
 case "$target" in niri | labwc) ;; *) die "--target must be niri or labwc" ;; esac
+[[ -z $scale || $scale =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--scale must be a number, like 1.25"
+[[ -z $backdrop || $backdrop =~ ^[0-9a-fA-F]{6}$ ]] || die "--backdrop must be six hex digits, like ff00ff"
 
 for tool in bwrap labwc niri; do
     command -v "$tool" >/dev/null || die "$tool is not installed"
@@ -114,7 +123,24 @@ if [[ -d "$owner_rt" ]]; then
 fi
 find /tmp/.X11-unix -maxdepth 1 -type s -printf '%D:%i %p\n' 2>/dev/null >>"$out/owner-sockets" || true
 
-niri validate -c "$here/niri.kdl" >"$out/niri-validate.log" 2>&1 ||
+# The config, with --scale and --backdrop written in: a copy in $out,
+# so the checked-in file never changes. niri's nested (winit) output is
+# named "winit".
+niri_config="$here/niri.kdl"
+if [[ -n $scale || -n $backdrop ]]; then
+    niri_config="$out/niri.kdl"
+    cp "$here/niri.kdl" "$niri_config"
+    if [[ -n $backdrop ]]; then
+        grep -q '^layout {$' "$niri_config" ||
+            die "niri.kdl has no 'layout {' line to put the backdrop in"
+        sed -i "s/^layout {\$/layout {\n    background-color \"#$backdrop\"/" "$niri_config"
+    fi
+    if [[ -n $scale ]]; then
+        printf '\noutput "winit" {\n    scale %s\n}\n' "$scale" >>"$niri_config"
+    fi
+fi
+
+niri validate -c "$niri_config" >"$out/niri-validate.log" 2>&1 ||
     die "niri.kdl does not validate (niri would fall back to its default config); see $out/niri-validate.log"
 
 # Only the NVIDIA GPU: its render node and the proprietary driver's
@@ -152,7 +178,7 @@ bwrap \
     --setenv HC_CAPTURE "$capture" \
     --setenv HC_POISON "$poison" \
     --setenv NO_COLOR 1 \
-    --setenv HC_NIRI_CONFIG "$here/niri.kdl" \
+    --setenv HC_NIRI_CONFIG "$niri_config" \
     --setenv RUST_LOG "${HC_RUST_LOG:-niri=debug,smithay=debug}" \
     -- bash "$here/inner.sh" "$test_bin" "$@"
 status=$?

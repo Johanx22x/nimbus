@@ -151,9 +151,12 @@ missing frame. labwc passes too.
   the output back with grim to see tearing. Fences and timings come
   from `wp_presentation`, which both compositors report.
 - S5e (subsurface geometry, resize, scale): `hc-smoke` is the starting
-  point; niri's output scale and size come from `niri.kdl` (an
-  `output "winit"` block), labwc's headless output from
-  `WLR_HEADLESS_OUTPUTS`.
+  point. niri's output scale comes from `run.sh --scale F`, which
+  writes an `output "winit"` block into a copy of `niri.kdl` in the
+  run's folder. `--backdrop HEX` sets niri's backdrop colour the same
+  way, so that a capture can tell the backdrop from the test's pixels
+  (the in-window video's seam check uses `--scale 1.25 --backdrop
+  ff00ff`). labwc's headless output comes from `WLR_HEADLESS_OUTPUTS`.
 - Neither should ever need the owner's session.
 
 Added for S5b: `niri.kdl` sets `gaps 0` and a default column width of
