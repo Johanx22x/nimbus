@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: 2026 The Nimbus contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "winsys"
+description = "The Win32 calls std does not wrap, with the unsafe code in one module per area (ADR 0039). Empty elsewhere."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Windows only: elsewhere the crate is empty (src/lib.rs). The raw
+# bindings, already in the tree at this version (tokio, mio, std's
+# helpers and many more).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Every unsafe block says why it is sound.
+undocumented_unsafe_blocks = "warn"

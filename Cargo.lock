@@ -5556,6 +5556,7 @@ version = "0.0.0"
 dependencies = [
  "rustix",
  "tempfile",
+ "winsys",
 ]
 
 [[package]]
@@ -6213,6 +6214,7 @@ dependencies = [
  "image",
  "libc",
  "memchr",
+ "platform",
  "proptest",
  "quick-xml 0.42.0",
  "rbook",
@@ -9107,6 +9109,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "winsys"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 
