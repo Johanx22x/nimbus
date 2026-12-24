@@ -1,0 +1,1875 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! End-to-end QA of video in the window (M4, ADR 0035), flow by flow,
+//! as the app plays: a library scanned from a folder, `Playback` on the
+//! in-window player, the real helper in its real sandbox on the NVIDIA
+//! render node, and a GPUI window with the video area.
+//!
+//! Like `in_window.rs`, every test needs the disposable headless
+//! compositor (`spikes/headless-compositor`), an NVIDIA GPU, ffmpeg,
+//! grim and the helper binary, so all are ignored by default. Run one
+//! test per compositor instance, by name, with `--test-threads 1`, as
+//! `in_window.rs` says. `qa_audio_*` needs a private sound server too
+//! (see its docs). All the media are generated here, with fictional
+//! names; no network is used beyond loopback.
+
+#[path = "in_window_qa/support.rs"]
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use domain::ids::ChapterId;
+use domain::time::Timestamp;
+use player::ipc::{MediaTime, SeekPrecision, TrackKind, TrackSelection};
+use player::process::{LaunchOptions, MpvBinary};
+use player::{Control, Player, PlayerEvent, SeekTo, Snapshot, VideoOutput};
+use storage::Store;
+use support::{
+    ClipSpec, Proc, Shared, capture, children, clip, count, fd_count, helpers, mpvs, quadrants,
+    rss_kib, run_window, video_in_place, wait_for, wait_within,
+};
+
+use app::services::playback::{Playback, StoreSink};
+
+const PANEL: u32 = 200;
+
+// --- The rig --------------------------------------------------------
+
+/// A library folder of one work, its database, and playback on the
+/// in-window player.
+struct Rig {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    runtime: PathBuf,
+    store: Store,
+    playback: Arc<Playback>,
+    player: Arc<player::HelperPlayer>,
+    events: Arc<Mutex<Vec<PlayerEvent>>>,
+    pump: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The window player, for when the helper cannot play.
+fn fallback(runtime: &Path) -> Option<(MpvBinary, LaunchOptions)> {
+    let path = std::env::var_os("PATH");
+    let binary = MpvBinary::find_in(None, path.as_deref()).ok()?;
+    Some((binary, LaunchOptions::new(runtime, runtime)))
+}
+
+impl Rig {
+    /// Episodes `files` (made by `make` into the work's folder), scanned
+    /// into a new library as the app scans it.
+    fn new(
+        shared: &Shared,
+        make: impl FnOnce(&Path),
+        sound: bool,
+        with_fallback: bool,
+    ) -> Result<Self, String> {
+        // Not hidden (`.tmpXXXX`): the sandbox grants the files beside an
+        // episode only in a folder with no hidden part.
+        let dir = tempfile::Builder::new()
+            .prefix("qa-")
+            .tempdir()
+            .map_err(|e| e.to_string())?;
+        let root = dir.path().join("Anime");
+        let work = root.join("Example Show");
+        std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+        make(&work);
+        let runtime = support::runtime_dir(dir.path());
+        let store = Store::open(dir.path().join("library.sqlite3")).map_err(|e| e.to_string())?;
+        rescan(&store, &root)?;
+        let in_window = shared.in_window()?;
+        let fallback = if with_fallback {
+            fallback(&runtime)
+        } else {
+            None
+        };
+        let player = Arc::new(
+            in_window
+                .player(&runtime, true, sound, fallback)
+                .map_err(|e| e.to_string())?,
+        );
+        let playback = Arc::new(Playback::new(
+            Arc::clone(&player) as Arc<dyn Player>,
+            store.clone(),
+            Arc::new(StoreSink(store.clone())),
+            Arc::new(|| Timestamp::from_system_time(std::time::SystemTime::now())),
+        ));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let pump = pump(&playback, player.events(), &events);
+        Ok(Self {
+            _dir: dir,
+            root,
+            runtime,
+            store,
+            playback,
+            player,
+            events,
+            pump: Some(pump),
+        })
+    }
+
+    /// The episodes, by number.
+    fn episodes(&self) -> Result<Vec<ChapterId>, String> {
+        let works = self.store.works(None).map_err(|e| e.to_string())?;
+        let mut all = Vec::new();
+        for work in works {
+            let mut chapters = self.store.chapters(work.id).map_err(|e| e.to_string())?;
+            chapters.sort_by_key(|c| c.number);
+            all.extend(chapters.into_iter().map(|c| c.id));
+        }
+        Ok(all)
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        self.player.snapshot()
+    }
+
+    fn position(&self) -> f64 {
+        self.snapshot().position.map_or(-1.0, MediaTime::as_secs)
+    }
+
+    fn send(&self, control: Control) -> Result<(), String> {
+        self.player
+            .control(control)
+            .map_err(|e| format!("{control:?}: {e:?}"))
+    }
+
+    fn seen(&self, what: impl Fn(&PlayerEvent) -> bool) -> bool {
+        self.events.lock().unwrap().iter().any(what)
+    }
+
+    fn wait_event(&self, what: &str, f: impl Fn(&PlayerEvent) -> bool) -> Result<(), String> {
+        wait_for(what, || self.seen(&f)).map_err(|e| format!("{e}; events: {}", self.log()))
+    }
+
+    fn clear_events(&self) {
+        self.events.lock().unwrap().clear();
+    }
+
+    /// The events so far, without states.
+    fn log(&self) -> String {
+        let events = self.events.lock().unwrap();
+        let shown: Vec<String> = events
+            .iter()
+            .filter(|e| !matches!(e, PlayerEvent::State(_)))
+            .map(|e| format!("{e:?}"))
+            .collect();
+        shown.join(", ")
+    }
+
+    /// Plays episode `n` (from 0) and waits for its first frames.
+    fn play(&self, shared: &Shared, n: usize) -> Result<(), String> {
+        let episodes = self.episodes()?;
+        let chapter = *episodes.get(n).ok_or("no such episode")?;
+        let surface = shared.in_window()?.surface;
+        let before = surface.stats().shown;
+        self.playback
+            .play_chapter(chapter, "Example Show")
+            .map_err(|e| format!("play: {e}"))?;
+        wait_for("frames on the subsurface", || {
+            surface.showing() && surface.stats().shown >= before + 20
+        })
+        .map_err(|e| format!("{e}: {:?}; events: {}", surface.stats(), self.log()))
+    }
+
+    /// Quits the player as the app does when it quits, and waits for the
+    /// pump to end.
+    fn finish(mut self) -> Result<(), String> {
+        self.playback.quit();
+        if let Some(pump) = self.pump.take() {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !pump.is_finished() {
+                if Instant::now() > deadline {
+                    return Err("the player did not quit within 10 s".into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = pump.join();
+        }
+        Ok(())
+    }
+}
+
+/// Scans `root` into `store` as the library service does.
+fn rescan(store: &Store, root: &Path) -> Result<(), String> {
+    let scanned = app::services::scan::scan(root, &app::services::scan::KnownFiles::new())
+        .map_err(|e| e.to_string())?;
+    store
+        .upsert_library(
+            scanned,
+            Timestamp::from_system_time(std::time::SystemTime::now()),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Follows the player's events into `playback`, as `Playback::follow`
+/// does, keeping each for the test.
+fn pump(
+    playback: &Arc<Playback>,
+    events: async_channel::Receiver<PlayerEvent>,
+    seen: &Arc<Mutex<Vec<PlayerEvent>>>,
+) -> std::thread::JoinHandle<()> {
+    let playback = Arc::clone(playback);
+    let seen = Arc::clone(seen);
+    std::thread::spawn(move || {
+        while let Ok(event) = events.recv_blocking() {
+            playback.handle(&event);
+            let quit = matches!(
+                event,
+                PlayerEvent::Exited {
+                    requested: true,
+                    ..
+                }
+            );
+            seen.lock().unwrap().push(event);
+            if quit {
+                break;
+            }
+        }
+    })
+}
+
+fn quad(dir: &Path, name: &str, spec: &ClipSpec) -> PathBuf {
+    clip(&dir.join(name), spec)
+}
+
+/// Waits until `f` holds of the snapshot.
+fn wait_state(rig: &Rig, what: &str, f: impl Fn(&Snapshot) -> bool) -> Result<(), String> {
+    wait_for(what, || f(&rig.snapshot())).map_err(|e| format!("{e}: {:?}", rig.snapshot()))
+}
+
+fn seek_to(secs: f64) -> Control {
+    Control::Seek {
+        to: SeekTo::Absolute(MediaTime::from_secs(secs).unwrap()),
+        precision: SeekPrecision::Exact,
+    }
+}
+
+/// No helper or mpv is left below this process, within `limit`.
+fn none_left(limit: Duration, when: &str) -> Result<(), String> {
+    wait_within(limit, "no helper or mpv left", || {
+        helpers().is_empty() && mpvs().is_empty()
+    })
+    .map_err(|e| format!("{when}: {e}: {:?}", children()))
+}
+
+fn no_protocol_error(shared: &Shared) -> Result<(), String> {
+    match shared.in_window()?.surface.protocol_error() {
+        Some(e) => Err(format!("protocol error: {e}")),
+        None => Ok(()),
+    }
+}
+
+// --- 1. A local file ------------------------------------------------
+
+/// An episode of a library folder plays in the window; a seek lands
+/// where asked and frames go on; pause stops the frames and the clock;
+/// play starts both again.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+fn qa_local_file_plays_seeks_pauses_and_resumes() {
+    support::guard();
+    run_window(PANEL, |shared| {
+        let rig = Rig::new(
+            shared,
+            |work| {
+                quad(work, "Example Show - 01.mkv", &ClipSpec::default());
+            },
+            false,
+            false,
+        )?;
+        rig.play(shared, 0)?;
+        std::thread::sleep(Duration::from_millis(500));
+        video_in_place(shared, PANEL, "at first")?;
+        let surface = shared.in_window()?.surface;
+
+        // Seek forward, exactly.
+        rig.send(seek_to(20.0))?;
+        wait_state(&rig, "the seek", |s| {
+            s.position
+                .is_some_and(|p| (20.0..23.0).contains(&p.as_secs()))
+                && !s.seeking
+        })?;
+        let shown = surface.stats().shown;
+        wait_for("frames after the seek", || {
+            surface.stats().shown >= shown + 15
+        })?;
+        video_in_place(shared, PANEL, "after the seek")?;
+        eprintln!("after the seek: {:?}", rig.snapshot().position);
+
+        // And back.
+        rig.send(seek_to(2.0))?;
+        wait_state(&rig, "the seek back", |s| {
+            s.position
+                .is_some_and(|p| (2.0..5.0).contains(&p.as_secs()))
+                && !s.seeking
+        })?;
+
+        // Pause: no new frames, the clock stands.
+        rig.send(Control::Pause)?;
+        wait_state(&rig, "the pause", |s| s.paused)?;
+        std::thread::sleep(Duration::from_millis(300));
+        let (shown, at) = (surface.stats().shown, rig.position());
+        std::thread::sleep(Duration::from_secs(2));
+        let (shown2, at2) = (surface.stats().shown, rig.position());
+        eprintln!("paused: frames {shown} -> {shown2}, position {at} -> {at2}");
+        if shown2 > shown + 2 {
+            return Err(format!("{} frames came while paused", shown2 - shown));
+        }
+        if (at2 - at).abs() > 0.05 {
+            return Err(format!("the clock moved while paused: {at} -> {at2}"));
+        }
+        // Still on screen while paused.
+        video_in_place(shared, PANEL, "paused")?;
+
+        // A seek while paused shows the frame it lands on.
+        rig.send(seek_to(10.0))?;
+        wait_state(&rig, "the seek while paused", |s| {
+            s.position
+                .is_some_and(|p| (10.0..10.5).contains(&p.as_secs()))
+                && !s.seeking
+        })?;
+        wait_for("the frame the paused seek landed on", || {
+            surface.stats().shown > shown2
+        })?;
+        let (shown2, at2) = (surface.stats().shown, rig.position());
+
+        // Resume.
+        rig.send(Control::Play)?;
+        wait_state(&rig, "the resume", |s| !s.paused)?;
+        std::thread::sleep(Duration::from_secs(2));
+        let (shown3, at3) = (surface.stats().shown, rig.position());
+        eprintln!("resumed: frames {shown2} -> {shown3}, position {at2} -> {at3}");
+        if shown3 < shown2 + 40 {
+            return Err(format!("{} frames in 2 s after resuming", shown3 - shown2));
+        }
+        if at3 - at2 < 1.5 {
+            return Err(format!("the clock moved {:.2} s in 2 s", at3 - at2));
+        }
+        no_protocol_error(shared)?;
+        eprintln!("stats: {:?}", surface.stats());
+        rig.finish()?;
+        none_left(Duration::from_secs(5), "after quitting")
+    });
+}
+
+// --- 2. The next episode --------------------------------------------
+
+/// The next episode in the same folder plays on the same helper: its
+/// sandbox already grants the folder. One in another folder needs a new
+/// helper, and the old one is gone, its process group too.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+fn qa_next_episode_keeps_the_helper_and_another_folder_replaces_it() {
+    support::guard();
+    run_window(PANEL, |shared| {
+        let spec = ClipSpec {
+            secs: 10,
+            ..ClipSpec::default()
+        };
+        let rig = Rig::new(
+            shared,
+            |work| {
+                quad(work, "Example Show - 01.mkv", &spec);
+                quad(work, "Example Show - 02.mkv", &spec);
+            },
+            false,
+            false,
+        )?;
+        rig.play(shared, 0)?;
+        let first = helpers();
+        if first.len() != 1 {
+            return Err(format!("helpers while playing: {first:?}"));
+        }
+        let helper = first[0].clone();
+        let group = support::group(helper.pgid);
+        eprintln!("first helper {helper:?}, its group {group:?}");
+
+        // The next one, as the bar's Next does.
+        let next = rig.playback.play_next().map_err(|e| e.to_string())?;
+        if next.is_none() {
+            return Err("no next episode".into());
+        }
+        let surface = shared.in_window()?.surface;
+        let shown = surface.stats().shown;
+        wait_for("frames of the next episode", || {
+            surface.stats().shown >= shown + 20
+        })?;
+        let now = helpers();
+        if now != first {
+            return Err(format!(
+                "the next episode changed the helper: {first:?} -> {now:?}"
+            ));
+        }
+        video_in_place(shared, PANEL, "next episode")?;
+
+        // An episode of another work, in another folder.
+        let other = rig.root.join("Another Show");
+        std::fs::create_dir_all(&other).map_err(|e| e.to_string())?;
+        quad(&other, "Another Show - 01.mkv", &spec);
+        rescan(&rig.store, &rig.root)?;
+        let episodes = rig.episodes()?;
+        let new = episodes
+            .iter()
+            .copied()
+            .find(|c| {
+                rig.store
+                    .chapter(*c)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|f| f.file.path.starts_with("Another Show"))
+            })
+            .ok_or("no episode of the other work")?;
+        let shown = surface.stats().shown;
+        rig.playback
+            .play_chapter(new, "Another Show")
+            .map_err(|e| e.to_string())?;
+        wait_for("frames from the new helper", || {
+            surface.showing() && surface.stats().shown >= shown + 20
+        })
+        .map_err(|e| format!("{e}: {:?}; {}", surface.stats(), rig.log()))?;
+        let after = helpers();
+        eprintln!("after the other folder: {after:?}");
+        if after.len() != 1 || after[0] == helper {
+            return Err(format!("helpers after another folder: {after:?}"));
+        }
+        if support::alive(&helper) {
+            return Err(format!("the old helper {helper:?} still lives"));
+        }
+        let left: Vec<Proc> = group
+            .iter()
+            .filter(|p| support::alive(p))
+            .cloned()
+            .collect();
+        if !left.is_empty() {
+            return Err(format!("the old helper's group lives on: {left:?}"));
+        }
+        video_in_place(shared, PANEL, "another folder")?;
+        no_protocol_error(shared)?;
+        rig.finish()?;
+        none_left(Duration::from_secs(5), "after quitting")
+    });
+}
+
+// --- 3. Subtitles and tracks -----------------------------------------
+
+const MAGENTA: [u8; 3] = [255, 0, 255];
+const CYAN: [u8; 3] = [0, 255, 255];
+
+/// An `.ass` file beside the episode is found by the scan and played
+/// as a track; the embedded subtitle and the second audio track are
+/// chosen over IPC, and the picture shows the subtitle chosen.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+#[expect(clippy::too_many_lines, reason = "one flow, step by step")]
+fn qa_external_subtitles_and_track_switches() {
+    support::guard();
+    run_window(PANEL, |shared| {
+        let spec = ClipSpec {
+            audio: vec![(440, "jpn"), (880, "eng")],
+            embedded_sub: Some(CYAN),
+            secs: 120,
+            ..ClipSpec::default()
+        };
+        // Audio tracks are only chosen with an audio output to play them.
+        let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let _sound = support::SoundServer::start(scratch.path())?;
+        let rig = Rig::new(
+            shared,
+            |work| {
+                quad(work, "Example Show - 01.mkv", &spec);
+                std::fs::write(
+                    work.join("Example Show - 01.en.ass"),
+                    support::ass_box(MAGENTA, 120),
+                )
+                .unwrap();
+            },
+            true,
+            false,
+        )?;
+        rig.play(shared, 0)?;
+        wait_state(&rig, "the tracks", |s| {
+            s.tracks.of_kind(TrackKind::Sub).count() == 2
+                && s.tracks.of_kind(TrackKind::Audio).count() == 2
+        })?;
+        let tracks = rig.snapshot().tracks;
+        eprintln!("tracks: {:#?}", tracks.tracks);
+        let external = tracks
+            .of_kind(TrackKind::Sub)
+            .find(|t| t.external)
+            .ok_or("the .ass beside the episode is not a track")?
+            .id;
+        let embedded = tracks
+            .of_kind(TrackKind::Sub)
+            .find(|t| !t.external)
+            .ok_or("no embedded subtitle")?
+            .id;
+        let audio: Vec<_> = tracks.of_kind(TrackKind::Audio).map(|t| t.id).collect();
+
+        let on_screen = |want: [u8; 3], not: [u8; 3], what: &str| -> Result<(), String> {
+            let mut last = (0, 0);
+            for _ in 0..15 {
+                let c = capture()?;
+                last = (count(&c, want), count(&c, not));
+                if last.0 > 10_000 && last.1 < 100 {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(format!(
+                "{what}: {last:?} px of the wanted and the other colour"
+            ))
+        };
+
+        // Pick the external one, then the embedded one, then none.
+        rig.send(Control::SubtitleTrack(TrackSelection::Id(external)))?;
+        wait_state(&rig, "the external subtitle", |s| {
+            s.tracks
+                .selected(TrackKind::Sub)
+                .is_some_and(|t| t.id == external)
+        })?;
+        on_screen(MAGENTA, CYAN, "the external subtitle")?;
+        rig.send(Control::SubtitleTrack(TrackSelection::Id(embedded)))?;
+        wait_state(&rig, "the embedded subtitle", |s| {
+            s.tracks
+                .selected(TrackKind::Sub)
+                .is_some_and(|t| t.id == embedded)
+        })?;
+        on_screen(CYAN, MAGENTA, "the embedded subtitle")?;
+        rig.send(Control::SubtitleTrack(TrackSelection::Off))?;
+        wait_state(&rig, "no subtitle", |s| {
+            s.tracks.selected(TrackKind::Sub).is_none()
+        })?;
+        std::thread::sleep(Duration::from_millis(600));
+        let c = capture()?;
+        let (m, cy) = (count(&c, MAGENTA), count(&c, CYAN));
+        if m > 100 || cy > 100 {
+            return Err(format!("subtitles off, yet {m} magenta and {cy} cyan px"));
+        }
+        quadrants(&c)?;
+
+        // The second audio track, then the first.
+        for id in [audio[1], audio[0]] {
+            rig.send(Control::AudioTrack(TrackSelection::Id(id)))?;
+            wait_state(&rig, "the audio track", |s| {
+                s.tracks
+                    .selected(TrackKind::Audio)
+                    .is_some_and(|t| t.id == id)
+            })?;
+            let at = rig.position();
+            std::thread::sleep(Duration::from_secs(1));
+            if rig.position() - at < 0.5 {
+                return Err(format!("playback stalled after the audio switch to {id:?}"));
+            }
+        }
+        let failed: Vec<String> = rig
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, PlayerEvent::Failed { .. }))
+            .map(|e| format!("{e:?}"))
+            .collect();
+        if !failed.is_empty() {
+            return Err(format!("controls failed: {failed:?}"));
+        }
+        no_protocol_error(shared)?;
+        rig.finish()?;
+        none_left(Duration::from_secs(5), "after quitting")
+    });
+}
+
+// --- 4. A torrent stream ---------------------------------------------
+
+/// The stream server's piece length here.
+const PIECE: usize = 256 * 1024;
+
+/// A fictional multi-file .torrent with real piece hashes, so the engine
+/// serves its bytes.
+fn torrent_of(name: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+    use sha1::{Digest as _, Sha1};
+    fn bstr(out: &mut Vec<u8>, s: &[u8]) {
+        out.extend(format!("{}:", s.len()).bytes());
+        out.extend(s);
+    }
+    let all: Vec<u8> = files.iter().flat_map(|(_, d)| d.iter().copied()).collect();
+    let mut info = b"d5:filesl".to_vec();
+    for (path, data) in files {
+        info.extend(format!("d6:lengthi{}e4:pathl", data.len()).bytes());
+        bstr(&mut info, path.as_bytes());
+        info.extend(b"ee");
+    }
+    info.push(b'e');
+    bstr(&mut info, b"name");
+    bstr(&mut info, name.as_bytes());
+    bstr(&mut info, b"piece length");
+    info.extend(format!("i{PIECE}e").bytes());
+    let pieces: Vec<u8> = all
+        .chunks(PIECE)
+        .flat_map(|c| Sha1::digest(c).to_vec())
+        .collect();
+    bstr(&mut info, b"pieces");
+    bstr(&mut info, &pieces);
+    info.push(b'e');
+    let mut out = b"d4:info".to_vec();
+    out.extend(info);
+    out.push(b'e');
+    out
+}
+
+/// The engine's streams, as the download service hands them to
+/// playback.
+struct EngineStreams {
+    engine: Arc<torrent::fake::FakeEngine>,
+    hashes: Mutex<std::collections::BTreeMap<domain::ids::DownloadId, domain::download::InfoHash>>,
+}
+
+impl app::services::playback::Streams for EngineStreams {
+    fn start(
+        &self,
+        _: domain::ids::DownloadId,
+    ) -> Result<(), app::services::downloads::DownloadError> {
+        Ok(())
+    }
+
+    fn open(
+        &self,
+        download: domain::ids::DownloadId,
+        file: usize,
+    ) -> Result<torrent::StreamHandle, app::services::downloads::DownloadError> {
+        use torrent::Engine as _;
+        let hash = *self
+            .hashes
+            .lock()
+            .unwrap()
+            .get(&download)
+            .ok_or(app::services::downloads::DownloadError::NotFound)?;
+        self.engine
+            .stream(hash, file)
+            .map_err(app::services::downloads::DownloadError::Engine)
+    }
+
+    fn stop(&self, _: domain::ids::DownloadId) {}
+
+    fn keep(
+        &self,
+        _: domain::ids::DownloadId,
+    ) -> Result<(), app::services::downloads::DownloadError> {
+        Ok(())
+    }
+}
+
+/// A cached download of one episode and its subtitles in `store` and
+/// `engine`, its pieces arriving from a fake swarm at `rate` bytes a
+/// second after the first `head` bytes.
+fn stream_download(
+    store: &Store,
+    engine: &torrent::fake::FakeEngine,
+    episode: &[u8],
+    subs: &[u8],
+    seed: u8,
+) -> Result<(domain::ids::DownloadId, domain::download::InfoHash, usize), String> {
+    use domain::download::{
+        AnimeFile, DownloadPurpose, DownloadSource, FileRole, NewDownload, NewFile,
+    };
+    use torrent::Engine as _;
+    let video_name = format!("Example Stream - 0{seed}.mkv");
+    let subs_name = format!("Example Stream - 0{seed}.en.ass");
+    let bytes = torrent_of(
+        "Example Stream",
+        &[(&video_name, episode), (&subs_name, subs)],
+    );
+    let metainfo =
+        torrent::metainfo::Metainfo::from_torrent(&bytes).map_err(|e| format!("{e:?}"))?;
+    let file = |index: u32, name: &str, size: usize, role, companion_of| NewFile {
+        index,
+        rel_path: PathBuf::from(name),
+        size: size as u64,
+        selected: true,
+        volumes: None,
+        anime: Some(AnimeFile {
+            role,
+            companion_of,
+            season: None,
+            episodes: None,
+        }),
+    };
+    let added = store
+        .download_add(
+            &NewDownload {
+                info_hash: metainfo.info_hashes.primary(),
+                kind: domain::library::MediaKind::Anime,
+                name: "Example Stream".into(),
+                source: DownloadSource::Torrent(bytes.clone()),
+                feed: None,
+                release_title: format!("Example Stream - 0{seed}"),
+                target: None,
+                work: None,
+                work_title: Some("Example Stream".into()),
+                added_at: Timestamp::from_system_time(std::time::SystemTime::now()),
+                purpose: DownloadPurpose::Cache,
+            },
+            vec![
+                file(0, &video_name, episode.len(), FileRole::Video, None),
+                file(1, &subs_name, subs.len(), FileRole::Subtitle, Some(0)),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    let hash = engine
+        .add(torrent::AddRequest {
+            metainfo,
+            selected: vec![0, 1],
+            paused: false,
+            peers: Vec::new(),
+            seeding: None,
+            root: torrent::RootKind::Cache,
+        })
+        .map_err(|e| format!("{e:?}"))?;
+    let all = [episode, subs].concat();
+    engine.set_data(hash, all).map_err(|e| format!("{e:?}"))?;
+    engine.set_peers(hash, 3).map_err(|e| format!("{e:?}"))?;
+    Ok((added.id, hash, episode.len()))
+}
+
+/// Pieces arriving as from a swarm: the first `head` bytes of the
+/// video at once, then `chunk` bytes every 100 ms, the subtitles first.
+fn swarm(
+    engine: &Arc<torrent::fake::FakeEngine>,
+    hash: domain::download::InfoHash,
+    len: usize,
+    head: usize,
+    chunk: usize,
+) -> std::thread::JoinHandle<()> {
+    let engine = Arc::clone(engine);
+    std::thread::spawn(move || {
+        let _ = engine.receive(hash, 1, 0..u64::MAX);
+        // The tail too, as an engine fetches what the player asks for
+        // first: Matroska's index is at the end.
+        let _ = engine.receive(hash, 0, len.saturating_sub(head) as u64..len as u64);
+        let mut at = 0;
+        let mut step = head;
+        while at < len {
+            let end = (at + step).min(len);
+            if engine.receive(hash, 0, at as u64..end as u64).is_err() {
+                return;
+            }
+            at = end;
+            step = chunk;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    })
+}
+
+/// A cached episode streams from the engine through Teno's local stream
+/// server while its pieces still arrive; the helper reaches the server
+/// only by the port the sandbox grants (Landlock's TCP rule), so a
+/// stream on another server's port needs a new helper.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+#[expect(clippy::too_many_lines, reason = "one flow, step by step")]
+fn qa_a_torrent_stream_plays_in_the_window() {
+    support::guard();
+    run_window(PANEL, |shared| {
+        let rig = Rig::new(shared, |_| {}, false, false)?;
+        let media = tempfile::Builder::new()
+            .prefix("qa-media-")
+            .tempdir()
+            .map_err(|e| e.to_string())?;
+        let episode = std::fs::read(quad(
+            media.path(),
+            "one.mkv",
+            &ClipSpec {
+                secs: 60,
+                noisy: true,
+                ..ClipSpec::default()
+            },
+        ))
+        .map_err(|e| e.to_string())?;
+        let subs = support::ass_box(MAGENTA, 60).into_bytes();
+        eprintln!("the episode: {} bytes", episode.len());
+
+        let engine = Arc::new(torrent::fake::FakeEngine::new());
+        let (id, hash, len) = stream_download(&rig.store, &engine, &episode, &subs, 1)?;
+        let streams = Arc::new(EngineStreams {
+            engine: Arc::clone(&engine),
+            hashes: Mutex::new([(id, hash)].into()),
+        });
+        rig.playback.set_streams(Arc::clone(&streams) as _);
+        // The first MiB, then about five times the clip's rate: the
+        // whole file is in only after some 12 s of playing.
+        let rate = episode.len() / 60 * 5 / 10;
+        let arrivals = swarm(&engine, hash, len, 1024 * 1024, rate.max(512));
+        let companions = [app::services::playback::StreamedCompanion {
+            file: 1,
+            role: domain::library::CompanionRole::Subtitle,
+            language: Some("en".into()),
+            label: None,
+        }];
+        let surface = shared.in_window()?.surface;
+        let asked = Instant::now();
+        rig.playback
+            .play_stream(
+                id,
+                0,
+                &companions,
+                "Example Stream",
+                None,
+                &torrent::Cancel::new(),
+            )
+            .map_err(|e| format!("play_stream: {e}"))?;
+        wait_for("frames of the stream", || {
+            surface.showing() && surface.stats().shown >= 10
+        })
+        .map_err(|e| format!("{e}: {:?}; {}", surface.stats(), rig.log()))?;
+        let status = rig.playback.current().stream;
+        eprintln!("first frames {:?} after Play; {status:?}", asked.elapsed());
+        if status
+            .as_ref()
+            .is_none_or(|s| s.phase == torrent::StreamPhase::Complete)
+        {
+            return Err(format!("the stream was whole before it played: {status:?}"));
+        }
+        video_in_place(shared, PANEL, "streaming")?;
+        let first = helpers();
+        eprintln!(
+            "streaming on {first:?}; {:?}",
+            rig.playback.current().stream
+        );
+        // The companion subtitles came over the same server.
+        wait_state(&rig, "the stream's subtitle track", |s| {
+            s.tracks.of_kind(TrackKind::Sub).any(|t| t.external)
+        })?;
+        let at = rig.position();
+        std::thread::sleep(Duration::from_secs(3));
+        if rig.position() - at < 2.0 {
+            return Err(format!(
+                "the stream stalled: {at} -> {}; {:?}",
+                rig.position(),
+                rig.snapshot()
+            ));
+        }
+        // A seek ahead of what has arrived waits for it, then plays on.
+        rig.send(seek_to(45.0))?;
+        wait_state(&rig, "the seek in the stream", |s| {
+            s.position.is_some_and(|p| p.as_secs() >= 45.0) && !s.seeking && !s.buffering
+        })?;
+        let shown = surface.stats().shown;
+        wait_for("frames after the seek", || {
+            surface.stats().shown >= shown + 20
+        })?;
+        let _ = arrivals.join();
+
+        // A second download on another server: another port.
+        let other = Arc::new(torrent::fake::FakeEngine::new());
+        let (id2, hash2, len2) = stream_download(&rig.store, &other, &episode, &subs, 2)?;
+        let streams2 = Arc::new(EngineStreams {
+            engine: Arc::clone(&other),
+            hashes: Mutex::new([(id2, hash2)].into()),
+        });
+        rig.playback.set_streams(Arc::clone(&streams2) as _);
+        other
+            .receive(hash2, 0, 0..len2 as u64)
+            .map_err(|e| format!("{e:?}"))?;
+        other
+            .receive(hash2, 1, 0..u64::MAX)
+            .map_err(|e| format!("{e:?}"))?;
+        let shown = surface.stats().shown;
+        rig.playback
+            .play_stream(id2, 0, &[], "Example Stream", None, &torrent::Cancel::new())
+            .map_err(|e| format!("second play_stream: {e}"))?;
+        wait_for("frames of the second stream", || {
+            surface.showing() && surface.stats().shown >= shown + 20
+        })
+        .map_err(|e| format!("{e}: {:?}; {}", surface.stats(), rig.log()))?;
+        let second = helpers();
+        eprintln!("the second stream on {second:?}");
+        if second.len() != 1 || first.first() == second.first() {
+            return Err(format!(
+                "a stream on another port kept the helper: {first:?} -> {second:?}"
+            ));
+        }
+        video_in_place(shared, PANEL, "the second stream")?;
+        no_protocol_error(shared)?;
+        rig.finish()?;
+        none_left(Duration::from_secs(5), "after quitting")
+    });
+}
+
+// --- 5. Resizes, maximise, fullscreen, scale --------------------------
+
+/// The area resized 60 times in a second, niri changing the window's
+/// width back and forth, fullscreen on and off, and the output's scale
+/// at 1.25: the video stays in the area, frames go on, GPUI goes on
+/// drawing, and no protocol error ends the connection.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+fn qa_resize_storm_fullscreen_and_fractional_scale() {
+    support::guard();
+    run_window(PANEL, |shared| {
+        let rig = Rig::new(
+            shared,
+            |work| {
+                quad(
+                    work,
+                    "Example Show - 01.mkv",
+                    &ClipSpec {
+                        secs: 120,
+                        ..ClipSpec::default()
+                    },
+                );
+            },
+            false,
+            false,
+        )?;
+        let idle = shared.frames.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_secs(1));
+        eprintln!(
+            "GPUI frames in 1 s before playing: {}",
+            shared.frames.load(Ordering::SeqCst) - idle
+        );
+        rig.play(shared, 0)?;
+        let surface = shared.in_window()?.surface;
+        let check = |what: &str, panel: u32| -> Result<(), String> {
+            std::thread::sleep(Duration::from_millis(800));
+            video_in_place(shared, panel, what)?;
+            no_protocol_error(shared)?;
+            let (shown, drawn) = (surface.stats().shown, shared.frames.load(Ordering::SeqCst));
+            std::thread::sleep(Duration::from_secs(1));
+            let (shown2, drawn2) = (surface.stats().shown, shared.frames.load(Ordering::SeqCst));
+            eprintln!(
+                "{what}: {} video frames, {} GPUI frames in 1 s; viewport {:?} scale {}; {:?}",
+                shown2 - shown,
+                drawn2 - drawn,
+                shared.viewport(),
+                shared.scale(),
+                surface.stats()
+            );
+            if shown2 - shown < 20 || drawn2 - drawn < 20 {
+                return Err(format!(
+                    "{what}: {} video and {} GPUI frames in 1 s",
+                    shown2 - shown,
+                    drawn2 - drawn
+                ));
+            }
+            Ok(())
+        };
+
+        // The area, 60 times in a second.
+        for i in 0..60u32 {
+            shared.panel.store(PANEL + (i * 37) % 500, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        shared.panel.store(PANEL, Ordering::SeqCst);
+        check("after the area storm", PANEL)?;
+
+        // The window, by the compositor.
+        let windows = support::niri(&["windows"])?;
+        eprintln!("niri windows: {windows}");
+        for i in 0..20 {
+            let width = if i % 2 == 0 { "60%" } else { "100%" };
+            support::niri(&["action", "set-column-width", width])?;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        support::niri(&["action", "set-column-width", "70%"])?;
+        check("after the window storm, at 70%", PANEL)?;
+        support::niri(&["action", "maximize-column"])?;
+        check("maximised", PANEL)?;
+
+        support::niri(&["action", "fullscreen-window"])?;
+        check("fullscreen", PANEL)?;
+        support::niri(&["action", "fullscreen-window"])?;
+        check("fullscreen and back", PANEL)?;
+
+        let outputs = support::niri(&["outputs"])?;
+        eprintln!("niri outputs: {outputs}");
+        support::niri(&["output", "winit", "scale", "1.25"])?;
+        wait_for("the window at scale 1.25", || {
+            (shared.scale() - 1.25).abs() < 0.01
+        })?;
+        check("at scale 1.25", PANEL)?;
+        for i in 0..30u32 {
+            shared.panel.store(PANEL + (i * 53) % 400, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        shared.panel.store(PANEL + 101, Ordering::SeqCst);
+        check("an odd area at scale 1.25", PANEL + 101)?;
+        support::niri(&["action", "fullscreen-window"])?;
+        check("fullscreen at scale 1.25", PANEL + 101)?;
+        support::niri(&["action", "fullscreen-window"])?;
+        support::niri(&["output", "winit", "scale", "1"])?;
+        wait_for("the window at scale 1", || {
+            (shared.scale() - 1.0).abs() < 0.01
+        })?;
+        check("back at scale 1", PANEL + 101)?;
+        let stats = surface.stats();
+        eprintln!("final: {stats:?}");
+        rig.finish()?;
+        none_left(Duration::from_secs(5), "after quitting")
+    });
+}
+
+// --- 6. Where video plays --------------------------------------------
+
+/// Settings → Player → Video switched between the window and a window
+/// of its own, as the services do it: the player is made again once
+/// nothing plays, the old one let go. Each switch leaves no player of
+/// the other kind behind, the subsurface is free when mpv has its own
+/// window, and video comes back to the window after.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+#[expect(clippy::too_many_lines, reason = "one flow, step by step")]
+fn qa_switching_where_video_plays() {
+    support::guard();
+    run_window(PANEL, |shared| {
+        let rig = Rig::new(
+            shared,
+            |work| {
+                quad(work, "Example Show - 01.mkv", &ClipSpec::default());
+                quad(work, "Example Show - 02.mkv", &ClipSpec::default());
+            },
+            false,
+            true,
+        )?;
+        let surface = shared.in_window()?.surface;
+        rig.play(shared, 0)?;
+        let helper = helpers();
+
+        // "A window of its own", chosen while playing: it waits until
+        // nothing plays (Services::start_playback); then the player is
+        // let go and made again.
+        rig.playback.stop();
+        wait_state(&rig, "the stop", |s| s.load.is_none())?;
+        let Rig {
+            _dir,
+            root: _,
+            runtime,
+            store,
+            playback,
+            player,
+            events: _,
+            pump: pumping,
+        } = rig;
+        playback.let_go();
+        drop(playback);
+        drop(player);
+        if let Some(pumping) = pumping {
+            let _ = pumping.join();
+        }
+        none_left(Duration::from_secs(5), "after letting the helper player go")?;
+        if surface.live() || surface.showing() {
+            return Err(format!(
+                "the subsurface still has a session after its player went: live {} showing {}",
+                surface.live(),
+                surface.showing()
+            ));
+        }
+        eprintln!("the helper {helper:?} is gone");
+
+        let (binary, options) = fallback(&runtime).ok_or("no mpv for the window player")?;
+        let window: Arc<dyn Player> =
+            Arc::new(player::MpvPlayer::new(binary, options).map_err(|e| e.to_string())?);
+        let separate = Arc::new(Playback::new(
+            Arc::clone(&window),
+            store.clone(),
+            Arc::new(StoreSink(store.clone())),
+            Arc::new(|| Timestamp::from_system_time(std::time::SystemTime::now())),
+        ));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let pumped = pump(&separate, window.events(), &seen);
+        let episodes = {
+            let work = store.works(None).map_err(|e| e.to_string())?[0].id;
+            let mut c = store.chapters(work).map_err(|e| e.to_string())?;
+            c.sort_by_key(|c| c.number);
+            c.into_iter().map(|c| c.id).collect::<Vec<_>>()
+        };
+        separate
+            .play_chapter(episodes[1], "Example Show")
+            .map_err(|e| e.to_string())?;
+        wait_for("mpv in its own window", || {
+            window
+                .snapshot()
+                .position
+                .is_some_and(|p| p.as_secs() > 1.0)
+        })?;
+        let mpv = mpvs();
+        eprintln!("mpv in its own window: {mpv:?}; helpers {:?}", helpers());
+        if mpv.len() != 1 || !helpers().is_empty() {
+            return Err(format!("players: mpv {mpv:?}, helpers {:?}", helpers()));
+        }
+        if surface.live() || surface.showing() {
+            return Err("the subsurface shows while mpv has its own window".into());
+        }
+        // Back to the window, between plays.
+        separate.stop();
+        wait_for("the window player's stop", || {
+            window.snapshot().load.is_none()
+        })?;
+        separate.let_go();
+        drop(separate);
+        drop(window);
+        let _ = pumped.join();
+        none_left(Duration::from_secs(5), "after letting mpv go")?;
+
+        let in_window = shared.in_window()?;
+        let back: Arc<dyn Player> = Arc::new(
+            in_window
+                .player(&runtime, true, false, fallback(&runtime))
+                .map_err(|e| e.to_string())?,
+        );
+        let again = Arc::new(Playback::new(
+            Arc::clone(&back),
+            store.clone(),
+            Arc::new(StoreSink(store.clone())),
+            Arc::new(|| Timestamp::from_system_time(std::time::SystemTime::now())),
+        ));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let pumped = pump(&again, back.events(), &seen);
+        let shown = surface.stats().shown;
+        again
+            .play_chapter(episodes[0], "Example Show")
+            .map_err(|e| e.to_string())?;
+        wait_for("frames in the window again", || {
+            surface.showing() && surface.stats().shown >= shown + 20
+        })
+        .map_err(|e| format!("{e}: {:?}; {:?}", surface.stats(), seen.lock().unwrap()))?;
+        video_in_place(shared, PANEL, "back in the window")?;
+        if !mpvs().is_empty() {
+            return Err(format!("an mpv is left: {:?}", mpvs()));
+        }
+        no_protocol_error(shared)?;
+        again.quit();
+        let _ = pumped.join();
+        drop(again);
+        drop(back);
+        none_left(Duration::from_secs(5), "after quitting")
+    });
+}
+
+// --- 7. A killed helper -----------------------------------------------
+
+/// A helper killed while it plays, by the watchdog's path and by a
+/// signal from outside (a crash): GPUI goes on drawing, the video goes,
+/// and the next Play plays: in mpv's own window after the watchdog's
+/// kill (for good), and as the design says after a crash.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+fn qa_a_killed_helper_and_play_again() {
+    support::guard();
+    run_window(PANEL, |shared| {
+        let rig = Rig::new(
+            shared,
+            |work| {
+                quad(work, "Example Show - 01.mkv", &ClipSpec::default());
+                quad(work, "Example Show - 02.mkv", &ClipSpec::default());
+            },
+            false,
+            true,
+        )?;
+        let surface = shared.in_window()?.surface;
+        rig.play(shared, 0)?;
+
+        // A crash: SIGKILL from outside.
+        let first = helpers();
+        let victim = first.first().ok_or("no helper")?.clone();
+        rig.clear_events();
+        support::signal(&victim, rustix::process::Signal::KILL)?;
+        rig.wait_event("the crashed helper's exit", |e| {
+            matches!(e, PlayerEvent::Exited { .. })
+        })?;
+        wait_for("the video gone after the crash", || !surface.showing())?;
+        let drawn = shared.frames.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_secs(1));
+        let drawn = shared.frames.load(Ordering::SeqCst) - drawn;
+        if drawn < 20 {
+            return Err(format!(
+                "GPUI drew {drawn} frames in the second after the crash"
+            ));
+        }
+        eprintln!("after the crash: {}", rig.log());
+        if support::alive(&victim) {
+            return Err("the killed helper lives".into());
+        }
+
+        // Play again after the crash.
+        rig.clear_events();
+        let shown = surface.stats().shown;
+        rig.playback
+            .play_chapter(rig.episodes()?[1], "Example Show")
+            .map_err(|e| e.to_string())?;
+        wait_for("a player after the crash", || {
+            (surface.showing() && surface.stats().shown >= shown + 20) || !mpvs().is_empty()
+        })
+        .map_err(|e| format!("{e}; {}", rig.log()))?;
+        std::thread::sleep(Duration::from_secs(1));
+        let after_crash = if mpvs().is_empty() {
+            "the helper"
+        } else {
+            "mpv's window"
+        };
+        eprintln!(
+            "after the crash, Play went to {after_crash}: helpers {:?} mpv {:?}; {}",
+            helpers(),
+            mpvs(),
+            rig.log()
+        );
+        if after_crash == "the helper" {
+            video_in_place(shared, PANEL, "a new helper after the crash")?;
+        }
+
+        // The watchdog's kill, of a helper if one plays.
+        if after_crash == "the helper" {
+            rig.clear_events();
+            surface.kill_helper();
+            rig.wait_event("the watchdog's kill", |e| {
+                matches!(e, PlayerEvent::Exited { killed: true, .. })
+            })?;
+            wait_for("the video gone after the kill", || !surface.showing())?;
+            rig.clear_events();
+            rig.playback
+                .play_chapter(rig.episodes()?[0], "Example Show")
+                .map_err(|e| e.to_string())?;
+            rig.wait_event("the window player in its place", |e| {
+                matches!(e, PlayerEvent::Output(VideoOutput::Window))
+            })?;
+            wait_for("mpv in its own window", || {
+                rig.snapshot().position.is_some_and(|p| p.as_secs() > 1.0)
+            })?;
+            if mpvs().len() != 1 || !helpers().is_empty() {
+                return Err(format!(
+                    "after the kill: mpv {:?}, helpers {:?}",
+                    mpvs(),
+                    helpers()
+                ));
+            }
+        }
+        no_protocol_error(shared)?;
+        rig.finish()?;
+        none_left(Duration::from_secs(5), "after quitting")?;
+        // mpv's own window covered ours (a new column in niri, which
+        // then sends ours no frame callbacks); once it is gone, GPUI
+        // draws again.
+        std::thread::sleep(Duration::from_millis(500));
+        let drawn = shared.frames.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_secs(1));
+        let drawn = shared.frames.load(Ordering::SeqCst) - drawn;
+        if drawn < 20 {
+            return Err(format!("GPUI drew {drawn} frames in the last second"));
+        }
+        Ok(())
+    });
+}
+
+// --- 8. Quitting while playing ----------------------------------------
+
+/// The app quits while it plays, as Teno does: the subsurface is shut
+/// down and the player told to quit when the app quits, and the process
+/// then exits without waiting for anything. It must exit within a few
+/// seconds and leave no helper, bubblewrap or mpv behind, and the
+/// compositor must have seen no protocol error. The playing app is this
+/// test binary run again (`qa_quit_child`), watched from here.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+fn qa_quitting_while_playing() {
+    support::guard();
+    let dir = tempfile::Builder::new()
+        .prefix("qa-quit-")
+        .tempdir()
+        .unwrap();
+    for mode in ["exit", "gentle", "close"] {
+        let gentle = mode;
+        let marks = dir.path().join(mode);
+        std::fs::create_dir_all(&marks).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "qa_quit_child", "--nocapture"])
+            .env("QA_CHILD", &marks)
+            .env("QA_CHILD_MODE", mode)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        // Its processes, recorded while it plays.
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while !marks.join("playing").exists() {
+            assert!(Instant::now() < deadline, "the child never played");
+            assert!(child.try_wait().unwrap().is_none(), "the child ended early");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let below = support::descendants(pid);
+        eprintln!("the playing app's processes: {below:?}");
+        assert!(
+            below.iter().any(|p| p.comm == "helper"),
+            "no helper below the child: {below:?}"
+        );
+        std::fs::write(marks.join("quit"), b"").unwrap();
+        let asked = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if asked.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                panic!("the app did not exit within 10 s of quitting ({gentle})");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let took = asked.elapsed();
+        eprintln!("{gentle}: exited {status:?} {took:?} after the quit");
+        // Its processes, now orphans if anything is left.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut left: Vec<Proc>;
+        loop {
+            left = below
+                .iter()
+                .filter(|p| support::alive(p))
+                .cloned()
+                .collect();
+            if left.is_empty() || Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let gone_after = asked.elapsed();
+        assert!(
+            left.is_empty(),
+            "left behind 5 s after the app exited ({gentle}): {left:?}"
+        );
+        eprintln!("{gentle}: everything gone {gone_after:?} after the quit");
+        let log = std::fs::read_to_string(marks.join("log")).unwrap_or_default();
+        assert!(status.success(), "the app failed: {log}");
+        assert!(
+            !log.contains("protocol error"),
+            "a protocol error at quit: {log}"
+        );
+    }
+    let out = std::env::var_os("HC_OUT").unwrap();
+    let niri = std::fs::read_to_string(Path::new(&out).join("niri.log")).unwrap_or_default();
+    let bad: Vec<&str> = niri
+        .lines()
+        .filter(|l| l.contains("protocol error") || l.contains("Protocol error"))
+        .collect();
+    assert!(bad.is_empty(), "niri saw protocol errors: {bad:?}");
+}
+
+/// The playing app for `qa_quitting_while_playing`; nothing without
+/// `QA_CHILD`.
+#[test]
+#[ignore = "run by qa_quitting_while_playing"]
+fn qa_quit_child() {
+    let Some(marks) = std::env::var_os("QA_CHILD").map(PathBuf::from) else {
+        return;
+    };
+    support::guard();
+    let mode = std::env::var("QA_CHILD_MODE").unwrap_or_default();
+    let gentle = mode == "gentle";
+    let close = mode == "close";
+    let rig: Arc<Mutex<Option<Rig>>> = Arc::new(Mutex::new(None));
+    let kept = Arc::clone(&rig);
+    let quitting = Arc::clone(&rig);
+    let m = marks.clone();
+    let outcome = support::run_window_with(
+        PANEL,
+        move |cx| {
+            // As the services: the player quits when the app does.
+            cx.on_app_quit(move |_| {
+                if let Some(rig) = quitting.lock().unwrap().as_ref() {
+                    rig.playback.quit();
+                }
+                async {}
+            })
+            .detach();
+        },
+        move |shared| {
+            let playing = Rig::new(
+                shared,
+                |work| {
+                    quad(work, "Example Show - 01.mkv", &ClipSpec::default());
+                },
+                false,
+                false,
+            )?;
+            playing.play(shared, 0)?;
+            let playback = Arc::clone(&playing.playback);
+            *kept.lock().unwrap() = Some(playing);
+            std::fs::write(m.join("playing"), b"").map_err(|e| e.to_string())?;
+            wait_within(Duration::from_secs(60), "the quit", || {
+                m.join("quit").exists()
+            })?;
+            let error = shared.in_window()?.surface.protocol_error();
+            if let Some(e) = error {
+                return Err(format!("protocol error: {e}"));
+            }
+            if close {
+                // The compositor closes the window, as its close button
+                // or key does: the shell's handlers shut the subsurface
+                // and quit.
+                shared.keep_surface.store(true, Ordering::SeqCst);
+                // The parent sees whether the app then quits.
+                return support::niri(&["action", "close-window"]).map(drop);
+            }
+            // The app's quit: on_app_quit tells the player to quit, the
+            // subsurface is shut down, then GPUI quits.
+            playback.quit();
+            Ok(())
+        },
+    );
+    let log = match &outcome {
+        Ok(()) => "ok".to_owned(),
+        Err(e) => e.clone(),
+    };
+    let _ = std::fs::write(marks.join("log"), &log);
+    if gentle {
+        // Everything dropped, as when the app's globals go.
+        drop(rig.lock().unwrap().take());
+        std::process::exit(i32::from(outcome.is_err()));
+    }
+    // As main returning: no destructors for what the app still holds.
+    std::mem::forget(rig);
+    std::process::exit(i32::from(outcome.is_err()));
+}
+
+// --- 9. Audio ---------------------------------------------------------
+
+/// The helper plays sound through the `PipeWire` socket it is granted: a
+/// playback stream appears in the (private, null-sink-only) sound server,
+/// linked and running; its graph cycles finish while it plays and stop
+/// while paused, and the clock moves at real time. Nothing is recorded.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim, the helper, pipewire and wireplumber"]
+fn qa_audio_goes_to_pipewire() {
+    support::guard();
+    run_window(PANEL, |shared| {
+        let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let sound = support::SoundServer::start(scratch.path())?;
+        let rig = Rig::new(
+            shared,
+            |work| {
+                quad(
+                    work,
+                    "Example Show - 01.mkv",
+                    &ClipSpec {
+                        secs: 60,
+                        audio: vec![(440, "jpn")],
+                        ..ClipSpec::default()
+                    },
+                );
+            },
+            true,
+            false,
+        )?;
+        rig.play(shared, 0)?;
+        wait_state(&rig, "the audio track", |s| {
+            s.tracks.selected(TrackKind::Audio).is_some()
+        })?;
+        let mut streams = Vec::new();
+        wait_for("a playback stream in the sound server", || {
+            streams = sound.streams().unwrap_or_default();
+            streams.iter().any(|(_, _, state)| state == "running")
+        })
+        .map_err(|e| format!("{e}: {streams:?}"))?;
+        sound.only_ours()?;
+        let (stream, props, _) = streams
+            .iter()
+            .find(|(_, _, s)| s == "running")
+            .cloned()
+            .ok_or("no running stream")?;
+        eprintln!("the helper's stream {stream}: {props}");
+        if streams.len() != 1 {
+            return Err(format!("{} playback streams: {streams:?}", streams.len()));
+        }
+
+        let (finished, moved) = sound.profile(50)?;
+        let at = rig.position();
+        eprintln!("playing: cycles finished {finished:?}, the clock moved {moved} frames");
+        let ours = finished.get(&stream).copied().unwrap_or(0);
+        if ours < 45 || moved < 40 * 1024 {
+            return Err(format!(
+                "playing, the stream finished {ours} of 50 cycles; the clock moved {moved}"
+            ));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        let played = rig.position() - at;
+        if !(1.0..4.0).contains(&played) {
+            return Err(format!("the clock moved {played:.2} s in about 3 s"));
+        }
+
+        // Paused: the stream stops taking cycles.
+        rig.send(Control::Pause)?;
+        wait_state(&rig, "the pause", |s| s.paused)?;
+        std::thread::sleep(Duration::from_millis(500));
+        let (finished, _) = sound.profile(20).unwrap_or_default();
+        let paused = finished.get(&stream).copied().unwrap_or(0);
+        let state = sound
+            .streams()?
+            .into_iter()
+            .find(|(id, _, _)| *id == stream)
+            .map(|(_, _, s)| s);
+        eprintln!("paused: the stream finished {paused} cycles; state {state:?}");
+        if paused > 2 {
+            return Err(format!("paused, the stream still finished {paused} cycles"));
+        }
+        rig.send(Control::Play)?;
+        wait_state(&rig, "the resume", |s| !s.paused)?;
+        std::thread::sleep(Duration::from_millis(500));
+        let (finished, _) = sound.profile(30)?;
+        let resumed = finished.get(&stream).copied().unwrap_or(0);
+        eprintln!("resumed: the stream finished {resumed} of 30 cycles");
+        if resumed < 25 {
+            return Err(format!(
+                "resumed, the stream finished {resumed} of 30 cycles"
+            ));
+        }
+        no_protocol_error(shared)?;
+        rig.finish()?;
+        none_left(Duration::from_secs(5), "after quitting")?;
+        drop(sound);
+        Ok(())
+    });
+}
+
+// --- 10. A long run ---------------------------------------------------
+
+/// Ten minutes of 1080p60 in the window: frames keep coming at the
+/// clip's rate, and neither Teno's nor the helper's descriptors or
+/// memory grow. `QA_LONG_SECS` shortens it.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper; ten minutes"]
+fn qa_long_run_1080p60() {
+    support::guard();
+    let secs: u64 = std::env::var("QA_LONG_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(600);
+    run_window(PANEL, move |shared| {
+        let clip_secs = u32::try_from(secs + 30).unwrap_or(630);
+        let rig = Rig::new(
+            shared,
+            |work| {
+                quad(
+                    work,
+                    "Example Show - 01.mkv",
+                    &ClipSpec {
+                        width: 1920,
+                        height: 1080,
+                        fps: 60,
+                        secs: clip_secs,
+                        pattern: true,
+                        ..ClipSpec::default()
+                    },
+                );
+            },
+            false,
+            false,
+        )?;
+        rig.play(shared, 0)?;
+        let surface = shared.in_window()?.surface;
+        let helper = helpers().first().cloned().ok_or("no helper")?;
+        let me = std::process::id();
+        let sample = || {
+            (
+                fd_count(me),
+                rss_kib(me),
+                fd_count(helper.pid),
+                rss_kib(helper.pid),
+                surface.stats(),
+            )
+        };
+        // Warm up: the first minute fills caches and pools.
+        std::thread::sleep(Duration::from_secs(secs.min(60) / 2));
+        let start = sample();
+        let started = Instant::now();
+        let mut samples = vec![start];
+        eprintln!(
+            "t=0: teno fds {} rss {} KiB, helper fds {} rss {} KiB",
+            start.0, start.1, start.2, start.3
+        );
+        while started.elapsed() < Duration::from_secs(secs) {
+            std::thread::sleep(Duration::from_secs(30).min(Duration::from_secs(secs)));
+            let s = sample();
+            eprintln!(
+                "t={:>3}: teno fds {} rss {} KiB, helper fds {} rss {} KiB, shown {}, not ready {}, held {}",
+                started.elapsed().as_secs(),
+                s.0,
+                s.1,
+                s.2,
+                s.3,
+                s.4.shown,
+                s.4.not_ready,
+                s.4.held
+            );
+            if !support::alive(&helper) {
+                return Err(format!("the helper died at {:?}", started.elapsed()));
+            }
+            samples.push(s);
+        }
+        let end = *samples.last().unwrap();
+        let elapsed = started.elapsed().as_secs_f64();
+        #[expect(clippy::cast_precision_loss)]
+        let fps = (end.4.shown - start.4.shown) as f64 / elapsed;
+        eprintln!(
+            "{fps:.1} frames a second over {elapsed:.0} s; final {:?}",
+            end.4
+        );
+        if fps < 54.0 {
+            return Err(format!("{fps:.1} frames a second of a 60 fps clip"));
+        }
+        if end.0 > start.0 + 8 || end.2 > start.2 + 8 {
+            return Err(format!(
+                "descriptors grew: teno {} -> {}, helper {} -> {}",
+                start.0, end.0, start.2, end.2
+            ));
+        }
+        // Memory: within 15 % (and 64 MiB) of the start.
+        let grew = |a: u64, b: u64| b > a + (a * 15 / 100).max(64 * 1024);
+        if grew(start.1, end.1) || grew(start.3, end.3) {
+            return Err(format!(
+                "memory grew: teno {} -> {} KiB, helper {} -> {} KiB",
+                start.1, end.1, start.3, end.3
+            ));
+        }
+        no_protocol_error(shared)?;
+        rig.finish()?;
+        none_left(Duration::from_secs(5), "after quitting")
+    });
+}
+
+// --- GPUI's frame rate while video plays --------------------------------
+
+/// GPUI's frames in one second.
+fn gpui_rate(shared: &Shared) -> u64 {
+    let before = shared.frames.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_secs(1));
+    shared.frames.load(Ordering::SeqCst) - before
+}
+
+/// The window keeps drawing at the output's rate (60 Hz here) while a
+/// 30 fps video plays in it, as it does before: the UI's animations are
+/// not paced by the video.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+fn qa_the_ui_keeps_its_frame_rate_while_video_plays() {
+    support::guard();
+    run_window(PANEL, |shared| {
+        let rig = Rig::new(
+            shared,
+            |work| {
+                quad(work, "Example Show - 01.mkv", &ClipSpec::default());
+                quad(
+                    work,
+                    "Example Show - 02.mkv",
+                    &ClipSpec {
+                        fps: 60,
+                        ..ClipSpec::default()
+                    },
+                );
+            },
+            false,
+            false,
+        )?;
+        std::thread::sleep(Duration::from_millis(500));
+        let idle = gpui_rate(shared);
+        rig.play(shared, 0)?;
+        std::thread::sleep(Duration::from_millis(500));
+        let playing30 = gpui_rate(shared);
+        rig.send(Control::Pause)?;
+        wait_state(&rig, "the pause", |s| s.paused)?;
+        std::thread::sleep(Duration::from_millis(500));
+        let paused = gpui_rate(shared);
+        rig.send(Control::Play)?;
+        rig.play(shared, 1)?;
+        std::thread::sleep(Duration::from_millis(500));
+        let playing60 = gpui_rate(shared);
+        eprintln!(
+            "GPUI frames a second: idle {idle}, a 30 fps video {playing30}, paused {paused}, \
+             a 60 fps video {playing60}"
+        );
+        rig.finish()?;
+        if playing30 + 10 < idle {
+            return Err(format!(
+                "GPUI drew {playing30} frames a second while a 30 fps video played, {idle} before"
+            ));
+        }
+        Ok(())
+    });
+}
+
+// --- Subtitles in a system font -----------------------------------------
+
+const YELLOW: [u8; 3] = [255, 255, 0];
+
+/// A text subtitle beside the episode, in a font of the system's: the
+/// helper's sandbox can read the system fonts, so the line shows.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+fn qa_text_subtitles_show_in_a_system_font() {
+    support::guard();
+    run_window(PANEL, |shared| {
+        let rig = Rig::new(
+            shared,
+            |work| {
+                quad(work, "Example Show - 01.mkv", &ClipSpec::default());
+                std::fs::write(
+                    work.join("Example Show - 01.en.ass"),
+                    support::ass_text(YELLOW, "MMMM", 30),
+                )
+                .unwrap();
+            },
+            false,
+            false,
+        )?;
+        rig.play(shared, 0)?;
+        let sub = rig
+            .snapshot()
+            .tracks
+            .of_kind(TrackKind::Sub)
+            .find(|t| t.external)
+            .map(|t| t.id)
+            .ok_or("no external subtitle track")?;
+        rig.send(Control::SubtitleTrack(TrackSelection::Id(sub)))?;
+        wait_state(&rig, "the subtitle", |s| {
+            s.tracks
+                .selected(TrackKind::Sub)
+                .is_some_and(|t| t.id == sub)
+        })?;
+        let mut seen = 0;
+        for _ in 0..15 {
+            seen = count(&capture()?, YELLOW);
+            if seen > 5_000 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        eprintln!("{seen} px of the subtitle's text on screen");
+        if seen <= 5_000 {
+            return Err(format!("the text subtitle shows {seen} px"));
+        }
+        rig.finish()?;
+        none_left(Duration::from_secs(5), "after quitting")
+    });
+}
+
+// --- A hidden window ------------------------------------------------------
+
+/// The window out of sight for seconds while video plays (another
+/// workspace): GPUI's frames stop, but the buffer on screen is readable,
+/// so the watchdog leaves the helper alone, and the video is back when
+/// the window is.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+fn qa_a_hidden_window_keeps_its_helper() {
+    support::guard();
+    run_window(PANEL, |shared| {
+        let rig = Rig::new(
+            shared,
+            |work| {
+                quad(work, "Example Show - 01.mkv", &ClipSpec::default());
+            },
+            false,
+            false,
+        )?;
+        rig.play(shared, 0)?;
+        let surface = shared.in_window()?.surface;
+        let helper = helpers().first().cloned().ok_or("no helper")?;
+        support::niri(&["action", "focus-workspace-down"])?;
+        std::thread::sleep(Duration::from_millis(500));
+        let hidden = gpui_rate(shared);
+        std::thread::sleep(Duration::from_secs(4));
+        eprintln!(
+            "hidden: GPUI drew {hidden} frames a second; {:?}; helper alive {}",
+            surface.stats(),
+            support::alive(&helper)
+        );
+        if surface.stats().killed > 0 || !support::alive(&helper) {
+            return Err(format!(
+                "the watchdog killed the helper of a hidden window: {:?}; {}",
+                surface.stats(),
+                rig.log()
+            ));
+        }
+        support::niri(&["action", "focus-workspace-up"])?;
+        let shown = surface.stats().shown;
+        wait_for("frames once the window is back", || {
+            surface.stats().shown >= shown + 20
+        })?;
+        video_in_place(shared, PANEL, "back from the other workspace")?;
+        if helpers() != [helper.clone()] {
+            return Err(format!("the helper changed: {:?}", helpers()));
+        }
+        no_protocol_error(shared)?;
+        rig.finish()?;
+        none_left(Duration::from_secs(5), "after quitting")
+    });
+}
+
+// --- Episodes asked for in a hurry -----------------------------------------
+
+/// Play pressed again and again on episodes of two folders, each needing
+/// its own helper: in the end one helper plays the last one asked for,
+/// none of the others is left, and the window shows it.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+fn qa_plays_in_a_hurry_leave_one_helper() {
+    support::guard();
+    run_window(PANEL, |shared| {
+        let spec = ClipSpec {
+            secs: 20,
+            ..ClipSpec::default()
+        };
+        let rig = Rig::new(
+            shared,
+            |work| {
+                quad(work, "Example Show - 01.mkv", &spec);
+                let other = work.parent().unwrap().join("Another Show");
+                std::fs::create_dir_all(&other).unwrap();
+                quad(&other, "Another Show - 01.mkv", &spec);
+            },
+            false,
+            false,
+        )?;
+        let episodes = rig.episodes()?;
+        if episodes.len() != 2 {
+            return Err(format!("{} episodes", episodes.len()));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, gap) in [50u64, 300, 0, 120, 600, 10, 250, 0]
+            .into_iter()
+            .enumerate()
+        {
+            rig.playback
+                .play_chapter(episodes[i % 2], "Example")
+                .map_err(|e| e.to_string())?;
+            std::thread::sleep(Duration::from_millis(gap));
+            seen.extend(helpers().into_iter().map(|p| (p.pid, p.start)));
+        }
+        let surface = shared.in_window()?.surface;
+        let shown = surface.stats().shown;
+        wait_for("frames of the last one", || {
+            surface.showing() && surface.stats().shown >= shown + 30
+        })
+        .map_err(|e| format!("{e}: {:?}; {}", surface.stats(), rig.log()))?;
+        std::thread::sleep(Duration::from_secs(2));
+        let now = helpers();
+        eprintln!(
+            "{} helpers were seen; now {now:?}; {:?}",
+            seen.len(),
+            surface.stats()
+        );
+        if now.len() != 1 {
+            return Err(format!("helpers after the hurry: {now:?}"));
+        }
+        let last = rig
+            .playback
+            .playing()
+            .ok_or("nothing plays after the hurry")?;
+        if last != app::services::playback::Episode::Chapter(episodes[1]) {
+            return Err(format!("the last one asked for does not play: {last:?}"));
+        }
+        video_in_place(shared, PANEL, "after the hurry")?;
+        no_protocol_error(shared)?;
+        rig.finish()?;
+        none_left(Duration::from_secs(5), "after quitting")
+    });
+}
