@@ -5,7 +5,7 @@
 //! hands out scripted players.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{Entity, TestAppContext};
@@ -27,6 +27,10 @@ pub(crate) struct Looks {
     found: Mutex<bool>,
     setups: Mutex<Vec<PlayerSetup>>,
     players: Mutex<Vec<Arc<FakePlayer>>>,
+    /// Looks from this one on (counted from 0) wait for
+    /// [`Looks::release`] before they answer.
+    held_from: Mutex<Option<usize>>,
+    released: Condvar,
 }
 
 impl Looks {
@@ -57,10 +61,37 @@ impl Looks {
         self.players.lock().unwrap().len()
     }
 
+    /// Look `nth` (counted from 0) and those after it wait for
+    /// [`Looks::release`] before they answer, so a test sees the state
+    /// while they run however fast their thread is.
+    pub(crate) fn hold_from(&self, nth: usize) {
+        *self.held_from.lock().unwrap() = Some(nth);
+    }
+
+    /// Lets the held looks answer.
+    pub(crate) fn release(&self) {
+        *self.held_from.lock().unwrap() = None;
+        self.released.notify_all();
+    }
+
+    /// Waits while look `nth` is held.
+    fn wait_if_held(&self, nth: usize) {
+        let held = self.held_from.lock().unwrap();
+        let _released = self
+            .released
+            .wait_while(held, |from| from.is_some_and(|from| nth >= from))
+            .unwrap();
+    }
+
     fn make(self: &Arc<Self>) -> Arc<MakePlayer> {
         let looks = Arc::clone(self);
         Arc::new(move |setup: &PlayerSetup| {
-            looks.setups.lock().unwrap().push(setup.clone());
+            let nth = {
+                let mut setups = looks.setups.lock().unwrap();
+                setups.push(setup.clone());
+                setups.len() - 1
+            };
+            looks.wait_if_held(nth);
             if !*looks.found.lock().unwrap() {
                 return (Some(at()), Err(PlayerState::Missing(FindError::NoVersion)));
             }
