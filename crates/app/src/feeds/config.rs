@@ -534,8 +534,8 @@ impl FeedsStore {
     /// `~/.config/<binary>/feeds.toml`, or `None` without a home.
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
-        directories::ProjectDirs::from_path(PathBuf::from(product::BINARY))
-            .map(|dirs| dirs.config_dir().join("feeds.toml"))
+        platform::dirs::AppDirs::new(product::BINARY, product::NAME)
+            .map(|dirs| dirs.config.join("feeds.toml"))
     }
 
     /// No feeds and no file, for a session without a home directory.
@@ -904,6 +904,7 @@ fn replace_file(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
@@ -930,10 +931,12 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    #[cfg(unix)]
     #[test]
     fn feeds_round_trip_through_a_private_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -1080,6 +1083,7 @@ url = \"https://feeds.example/rss?cat={category}\"
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_file_left_open_to_others_is_made_private() {
         let dir = tempfile::tempdir().unwrap();
@@ -1096,6 +1100,7 @@ url = \"https://feeds.example/rss?cat={category}\"
         assert_eq!(mode(&path), 0o600);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_at_the_temporary_path_is_never_followed() {
         use std::os::unix::fs::symlink;

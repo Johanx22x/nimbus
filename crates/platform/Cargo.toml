@@ -11,6 +11,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+# The home, configuration and data folders. Already in the tree.
+directories = "6"
+
 # This user's uid, for the owner check. Already in the tree.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["process", "std"] }

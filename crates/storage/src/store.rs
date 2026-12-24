@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use directories::ProjectDirs;
 use domain::product;
+use platform::dirs::AppDirs;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 use crate::error::{Error, Result};
@@ -129,9 +129,8 @@ impl Store {
     ///
     /// [`Error::NoDataDir`] if the platform has no home directory.
     pub fn default_path() -> Result<PathBuf> {
-        let dirs =
-            ProjectDirs::from_path(PathBuf::from(product::BINARY)).ok_or(Error::NoDataDir)?;
-        Ok(dirs.data_dir().join(FILE_NAME))
+        let dirs = AppDirs::new(product::BINARY, product::NAME).ok_or(Error::NoDataDir)?;
+        Ok(dirs.data.join(FILE_NAME))
     }
 
     /// Opens the database at [`Store::default_path`], creating it if needed.

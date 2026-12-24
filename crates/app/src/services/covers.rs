@@ -382,8 +382,8 @@ impl Covers {
     /// The app's cache folder for covers, if there is one.
     #[must_use]
     pub fn default_dir() -> Option<std::path::PathBuf> {
-        directories::ProjectDirs::from_path(std::path::PathBuf::from(domain::product::BINARY))
-            .map(|d| d.cache_dir().join("covers"))
+        platform::dirs::AppDirs::new(domain::product::BINARY, domain::product::NAME)
+            .map(|d| d.cache.join("covers"))
     }
 
     /// No downloads, for `mode`.

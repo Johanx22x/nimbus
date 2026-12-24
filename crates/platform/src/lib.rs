@@ -8,4 +8,5 @@
 //! On Windows they have no direct equivalent and do nothing. Each item
 //! says why that is safe enough for now, and what would replace it.
 
+pub mod dirs;
 pub mod fs;

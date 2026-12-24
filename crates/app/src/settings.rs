@@ -118,8 +118,8 @@ impl StreamCacheSettings {
 /// home directory.
 #[must_use]
 pub fn stream_cache_root() -> Option<PathBuf> {
-    directories::ProjectDirs::from_path(PathBuf::from(product::BINARY))
-        .map(|dirs| dirs.cache_dir().join("stream"))
+    platform::dirs::AppDirs::new(product::BINARY, product::NAME)
+        .map(|dirs| dirs.cache.join("stream"))
 }
 
 /// A play choice; anything else reads as the default.
@@ -1048,8 +1048,8 @@ impl SettingsStore {
     /// `~/.config/<binary>/settings.toml`, or `None` without a home.
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
-        directories::ProjectDirs::from_path(PathBuf::from(product::BINARY))
-            .map(|dirs| dirs.config_dir().join("settings.toml"))
+        platform::dirs::AppDirs::new(product::BINARY, product::NAME)
+            .map(|dirs| dirs.config.join("settings.toml"))
     }
 
     /// Defaults that are never saved, for a session without a home
@@ -1157,6 +1157,7 @@ mod tests {
 
     /// Saves under `mask` as the process umask, restoring it after; the
     /// modes asked for must come out whatever the umask lets through.
+    #[cfg(unix)]
     fn save_under_umask(mask: u32) {
         use rustix::fs::Mode;
         use std::os::unix::fs::PermissionsExt as _;
@@ -1188,6 +1189,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_file_and_the_folders_made_for_it_are_private_under_any_umask() {
         // 000 lets everything through; 077 is the usual private one.
