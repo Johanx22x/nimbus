@@ -33,7 +33,7 @@ use support::{
     rss_kib, run_window, video_in_place, wait_for, wait_within,
 };
 
-use app::services::playback::{Playback, StoreSink};
+use app::services::playback::{Playback, ProgressSink, StoreSink};
 
 const PANEL: u32 = 200;
 
@@ -68,6 +68,19 @@ impl Rig {
         sound: bool,
         with_fallback: bool,
     ) -> Result<Self, String> {
+        Self::recording(shared, make, sound, with_fallback, |store| {
+            Arc::new(StoreSink(store.clone()))
+        })
+    }
+
+    /// [`Rig::new`], playback recorded by the sink `sink` makes.
+    fn recording(
+        shared: &Shared,
+        make: impl FnOnce(&Path),
+        sound: bool,
+        with_fallback: bool,
+        sink: impl FnOnce(&Store) -> Arc<dyn ProgressSink>,
+    ) -> Result<Self, String> {
         // Not hidden (`.tmpXXXX`): the sandbox grants the files beside an
         // episode only in a folder with no hidden part.
         let dir = tempfile::Builder::new()
@@ -95,7 +108,7 @@ impl Rig {
         let playback = Arc::new(Playback::new(
             Arc::clone(&player) as Arc<dyn Player>,
             store.clone(),
-            Arc::new(StoreSink(store.clone())),
+            sink(&store),
             Arc::new(|| Timestamp::from_system_time(std::time::SystemTime::now())),
         ));
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -681,6 +694,18 @@ fn stream_download(
     subs: &[u8],
     seed: u8,
 ) -> Result<(domain::ids::DownloadId, domain::download::InfoHash, usize), String> {
+    stream_download_for(store, engine, episode, subs, seed, None)
+}
+
+/// [`stream_download`] of episode `seed`, picked for `target`.
+fn stream_download_for(
+    store: &Store,
+    engine: &torrent::fake::FakeEngine,
+    episode: &[u8],
+    subs: &[u8],
+    seed: u8,
+    target: Option<domain::download::DownloadTarget>,
+) -> Result<(domain::ids::DownloadId, domain::download::InfoHash, usize), String> {
     use domain::download::{
         AnimeFile, DownloadPurpose, DownloadSource, FileRole, NewDownload, NewFile,
     };
@@ -703,7 +728,10 @@ fn stream_download(
             role,
             companion_of,
             season: None,
-            episodes: None,
+            episodes: (role == FileRole::Video)
+                .then(|| domain::episode::EpisodeNumber::whole(u32::from(seed)))
+                .flatten()
+                .map(domain::episode::EpisodeRange::single),
         }),
     };
     let added = store
@@ -715,7 +743,7 @@ fn stream_download(
                 source: DownloadSource::Torrent(bytes.clone()),
                 feed: None,
                 release_title: format!("Example Stream - 0{seed}"),
-                target: None,
+                target,
                 work: None,
                 work_title: Some("Example Stream".into()),
                 added_at: Timestamp::from_system_time(std::time::SystemTime::now()),
@@ -901,6 +929,215 @@ fn qa_a_torrent_stream_plays_in_the_window() {
             ));
         }
         video_in_place(shared, PANEL, "the second stream")?;
+        no_protocol_error(shared)?;
+        rig.finish()?;
+        none_left(Duration::from_secs(5), "after quitting")
+    });
+}
+
+/// The fake tracker, listing "Example Stream" (12 episodes) as watching
+/// at 3, and the sync engine signed in to it with its lists read.
+fn tracked(store: &Store, dir: &Path) -> Result<app::services::sync::Engine, String> {
+    use tracker::{ListStatus, MediaKind, UserId, Viewer, fake};
+    let fake = Arc::new(fake::FakeTracker::new(Viewer {
+        id: UserId(7),
+        name: "example-viewer".into(),
+        display_adult: None,
+        title_language: None,
+        avatar: None,
+    }));
+    fake.put_entry(fake::entry(
+        MediaKind::Anime,
+        12,
+        "Example Stream",
+        ListStatus::Current,
+        3,
+    ));
+    let token =
+        tracker::AccessToken::parse("fake-session-token-0001").map_err(|e| e.to_string())?;
+    let mut engine = app::services::sync::Engine::new(
+        store.clone(),
+        fake,
+        Box::new(app::services::session::Fixed(Some(token))),
+        dir.join("backups"),
+    );
+    engine.cycle(std::time::SystemTime::now());
+    Ok(engine)
+}
+
+/// A cached stream of episode 4 watched to its end reaches the fake
+/// tracker's outbox, with episode 5's stream next: the card is due at
+/// the end and the next episode plays. The play button follows mpv
+/// throughout: playing after the load, paused and resumed, waiting for
+/// data on a seek ahead of the swarm, paused at the end (keep-open), and
+/// playing again after the next load.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+#[expect(clippy::too_many_lines, reason = "one flow, step by step")]
+fn qa_a_stream_watched_to_the_end_is_queued_and_the_next_plays() {
+    use app::services::playback::{Episode, NextSource, SyncSink};
+    use app::ui::now_playing::next::{PlayButton, due, play_button};
+    support::guard();
+    run_window(PANEL, |shared| {
+        let media = tempfile::Builder::new()
+            .prefix("qa-media-")
+            .tempdir()
+            .map_err(|e| e.to_string())?;
+        let engine_dir = tempfile::Builder::new()
+            .prefix("qa-sync-")
+            .tempdir()
+            .map_err(|e| e.to_string())?;
+        let sync = Arc::new(Mutex::new(None));
+        let made = Arc::clone(&sync);
+        let rig = Rig::recording(
+            shared,
+            |_| {},
+            false,
+            false,
+            |store| {
+                let engine = tracked(store, engine_dir.path());
+                let sink: Arc<dyn ProgressSink> = match &engine {
+                    Ok(e) => Arc::new(SyncSink {
+                        store: store.clone(),
+                        key: Some(e.key().clone()),
+                        signed: e.signed_in_account(),
+                        image_hosts: tracker::DEFAULT_IMAGE_HOSTS,
+                        sync: None,
+                    }),
+                    Err(_) => Arc::new(StoreSink(store.clone())),
+                };
+                *made.lock().unwrap() = Some(engine);
+                sink
+            },
+        )?;
+        let engine = sync.lock().unwrap().take().ok_or("no engine")??;
+        let key = engine.key().clone();
+        let target = domain::download::DownloadTarget {
+            tracker: key.clone(),
+            remote_id: app::services::convert::to_domain_remote(tracker::RemoteId(12)),
+        };
+        let episode = std::fs::read(quad(
+            media.path(),
+            "one.mkv",
+            &ClipSpec {
+                secs: 70,
+                noisy: true,
+                ..ClipSpec::default()
+            },
+        ))
+        .map_err(|e| e.to_string())?;
+        let subs = support::ass_box(MAGENTA, 70).into_bytes();
+        let swarm = Arc::new(torrent::fake::FakeEngine::new());
+        let (four, hash4, len) =
+            stream_download_for(&rig.store, &swarm, &episode, &subs, 4, Some(target.clone()))?;
+        let (five, hash5, len5) =
+            stream_download_for(&rig.store, &swarm, &episode, &subs, 5, Some(target))?;
+        rig.playback.set_streams(Arc::new(EngineStreams {
+            engine: Arc::clone(&swarm),
+            hashes: Mutex::new([(four, hash4), (five, hash5)].into()),
+        }) as _);
+        let receive = |hash, file, range: std::ops::Range<u64>| {
+            swarm
+                .receive(hash, file, range)
+                .map_err(|e| format!("{e:?}"))
+        };
+        // Episode 5 is whole; episode 4 has its subtitles, its first
+        // fifth and its index at the end.
+        receive(hash5, 0, 0..len5 as u64)?;
+        receive(hash5, 1, 0..u64::MAX)?;
+        receive(hash4, 1, 0..u64::MAX)?;
+        let head = (len / 5) as u64;
+        receive(hash4, 0, 0..head)?;
+        receive(hash4, 0, (len - len / 20) as u64..len as u64)?;
+
+        let surface = shared.in_window()?.surface;
+        rig.playback
+            .play_stream(
+                four,
+                0,
+                &[],
+                "Example Stream",
+                None,
+                &torrent::Cancel::new(),
+            )
+            .map_err(|e| format!("play_stream: {e}"))?;
+        wait_for("frames of episode 4", || {
+            surface.showing() && surface.stats().shown >= 10
+        })
+        .map_err(|e| format!("{e}: {:?}; {}", surface.stats(), rig.log()))?;
+        let button =
+            |what: &str, want: PlayButton| wait_state(&rig, what, |s| play_button(s) == want);
+        button("playing after the load", PlayButton::Pause)?;
+        let next = rig.playback.current().next;
+        if !matches!(
+            next.as_ref().map(|n| &n.source),
+            Some(NextSource::Cached { download, file: 0, .. }) if *download == five
+        ) {
+            return Err(format!("episode 5 is not next: {next:?}"));
+        }
+
+        rig.send(Control::Pause)?;
+        button("paused", PlayButton::Play)?;
+        rig.send(Control::Play)?;
+        button("resumed", PlayButton::Pause)?;
+
+        // A seek past what has arrived waits for data, unpaused.
+        rig.send(seek_to(50.0))?;
+        button("waiting for data", PlayButton::Buffering)?;
+        if rig.snapshot().paused {
+            return Err("waiting for data reads as paused".into());
+        }
+        receive(hash4, 0, head..len as u64)?;
+        wait_state(&rig, "the seek done", |s| {
+            s.position.is_some_and(|p| p.as_secs() >= 50.0) && !s.seeking && !s.buffering
+        })?;
+        button("playing after the wait", PlayButton::Pause)?;
+
+        rig.clear_events();
+        rig.send(seek_to(66.0))?;
+        rig.wait_event("the end of episode 4", |e| {
+            matches!(e, PlayerEvent::EndReached { .. })
+        })?;
+        if !due(&rig.snapshot()) {
+            return Err(format!(
+                "the card is not due at the end: {:?}",
+                rig.snapshot()
+            ));
+        }
+        button("paused at the end", PlayButton::Play)?;
+        let queued = rig
+            .store
+            .outbox_dequeue(&key, 10)
+            .map_err(|e| e.to_string())?;
+        eprintln!("queued: {queued:?}");
+        let to_twelve = domain::outbox::OutboxTarget::Remote {
+            kind: domain::library::MediaKind::Anime,
+            id: app::services::convert::to_domain_remote(tracker::RemoteId(12)),
+        };
+        if queued.len() != 1 || queued[0].target != to_twelve || queued[0].update.chapters != 4 {
+            return Err(format!("not one update to 4 for the entry: {queued:?}"));
+        }
+
+        // What the card plays when its count ends.
+        let shown = surface.stats().shown;
+        rig.playback
+            .play_next()
+            .map_err(|e| format!("play_next: {e}"))?
+            .ok_or("nothing played next")?;
+        wait_for("frames of episode 5", || {
+            surface.showing() && surface.stats().shown >= shown + 20
+        })
+        .map_err(|e| format!("{e}: {:?}; {}", surface.stats(), rig.log()))?;
+        let playing = rig.playback.playing();
+        if playing
+            != Some(Episode::Streamed {
+                download: five,
+                file: 0,
+            })
+        {
+            return Err(format!("episode 5 does not play: {playing:?}"));
+        }
+        button("playing after the next load", PlayButton::Pause)?;
         no_protocol_error(shared)?;
         rig.finish()?;
         none_left(Duration::from_secs(5), "after quitting")
