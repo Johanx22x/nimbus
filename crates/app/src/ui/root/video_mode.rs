@@ -14,8 +14,11 @@
 //! - The keys, double-click and the scroll wheel drive the player
 //!   ([`video_controls`]).
 //! - Fullscreen makes the window fullscreen with only the video and the
-//!   bar; the sidebar is hidden. Leaving the video leaves the fullscreen
-//!   the video asked for.
+//!   bar; the sidebar is hidden. Leaving the full view, for the mini
+//!   player's box or because the video ended, leaves the fullscreen the
+//!   video asked for. From the box, fullscreen expands the video first.
+//! - In the box (ADR 0037) the bar stays under the page and never hides;
+//!   the keys still drive the player.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -113,20 +116,31 @@ impl AppRoot {
         .on_action(|_: &HidePointer, _, _| {})
     }
 
-    /// The window fullscreen with only the video, or back.
+    /// The window fullscreen with only the video, or back. From the mini
+    /// player's box the video expands first, then goes fullscreen.
     pub(super) fn toggle_video_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.video(cx).is_none() {
             return;
+        }
+        if self.mini.mode() == crate::ui::mini_player::Mode::Mini {
+            self.mini.expand();
+            cx.notify();
+            if window.is_fullscreen() {
+                // Already fullscreen, by the user's own doing: expanding
+                // is all that is left.
+                return;
+            }
         }
         self.chrome.fullscreen = !window.is_fullscreen();
         window.toggle_fullscreen();
         cx.notify();
     }
 
-    /// Follows video in the window starting or ending, once a frame:
-    /// the bar's overlay, the timer that hides it, and leaving the
-    /// fullscreen the video asked for once it ends. Whether the window
-    /// is fullscreen for the video.
+    /// Follows the full view of video in the window starting or ending,
+    /// once a frame: the bar's overlay, the timer that hides it, and
+    /// leaving the fullscreen the video asked for once the video ends or
+    /// goes to the mini player's box. Whether the window is fullscreen
+    /// for the video.
     pub(super) fn follow_video(
         &mut self,
         in_window: bool,

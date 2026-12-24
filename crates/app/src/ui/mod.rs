@@ -28,6 +28,7 @@ pub mod layout;
 pub mod library;
 pub mod lists;
 pub mod login;
+pub mod mini_player;
 pub mod multi_select;
 pub mod now_playing;
 pub mod palette;

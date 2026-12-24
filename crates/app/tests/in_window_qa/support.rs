@@ -11,11 +11,13 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use app::in_window::InWindow;
+use app::ui::mini_player::{Actions, Placement, card, placement};
 use app::ui::video_area::{Hole, paint_around, video_area};
 use gpui::{
     App, AppContext as _, Bounds, Context, IntoElement, ParentElement as _, Render, Styled as _,
@@ -23,6 +25,13 @@ use gpui::{
 };
 
 pub const WAIT: Duration = Duration::from_secs(40);
+/// The root's background around the video's hole.
+pub const BACKGROUND: u32 = 0x0020_2020;
+/// The page under the mini player, and the bar under it.
+pub const PAGE: u32 = 0x0033_6699;
+pub const BAR_COLOUR: u32 = 0x0066_3399;
+/// The bar's height, logical px, in the mini player's layout.
+pub const BAR: f32 = 80.0;
 
 /// What the script thread and the window share.
 #[derive(Default)]
@@ -38,6 +47,13 @@ pub struct Shared {
     pub surface: Mutex<Option<InWindow>>,
     /// Shut the surface down when quitting (the app's `shut_video`).
     pub keep_surface: AtomicBool,
+    /// The video is in the mini player's box, over a page and a bar, as
+    /// the app's root lays them out.
+    pub mini: AtomicBool,
+    /// Where the box was laid out last, while `mini` is set.
+    pub placement: Mutex<Option<Placement>>,
+    /// The box's expand action ran (a click on the video).
+    pub clicked: AtomicBool,
 }
 
 impl Shared {
@@ -86,6 +102,47 @@ impl Render for View {
         let hole = self.hole.clone();
         #[expect(clippy::cast_precision_loss)]
         let panel = self.shared.panel.load(Ordering::SeqCst) as f32;
+        let content = if self.shared.mini.load(Ordering::SeqCst) {
+            let at = placement(
+                f32::from(viewport.width) - panel,
+                f32::from(viewport.width),
+                f32::from(viewport.height),
+            );
+            *self.shared.placement.lock().unwrap() = Some(at);
+            let nothing: app::ui::mini_player::Action = Rc::new(|_, _| {});
+            let shared = Arc::clone(&self.shared);
+            let actions = Actions {
+                expand: Rc::new(move |_, _| {
+                    shared.clicked.store(true, Ordering::SeqCst);
+                    shared.mini.store(false, Ordering::SeqCst);
+                }),
+                close: nothing.clone(),
+                toggle_pause: nothing,
+            };
+            // As the app's root: the window opaque, the page in all its
+            // room, the box floating over it, and the bar.
+            window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+            div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .relative()
+                        .bg(rgb(PAGE))
+                        .child(card(at, self.surface.clone(), false, actions, cx)),
+                )
+                .child(div().h(px(BAR)).flex_none().bg(rgb(BAR_COLOUR)))
+        } else {
+            window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+            div()
+                .flex_1()
+                .h_full()
+                .child(video_area(self.surface.clone(), self.hole.clone()))
+        };
         div()
             .size_full()
             .relative()
@@ -95,19 +152,14 @@ impl Render for View {
                 canvas(
                     |_, _, _| {},
                     move |bounds, (), window, _| {
-                        paint_around(bounds, hole.get(), rgb(0x0020_2020), window);
+                        paint_around(bounds, hole.get(), rgb(BACKGROUND), window);
                     },
                 )
                 .absolute()
                 .inset_0(),
             )
             .child(div().w(px(panel)).h_full().bg(rgb(0x0040_4040)))
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .child(video_area(self.surface.clone(), self.hole.clone())),
-            )
+            .child(content)
     }
 }
 

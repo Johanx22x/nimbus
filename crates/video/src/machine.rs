@@ -12,7 +12,9 @@
 //!   releases that buffer. Frames never shown go back at once.
 //! - **Hold** (spike S2): a geometry change in sync mode, committed with
 //!   GPUI's next frame; no video frame is committed until that frame is
-//!   presented, or [`HOLD_LIMIT`] has passed.
+//!   presented, or [`HOLD_LIMIT`] has passed. A change of [`Stack`] is a
+//!   geometry change: it is made in the same batch, before the position,
+//!   and the compositor applies it with GPUI's next commit too.
 //! - **Readiness**: a frame whose dmabuf does not poll readable is never
 //!   committed, and sync mode is never entered while the buffer on
 //!   screen is not readable: GPUI's commit would wait on it.
@@ -61,6 +63,17 @@ impl Rect {
     }
 }
 
+/// Where the subsurface is stacked against GPUI's surface (ADR 0037).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stack {
+    /// Below it: the video shows through a hole that GPUI leaves.
+    #[default]
+    Below,
+    /// Above it: the video covers what GPUI drew there, and GPUI needs
+    /// no hole. Its input still goes to GPUI: the subsurface takes none.
+    Above,
+}
+
 /// A Wayland request, or a hand-back, for the caller to carry out in
 /// order.
 #[derive(Debug, PartialEq, Eq)]
@@ -74,6 +87,9 @@ pub enum Action<F> {
     Unmap,
     /// Sync mode.
     SetSync,
+    /// `place_above` or `place_below` GPUI's surface: pending state that
+    /// the compositor applies with GPUI's next commit, as the position.
+    Stack(Stack),
     /// Desync mode.
     SetDesync,
     /// The subsurface's position, the viewport destination (never a
@@ -129,6 +145,8 @@ pub struct Stats {
     pub hold_timeouts: u64,
     /// Geometry changes.
     pub placed: u64,
+    /// Changes of [`Stack`], each also a geometry change.
+    pub restacked: u64,
     /// Buffers imported.
     pub imported: u64,
     /// Helpers the watchdog killed.
@@ -176,6 +194,7 @@ pub struct Machine<F> {
     /// [`Machine::begin`] and [`Machine::end`] or a watchdog kill).
     live: bool,
     geometry: Option<Rect>,
+    stack: Stack,
     generation: u64,
     hold: Option<Hold>,
     /// A buffer is attached to the subsurface.
@@ -193,6 +212,7 @@ impl<F> Default for Machine<F> {
             slots: Default::default(),
             live: false,
             geometry: None,
+            stack: Stack::Below,
             generation: 0,
             hold: None,
             mapped: false,
@@ -386,19 +406,32 @@ impl<F> Machine<F> {
             .collect()
     }
 
-    /// The video area moved or changed size; the buffer on screen polls
-    /// `readable` now.
+    /// The video area moved or changed size, below GPUI's surface; the
+    /// buffer on screen polls `readable` now.
     pub fn place(
         &mut self,
         rect: Rect,
         now: Instant,
         readable: &dyn Fn(&F) -> bool,
     ) -> Vec<Action<F>> {
-        if self.geometry == Some(rect) {
+        self.place_stacked(rect, Stack::Below, now, readable)
+    }
+
+    /// As [`Machine::place`], stacked at `stack`.
+    pub fn place_stacked(
+        &mut self,
+        rect: Rect,
+        stack: Stack,
+        now: Instant,
+        readable: &dyn Fn(&F) -> bool,
+    ) -> Vec<Action<F>> {
+        if self.geometry == Some(rect) && self.stack == stack {
             return Vec::new();
         }
         self.geometry = Some(rect);
         self.stats.placed += 1;
+        let restack = self.stack != stack;
+        self.stack = stack;
         let mut actions = Vec::new();
         // Sync mode makes GPUI's next commit wait for this one, so it
         // is only safe when the buffer on screen is readable.
@@ -419,6 +452,10 @@ impl<F> Machine<F> {
             // A change during a hold rides the same hold, now for the
             // newest geometry.
             hold.generation = self.generation;
+        }
+        if restack {
+            self.stats.restacked += 1;
+            actions.push(Action::Stack(stack));
         }
         if rect.is_empty() {
             actions.push(Action::Hide {

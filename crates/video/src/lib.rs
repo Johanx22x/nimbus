@@ -21,7 +21,7 @@ pub mod machine;
 mod panic;
 mod surface;
 
-pub use machine::{Rect, Stats};
+pub use machine::{Rect, Stack, Stats};
 pub use surface::VideoSurface;
 
 /// The video's buffers are this shape, and the area shows them fitted in

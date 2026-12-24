@@ -79,6 +79,9 @@ pub struct AppRoot {
     video_hole: super::video_area::Hole,
     /// The bar over the video, fullscreen and the video's keys.
     chrome: video_mode::VideoChrome,
+    /// Whether that video fills the content column or sits in the mini
+    /// player's box.
+    mini: super::mini_player::MiniPlayer,
     history: History,
     focus: FocusHandle,
     services: Entity<Services>,
@@ -709,6 +712,10 @@ impl AppRoot {
                         this.leave_find(false, window, cx);
                     }
                 }
+                super::now_playing::NowPlayingEvent::MiniPlayer => {
+                    this.mini.toggle();
+                    cx.notify();
+                }
                 super::now_playing::NowPlayingEvent::ChooseInstead => {
                     if let Some((Finder::Episodes(panel), _)) = &this.find {
                         this.files = None;
@@ -895,6 +902,7 @@ impl AppRoot {
             now_playing,
             video_hole: super::video_area::Hole::default(),
             chrome: video_mode::VideoChrome::new(cx.background_executor().now()),
+            mini: super::mini_player::MiniPlayer::default(),
         };
         // Home starts hidden behind the first run.
         this.sync_screen(cx);
@@ -1450,8 +1458,19 @@ impl AppRoot {
             return;
         }
         self.leave_full_reader(cx);
+        self.video_to_mini(cx);
         if self.history.navigate(route) {
             self.sync_screen(cx);
+            cx.notify();
+        }
+    }
+
+    /// A page was asked for while the video fills the content column:
+    /// the video goes to the mini player, so the page shows. Asked for
+    /// again, the page it covered shows too.
+    fn video_to_mini(&mut self, cx: &mut Context<Self>) {
+        if self.mini.mode() == super::mini_player::Mode::Full && self.video(cx).is_some() {
+            self.mini.navigated();
             cx.notify();
         }
     }
@@ -1494,7 +1513,7 @@ impl AppRoot {
         }
     }
 
-    fn back(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn back(&mut self, cx: &mut Context<Self>) {
         self.dismiss_palette(cx);
         if self.reader_full(cx) {
             // Back from the full reader is the screen under it.
@@ -1502,6 +1521,7 @@ impl AppRoot {
             return;
         }
         if self.history.back() {
+            self.video_to_mini(cx);
             self.sync_screen(cx);
             cx.notify();
         }
@@ -1511,6 +1531,7 @@ impl AppRoot {
         self.dismiss_palette(cx);
         self.leave_full_reader(cx);
         if self.history.forward() {
+            self.video_to_mini(cx);
             self.sync_screen(cx);
             cx.notify();
         }
@@ -1657,20 +1678,23 @@ impl AppRoot {
     }
 
     /// The undo line, over the screen it belongs to: centred at its foot,
-    /// or at its top while the mini reader rests in a bottom corner, so
-    /// it never covers the card, the sidebar or its activity. Dialogs and
-    /// the reader draw over it.
+    /// or at its top while the mini reader rests in a bottom corner or
+    /// the mini player shows, so it never covers the card, the video, the
+    /// sidebar or its activity. Dialogs and the reader draw over it.
     fn undo_layer(&self, theme: &Theme, cx: &gpui::App) -> Option<gpui::Div> {
         let bar = self.undo.clone()?;
-        let mini_low = self.reading.read(cx).view().is_some_and(|v| {
-            let v = v.read(cx);
-            v.presentation() == crate::reader_view::Presentation::Mini
-                && matches!(
-                    v.corner(),
-                    crate::reader_view::Corner::BottomLeft
-                        | crate::reader_view::Corner::BottomRight
-                )
-        });
+        let video_low =
+            self.mini.mode() == super::mini_player::Mode::Mini && self.video(cx).is_some();
+        let mini_low = video_low
+            || self.reading.read(cx).view().is_some_and(|v| {
+                let v = v.read(cx);
+                v.presentation() == crate::reader_view::Presentation::Mini
+                    && matches!(
+                        v.corner(),
+                        crate::reader_view::Corner::BottomLeft
+                            | crate::reader_view::Corner::BottomRight
+                    )
+            });
         let layer = div()
             .debug_selector(|| "entry-undo-layer".into())
             .absolute()
@@ -1815,16 +1839,21 @@ impl Render for AppRoot {
             s.set_active_downloads(active);
         });
         let reading_notice = self.reading.update(cx, |r, cx| r.notice(cx));
-        // Fullscreen for the video: only the video and its bar.
-        let fullscreen = self.follow_video(self.video(cx).is_some(), window, cx);
+        // Fullscreen for the video: only the video and its bar. The bar
+        // floats over the video and hides only in the full view, not in
+        // the mini player's box.
+        let playing = self.video(cx).is_some();
+        let full_view = playing && self.mini.mode() == super::mini_player::Mode::Full;
+        let fullscreen = self.follow_video(full_view, window, cx);
         // Docked, a column after the screen; full or mini, over everything
         // but dialogs and the palette.
         let sidebar = self.lay_out_column(fullscreen, window, cx);
         let reader = self.reading.update(cx, |r, cx| r.layer(sidebar, cx));
-        let (screen, in_window) = self.screen_or_video(window, cx);
+        let (screen, mini, in_window) = self.screen_or_video(window, cx);
         let undo = self.undo_layer(&theme, cx);
-        // The video's keys, while nothing is open over it.
-        let video_keys = in_window && !self.open_over_screen();
+        // The video's keys, in the full view and the box alike, while
+        // nothing is open over it.
+        let video_keys = playing && !self.open_over_screen();
         let root = div()
             .id("root")
             .track_focus(&self.focus)
@@ -1878,13 +1907,7 @@ impl Render for AppRoot {
                         this.child(Self::notice_bar(err, cx))
                     })
                     .children(reading_notice)
-                    // Over the video, the bar floats on it and takes no
-                    // room of its own.
-                    .child(div().flex_1().min_h_0().child(if in_window {
-                        self.video_column(screen, cx)
-                    } else {
-                        screen
-                    }))
+                    .child(self.screen_area(screen, mini, in_window, cx))
                     .when(!in_window, |d| d.child(self.now_playing.clone()))
                     .children(undo),
             )
@@ -1901,33 +1924,107 @@ impl Render for AppRoot {
 }
 
 impl AppRoot {
-    /// The screen, or the video area while a file plays in the window,
-    /// and whether it is the video area. The window is transparent only
-    /// while a frame shows there (ADR 0035).
+    /// The screen, or the video area while a file plays in the window;
+    /// in the mini player, the screen and the mini player's box over it;
+    /// and whether the video is in the full view's hole. The window is
+    /// transparent only while a frame shows in that hole (ADR 0035). In
+    /// the box the video is above GPUI's surface: no hole, an opaque
+    /// window (ADR 0037).
     fn screen_or_video(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (AnyElement, bool) {
+    ) -> (AnyElement, Option<AnyElement>, bool) {
         let video = self.video(cx);
         let in_window = video.is_some();
         self.video_hole.clear();
-        if !in_window && let Some(surface) = Self::surface(cx) {
-            super::video_area::not_drawn(&surface, window.scale_factor());
+        if !in_window {
+            self.mini.ended();
+            if let Some(surface) = Self::surface(cx) {
+                super::video_area::not_drawn(&surface, window.scale_factor());
+            }
         }
-        let showing = video.as_ref().is_some_and(video::VideoSurface::showing);
+        let mini = self.mini.mode() == super::mini_player::Mode::Mini;
+        let showing = !mini && video.as_ref().is_some_and(video::VideoSurface::showing);
         window.set_background_appearance(if showing {
             gpui::WindowBackgroundAppearance::Transparent
         } else {
             gpui::WindowBackgroundAppearance::Opaque
         });
-        let screen = match video {
-            Some(surface) => {
-                super::video_area::video_area(surface, self.video_hole.clone()).into_any_element()
+        match video {
+            Some(surface) if mini => {
+                let card = self.mini_card(surface, window, cx);
+                (self.screen(cx), Some(card), false)
             }
-            None => self.screen(cx),
+            Some(surface) => (
+                super::video_area::video_area(surface, self.video_hole.clone()).into_any_element(),
+                None,
+                true,
+            ),
+            None => (self.screen(cx), None, false),
+        }
+    }
+
+    /// The screen's area: the screen, or in the full view the video with
+    /// the bar floating on it, taking no room of its own; and the mini
+    /// player's box, floating over the page.
+    fn screen_area(
+        &self,
+        screen: AnyElement,
+        mini: Option<AnyElement>,
+        full_view: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .debug_selector(|| "screen-area".into())
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .child(if full_view {
+                self.video_column(screen, cx)
+            } else {
+                screen
+            })
+            .children(mini)
+    }
+
+    /// The mini player's box, over the screen.
+    fn mini_card(
+        &self,
+        surface: video::VideoSurface,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let viewport = window.viewport_size();
+        let column = viewport.width - self.sidebar.read(cx).shown_width(window, cx);
+        let at = super::mini_player::placement(
+            f32::from(column),
+            f32::from(viewport.width),
+            f32::from(viewport.height),
+        );
+        let paused = self
+            .services
+            .read(cx)
+            .now_playing()
+            .is_some_and(|n| n.snapshot.paused);
+        let expand = cx.entity().downgrade();
+        let services = self.services.clone();
+        let pausing = self.services.clone();
+        let actions = super::mini_player::Actions {
+            expand: std::rc::Rc::new(move |_, cx| {
+                let _ = expand.update(cx, |this, cx| {
+                    this.mini.expand();
+                    cx.notify();
+                });
+            }),
+            close: std::rc::Rc::new(move |_, cx| services.read(cx).stop_playing()),
+            toggle_pause: std::rc::Rc::new(move |_, cx| {
+                pausing
+                    .read(cx)
+                    .player_control(player::Control::TogglePause);
+            }),
         };
-        (screen, in_window)
+        super::mini_player::card(at, surface, paused, actions, cx).into_any_element()
     }
 
     /// A dialog over its backdrop.
@@ -2016,8 +2113,12 @@ impl AppRoot {
         let column = window.viewport_size().width - sidebar;
         let change = self.follow_changes(cx);
         let finding = self.finding(cx);
+        let mini = self
+            .video(cx)
+            .map(|_| self.mini.mode() == super::mini_player::Mode::Mini);
         self.now_playing.update(cx, |b, _| {
             b.set_column(column);
+            b.set_mini(mini);
             b.set_change(change);
             b.set_finding(finding);
         });
