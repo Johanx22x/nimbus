@@ -165,12 +165,15 @@ fn no_wire_trace() -> tracing_subscriber::filter::FilterFn<impl Fn(&tracing::Met
 
 /// Logs to stderr, as `RUST_LOG` says (warnings, and the app's own
 /// information, by default), never the HTTP wire traces nor anything
-/// the download engine logs.
+/// the download engine logs. The player helper's own lines
+/// (`player::helper`) show by default too: there are none unless
+/// `TENO_DEBUG_AVSYNC=1` asks for its A/V sync readout.
 fn init_logging() {
     use tracing_subscriber::util::SubscriberInitExt as _;
     subscriber(
-        tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,app=info")),
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            tracing_subscriber::EnvFilter::new("warn,app=info,player::helper=info")
+        }),
         std::io::stderr,
         std::io::IsTerminal::is_terminal(&std::io::stderr()),
     )

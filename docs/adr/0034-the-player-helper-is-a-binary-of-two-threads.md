@@ -129,10 +129,24 @@ the importer can use it.
   gives them none), and frames that left more than 50 ms after their
   target (a seek, a load, a stall) are not measured: they would measure
   the helper, not the compositor. Reports of another pool are dropped
-  by their serial. S5e measured the picture 9 ms late on a 160 Hz
-  output and 25 ms on a 61 Hz one without it, and about 0 ms with it.
+  by their serial. In S5e's harness the picture was 0.5 to 25 ms late
+  without it, depending on how busy the nested compositor was, and about
+  0 ms with it; those are the harness's timestamps, not a display's
+  (s5e.md), so the real figure comes from the desktop.
   `audio-delay` is the helper's: a user A/V offset, if Teno ever offers
   one, must come to the helper as a term to add.
+- **The A/V sync readout:** with `TENO_DEBUG_AVSYNC=1` in Teno's
+  environment, that one variable passes to the helper (both sandboxes
+  keep it), and the helper prints each full window to standard error:
+  count, span, median, p10 and p90 of presented minus target, the
+  `audio-delay` applied and any change. Only then is the helper's
+  standard error a pipe, which Teno reads into its log at `info` under
+  `player::helper`, shown by default. Each line is cut to 512 bytes,
+  control characters are replaced, and at most 10,000 lines are logged.
+  Rejected: handing the helper Teno's own standard error, which may be
+  a terminal a sandboxed process must not hold; and an mpv property
+  read over IPC, which would need the core thread to publish every
+  window.
 - **Releases:** a release frees a slot only when its sequence matches
   the frame last sent in that slot. Unknown and stale releases are
   ignored.
