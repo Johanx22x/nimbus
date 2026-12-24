@@ -1004,12 +1004,21 @@ fn the_helper_gets_one_gpu_and_no_display() {
     // screenshots.
     assert!(!r.paths.iter().any(|r| r.grant == Grant::Socket), "{r:#?}");
     assert!(!r.paths.iter().any(|r| r.grant == Grant::Shots));
+    // The fake tree itself lives in the temporary folder (`/tmp` on CI), so
+    // its own paths are left out of these two checks.
+    let outside_tree = |r: &&Rule| !r.path.starts_with(&tree.root);
     assert!(
-        !r.paths.iter().any(|r| r.path.starts_with("/home")),
+        !r.paths
+            .iter()
+            .filter(outside_tree)
+            .any(|r| r.path.starts_with("/home")),
         "{r:#?}"
     );
     assert!(
-        !r.paths.iter().any(|r| r.path.starts_with("/tmp")),
+        !r.paths
+            .iter()
+            .filter(outside_tree)
+            .any(|r| r.path.starts_with("/tmp")),
         "{r:#?}"
     );
 }
