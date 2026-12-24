@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Smooth wheel scrolling for every scrollable view (issue #3).

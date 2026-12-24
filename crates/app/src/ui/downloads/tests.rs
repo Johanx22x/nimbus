@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The Downloads screen on the download service with the in-memory

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The Schedule screen's data and layout. Pure: no I/O, no GPUI.
