@@ -52,6 +52,7 @@ use domain::{
     time::Timestamp,
 };
 use parser::manga::{self, MangaName};
+use platform::fs::FileId;
 use sha2::{Digest, Sha256};
 
 pub mod video;
@@ -186,18 +187,18 @@ fn timestamp(meta: &fs::Metadata) -> Timestamp {
         .map_or(Timestamp::EPOCH, Timestamp::from_system_time)
 }
 
-/// SHA-256 of a file's content. `listed` is what the listing saw: the
-/// file opened must still be that regular file (no link, FIFO or device
-/// swapped in since), no larger than [`MAX_FILE_BYTES`], and only its
-/// listed length is read.
-fn hash_file(path: &Path, listed: &fs::Metadata) -> io::Result<ContentHash> {
+/// SHA-256 of a file's content. `listed` is which file the listing saw:
+/// the file opened must still be that one (no link, FIFO, device or
+/// other file swapped in since), no larger than [`MAX_FILE_BYTES`], and
+/// only its length is read.
+fn hash_file(path: &Path, listed: FileId) -> io::Result<ContentHash> {
     hash_file_up_to(path, listed, MAX_FILE_BYTES)
 }
 
-fn hash_file_up_to(path: &Path, listed: &fs::Metadata, cap: u64) -> io::Result<ContentHash> {
+fn hash_file_up_to(path: &Path, listed: FileId, cap: u64) -> io::Result<ContentHash> {
     let file = reader::open_file(path)?;
     let meta = file.metadata()?;
-    if !same_file(&meta, listed) {
+    if FileId::opened(&file, &meta)? != listed {
         return Err(io::Error::other("the file changed while scanning"));
     }
     if meta.len() > cap {
@@ -214,17 +215,6 @@ fn hash_file_up_to(path: &Path, listed: &fs::Metadata, cap: u64) -> io::Result<C
         hasher.update(&buf[..n]);
     }
     Ok(ContentHash::from_bytes(hasher.finalize().into()))
-}
-
-#[cfg(unix)]
-fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
-}
-
-#[cfg(not(unix))]
-fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    a.len() == b.len()
 }
 
 /// A folder chapter: its total size, newest modification time and the
@@ -321,7 +311,7 @@ fn chapter_file(item: &Item, rel: &Path, known: &KnownFiles) -> io::Result<Chapt
         Some(k) if k.size == size && k.modified == modified && k.scheme == HashScheme::Whole => {
             k.hash
         }
-        _ => hash_file(&item.path, &meta)?,
+        _ => hash_file(&item.path, FileId::listed(&item.path, &meta)?)?,
     };
     Ok(ChapterFile {
         path: rel.to_owned(),
@@ -517,7 +507,7 @@ fn add_anime(
         let title = episode
             .title
             .clone()
-            .unwrap_or_else(|| episode.chapter.file.path.to_string_lossy().into_owned());
+            .unwrap_or_else(|| platform::path::slashed(&episode.chapter.file.path));
         let path = by_title
             .entry(title.to_lowercase())
             .or_insert_with(|| {
@@ -768,14 +758,15 @@ mod tests {
         let b = dir.path().join("b.cbz");
         write(&a, b"aaaa");
         write(&b, b"bbbb");
-        let listed = fs::symlink_metadata(&a).unwrap();
-        assert!(hash_file(&a, &listed).is_ok());
+        let listed = |path: &Path| FileId::listed(path, &fs::symlink_metadata(path).unwrap());
+        let id = listed(&a).unwrap();
+        assert!(hash_file(&a, id).is_ok());
         // `b` now sits where `a` was listed.
         fs::rename(&b, &a).unwrap();
-        assert!(hash_file(&a, &listed).is_err());
-        let listed = fs::symlink_metadata(&a).unwrap();
-        assert!(hash_file_up_to(&a, &listed, 3).is_err());
-        assert!(hash_file_up_to(&a, &listed, 4).is_ok());
+        assert!(hash_file(&a, id).is_err());
+        let id = listed(&a).unwrap();
+        assert!(hash_file_up_to(&a, id, 3).is_err());
+        assert!(hash_file_up_to(&a, id, 4).is_ok());
     }
 
     #[cfg(unix)]
@@ -788,8 +779,8 @@ mod tests {
             .status()
             .unwrap();
         assert!(made.success());
-        let listed = fs::symlink_metadata(&fifo).unwrap();
-        assert!(hash_file(&fifo, &listed).is_err());
+        let listed = FileId::listed(&fifo, &fs::symlink_metadata(&fifo).unwrap()).unwrap();
+        assert!(hash_file(&fifo, listed).is_err());
     }
 
     #[test]
@@ -874,7 +865,7 @@ mod tests {
             .into_iter()
             .map(|c| {
                 (
-                    c.path.to_string_lossy().into_owned(),
+                    platform::path::slashed(&c.path),
                     c.role,
                     c.language,
                     c.label,
@@ -1037,13 +1028,7 @@ mod tests {
         let found: Vec<_> = scan
             .works
             .iter()
-            .map(|w| {
-                (
-                    w.path.to_string_lossy().into_owned(),
-                    w.kind,
-                    w.chapters.len(),
-                )
-            })
+            .map(|w| (platform::path::slashed(&w.path), w.kind, w.chapters.len()))
             .collect();
         assert_eq!(
             found,
@@ -1074,13 +1059,7 @@ mod tests {
         let found: Vec<_> = scan
             .works
             .iter()
-            .map(|w| {
-                (
-                    w.path.to_string_lossy().into_owned(),
-                    w.kind,
-                    w.chapters.len(),
-                )
-            })
+            .map(|w| (platform::path::slashed(&w.path), w.kind, w.chapters.len()))
             .collect();
         assert_eq!(
             found,

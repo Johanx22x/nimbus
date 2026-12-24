@@ -23,16 +23,39 @@ pub fn blob_to_path(blob: Vec<u8>) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_vec(blob))
 }
 
-/// Paths are stored as their raw bytes, so names that are not UTF-8 survive.
+/// Paths are stored as UTF-8 (Windows names are UTF-16, and an unpaired
+/// surrogate is replaced). A path inside a library folder is stored with
+/// `/` between its parts, as on Unix, so stored rows have one spelling
+/// on every system; a library folder (`C:\...`) is stored as spelled.
 #[cfg(not(unix))]
 pub fn path_to_blob(path: &Path) -> Vec<u8> {
-    path.to_string_lossy().into_owned().into_bytes()
+    if is_inside(path) {
+        platform::path::slashed(path).into_bytes()
+    } else {
+        path.to_string_lossy().into_owned().into_bytes()
+    }
 }
 
-/// The inverse of [`path_to_blob`].
+/// The inverse of [`path_to_blob`]: a path inside a library folder comes
+/// back in the system's spelling, so it joins to a folder held as
+/// `\\?\C:\...`, where `/` is not a separator.
 #[cfg(not(unix))]
 pub fn blob_to_path(blob: Vec<u8>) -> PathBuf {
-    PathBuf::from(String::from_utf8_lossy(&blob).into_owned())
+    let text = String::from_utf8(blob)
+        .unwrap_or_else(|bad| String::from_utf8_lossy(bad.as_bytes()).into_owned());
+    let path = PathBuf::from(text);
+    if is_inside(&path) {
+        path.components().collect()
+    } else {
+        path
+    }
+}
+
+/// Neither a drive, a share nor a leading separator: a path to join to a
+/// folder.
+#[cfg(not(unix))]
+fn is_inside(path: &Path) -> bool {
+    !path.has_root() && !matches!(path.components().next(), Some(Component::Prefix(_)))
 }
 
 /// The canonical spelling of a library folder: absolute, with `.` and

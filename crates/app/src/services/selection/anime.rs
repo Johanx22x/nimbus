@@ -660,7 +660,7 @@ fn attach(
         .collect();
     drop(targets);
     for (rel, index, size, role, to) in paired {
-        let name = domain::text::single_line(&rel.to_string_lossy());
+        let name = domain::text::single_line(&platform::path::slashed(&rel));
         let cap = match role {
             CompanionRole::Subtitle => MAX_SUBTITLE_BYTES,
             CompanionRole::Audio => MAX_AUDIO_BYTES,

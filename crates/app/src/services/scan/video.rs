@@ -51,7 +51,9 @@ use domain::{
 use parser::anime::{self, Kind};
 use sha2::{Digest, Sha256};
 
-use super::{KnownFiles, entries, extension, same_file, timestamp};
+use platform::fs::FileId;
+
+use super::{KnownFiles, entries, extension, timestamp};
 
 /// Video extensions read, in lowercase.
 pub(crate) const VIDEOS: &[&str] = &["mkv", "webm", "mp4", "m4v"];
@@ -137,6 +139,8 @@ pub(crate) struct Found {
     /// The file name.
     pub(crate) name: String,
     pub(crate) meta: fs::Metadata,
+    /// Which file the listing saw.
+    pub(crate) id: FileId,
 }
 
 /// What a series folder (or the library folder's loose files) holds.
@@ -166,11 +170,20 @@ impl Files {
             self.skipped += 1;
             return;
         };
+        let id = match FileId::listed(&path, &meta) {
+            Ok(id) => id,
+            Err(err) => {
+                tracing::warn!("cannot read {}: {err}", path.display());
+                self.skipped += 1;
+                return;
+            }
+        };
         let found = Found {
             path,
             rel,
             name,
             meta,
+            id,
         };
         match class(&found.name) {
             Some(Class::Video) => self.videos.push(found),
@@ -472,12 +485,12 @@ fn head(file: &mut fs::File, len: usize) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Opens `path`, which must still be the regular file `listed` says, of
-/// the same length.
-fn open_listed(path: &Path, listed: &fs::Metadata) -> io::Result<fs::File> {
+/// Opens `path`, which must still be the file `id` the listing saw,
+/// whose metadata was `listed`, of the same length.
+fn open_listed(path: &Path, listed: &fs::Metadata, id: FileId) -> io::Result<fs::File> {
     let file = reader::open_file(path)?;
     let meta = file.metadata()?;
-    if !same_file(&meta, listed) || meta.len() != listed.len() {
+    if FileId::opened(&file, &meta)? != id || meta.len() != listed.len() {
         return Err(io::Error::other("the file changed while scanning"));
     }
     Ok(file)
@@ -529,9 +542,10 @@ fn hash_exactly(file: &mut impl Read, len: u64, hasher: &mut Sha256) -> io::Resu
 fn probe_video(
     path: &Path,
     listed: &fs::Metadata,
+    id: FileId,
     stored: Option<ContentHash>,
 ) -> io::Result<Option<ContentHash>> {
-    let mut file = open_listed(path, listed)?;
+    let mut file = open_listed(path, listed, id)?;
     if media::sniff(&head(&mut file, media::SNIFF_LEN)?).is_none() {
         return Ok(None);
     }
@@ -545,7 +559,7 @@ fn probe_video(
 /// player is given. Only heads are read, up to the first that does.
 pub(crate) fn holds_video(files: &Files) -> bool {
     files.videos.iter().any(|found| {
-        open_listed(&found.path, &found.meta)
+        open_listed(&found.path, &found.meta, found.id)
             .and_then(|mut file| head(&mut file, media::SNIFF_LEN))
             .is_ok_and(|head| media::sniff(&head).is_some())
     })
@@ -629,7 +643,7 @@ fn companion_ok(found: &Found, role: CompanionRole) -> io::Result<bool> {
     if !companion_size_ok(role, found.meta.len()) {
         return Ok(false);
     }
-    let mut file = open_listed(&found.path, &found.meta)?;
+    let mut file = open_listed(&found.path, &found.meta, found.id)?;
     let ext = extension(&found.path).unwrap_or_default();
     Ok(companion_head_ok(
         role,
@@ -660,7 +674,12 @@ pub(crate) fn episodes(
     let mut list: Vec<Episode> = Vec::new();
     let mut titles = Vec::new();
     let mut videos = files.videos;
-    videos.sort_by(|a, b| reader::natural_cmp(&a.rel.to_string_lossy(), &b.rel.to_string_lossy()));
+    videos.sort_by(|a, b| {
+        reader::natural_cmp(
+            &platform::path::slashed(&a.rel),
+            &platform::path::slashed(&b.rel),
+        )
+    });
     for found in videos {
         if *budget == 0 {
             *skipped += 1;
@@ -671,7 +690,7 @@ pub(crate) fn episodes(
             .get(&found.rel)
             .filter(|k| k.size == size && k.modified == modified && k.scheme == HashScheme::Partial)
             .map(|k| k.hash);
-        let hash = match probe_video(&found.path, &found.meta, stored) {
+        let hash = match probe_video(&found.path, &found.meta, found.id, stored) {
             Ok(Some(hash)) => hash,
             Ok(None) => {
                 tracing::info!(
@@ -1003,16 +1022,21 @@ pub(crate) mod tests {
         let b = dir.path().join("b.mkv");
         std::fs::write(&a, b"aaaa").unwrap();
         std::fs::write(&b, b"bbbb").unwrap();
-        let listed = std::fs::symlink_metadata(&a).unwrap();
-        assert!(open_listed(&a, &listed).is_ok());
+        let listed = |path: &Path| {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            let id = FileId::listed(path, &meta).unwrap();
+            (meta, id)
+        };
+        let (meta, id) = listed(&a);
+        assert!(open_listed(&a, &meta, id).is_ok());
         // Grown since it was listed.
         std::fs::write(&a, b"aaaaa").unwrap();
-        assert!(open_listed(&a, &listed).is_err());
+        assert!(open_listed(&a, &meta, id).is_err());
         // Another file of the same length in its place.
         std::fs::write(&a, b"aaaa").unwrap();
-        let listed = std::fs::symlink_metadata(&a).unwrap();
+        let (meta, id) = listed(&a);
         std::fs::rename(&b, &a).unwrap();
-        assert!(open_listed(&a, &listed).is_err());
+        assert!(open_listed(&a, &meta, id).is_err());
     }
 
     fn target<'a>(dir: &'a str, stem: &'a str, number: Option<u32>) -> Target<'a> {
