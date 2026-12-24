@@ -7,13 +7,20 @@
 //! [`MAX_WIDTH`] wide, on the raised surface with the hero shadow the
 //! theme keeps for it. It takes its own room in the column rather than
 //! floating over the page, so it never covers what a page shows.
+//! While video plays in the window it floats over the video's foot
+//! instead ([`NowPlayingBar::set_overlay`]), and the root fades it out
+//! when the video plays undisturbed (`video_controls`).
 //!
 //! - Wide: the episode on the left; play or pause and the next episode in
-//!   the centre; the audio and subtitle tracks, the small window and Stop
-//!   on the right; the seek bar and the times across the bar below.
+//!   the centre; the audio and subtitle tracks, the volume, Stop, the
+//!   small window and, over the video, fullscreen on the right; the seek
+//!   bar and the times across the bar below.
 //! - Narrow (the bar under [`NARROW_BELOW`]): the episode, play or pause
-//!   and next on top, the seek bar, then the tracks, the small window and
-//!   Stop.
+//!   and next on top, the seek bar, then the tracks and the rest.
+//!
+//! A seek keeps the thumb at its target until mpv gets there
+//! ([`seek::PendingSeek`]), and the volume slider keeps the value set
+//! until mpv reports it, so neither jumps back for a moment.
 //!
 //! A stream picked from a release list says which release it is, on a
 //! pick line under the title ("[Example Subs] · 1080p · Sub EN · 12
@@ -72,8 +79,15 @@ const NEXT_IN: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(250);
 
 pub mod change;
+pub mod seek;
 
 use change::Target;
+use seek::PendingSeek;
+
+use super::video_controls::{MAX_VOLUME, step_volume};
+
+/// The volume slider's width.
+const VOLUME_WIDTH: f32 = 88.0;
 
 /// What the bar asks of the root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +99,9 @@ pub enum NowPlayingEvent {
     ChooseInstead,
     /// Cancel while one-click Play picks: stop picking.
     CancelFind,
+    /// Fullscreen, over the video: the window fullscreen with only the
+    /// video, or back.
+    ToggleFullscreen,
 }
 
 /// One-click Play picking a release, as the root tells the bar.
@@ -97,6 +114,10 @@ pub struct Finding {
 }
 
 /// The bar. The root view owns one.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent states of one bar, each set from its own place"
+)]
 pub struct NowPlayingBar {
     services: Entity<Services>,
     seek: SliderState,
@@ -130,6 +151,22 @@ pub struct NowPlayingBar {
     dismissed_play: Option<Arc<PlaybackError>>,
     /// The last Keep failure dismissed.
     dismissed_keep: Option<Arc<DownloadError>>,
+    /// A seek sent and not yet reported done: the thumb stays there.
+    pending_seek: Option<PendingSeek>,
+    /// Looks again when the pending seek would let go unprompted.
+    seek_timer: Option<Task<()>>,
+    /// The volume slider.
+    volume: SliderState,
+    /// The volume last set here, until mpv reports it.
+    volume_set: Option<u8>,
+    /// Mute as last set here, until mpv reports it.
+    muted_set: Option<bool>,
+    /// The bar floats over the video in the window.
+    overlay: bool,
+    /// The window is fullscreen for the video.
+    fullscreen: bool,
+    /// The pointer is over the bar.
+    hovered: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -162,6 +199,7 @@ impl NowPlayingBar {
             cx.observe(&services, |this, _, cx| {
                 this.refresh_tracks(cx);
                 this.follow_load(cx);
+                this.follow_controls(cx);
                 cx.notify();
             }),
             cx.subscribe(&audio, |this, _, event: &SelectEvent, cx| {
@@ -196,6 +234,14 @@ impl NowPlayingBar {
             finding: None,
             dismissed_play: None,
             dismissed_keep: None,
+            pending_seek: None,
+            seek_timer: None,
+            volume: SliderState::new(),
+            volume_set: None,
+            muted_set: None,
+            overlay: false,
+            fullscreen: false,
+            hovered: false,
             _subscriptions: subscriptions,
         }
     }
@@ -209,6 +255,16 @@ impl NowPlayingBar {
         let load = playing.as_ref().and_then(|n| n.snapshot.load);
         if load != self.seen_load {
             self.seen_load = load;
+            self.pending_seek = None;
+            self.volume_set = None;
+            self.muted_set = None;
+            // Each file starts at the volume last set.
+            if let Some(n) = &playing
+                && let Some(saved) = crate::prefs::Prefs::settings(cx).player.volume
+                && (n.snapshot.volume - f64::from(saved)).abs() > 0.5
+            {
+                self.send(Control::Volume(f64::from(saved)), cx);
+            }
             self.start_over_until = playing
                 .as_ref()
                 .filter(|n| n.resumed)
@@ -303,6 +359,207 @@ impl NowPlayingBar {
     /// One-click Play is picking a release, or no longer.
     pub fn set_finding(&mut self, finding: Option<Finding>) {
         self.finding = finding;
+    }
+
+    /// Whether the bar floats over video in the window, and whether the
+    /// window is fullscreen for it.
+    pub fn set_overlay(&mut self, overlay: bool, fullscreen: bool) {
+        self.overlay = overlay;
+        self.fullscreen = fullscreen;
+        if !overlay {
+            self.hovered = false;
+        }
+    }
+
+    /// Whether something on the bar keeps it shown over the video: the
+    /// pointer on it, a menu open, a slider held.
+    #[must_use]
+    pub fn pinned(&self, cx: &App) -> bool {
+        self.hovered
+            || self.audio.read(cx).is_open()
+            || self.subtitles.read(cx).is_open()
+            || self.seek.dragging().is_some()
+            || self.volume.dragging().is_some()
+    }
+
+    /// What plays, while a file is loaded.
+    fn loaded(&self, cx: &App) -> Option<Snapshot> {
+        self.services
+            .read(cx)
+            .now_playing()
+            .map(|n| &n.snapshot)
+            .filter(|s| s.loaded)
+            .cloned()
+    }
+
+    /// Play or pause.
+    pub fn toggle_play(&self, cx: &App) {
+        if self.loaded(cx).is_some() {
+            self.send(Control::TogglePause, cx);
+        }
+    }
+
+    /// Seeks `by` seconds from where the thumb is: from a seek still on
+    /// its way, its target, so that keys pressed in a row add up.
+    pub fn seek_by(&mut self, by: f64, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.loaded(cx) else {
+            return;
+        };
+        let from = self
+            .pending_seek
+            .map(|p| p.target())
+            .or_else(|| snapshot.position.map(MediaTime::as_secs))
+            .unwrap_or(0.0);
+        let mut to = (from + by).max(0.0);
+        if let Some(duration) = snapshot.duration {
+            to = to.min(duration.as_secs());
+        }
+        self.seek_to(to, cx);
+    }
+
+    /// Seeks to `secs`, and keeps the thumb there until mpv gets there.
+    pub fn seek_to(&mut self, secs: f64, cx: &mut Context<Self>) {
+        let Some(to) = MediaTime::from_secs(secs) else {
+            return;
+        };
+        self.pending_seek = Some(PendingSeek::new(secs, cx.background_executor().now()));
+        self.send(
+            Control::Seek {
+                to: SeekTo::Absolute(to),
+                // As hr-seek says: keyframes while a stream is still
+                // coming.
+                precision: SeekPrecision::Default,
+            },
+            cx,
+        );
+        self.watch_seek(cx);
+        cx.notify();
+    }
+
+    /// Where the seek bar's thumb is, seconds, by `snapshot`: a seek on
+    /// its way shows where it goes, not where mpv still is.
+    #[must_use]
+    pub fn thumb_at(&self, snapshot: &Snapshot) -> Option<f64> {
+        self.pending_seek
+            .map(|p| p.target())
+            .or_else(|| snapshot.position.map(MediaTime::as_secs))
+    }
+
+    /// Where the seek bar's thumb shows a seek on its way, seconds.
+    #[must_use]
+    pub fn seek_target(&self) -> Option<f64> {
+        self.pending_seek.map(|p| p.target())
+    }
+
+    /// Looks again when the pending seek would let go with no report.
+    fn watch_seek(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_seek else {
+            self.seek_timer = None;
+            return;
+        };
+        let wait = pending
+            .deadline()
+            .saturating_duration_since(cx.background_executor().now());
+        self.seek_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |bar, cx| {
+                bar.follow_controls(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Ends a pending seek, and a volume set here, once mpv reports
+    /// them.
+    fn follow_controls(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.services.read(cx).now_playing().map(|n| {
+            (
+                n.snapshot.position.map(MediaTime::as_secs),
+                n.snapshot.seeking,
+                n.snapshot.volume,
+                n.snapshot.muted,
+            )
+        });
+        let (position, seeking, volume, muted) = snapshot.unwrap_or((None, false, 0.0, false));
+        if let Some(pending) = &mut self.pending_seek {
+            let now = cx.background_executor().now();
+            if pending.report(position, seeking, now) {
+                self.watch_seek(cx);
+            } else {
+                self.pending_seek = None;
+                self.seek_timer = None;
+            }
+        }
+        if self
+            .volume_set
+            .is_some_and(|v| (volume - f64::from(v)).abs() < 0.5)
+        {
+            self.volume_set = None;
+        }
+        if self.muted_set == Some(muted) {
+            self.muted_set = None;
+        }
+    }
+
+    /// The volume as the slider shows it: the one set here, until mpv
+    /// reports it.
+    #[must_use]
+    pub fn volume_shown(&self, cx: &App) -> u8 {
+        self.volume_set.unwrap_or_else(|| {
+            let volume = self
+                .services
+                .read(cx)
+                .now_playing()
+                .map_or(100.0, |n| n.snapshot.volume);
+            step_volume(volume, 0)
+        })
+    }
+
+    /// Whether the sound is muted, as the bar shows it.
+    #[must_use]
+    pub fn muted_shown(&self, cx: &App) -> bool {
+        self.muted_set.unwrap_or_else(|| {
+            self.services
+                .read(cx)
+                .now_playing()
+                .is_some_and(|n| n.snapshot.muted)
+        })
+    }
+
+    /// The volume `steps` volume steps up, or down when negative; saved.
+    pub fn volume_by(&mut self, steps: i32, cx: &mut Context<Self>) {
+        if self.loaded(cx).is_none() {
+            return;
+        }
+        let to = step_volume(f64::from(self.volume_shown(cx)), steps);
+        self.set_volume(to, true, cx);
+    }
+
+    /// The volume to `to`, saved for the next files when `keep`. A
+    /// volume set unmutes.
+    fn set_volume(&mut self, to: u8, keep: bool, cx: &mut Context<Self>) {
+        let to = to.min(MAX_VOLUME);
+        self.volume_set = Some(to);
+        self.send(Control::Volume(f64::from(to)), cx);
+        if to > 0 && self.muted_shown(cx) {
+            self.muted_set = Some(false);
+            self.send(Control::Mute(false), cx);
+        }
+        if keep {
+            crate::prefs::Prefs::record(cx, |s| s.player.volume = Some(to));
+        }
+        cx.notify();
+    }
+
+    /// Mutes or unmutes.
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if self.loaded(cx).is_none() {
+            return;
+        }
+        let muted = !self.muted_shown(cx);
+        self.muted_set = Some(muted);
+        self.send(Control::Mute(muted), cx);
+        cx.notify();
     }
 
     /// Change, while `target` plays, loads or failed and the root can
@@ -775,8 +1032,11 @@ impl NowPlayingBar {
                         .child(self.subtitles.clone()),
                 )
             })
+            .child(self.volume_control(cx))
+            .child(stop)
+            // The small window, then fullscreen at the very end.
             .child(small_window)
-            .child(stop);
+            .children(self.fullscreen_button(cx));
         let seek = self.seek_row(snapshot, stream, cx);
         let body = div().flex().flex_col().gap(theme.spacing.sm);
         let body = if narrow {
@@ -815,6 +1075,72 @@ impl NowPlayingBar {
             .child(body)
     }
 
+    /// Mute, and the volume's slider.
+    fn volume_control(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = Theme::get(cx).clone();
+        let muted = self.muted_shown(cx);
+        let volume = self.volume_shown(cx);
+        let silent = muted || volume == 0;
+        let mute = icon_button(
+            "now-playing-mute",
+            if silent { Icon::Muted } else { Icon::Volume },
+            if muted {
+                cx.t("now-playing-unmute")
+            } else {
+                cx.t("now-playing-mute")
+            },
+            BUTTON,
+            cx,
+        )
+        .debug_selector(|| "now-playing-mute".into())
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)));
+        let bar = cx.entity().downgrade();
+        let slider = Slider {
+            id: "now-playing-volume".into(),
+            names: &["thumb"],
+            max: u32::from(MAX_VOLUME),
+            values: vec![u32::from(volume)],
+            big_step: 10,
+            enabled: true,
+            on: !muted,
+            keyboard: true,
+            label: Some(cx.t("now-playing-volume")),
+            state: self.volume.clone(),
+            on_slide: std::rc::Rc::new(move |_, value, phase, _, cx| {
+                // Heard while it moves, saved when let go.
+                let to = u8::try_from(value).unwrap_or(MAX_VOLUME);
+                let _ = bar.update(cx, |b, cx| b.set_volume(to, phase != Phase::Live, cx));
+            }),
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme.spacing.xs)
+            .child(mute)
+            .child(div().w(px(VOLUME_WIDTH)).child(slider.render(cx)))
+    }
+
+    /// Fullscreen, while the bar floats over video in the window.
+    fn fullscreen_button(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        self.overlay.then(|| {
+            let full = self.fullscreen;
+            icon_button(
+                "now-playing-fullscreen",
+                if full { Icon::Minimize } else { Icon::Maximize },
+                if full {
+                    cx.t("now-playing-leave-fullscreen")
+                } else {
+                    cx.t("now-playing-fullscreen")
+                },
+                BUTTON,
+                cx,
+            )
+            .debug_selector(|| "now-playing-fullscreen".into())
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(NowPlayingEvent::ToggleFullscreen)))
+        })
+    }
+
     /// The times either side of the seek bar.
     fn seek_row(
         &self,
@@ -826,7 +1152,11 @@ impl NowPlayingBar {
         let c = theme.colors;
         let duration = snapshot.duration.map(secs_of);
         let max = duration.unwrap_or(0);
-        let at = snapshot.position.map_or(0, secs_of).min(max);
+        let at = self
+            .thumb_at(snapshot)
+            .and_then(MediaTime::from_secs)
+            .map_or(0, secs_of)
+            .min(max);
         let shown = self.seek.shown(&[at])[0];
         let time = |text: String, id: &'static str| {
             div()
@@ -836,28 +1166,25 @@ impl NowPlayingBar {
                 .text_color(c.text_sub)
                 .child(text)
         };
-        let services = self.services.clone();
+        let bar = cx.entity().downgrade();
         let slider = Slider {
             id: "now-playing-seek".into(),
             names: &["thumb"],
             max: max.max(1),
             values: vec![at],
             big_step: 30,
-            enabled: duration.is_some() && !snapshot.seeking,
+            // Not turned off while mpv seeks: the thumb would dim and
+            // brighten again at each seek, and a seek after a seek is
+            // fine.
+            enabled: duration.is_some(),
             on: true,
             keyboard: true,
             label: Some(cx.t("now-playing-seek")),
             state: self.seek.clone(),
+            // A drag only moves the thumb; the release seeks.
             on_slide: std::rc::Rc::new(move |_, value, phase, _, cx| {
-                if phase == Phase::Commit
-                    && let Some(to) = MediaTime::from_secs(f64::from(value))
-                {
-                    services.read(cx).player_control(Control::Seek {
-                        to: SeekTo::Absolute(to),
-                        // As hr-seek says: keyframes while a stream is
-                        // still coming.
-                        precision: SeekPrecision::Default,
-                    });
+                if phase == Phase::Commit {
+                    let _ = bar.update(cx, |b, cx| b.seek_to(f64::from(value), cx));
                 }
             }),
         };
@@ -921,6 +1248,17 @@ impl Render for NowPlayingBar {
             }
             _ => return div().into_any_element(),
         };
+        // Over the video, the bar takes the pointer from the video under
+        // it, and says when the pointer is on it: it stays shown then.
+        let bar = bar.id("now-playing-surface").when(self.overlay, |b| {
+            b.occlude()
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if this.hovered != *hovered {
+                        this.hovered = *hovered;
+                        cx.notify();
+                    }
+                }))
+        });
         div()
             .w_full()
             .flex()

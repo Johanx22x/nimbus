@@ -274,6 +274,8 @@ fn a_cache_on_another_file_system_is_left_in_place() {
     );
     assert!(old.cache.join("covers/a.jpg").exists());
     assert!(!new.cache.exists());
+    let note = fs::read_to_string(old.cache.join(moved_note_name())).unwrap();
+    assert!(note.contains("empty cache"), "{note}");
     assert!(new.config.join("settings.toml").exists());
 }
 
@@ -346,4 +348,79 @@ fn the_keyring_items_follow_the_app_id() {
         fake.labels(),
         [format!("{} tracker session (faketracker)", product::NAME)]
     );
+}
+
+fn own_lock_path(new: &Dirs) -> std::path::PathBuf {
+    new.data.with_file_name("new.migrate")
+}
+
+#[test]
+fn a_second_start_waits_for_the_first_and_finds_the_work_done() {
+    let root = tempfile::tempdir().unwrap();
+    let (old, new) = (dirs(root.path(), "old"), dirs(root.path(), "new"));
+    drop(profile(&old));
+    let held = storage::WriterLock::acquire(&own_lock_path(&new)).unwrap();
+    let first = new.clone();
+    let finisher = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // The first start finishes: every folder exists under the new name.
+        for p in [&first.config, &first.data, &first.cache] {
+            fs::create_dir_all(p).unwrap();
+        }
+        drop(held);
+    });
+    let outcome = folders(&old, &new, &Seams::default()).unwrap();
+    finisher.join().unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::Nothing,
+        "nothing copied over the first start's work"
+    );
+    assert!(!new.config.join("settings.toml").exists());
+}
+
+#[test]
+fn a_start_that_waits_too_long_is_refused_for_the_right_reason() {
+    let root = tempfile::tempdir().unwrap();
+    let (old, new) = (dirs(root.path(), "old"), dirs(root.path(), "new"));
+    drop(profile(&old));
+    let _held = storage::WriterLock::acquire(&own_lock_path(&new)).unwrap();
+    let quick = Seams {
+        lock_wait: std::time::Duration::from_millis(100),
+        ..Seams::default()
+    };
+    assert_eq!(
+        folders(&old, &new, &quick).unwrap(),
+        Outcome::AnotherStarting
+    );
+    for p in [&new.config, &new.data, &new.cache] {
+        assert!(!p.exists(), "{} made", p.display());
+    }
+    let (Start::Refuse(busy), Start::Refuse(former)) = (
+        decide(Ok(Outcome::AnotherStarting)),
+        decide(Ok(Outcome::FormerRunning)),
+    ) else {
+        panic!("started while another start migrates");
+    };
+    assert_ne!(busy, former);
+    assert!(!busy.contains("migrate-"), "a missing message: {busy}");
+}
+
+#[test]
+fn no_note_is_written_through_a_linked_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let (old, new) = (dirs(root.path(), "old"), dirs(root.path(), "new"));
+    drop(profile(&old));
+    // The config folder is a link into another tree, as with dotfiles.
+    let elsewhere = root.path().join("dotfiles/old-config");
+    fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+    fs::rename(&old.config, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &old.config).unwrap();
+    assert_eq!(
+        folders(&old, &new, &Seams::default()).unwrap(),
+        Outcome::Migrated(COPIED)
+    );
+    assert!(new.config.join("settings.toml").exists());
+    assert!(!elsewhere.join(moved_note_name()).exists());
+    assert!(old.data.join(moved_note_name()).exists());
 }

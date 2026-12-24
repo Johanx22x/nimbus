@@ -15,15 +15,15 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 use gpui::{
     Animation, AnimationExt as _, App, Context, Entity, EventEmitter, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Pixels, Render, SharedString,
-    StatefulInteractiveElement, Styled, Transformation, Window, div, linear_color_stop,
-    linear_gradient, prelude::FluentBuilder as _, px, size,
+    StatefulInteractiveElement, Styled, Transformation, Window, div, prelude::FluentBuilder as _,
+    px, size,
 };
 
 use super::{
     Navigate,
     activity::{self, ActivityIndicator},
     focusable,
-    icons::{Icon, icon},
+    icons::{Icon, icon, logo},
 };
 use crate::{
     i18n::Translate,
@@ -406,17 +406,9 @@ impl Sidebar {
             .when(!rail, |d| d.w_full().pl(px(12.0)).pr(px(6.0)))
             .text_size(px(20.0))
             .font_weight(FontWeight::EXTRA_BOLD)
-            .child(
-                div()
-                    .size(px(26.0))
-                    .flex_none()
-                    .rounded(px(8.0))
-                    .bg(linear_gradient(
-                        135.0,
-                        linear_color_stop(c.accent_hover, 0.0),
-                        linear_color_stop(c.accent_deep, 1.0),
-                    )),
-            )
+            // The Open halo in the accent, the size of the gradient square
+            // it replaced, so the rail and the name keep their places.
+            .child(logo(26.0, c.accent).debug_selector(|| "brand-logo".into()))
             .when(!rail, |d| {
                 d.child(
                     div()

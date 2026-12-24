@@ -116,6 +116,9 @@ pub enum Outcome {
     /// The former app holds its library lock: it is running. Nothing was
     /// created; the app must not start.
     FormerRunning,
+    /// Another start under the current name is migrating and did not
+    /// finish within [`Seams::lock_wait`]; this one must not start.
+    AnotherStarting,
 }
 
 /// Why the migration stopped. The old data is intact; the new folder
@@ -159,6 +162,8 @@ pub struct Seams {
     /// Runs on a complete `.migrating` folder just before it is renamed
     /// into place.
     pub before_commit: fn(&Path) -> io::Result<()>,
+    /// How long to wait for another start that is migrating.
+    pub lock_wait: std::time::Duration,
 }
 
 impl Default for Seams {
@@ -166,6 +171,8 @@ impl Default for Seams {
         Self {
             rename_noreplace,
             before_commit: |_| Ok(()),
+            // A copy of config and data takes well under this.
+            lock_wait: std::time::Duration::from_secs(30),
         }
     }
 }
@@ -207,6 +214,19 @@ pub fn folders(old: &Dirs, new: &Dirs, seams: &Seams) -> Result<Outcome, Error> 
         return Ok(Outcome::Nothing);
     }
     let pending = |o: &Path, n: &Path| exists(o) && !exists(n);
+    let (config, data, cache) = (
+        pending(&old.config, &new.config),
+        pending(&old.data, &new.data),
+        pending(&old.cache, &new.cache),
+    );
+    if !(config || data || cache) {
+        return Ok(Outcome::Nothing);
+    }
+    // Two starts under the current name at once: the second waits for the
+    // first, then finds the work done.
+    let Some(_own) = own_lock(new, seams)? else {
+        return Ok(Outcome::AnotherStarting);
+    };
     let (config, data, cache) = (
         pending(&old.config, &new.config),
         pending(&old.data, &new.data),
@@ -262,6 +282,30 @@ pub fn folders(old: &Dirs, new: &Dirs, seams: &Seams) -> Result<Outcome, Error> 
     Ok(Outcome::Migrated(report))
 }
 
+/// The migration's own lock under the current name, beside the new data
+/// folder (`<data>.migrate.lock`): never inside it, as the folder must not
+/// exist before its copy does. Waits up to [`Seams::lock_wait`] for
+/// another start that holds it; `None` if it is still held then.
+fn own_lock(new: &Dirs, seams: &Seams) -> Result<Option<storage::WriterLock>, Error> {
+    let mut name = new.data.file_name().unwrap_or_default().to_owned();
+    name.push(".migrate");
+    let path = new.data.with_file_name(name);
+    let deadline = std::time::Instant::now() + seams.lock_wait;
+    loop {
+        match storage::WriterLock::acquire(&path) {
+            Ok(lock) => return Ok(Some(lock)),
+            Err(storage::Error::InUse { .. }) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(storage::Error::InUse { .. }) => {
+                tracing::warn!("migration: another start is still moving the data");
+                return Ok(None);
+            }
+            Err(e) => return Err(Error::Database(e)),
+        }
+    }
+}
+
 /// Copies `old` to `new` through `<new>.migrating`.
 fn copy_folder(old: &Path, new: &Path, data: bool, seams: &Seams) -> Result<Step, Error> {
     let stage = staging(new);
@@ -280,7 +324,7 @@ fn copy_folder(old: &Path, new: &Path, data: bool, seams: &Seams) -> Result<Step
     if let Some(parent) = new.parent() {
         sync_dir(parent)?;
     }
-    leave_note(old, new);
+    leave_note(old, &copied_note(new));
     Ok(Step::Copied)
 }
 
@@ -330,24 +374,47 @@ fn sync_dir(dir: &Path) -> Result<(), Error> {
 
 /// Writes the note that says where the data went. A failure is logged:
 /// the copy is complete either way.
-fn leave_note(old: &Path, new: &Path) {
+fn leave_note(old: &Path, text: &str) {
+    // Through a link, the note would land in a folder the user may share
+    // with something else, or keep in a dotfiles repository.
+    if fs::symlink_metadata(old).is_ok_and(|m| m.file_type().is_symlink()) {
+        tracing::info!("migration: no note in {}, a link", old.display());
+        return;
+    }
     let note = old.join(moved_note_name());
     if exists(&note) {
         return;
     }
-    let when = jiff::Timestamp::now();
-    let text = format!(
+    if let Err(e) = fs::write(&note, text) {
+        tracing::warn!("migration: cannot write {}: {e}", note.display());
+    }
+}
+
+/// The note in a folder that was copied to `new`.
+fn copied_note(new: &Path) -> String {
+    format!(
         "{former} is now called {name}.\n\
          On {when} this folder was copied to:\n{path}\n\
          {name} no longer reads this folder. Nothing here was changed or deleted; \
          you can remove it once {name} shows your data.\n",
         former = product::FORMER_NAME,
         name = product::NAME,
+        when = jiff::Timestamp::now(),
         path = new.display(),
-    );
-    if let Err(e) = fs::write(&note, text) {
-        tracing::warn!("migration: cannot write {}: {e}", note.display());
-    }
+    )
+}
+
+/// The note in a cache folder that stayed where it was.
+fn cache_note(new: &Path) -> String {
+    format!(
+        "{former} is now called {name}.\n\
+         This cache is on another file system than {path}, so it was not moved, \
+         and {name} starts with an empty cache there. Nothing in it is needed: \
+         you can remove this folder.\n",
+        former = product::FORMER_NAME,
+        name = product::NAME,
+        path = new.display(),
+    )
 }
 
 /// Renames the cache folder; leaves it in place if it cannot.
@@ -361,9 +428,11 @@ fn move_cache(old: &Dirs, new: &Dirs, seams: &Seams) -> Step {
     match (seams.rename_noreplace)(&old.cache, &new.cache) {
         Ok(()) => Step::Moved,
         Err(e) if e.raw_os_error() == Some(rustix::io::Errno::XDEV.raw_os_error()) => {
-            tracing::info!(
-                "migration: the cache is on another file system; starting with an empty one"
+            tracing::warn!(
+                "migration: the cache is on another file system; left in place, \
+                 starting with an empty one"
             );
+            leave_note(&old.cache, &cache_note(&new.cache));
             Step::LeftInPlace
         }
         Err(e) => {
@@ -436,6 +505,9 @@ fn decide(result: Result<Outcome, Error>) -> Start {
     args.set("former", product::FORMER_NAME);
     match result {
         Ok(Outcome::Nothing | Outcome::Migrated(_)) => Start::Continue,
+        Ok(Outcome::AnotherStarting) => {
+            Start::Refuse(i18n.message("migrate-another-start", Some(&args)))
+        }
         Ok(Outcome::FormerRunning) => {
             Start::Refuse(i18n.message("migrate-former-running", Some(&args)))
         }

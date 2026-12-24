@@ -1,7 +1,8 @@
 version = 1
 
 # Files that cannot carry a licence header, such as the hand-written JSON
-# responses the tracker tests decode. Every other file carries its own
+# responses the tracker tests decode and the PNG app icons, rendered from
+# our own logo (crates/app/assets/brand/). Every other file carries its own
 # SPDX header, and `reuse lint` checks all of them in CI.
 [[annotations]]
 path = [
@@ -9,6 +10,7 @@ path = [
     "**/Cargo.lock",
     ".github/**",
     "crates/tracker/src/anilist/fixtures/*.json",
+    "assets/app-icon/hicolor/*/apps/*.png",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 The Nimbus contributors"
@@ -42,6 +44,8 @@ path = [
     "crates/app/assets/icons/captions.svg",
     "crates/app/assets/icons/audio-lines.svg",
     "crates/app/assets/icons/loader-circle.svg",
+    "crates/app/assets/icons/volume-2.svg",
+    "crates/app/assets/icons/volume-x.svg",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = "2026 Lucide Icons and Contributors"
@@ -74,6 +78,7 @@ path = [
     "crates/app/assets/icons/frown.svg",
     "crates/app/assets/icons/square.svg",
     "crates/app/assets/icons/ellipsis.svg",
+    "crates/app/assets/icons/minimize.svg",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = [
