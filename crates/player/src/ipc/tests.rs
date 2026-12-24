@@ -47,6 +47,7 @@ impl Sent {
 }
 
 /// The arguments of the one request `command` encodes to.
+#[cfg(unix)]
 fn encode(command: &Command) -> Value {
     let sent = Sent::default();
     let (client, _loop) = connect(io::empty(), sent.clone());
@@ -175,6 +176,9 @@ fn title(t: &str) -> MediaTitle {
     MediaTitle::new(t).unwrap()
 }
 
+// The paths checked are Unix paths; `windows_paths_are_on_a_drive` is the
+// Windows side.
+#[cfg(unix)]
 #[test]
 #[expect(clippy::too_many_lines, reason = "one case per command, in one table")]
 fn commands_are_arrays_of_typed_arguments() {
@@ -384,6 +388,9 @@ fn commands_are_arrays_of_typed_arguments() {
     }
 }
 
+// The paths checked are Unix paths; `windows_paths_are_on_a_drive` is the
+// Windows side.
+#[cfg(unix)]
 #[test]
 fn request_lines_hold_one_newline_at_the_end() {
     let sent = Sent::default();
@@ -452,6 +459,9 @@ fn media_titles_are_never_empty_and_never_shown() {
     assert!(MediaTitle::new(&long).unwrap().as_str().len() <= MAX_TEXT_BYTES);
 }
 
+// The paths checked are Unix paths; `windows_paths_are_on_a_drive` is the
+// Windows side.
+#[cfg(unix)]
 #[test]
 fn fonts_folders_are_real_folders() {
     let dir = tempfile::tempdir().unwrap();
@@ -483,6 +493,9 @@ fn fonts_folders_are_real_folders() {
     );
 }
 
+// The paths checked are Unix paths; `windows_paths_are_on_a_drive` is the
+// Windows side.
+#[cfg(unix)]
 #[test]
 fn targets_are_local_files_or_loopback_urls() {
     for ok in ["/a.mkv", "/media/Example Manga/vol 1/ep [01].mkv"] {
@@ -578,7 +591,7 @@ fn file_targets_are_canonical_regular_files() {
 #[test]
 fn targets_never_show_in_debug_output() {
     let url = Target::loopback("http://127.0.0.1:8080/s?token=secret").unwrap();
-    let file = Target::file_path(Path::new("/home/someone/secret.mkv")).unwrap();
+    let file = Target::file_path(&crate::test_paths::abs("/home/someone/secret.mkv")).unwrap();
     let command = Command::LoadFile {
         target: url,
         mode: LoadMode::Replace,
@@ -598,13 +611,15 @@ fn debug_output_never_shows_text_from_media() {
     let commands = [
         Command::Set(Setting::ForceMediaTitle(secret.into())),
         Command::SubAdd {
-            target: Target::file_path(Path::new("/media/Example Secret Title.ass")).unwrap(),
+            target: Target::file_path(&crate::test_paths::abs("/media/Example Secret Title.ass"))
+                .unwrap(),
             flag: AddFlag::Select,
             title: Some(secret.into()),
             lang: Some(secret.into()),
         },
         Command::AudioAdd {
-            target: Target::file_path(Path::new("/media/Example Secret Title.mka")).unwrap(),
+            target: Target::file_path(&crate::test_paths::abs("/media/Example Secret Title.mka"))
+                .unwrap(),
             flag: AddFlag::Auto,
             title: Some(secret.into()),
             lang: None,
@@ -741,7 +756,7 @@ fn a_loadfile_reply_carries_the_new_entry() {
                  {\"request_id\":4,\"error\":\"success\",\"data\":{\"playlist_entry_id\":4}}\n";
     let (client, event_loop) = connect(Cursor::new(input.as_bytes().to_vec()), io::sink());
     let load = Command::LoadFile {
-        target: Target::file_path(Path::new("/media/a.mkv")).unwrap(),
+        target: Target::file_path(&crate::test_paths::abs("/media/a.mkv")).unwrap(),
         mode: LoadMode::Replace,
         options: FileOptions::new(title("x")),
     };
@@ -1709,4 +1724,43 @@ proptest! {
             check_value(&value);
         }
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_paths_are_on_a_drive() {
+    for ok in [
+        r"C:\media\a.mkv",
+        r"\\?\D:\Example Show\01.mkv",
+        "c:/media/a.mkv",
+    ] {
+        assert!(Target::file_path(Path::new(ok)).unwrap().is_file(), "{ok}");
+    }
+    let canonical = Target::file_path(Path::new(r"\\?\C:\media\a.mkv")).unwrap();
+    assert_eq!(canonical.local_path(), Some(Path::new(r"C:\media\a.mkv")));
+    for bad in [
+        "/media/a.mkv",
+        r"\media\a.mkv",
+        "a.mkv",
+        "C:a.mkv",
+        r"\\.\pipe\x",
+        r"\\?\UNC\server\share\a.mkv",
+        r"\\server\share\a.mkv",
+        "fd://3",
+        "av://lavfi:testsrc",
+        "-",
+    ] {
+        assert_eq!(
+            Target::file_path(Path::new(bad)),
+            Err(TargetError::NotAbsolute),
+            "{bad}"
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.mkv");
+    std::fs::write(&file, b"x").unwrap();
+    assert!(Target::file(&file).unwrap().is_file());
+    assert!(FontsDir::new(dir.path()).is_ok());
+    assert_eq!(FontsDir::new(&file), Err(TargetError::NotRegularFile));
+    assert_eq!(Target::file(dir.path()), Err(TargetError::NotRegularFile));
 }

@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::path::Path;
 use std::time::Duration;
 
 use async_channel::Receiver;
@@ -12,7 +11,10 @@ use super::*;
 use crate::ipc::{Chapter, SeekPrecision, Step};
 
 fn media(title: &str) -> Media {
-    let location = Location::file(Path::new("/media/Example Show/Example Show - 01.mkv")).unwrap();
+    let location = Location::file(&crate::test_paths::abs(
+        "/media/Example Show/Example Show - 01.mkv",
+    ))
+    .unwrap();
     Media::new(location, Container::Matroska, title).unwrap()
 }
 
@@ -362,7 +364,7 @@ fn refused_busy_closed_and_invalid() {
 fn calls_are_recorded() {
     let player = FakePlayer::new();
     let stream = Location::loopback("http://127.0.0.1:4000/s/1").unwrap();
-    let sub = ExternalTrack::new(Location::file(Path::new("/media/a.ass")).unwrap());
+    let sub = ExternalTrack::new(Location::file(&crate::test_paths::abs("/media/a.ass")).unwrap());
     let m = Media::new(stream, Container::Mp4, "Example Show - 02")
         .unwrap()
         .start_at(t(42.0))
@@ -411,11 +413,12 @@ fn external_tracks_are_listed_after_the_embedded_ones() {
         tracks: vec![embedded],
         truncated: false,
     }));
-    let sub = ExternalTrack::new(Location::file(Path::new("/media/a.ass")).unwrap())
+    let sub = ExternalTrack::new(Location::file(&crate::test_paths::abs("/media/a.ass")).unwrap())
         .titled("Example\nSigns")
         .lang("en")
         .selected(true);
-    let audio = ExternalTrack::new(Location::file(Path::new("/media/a.mka")).unwrap());
+    let audio =
+        ExternalTrack::new(Location::file(&crate::test_paths::abs("/media/a.mka")).unwrap());
     let m = media("x").subtitle(sub).unwrap().audio(audio).unwrap();
     player.open(m).unwrap();
     let tracks = player.snapshot().tracks;
