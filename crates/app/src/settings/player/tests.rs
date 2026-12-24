@@ -61,6 +61,7 @@ fn choices_round_trip_through_the_file() {
         quality: Resolution::P2160,
         min_seeders: 12,
         always_choose: true,
+        volume: Some(35),
     };
     store.update(|s| s.player = chosen.clone());
     store.save().unwrap();
@@ -79,6 +80,7 @@ fn choices_round_trip_through_the_file() {
     assert_eq!(saved["quality"], toml::Value::from("2160p"));
     assert_eq!(saved["min_seeders"], toml::Value::from(12));
     assert_eq!(saved["video"], toml::Value::from("separate"));
+    assert_eq!(saved["volume"], toml::Value::from(35));
     let back = SettingsStore::load(path).get().player.clone();
     assert_eq!(back, chosen);
     assert_eq!(back.mpv_path(), Some(Path::new("/opt/player/bin/mpv")));
@@ -112,12 +114,14 @@ fn broken_and_newer_values_read_as_their_defaults() {
         "[player]\nmpv = 3\nhwdec = \"yes\"\nown_config = 1\nscreenshots = []\n\
          subtitle_languages = \"en\"\naudio_languages = 5\nsubtitles = \"on\"\n\
          watched_at = \"most\"\nauto_next = 0\nquality = \"best\"\n\
-         min_seeders = \"many\"\nalways_choose = \"no\"\nvideo = 3\n",
+         min_seeders = \"many\"\nalways_choose = \"no\"\nvideo = 3\nvolume = \"loud\"\n",
     );
     assert_eq!(broken, PlayerSettings::default());
 
     // Out of range: held to the range.
-    let held = read("[player]\nwatched_at = 0.2\nmin_seeders = 1e9\n");
+    let held = read("[player]\nwatched_at = 0.2\nmin_seeders = 1e9\nvolume = 400\n");
+    assert_eq!(held.volume, Some(MAX_VOLUME));
+    assert_eq!(read("[player]\nvolume = -3\n").volume, Some(0));
     assert_eq!(held.watched_at, WatchedThreshold::MIN);
     assert_eq!(held.min_seeders, MAX_MIN_SEEDERS);
     let held = read("[player]\nwatched_at = 4\nmin_seeders = -3\n");

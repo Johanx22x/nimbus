@@ -1354,6 +1354,77 @@ fn qa_quitting_while_playing() {
     assert!(bad.is_empty(), "niri saw protocol errors: {bad:?}");
 }
 
+/// SIGTERM, then SIGINT, while the app plays: each quits as Ctrl-Q does
+/// (`shell::quit_on_signals`). The process exits within about half a
+/// second, and its helper, bubblewrap and mpv are gone a second after
+/// the signal. Before, a signal ended the process at once and the helper
+/// lived on for seconds, until it saw its pipe close.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+fn qa_a_signal_quits_while_playing() {
+    support::guard();
+    let dir = tempfile::Builder::new()
+        .prefix("qa-signal-")
+        .tempdir()
+        .unwrap();
+    for name in ["TERM", "INT"] {
+        let marks = dir.path().join(name);
+        std::fs::create_dir_all(&marks).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "qa_quit_child", "--nocapture"])
+            .env("QA_CHILD", &marks)
+            .env("QA_CHILD_MODE", "signal")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while !marks.join("playing").exists() {
+            assert!(Instant::now() < deadline, "the child never played");
+            assert!(child.try_wait().unwrap().is_none(), "the child ended early");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let below = support::descendants(pid);
+        assert!(
+            below.iter().any(|p| p.comm == "helper"),
+            "no helper below the child: {below:?}"
+        );
+        let sent = Instant::now();
+        let status = std::process::Command::new("/usr/bin/kill")
+            .args([format!("-{name}"), pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "kill -{name} failed");
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if sent.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                panic!("the app did not exit within 10 s of SIG{name}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let exited = sent.elapsed();
+        eprintln!("SIG{name}: exited {status:?} {exited:?} after the signal");
+        std::thread::sleep(Duration::from_secs(1).saturating_sub(sent.elapsed()));
+        let left: Vec<Proc> = below
+            .iter()
+            .filter(|p| support::alive(p))
+            .cloned()
+            .collect();
+        assert!(left.is_empty(), "left 1 s after SIG{name}: {left:?}");
+        let log = std::fs::read_to_string(marks.join("log")).unwrap_or_default();
+        assert!(
+            status.success(),
+            "SIG{name} killed the app rather than quitting it ({status:?}): {log}"
+        );
+        assert!(
+            exited < Duration::from_millis(1500),
+            "SIG{name}: the app took {exited:?} to exit"
+        );
+    }
+}
+
 /// The playing app for `qa_quitting_while_playing`; nothing without
 /// `QA_CHILD`.
 #[test]
@@ -1366,21 +1437,41 @@ fn qa_quit_child() {
     let mode = std::env::var("QA_CHILD_MODE").unwrap_or_default();
     let gentle = mode == "gentle";
     let close = mode == "close";
+    let signal = mode == "signal";
     let rig: Arc<Mutex<Option<Rig>>> = Arc::new(Mutex::new(None));
     let kept = Arc::clone(&rig);
     let quitting = Arc::clone(&rig);
     let m = marks.clone();
+    // Written when the app quits: a signal's quit ends the script.
+    let quit_mark = marks.join("app-quit");
+    // As the shell's quit handler: the subsurface goes before GPUI's
+    // connection.
+    let surface: Arc<Mutex<Option<video::VideoSurface>>> = Arc::default();
+    let (shown, shut) = (Arc::clone(&surface), Arc::clone(&surface));
     let outcome = support::run_window_with(
         PANEL,
         move |cx| {
             // As the services: the player quits when the app does.
+            let quit_mark = quit_mark.clone();
             cx.on_app_quit(move |_| {
                 if let Some(rig) = quitting.lock().unwrap().as_ref() {
                     rig.playback.quit();
                 }
+                if let Some(surface) = shut.lock().unwrap().as_ref() {
+                    surface.shutdown();
+                }
+                let _ = std::fs::write(&quit_mark, b"");
                 async {}
             })
             .detach();
+            if signal {
+                // As the shell: a signal quits as Ctrl-Q does, which
+                // saves the window's geometry first.
+                cx.set_global(app::prefs::Prefs::new(
+                    app::settings::SettingsStore::memory(),
+                ));
+                app::shell::quit_on_signals(cx);
+            }
         },
         move |shared| {
             let playing = Rig::new(
@@ -1392,12 +1483,17 @@ fn qa_quit_child() {
                 false,
             )?;
             playing.play(shared, 0)?;
+            *shown.lock().unwrap() = Some(shared.in_window()?.surface);
             let playback = Arc::clone(&playing.playback);
             *kept.lock().unwrap() = Some(playing);
             std::fs::write(m.join("playing"), b"").map_err(|e| e.to_string())?;
             wait_within(Duration::from_secs(60), "the quit", || {
-                m.join("quit").exists()
+                m.join("quit").exists() || m.join("app-quit").exists()
             })?;
+            if signal {
+                // The app quit on its own: nothing more to do.
+                return Ok(());
+            }
             let error = shared.in_window()?.surface.protocol_error();
             if let Some(e) = error {
                 return Err(format!("protocol error: {e}"));
@@ -1903,4 +1999,320 @@ fn qa_plays_in_a_hurry_leave_one_helper() {
         rig.finish()?;
         none_left(Duration::from_secs(5), "after quitting")
     });
+}
+
+// --- 10. The bar over the video and its keys ---------------------------
+
+/// What the window answers the script: the app's own state.
+#[derive(Debug, Clone, Copy, Default)]
+struct Sample {
+    fullscreen: bool,
+    paused: bool,
+    position: Option<f64>,
+    /// Where the seek bar's thumb is.
+    thumb: Option<f64>,
+}
+
+/// What the script asks of the window.
+enum Ask {
+    /// A key, through GPUI's dispatch: its key map and the app's actions.
+    Key(&'static str),
+    /// A seek, as a release on the seek bar makes it.
+    SeekTo(f64),
+    Sample(std::sync::mpsc::Sender<Sample>),
+    Quit,
+}
+
+/// The whole app's root over the real helper: the video takes the whole
+/// fullscreen window and the bar floats over its foot, reserving no
+/// strip (the video's bottom quadrants reach the window's last row, and
+/// the bar's pixels cover the middle of it). Keys pause, play and seek;
+/// a seek's thumb never shows the old position on its way; and the bar
+/// fades out after a quiet spell, showing the video under it.
+#[test]
+#[ignore = "needs the headless compositor, an NVIDIA GPU, ffmpeg, grim and the helper"]
+#[expect(clippy::too_many_lines, reason = "one flow, step by step")]
+fn qa_controls_over_the_video() {
+    use app::{
+        i18n::I18n,
+        images::ImageCache,
+        in_window::{InWindow, InWindowGlobal},
+        prefs::Prefs,
+        services::{PlayerState, Services, worker::Event},
+        settings::SettingsStore,
+        theme::Theme,
+        ui::root::AppRoot,
+    };
+    use gpui::{AppContext as _, Bounds, Keystroke, WindowBounds, WindowOptions, px, size};
+    type Ready = Option<(Arc<Playback>, InWindow)>;
+    // A video colour after the encoder: within a few levels.
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 8);
+
+    support::guard();
+    let dir = tempfile::Builder::new()
+        .prefix("qa-controls-")
+        .tempdir()
+        .unwrap();
+    let root = dir.path().join("Anime");
+    let work = root.join("Example Show");
+    std::fs::create_dir_all(&work).unwrap();
+    quad(
+        &work,
+        "Example Show - 01.mkv",
+        &ClipSpec {
+            secs: 60,
+            ..ClipSpec::default()
+        },
+    );
+    let runtime = support::runtime_dir(dir.path());
+    let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
+    rescan(&store, &root).unwrap();
+    let work_id = store.works(None).unwrap()[0].id;
+    let chapter = store.chapters(work_id).unwrap()[0].id;
+    let (ask, asked) = async_channel::unbounded::<Ask>();
+    let ready: Arc<Mutex<Ready>> = Arc::default();
+    let helper = support::helper();
+
+    let seen = Arc::clone(&ready);
+    let script = std::thread::spawn(move || -> Result<(), String> {
+        let sample = || -> Result<Sample, String> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            ask.send_blocking(Ask::Sample(tx))
+                .map_err(|e| e.to_string())?;
+            rx.recv_timeout(Duration::from_secs(5))
+                .map_err(|e| e.to_string())
+        };
+        let key = |k| ask.send_blocking(Ask::Key(k)).map_err(|e| e.to_string());
+        let until = |what: &str, f: &dyn Fn(Sample) -> bool| -> Result<Sample, String> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let s = sample()?;
+                if f(s) {
+                    return Ok(s);
+                }
+                if Instant::now() > deadline {
+                    return Err(format!("timed out waiting for {what}: {s:?}"));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for("the window", || seen.lock().unwrap().is_some())?;
+        let (playback, in_window) = seen.lock().unwrap().clone().unwrap();
+        let surface = in_window.surface.clone();
+        let outcome = (|| -> Result<(), String> {
+            playback
+                .play_chapter(chapter, "Example Show")
+                .map_err(|e| format!("play: {e}"))?;
+            wait_for("frames on the subsurface", || {
+                surface.showing() && surface.stats().shown >= 20
+            })?;
+            until("playing", &|s| !s.paused && s.position.is_some())?;
+
+            // f: fullscreen, only the video and the bar.
+            key("f")?;
+            until("fullscreen", &|s| s.fullscreen)?;
+            std::thread::sleep(Duration::from_millis(600));
+            let c = capture()?;
+            let (w, h) = (c.width, c.height);
+            let blue = support::find(&c, [0, 0, 255]).ok_or("no blue on screen")?.0;
+            let white = support::find(&c, [255, 255, 255])
+                .ok_or("no white on screen")?
+                .0;
+            eprintln!("fullscreen {w}x{h}: blue {blue:?}, white {white:?}");
+            if blue.3 + 3 < h || white.3 + 3 < h {
+                return Err(format!(
+                    "the video stops short of the window's foot: blue {blue:?}, white {white:?}, {w}x{h}"
+                ));
+            }
+            let pixel = |x: usize, y: usize| {
+                let i = (y * c.width + x) * 3;
+                [c.rgb[i], c.rgb[i + 1], c.rgb[i + 2]]
+            };
+            let under_bar = pixel(w / 2, h - 60);
+            if near(under_bar, [0, 0, 255]) || near(under_bar, [255, 255, 255]) {
+                return Err(format!("no bar over the video's foot: {under_bar:?}"));
+            }
+
+            // Space pauses and plays.
+            key("space")?;
+            until("paused", &|s| s.paused)?;
+            key("space")?;
+            until("playing again", &|s| !s.paused)?;
+
+            // Right seeks 5 s on.
+            let from = sample()?.position.unwrap_or(0.0);
+            key("right")?;
+            until("the key's seek", &|s| {
+                s.position.is_some_and(|p| p >= from + 4.0)
+            })?;
+
+            // A seek from the seek bar: the thumb goes there and stays.
+            let from = sample()?.position.unwrap_or(0.0);
+            let target = (from + 25.0).min(55.0);
+            ask.send_blocking(Ask::SeekTo(target))
+                .map_err(|e| e.to_string())?;
+            let started = Instant::now();
+            let mut lowest = f64::MAX;
+            let mut samples = 0;
+            while started.elapsed() < Duration::from_millis(1500) {
+                let s = sample()?;
+                lowest = lowest.min(s.thumb.unwrap_or(0.0));
+                samples += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            eprintln!(
+                "seek to {target:.1} from {from:.1}: thumb at least {lowest:.2} in {samples} samples"
+            );
+            if lowest < target - 1.0 {
+                return Err(format!(
+                    "the thumb went back to {lowest:.2} on its way to {target:.1}"
+                ));
+            }
+            until("the bar's seek", &|s| {
+                s.position.is_some_and(|p| p >= target - 1.0)
+            })?;
+
+            // Undisturbed, the bar fades out and the video shows under it.
+            std::thread::sleep(Duration::from_millis(3500));
+            let c = capture()?;
+            let pixel = |x: usize, y: usize| {
+                let i = (y * c.width + x) * 3;
+                [c.rgb[i], c.rgb[i + 1], c.rgb[i + 2]]
+            };
+            let (left, right) = (pixel(w / 2 - 40, h - 60), pixel(w / 2 + 40, h - 60));
+            if !near(left, [0, 0, 255]) || !near(right, [255, 255, 255]) {
+                return Err(format!(
+                    "the bar did not hide: {left:?} and {right:?} where the video is"
+                ));
+            }
+
+            // Escape leaves fullscreen.
+            key("escape")?;
+            until("windowed", &|s| !s.fullscreen)?;
+            Ok(())
+        })();
+        playback.quit();
+        let _ = ask.send_blocking(Ask::Quit);
+        outcome
+    });
+
+    let shared = Arc::clone(&ready);
+    gpui_platform::application().run(move |cx| {
+        cx.set_global(Prefs::new(SettingsStore::memory()));
+        cx.set_global(I18n::new("en"));
+        cx.set_global(Theme::shelf_dark("sans-serif".into()));
+        cx.bind_keys(app::shell::key_bindings());
+        let bounds = Bounds::centered(None, size(px(1280.0), px(720.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_background: gpui::WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        };
+        let services_slot: std::rc::Rc<std::cell::RefCell<Option<gpui::Entity<Services>>>> =
+            std::rc::Rc::default();
+        let slot = std::rc::Rc::clone(&services_slot);
+        let opening = cx.open_window(options, move |window, cx| {
+            let in_window =
+                InWindow::attach_with(window, helper).expect("the video subsurface attaches");
+            app::in_window::keep_in_step(&in_window.surface, cx);
+            cx.set_global(InWindowGlobal(Some(in_window.clone())));
+            let closing = in_window.surface.clone();
+            window.on_window_should_close(cx, move |_, _| {
+                closing.shutdown();
+                true
+            });
+            let player = Arc::new(
+                in_window
+                    .player(&runtime, true, false, None)
+                    .expect("the player starts"),
+            );
+            let playback = Arc::new(Playback::new(
+                player as Arc<dyn Player>,
+                store.clone(),
+                Arc::new(StoreSink(store)),
+                Arc::new(|| Timestamp::from_system_time(std::time::SystemTime::now())),
+            ));
+            let (now_tx, now_rx) = async_channel::unbounded();
+            playback
+                .follow(move |now| {
+                    let _ = now_tx.send_blocking(now);
+                })
+                .expect("playback follows the player");
+            let services = cx.new(|_| Services::detached());
+            services.update(cx, |s, cx| {
+                s.apply(
+                    Event::Player(PlayerState::Ready {
+                        version: player::process::MIN_VERSION,
+                        path: PathBuf::from("/usr/bin/mpv"),
+                        playback: Arc::clone(&playback),
+                    }),
+                    cx,
+                );
+            });
+            let feeding = services.clone();
+            cx.spawn(async move |cx| {
+                while let Ok(now) = now_rx.recv().await {
+                    feeding.update(cx, |s, cx| s.apply(Event::NowPlaying(Arc::new(now)), cx));
+                }
+            })
+            .detach();
+            *slot.borrow_mut() = Some(services.clone());
+            *shared.lock().unwrap() = Some((playback, in_window));
+            let images = cx.new(|_| ImageCache::new(64 * 1024 * 1024));
+            cx.new(|cx| AppRoot::new(images, services, window, cx))
+        });
+        cx.spawn(async move |cx| {
+            let Ok(handle) = opening.await else {
+                cx.update(|cx| cx.quit());
+                return;
+            };
+            let services = services_slot
+                .borrow()
+                .clone()
+                .expect("the window was built");
+            while let Ok(ask) = asked.recv().await {
+                match ask {
+                    Ask::Key(k) => {
+                        let _ = cx.update_window(handle.into(), |_, window, cx| {
+                            window.dispatch_keystroke(Keystroke::parse(k).unwrap(), cx);
+                        });
+                    }
+                    Ask::SeekTo(to) => {
+                        let _ = handle.update(cx, |root, _, cx| {
+                            root.now_playing().update(cx, |b, cx| b.seek_to(to, cx));
+                        });
+                    }
+                    Ask::Sample(reply) => {
+                        let _ = handle.update(cx, |root, window, cx| {
+                            let snapshot = services
+                                .read(cx)
+                                .now_playing()
+                                .map_or_else(Snapshot::default, |n| n.snapshot.clone());
+                            let _ = reply.send(Sample {
+                                fullscreen: window.is_fullscreen(),
+                                paused: snapshot.paused,
+                                position: snapshot.position.map(MediaTime::as_secs),
+                                thumb: root.now_playing().read(cx).thumb_at(&snapshot),
+                            });
+                        });
+                    }
+                    Ask::Quit => {
+                        cx.update(|cx| {
+                            if let Some(global) = cx.try_global::<InWindowGlobal>()
+                                && let Some(in_window) = &global.0
+                            {
+                                in_window.surface.shutdown();
+                            }
+                            cx.quit();
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    });
+    let outcome = script.join().unwrap();
+    none_left(Duration::from_secs(5), "after quitting").unwrap();
+    outcome.unwrap();
 }
