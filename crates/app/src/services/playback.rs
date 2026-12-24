@@ -51,6 +51,7 @@ use tracker::UserId;
 
 use super::downloads::{DownloadError, DownloadService};
 use super::last_lists;
+use super::quit::Pending;
 use super::session::SignedInAccount;
 use super::sync::{self, WatchContext};
 use super::worker::Command;
@@ -597,6 +598,10 @@ pub struct Playback {
     waits: AtomicU64,
     /// What Settings → Player decides.
     settings: Mutex<PlaySettings>,
+    /// While the thread of [`Playback::follow`] runs: the quit's work
+    /// that waits for it to end ([`Playback::quit_saving`]), dropped
+    /// with it. `None` when no thread follows the player.
+    following: Mutex<Option<Vec<Pending>>>,
 }
 
 impl std::fmt::Debug for Playback {
@@ -741,6 +746,7 @@ impl Playback {
             loading: Mutex::new(None),
             waits: AtomicU64::new(0),
             settings: Mutex::new(PlaySettings::default()),
+            following: Mutex::new(None),
         }
     }
 
@@ -902,7 +908,8 @@ impl Playback {
         self.set_report(Arc::clone(&report));
         let this = Arc::clone(self);
         let events = self.player.events();
-        std::thread::Builder::new()
+        *self.following() = Some(Vec::new());
+        let spawned = std::thread::Builder::new()
             .name("playback".into())
             .spawn(move || {
                 while let Ok(event) = events.recv_blocking() {
@@ -927,7 +934,31 @@ impl Playback {
                         break;
                     }
                 }
-            })
+                // What a quit waited for is saved.
+                *this.following() = None;
+            });
+        if spawned.is_err() {
+            *self.following() = None;
+        }
+        spawned
+    }
+
+    fn following(&self) -> MutexGuard<'_, Option<Vec<Pending>>> {
+        self.following
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// [`Playback::quit`] as Nimbus exits, with `pending` the quit's work
+    /// that waits for what plays to be saved: dropped once the thread of
+    /// [`Playback::follow`] has handled the player's end, or at once when
+    /// nothing plays or no thread follows the player.
+    pub fn quit_saving(&self, pending: Pending) {
+        let busy = self.playing().is_some() || self.loading().is_some();
+        if busy && let Some(waiting) = self.following().as_mut() {
+            waiting.push(pending);
+        }
+        self.quit();
     }
 
     /// Quits the player as Nimbus exits: what plays is saved as it ends,
