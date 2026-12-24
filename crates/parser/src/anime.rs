@@ -36,6 +36,9 @@
 //!   bracket that holds a number or range (`(01-12)`), or else the last
 //!   bare number. Text outside brackets is tried before text inside.
 //!   Four-digit years (1900 to 2099) are never bare episodes.
+//! - A disc volume (`Vol. 2`, `Volume 1-3`) ends the title like a
+//!   marker, and its numbers are never episodes: a volume holds an
+//!   unknown run of them.
 //! - A season comes from `S2`, `Season 2`, `Season II`, `2nd Season`,
 //!   `Second Season` or `第2期`. Roman numerals follow
 //!   [`crate::matching::normalise`]: `II` to `IX`, never `I`, `V` or `X`,
@@ -293,6 +296,10 @@ pub struct AnimeRelease {
     pub batch: bool,
     /// A `Complete` marker.
     pub complete: bool,
+    /// The disc volumes (`Vol. 2`, `Volume 1-3`): first and last. A
+    /// volume holds an unknown run of episodes, so its numbers are never
+    /// read as episodes.
+    pub volumes: Option<(u32, u32)>,
     /// The tags.
     pub tags: Tags,
     /// The bracketed text taken for the releasing group, cleaned. Opaque:
@@ -541,6 +548,8 @@ enum What {
     Episode(Spec, Confidence),
     Number(Spec),
     Part(u32),
+    /// A disc volume or range of them: `Vol. 2`, `Volume 1-3`.
+    Volume(u32, u32),
     KindNumber(Kind, Spec),
     Kind(Kind),
     Batch,
@@ -968,6 +977,26 @@ fn scan(tokens: &[Token]) -> Vec<Item> {
         });
         i += len;
     }
+    // `Vol. 1 - 3`: a spaced range of volumes, whose end is no episode.
+    // A padded or two-digit number after it is an episode: `Vol.2 - 05`.
+    for k in 0..items.len().saturating_sub(2) {
+        if let What::Volume(a, a2) = items[k].what
+            && a == a2
+            && matches!(items[k + 1].what, What::Sep)
+            && let What::Number(end) = items[k + 2].what
+            && items[k + 1].bracket == items[k].bracket
+            && items[k + 2].bracket == items[k].bracket
+            && !end.range.is_range()
+            && !end.decimal
+            && !end.padded
+            && end.range.start.thousandths == 0
+            && end.range.start.whole > a
+        {
+            items[k].what = What::Volume(a, end.range.start.whole);
+            items[k + 1].what = What::Punct;
+            items[k + 2].what = What::Punct;
+        }
+    }
     // `The` before a kind word.
     for k in 1..items.len() {
         if matches!(items[k].what, What::Kind(_))
@@ -1043,6 +1072,9 @@ fn classify(t: &Token, next: Option<&Token>, after_audio: bool) -> (What, usize,
                 return push(What::Part(n), t.start, used);
             }
         }
+    }
+    if let Some((what, used)) = volume_marker(key, next) {
+        return push(what, t.start, used);
     }
     if let Some((what, used)) = episode_marker(key, next) {
         return push(what, t.start, used);
@@ -1145,6 +1177,21 @@ fn season_prefix(key: &str) -> Option<(u32, &str)> {
     ))
 }
 
+/// `Vol 2`, `Vol.2`, `Vol. 2`, `Volume 1-3`, `Vols 1-3`, and how many
+/// tokens it used. The number is required: a bare `Volume` is a word.
+fn volume_marker(key: &str, next: Option<&Token>) -> Option<(What, usize)> {
+    const WORDS: &[&str] = &["volumes", "volume", "vols", "vol"];
+    let word = WORDS.iter().find(|w| key.starts_with(*w))?;
+    let rest = &key[word.len()..];
+    let rest = rest.strip_prefix('.').unwrap_or(rest);
+    let ((a, b), used) = if rest.is_empty() {
+        (season_range(&next?.key)?, 2)
+    } else {
+        (season_range(rest)?, 1)
+    };
+    Some((What::Volume(a, b), used))
+}
+
 /// `E02`, `EP02`, `Ep.2`, `Ep 2`, `Episode 2`, `Episodes 1-12`, `#2`,
 /// and how many tokens it used.
 fn episode_marker(key: &str, next: Option<&Token>) -> Option<(What, usize)> {
@@ -1236,6 +1283,9 @@ fn assemble(
             What::Part(p) => {
                 release.part.get_or_insert(p);
             }
+            What::Volume(a, b) => {
+                release.volumes.get_or_insert((a, b));
+            }
             What::Word if item.bracket.is_some() => {
                 let text = tokens[item.first]
                     .text
@@ -1281,6 +1331,7 @@ fn title_end(
             | What::SeasonEpisode(..)
             | What::Episode(..)
             | What::Part(_)
+            | What::Volume(..)
             | What::KindNumber(..) => true,
             What::Tag(_, _, technical) => technical,
             _ => false,

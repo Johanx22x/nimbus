@@ -545,6 +545,7 @@ fn a_search_runs_until_every_feed_answered() {
             id: FeedId::parse("feed").unwrap(),
             name: "Anime Feed".into(),
             state: FeedState::Searching,
+            left_out: crate::feeds::find::LeftOut::default(),
         }],
         total: 1,
     });
@@ -552,6 +553,7 @@ fn a_search_runs_until_every_feed_answered() {
     r.apply(Update::Answer {
         index: 0,
         result: Ok(vec![found("Example Anime - 03", SEASON_1)]),
+        left_out: crate::feeds::find::LeftOut::default(),
     });
     assert!(!r.running());
     assert_eq!(r.found.len(), 1);
@@ -560,6 +562,7 @@ fn a_search_runs_until_every_feed_answered() {
     r.apply(Update::Answer {
         index: 4,
         result: Ok(vec![found("Example Anime - 04", SEASON_1)]),
+        left_out: crate::feeds::find::LeftOut::default(),
     });
     assert_eq!(r.found.len(), 1);
 }
@@ -698,5 +701,124 @@ fn a_group_holds_an_episode_of_its_entry_only() {
         "raw numbers hold for any entry"
     );
     assert!(!raw(Some(range(26, 28))).holds(SEASON_1, e(29)));
-    assert!(!raw(None).holds(SEASON_1, e(1)));
+    assert!(
+        raw(None).holds(SEASON_1, e(1)),
+        "no numbers may hold any episode"
+    );
+}
+
+/// A single-season show of 26 episodes, finished, entry 1.
+fn single_season() -> Episodes {
+    let chain = fake_chain(&[(1, Some(26), true)]);
+    Episodes::new(SEASON_1, Some(MediaFormat::Tv), Some(26), Some(&chain))
+}
+
+/// `items` (title, seeders, size in bytes) as a search finds them for
+/// "Example Show" on [`single_season`].
+fn single_season_results(items: &[(&str, u32, Option<u64>)]) -> AnimeResults {
+    let work = AnimeWork::new(&titles("Example Show"), single_season());
+    let feed = FeedId::parse("feed").unwrap();
+    let mut results = AnimeResults::default();
+    for (title, seeders, size) in items {
+        let mut r = release("x", title, 1);
+        r.item.seeders = Some(*seeders);
+        r.item.size = *size;
+        let found = score(&feed, r, &work);
+        results.chosen.push(found.preselected);
+        results.found.push(found);
+    }
+    results
+}
+
+#[test]
+fn an_unnumbered_season_pack_is_a_strong_batch_of_the_season() {
+    let results = single_season_results(&[
+        ("[Example Subs] Example Show (BD 1080p)", 41, None),
+        ("[Other Subs] Example Show (01-26) [BD 1080p]", 3, None),
+        ("[Third Subs] Example Show [Batch] [720p]", 2, None),
+        ("[Example Subs] Example Show - 04 [1080p]", 9, None),
+    ]);
+    let pack = &results.found[0];
+    assert_eq!(pack.strength, Strength::Strong, "{:?}", pack.episodes);
+    assert_eq!(pack.episodes.confidence(), Confidence::Likely);
+    assert!(pack.inferred() && !pack.batch());
+    assert_eq!((results.strong(), results.weak()), (4, 0));
+    let on = single_season();
+    let groups = results.groups(false, &AnimeHoldings::default(), &on);
+    assert_eq!(groups.len(), 2);
+    let season = &groups[0];
+    assert_eq!(season.covers, placed(vec![span(SEASON_1, 1, 1, 26)]));
+    assert!(season.batch, "shown as a batch");
+    // The range pack (exact), then the explicit batch, then the inferred
+    // pack, though it has the most seeders.
+    assert_eq!(season.items, [1, 2, 0]);
+    // It holds any episode of the season, so a narrowed list keeps it.
+    let four = results.groups_for(false, &AnimeHoldings::default(), &on, Some(ep(4)));
+    assert_eq!(four.len(), 2);
+    assert!(four[0].items.contains(&0));
+}
+
+#[test]
+fn an_untagged_unnumbered_release_is_a_pack_by_its_size() {
+    let name = "[Example Subs] Example Show";
+    let results = single_season_results(&[
+        (
+            name,
+            41,
+            Some(26 * parser::episode_match::PACK_BYTES_PER_EPISODE),
+        ),
+        (name, 41, Some(300 * 1024 * 1024)),
+    ]);
+    assert_eq!(results.found[0].strength, Strength::Strong);
+    assert_eq!(results.found[1].strength, Strength::Weak);
+}
+
+#[test]
+fn disc_volumes_are_a_weak_batch_with_no_numbers() {
+    let results = single_season_results(&[(
+        "[Example Subs] Example Show - Volume 1-3 (BD 720p)",
+        5,
+        None,
+    )]);
+    let found = &results.found[0];
+    assert_eq!(
+        found.title.strength,
+        Strength::Strong,
+        "the title ends before it"
+    );
+    assert_eq!(found.strength, Strength::Weak);
+    assert!(found.batch());
+    let groups = results.groups(true, &AnimeHoldings::default(), &single_season());
+    assert_eq!(
+        groups[0].covers,
+        Covers::Raw {
+            season: None,
+            episodes: None
+        }
+    );
+    assert!(groups[0].batch);
+}
+
+#[test]
+fn a_narrowed_list_keeps_weak_releases_with_no_numbers() {
+    let results = single_season_results(&[
+        (
+            "[Example Subs] Example Show - Volume 4-6 (BD 720p)",
+            5,
+            None,
+        ),
+        ("[Example Subs] Example Show [Sub EN]", 5, None),
+        ("[Example Subs] Example Show S2 - 07 [1080p]", 5, None),
+        ("[Example Subs] Example Show - 03 [1080p]", 5, None),
+    ]);
+    let on = single_season();
+    assert_eq!(results.weak(), 3);
+    // Episode 3: the two with no numbers may hold it; season 2's
+    // episode 7 cannot.
+    assert_eq!(results.weak_for(&on, Some(ep(3))), 2);
+    let have = AnimeHoldings::default();
+    let groups = results.groups_for(true, &have, &on, Some(ep(3)));
+    let mut items: Vec<usize> = groups.iter().flat_map(|g| g.items.clone()).collect();
+    items.sort_unstable();
+    assert_eq!(items, [0, 1, 3]);
 }

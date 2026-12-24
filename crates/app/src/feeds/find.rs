@@ -133,6 +133,46 @@ pub struct FeedRow {
     pub name: String,
     /// How it went.
     pub state: FeedState,
+    /// What its answer held that was left out, once it answered.
+    pub left_out: LeftOut,
+}
+
+/// The items of one feed's answer that never became releases, by why.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// A feed without `{query}`: items whose title lacks a query word.
+    pub query: usize,
+    /// Items the link rules dropped.
+    pub links: usize,
+    /// Items with no title or link at all.
+    pub unreadable: usize,
+    /// The parser's item cap was reached: more items were not read.
+    pub capped: bool,
+}
+
+impl LeftOut {
+    /// What `results` left out.
+    #[must_use]
+    pub fn of(results: &sources::search::SearchResults) -> Self {
+        Self {
+            query: results.filtered,
+            links: results.dropped.total(),
+            unreadable: results.skipped,
+            capped: results.truncated,
+        }
+    }
+
+    /// The items left out, counted.
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.query + self.links + self.unreadable
+    }
+
+    /// Whether anything was left out, or the cap was reached.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.total() > 0 || self.capped
+    }
 }
 
 /// A release a feed returned, read and scored.
@@ -167,6 +207,8 @@ pub enum Update<T = Found> {
         index: usize,
         /// Its releases, read and scored, or why it failed.
         result: Result<Vec<T>, SearchError>,
+        /// What its answer left out; nothing when it failed.
+        left_out: LeftOut,
     },
 }
 
@@ -217,6 +259,7 @@ pub(crate) fn search<T>(
                 Ok(_) => FeedState::Searching,
                 Err(e) => FeedState::Failed(FeedFailure::Open(e.clone())),
             },
+            left_out: LeftOut::default(),
         })
         .collect();
     if cancel.is_cancelled() {
@@ -247,10 +290,18 @@ pub(crate) fn search<T>(
             return;
         };
         let feed = &searchable.feeds[index].id;
+        let left_out = outcome
+            .result
+            .as_ref()
+            .map_or_else(|_| LeftOut::default(), LeftOut::of);
         let result = outcome
             .result
             .map(|r| r.releases.into_iter().map(|r| score(feed, r)).collect());
-        send(Update::Answer { index, result });
+        send(Update::Answer {
+            index,
+            result,
+            left_out,
+        });
     });
 }
 
@@ -332,10 +383,15 @@ impl Results {
                 self.feeds = Some(rows);
                 self.total = total;
             }
-            Update::Answer { index, result } => {
+            Update::Answer {
+                index,
+                result,
+                left_out,
+            } => {
                 let Some(row) = self.feeds.as_mut().and_then(|f| f.get_mut(index)) else {
                     return;
                 };
+                row.left_out = left_out;
                 row.state = match result {
                     Ok(found) => {
                         let n = found.len();

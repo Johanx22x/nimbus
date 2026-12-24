@@ -15,6 +15,9 @@ publish.workspace = true
 # Info hashes, magnet links and the hidden-character list, shared with
 # the torrent crate.
 domain = { path = "../domain" }
+# Titles compared as the matcher compares them, for the client-side
+# query filter of feeds without `{query}`.
+parser = { path = "../parser" }
 # All four are already in the tree; ADR 0017 explains the XML choice.
 jiff = "0.2"
 quick-xml = "0.42.0"

@@ -1139,3 +1139,31 @@ fn a_stopped_waiter_passes_a_freed_slot_on() {
         assert_eq!(got, Ok(true), "the second waiter got the slot");
     });
 }
+
+#[test]
+fn the_query_filter_compares_titles_as_the_matcher_does() {
+    // Long vowels, and a hyphen between syllables, either way round.
+    for (title, query) in [
+        ("[Example Subs] Kyouhen Sample (BD 1080p)", "Kyo-hen Sample"),
+        ("[Example Subs] Kyo-hen Sample (BD 1080p)", "Kyouhen Sample"),
+        ("[Example Subs] Kyouhen Sample - 03", "Kyohen sample"),
+        ("[Example Subs] Mooshi Kuuro - 03", "Moshi Kuro"),
+        ("[Example Subs] Sam-poh Example - 03", "Sampou Example"),
+        (
+            "[Example Subs] Sample, the Example! - 03",
+            "sample the example",
+        ),
+        ("[Example Subs] Sample Kyōhen - 03", "Sample Kyouhen"),
+        ("[Example Subs] Re-Sample - 03", "Re Sample"),
+        ("anything at all", ""),
+    ] {
+        assert!(matches_query(title, query), "{title} / {query}");
+    }
+    for (title, query) in [
+        ("[Example Subs] Kyouhen Sample - 03", "Kyouhen Other"),
+        ("[Example Subs] Kyouhen - 03", "Kyouhen Sample"),
+        ("[Example Subs] Kahen Sample - 03", "Kyohen Sample"),
+    ] {
+        assert!(!matches_query(title, query), "{title} / {query}");
+    }
+}
