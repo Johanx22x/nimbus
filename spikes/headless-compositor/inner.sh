@@ -92,11 +92,19 @@ wait_for_new_socket() {
 # --- labwc, headless, on the NVIDIA render node
 WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=gles2 \
     WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128 \
-    labwc -C "$out/labwc" -d >"$out/labwc.log" 2>&1 &
+    labwc -C "$out/labwc" ${HC_LABWC_DEBUG:+-d} >"$out/labwc.log" 2>&1 &
 labwc_pid=$!
 labwc_sock="$(wait_for_new_socket "")" || fail "labwc did not create a socket; see labwc.log"
 check_socket "$labwc_sock"
 note labwc_socket "$rt/$labwc_sock"
+
+# --- the output's mode, if asked (run.sh --labwc-mode): before niri
+# starts, so niri's winit window is made at that rate.
+if [[ -n ${HC_LABWC_MODE:-} ]]; then
+    WAYLAND_DISPLAY="$labwc_sock" "$HC_MODE_BIN" "$HC_LABWC_MODE" >"$out/mode.log" 2>&1 ||
+        fail "could not set the output mode $HC_LABWC_MODE; see mode.log"
+    note labwc_mode "$(tail -1 "$out/mode.log")"
+fi
 
 # --- niri nested in it
 WAYLAND_DISPLAY="$labwc_sock" niri -c "$HC_NIRI_CONFIG" >"$out/niri.log" 2>&1 &

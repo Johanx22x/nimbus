@@ -101,12 +101,26 @@ the validator accepts, unless the point is to measure the driver.
 
 ```sh
 cd spikes/headless-compositor
-cargo build --release              # hc-check, hc-smoke
+cargo build --release              # hc-check, hc-smoke, hc-mode
 ./selftest.sh                      # the harness checks itself
 ./run.sh [--target niri|labwc] [--capture] [--udmabuf] \
          [--settle SECS] [--timeout SECS] [--out DIR] \
+         [--quiet] [--labwc-mode WxH@HZ] [--scale S] \
          [--] <test-binary> [args...]
 ```
+
+For timing runs (S5e):
+
+- `--quiet` turns off labwc's debug log and puts niri at `warn`, unless
+  `HC_RUST_LOG` says otherwise. The debug logs can stall the stack on
+  disk writeback (s5b.md).
+- `--labwc-mode 1280x720@165` sets the headless labwc's output mode
+  before niri starts, with `hc-mode` (wlr-output-management). The
+  headless backend paces frames with a millisecond timer that restarts
+  after each render. "165 Hz" therefore runs at about 160 Hz, and
+  "60 Hz" at about 61.3 Hz (s5e.md).
+- `--scale 1.25` gives niri's output that scale, through a copy of
+  `niri.kdl` in the out dir with an `output "winit"` block.
 
 The test gets `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `HC_OUT` (the
 writable dir), `HC_NIRI_SOCKET` (niri's IPC) and `HC_NIRI_PID`. After
@@ -149,7 +163,12 @@ missing frame. labwc passes too.
 - S5b (implicit sync, tearing): the stack has no `linux-drm-syncobj`
   on niri either; a client can write into an attached buffer and read
   the output back with grim to see tearing. Fences and timings come
-  from `wp_presentation`, which both compositors report.
+  from `wp_presentation`, which both compositors report. **Those times
+  are not vblanks**: nested niri stamps a frame when its own
+  `eglSwapBuffers` returns, with refresh 0, so the "latency" is how long
+  the swap waited on labwc. It is about 0.5 ms while niri is idle and
+  one to two refreshes once it renders at labwc's rate (s5e.md, "The
+  harness's presentation times"). Do not take a display latency from it.
 - S5e (subsurface geometry, resize, scale): `hc-smoke` is the starting
   point; niri's output scale and size come from `niri.kdl` (an
   `output "winit"` block), labwc's headless output from
