@@ -683,6 +683,64 @@ fn followed_the_bar_hears_what_plays_until_the_player_closes() {
     thread.join().unwrap();
 }
 
+/// A sink that takes its time with every write, as a busy disk does.
+struct SlowSink(StoreSink, Duration);
+
+impl ProgressSink for SlowSink {
+    fn record(&self, episode: Episode, progress: EpisodeProgress) {
+        std::thread::sleep(self.1);
+        self.0.record(episode, progress);
+    }
+}
+
+/// Quitting as Nimbus exits, the quit's work waits until the player's
+/// end is handled and the last position saved, however slow the write.
+#[test]
+fn a_quit_waits_for_the_last_position() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    let playback = Arc::new(Playback::new(
+        fx.player.clone(),
+        fx.store.clone(),
+        Arc::new(SlowSink(
+            StoreSink(fx.store.clone()),
+            Duration::from_millis(300),
+        )),
+        Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+    ));
+    let (tx, rx) = mpsc::channel();
+    let thread = playback.follow(move |now| drop(tx.send(now))).unwrap();
+    fx.player.script(FakeMedia::lasting(1440.0));
+    playback.play_chapter(one, "Example Anime - 1").unwrap();
+    fx.player.advance(Duration::from_secs(25));
+    let wait = Duration::from_secs(10);
+    std::iter::from_fn(|| rx.recv_timeout(wait).ok())
+        .find(|n| n.snapshot.position.is_some_and(|p| p.as_secs() >= 25.0))
+        .expect("25 s in");
+    let work = super::super::quit::QuitWork::default();
+    playback.quit_saving(work.begin("the player"));
+    assert_eq!(work.wait(wait), Vec::<&str>::new());
+    assert!(secs(&fx.saved(one).unwrap()) >= 25, "the last position");
+    thread.join().unwrap();
+}
+
+/// With nothing playing, a quit has nothing to save and its work ends at
+/// once.
+#[test]
+fn a_quit_with_nothing_playing_waits_for_nothing() {
+    let fx = Fixture::new();
+    let playback = Arc::new(Playback::new(
+        fx.player.clone(),
+        fx.store.clone(),
+        Arc::new(StoreSink(fx.store.clone())),
+        Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+    ));
+    let _thread = playback.follow(|_| {}).unwrap();
+    let work = super::super::quit::QuitWork::default();
+    playback.quit_saving(work.begin("the player"));
+    assert_eq!(work.wait(Duration::ZERO), Vec::<&str>::new());
+}
+
 /// Next plays the following episode, titled with its work and number,
 /// and nothing after the last.
 #[test]

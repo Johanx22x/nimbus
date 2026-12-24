@@ -4,7 +4,7 @@
 //! Start-up: single instance, settings, globals, key bindings and the main
 //! window.
 
-use std::{path::PathBuf, process::ExitCode, sync::Arc};
+use std::{cell::RefCell, path::PathBuf, process::ExitCode, rc::Rc, sync::Arc};
 
 use domain::product;
 use gpui::{
@@ -23,6 +23,7 @@ use crate::{
     services::{
         self, Services,
         covers::{CoverMode, Covers},
+        quit::{QUIT_WAIT, QuitWork},
         session::LazyKeyring,
     },
     settings::{Settings, SettingsStore, WindowGeometry},
@@ -212,24 +213,10 @@ pub fn run() -> ExitCode {
     // The icons are built in; `svg().path(..)` reads them from here.
     let application = gpui_platform::application().with_assets(crate::ui::icons::Assets);
     let (sink, events_rx) = event_channel();
-    let config = InstanceConfig {
-        app_id: product::APP_ID.to_owned(),
-        bus: Bus::Session,
-        runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+    let primary = match become_primary(request, &sink) {
+        Ok(primary) => primary,
+        Err(code) => return code,
     };
-    let primary = match instance::start(&config, request, &sink) {
-        Ok(Startup::Primary(primary)) => primary,
-        Ok(Startup::HandedOff) => return ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("{}: {err}", product::BINARY);
-            return ExitCode::FAILURE;
-        }
-    };
-    tracing::info!(
-        bus_name = primary.owns_bus_name(),
-        socket = primary.serves_socket(),
-        "running instance"
-    );
 
     // Before anything opens the settings, library, caches or keyring.
     if !migrated() {
@@ -243,9 +230,14 @@ pub fn run() -> ExitCode {
     let store =
         SettingsStore::default_path().map_or_else(SettingsStore::memory, SettingsStore::load);
 
+    let quit_work = QuitWork::default();
+    let quitting: Rc<RefCell<Option<InstanceGuard>>> = Rc::default();
+    let (work, kept) = (quit_work.clone(), Rc::clone(&quitting));
     application.run(move |cx: &mut App| {
         // The handoff must outlive the window: it owns the bus name.
         cx.set_global(InstanceGuard(primary, writer));
+        cx.set_global(work);
+        keep_the_instance_for_the_quit(kept, cx);
         cx.set_global(Prefs::new(store));
         // Opened on first use: the file and the keyring are read off the
         // UI thread by the screens that need them.
@@ -320,7 +312,64 @@ pub fn run() -> ExitCode {
         })
         .detach();
     });
+    finish_quit(quitting.take(), &quit_work);
     ExitCode::SUCCESS
+}
+
+/// Becomes the running instance, or hands `request` to the one that is:
+/// then `Err` with the code to exit with.
+fn become_primary(
+    request: Request,
+    sink: &instance::EventSink,
+) -> Result<instance::PrimaryInstance, ExitCode> {
+    let config = InstanceConfig {
+        app_id: product::APP_ID.to_owned(),
+        bus: Bus::Session,
+        runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+    };
+    let primary = match instance::start(&config, request, sink) {
+        Ok(Startup::Primary(primary)) => primary,
+        Ok(Startup::HandedOff) => return Err(ExitCode::SUCCESS),
+        Err(err) => {
+            eprintln!("{}: {err}", product::BINARY);
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    tracing::info!(
+        bus_name = primary.owns_bus_name(),
+        socket = primary.serves_socket(),
+        "running instance"
+    );
+    Ok(primary)
+}
+
+/// On quit, takes the running instance's bus name and writer lock out of
+/// the app into `kept`, for [`finish_quit`] to let go of in order.
+fn keep_the_instance_for_the_quit(kept: Rc<RefCell<Option<InstanceGuard>>>, cx: &mut App) {
+    cx.on_app_quit(move |cx| {
+        if cx.has_global::<InstanceGuard>() {
+            *kept.borrow_mut() = Some(cx.remove_global::<InstanceGuard>());
+        }
+        async {}
+    })
+    .detach();
+}
+
+/// The end of a quit, once the event loop is over and the window gone:
+/// the bus name goes at once, so a launch now becomes the running
+/// instance, while the writer lock stays until the work the quit started
+/// is over or [`QUIT_WAIT`] passed; that launch waits for it
+/// ([`LOCK_WAIT`]).
+fn finish_quit(guard: Option<InstanceGuard>, work: &QuitWork) {
+    let lock = guard.map(|InstanceGuard(instance, lock)| {
+        drop(instance);
+        lock
+    });
+    let late = work.wait(QUIT_WAIT);
+    if !late.is_empty() {
+        tracing::warn!(?late, "quitting before this work ended");
+    }
+    drop(lock);
 }
 
 /// Starts the download service on the folders the settings name.
@@ -495,9 +544,10 @@ fn follow_scale<T: 'static>(
 }
 
 /// How long a launch waits for the writer lock: a copy that is quitting
-/// gives up its bus name before its lock, so a launch right then finds
-/// the lock still held for a moment.
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// gives up its bus name before its lock, which it keeps until the work
+/// its quit started is over, at most [`QUIT_WAIT`] ([`finish_quit`]); a
+/// launch right then finds the lock still held for that long.
+const LOCK_WAIT: std::time::Duration = QUIT_WAIT.saturating_add(std::time::Duration::from_secs(1));
 
 /// The pause between tries for the writer lock.
 const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
