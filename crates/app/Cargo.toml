@@ -66,6 +66,8 @@ zeroize = "1"
 
 [dev-dependencies]
 video = { path = "../video", features = ["test-support"] }
+# The helper's audio-delay, read in the in-window test.
+player = { path = "../player", features = ["test-support"] }
 gpui = { version = "=0.3.0", features = ["test-support"] }
 # Property tests of the release grouping and the file selection.
 proptest = "1.12.0"

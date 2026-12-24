@@ -118,6 +118,9 @@ pub struct Stats {
     /// Geometry changes made without sync mode, because the buffer on
     /// screen was not readable.
     pub sync_skipped: u64,
+    /// Frames the compositor reported presented, on `CLOCK_MONOTONIC`:
+    /// each went to the helper. Counted by the surface, not the machine.
+    pub presented: u64,
     /// Times the watchdog started watching one of GPUI's frames.
     pub watches: u64,
     /// Geometry changes made in sync mode, each a hold.
@@ -223,6 +226,12 @@ impl<F> Machine<F> {
     #[must_use]
     pub fn waiting(&self, slot: usize) -> Option<&F> {
         self.slots.get(slot)?.waiting.as_ref()
+    }
+
+    /// The frame shown in `slot`, until it is released: the one an
+    /// [`Action::Show`] commits.
+    pub fn shown_mut(&mut self, slot: usize) -> Option<&mut F> {
+        self.slots.get_mut(slot)?.shown.as_mut()
     }
 
     /// The newest frame on screen.

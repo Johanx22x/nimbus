@@ -149,14 +149,12 @@ fn a_session_starting_and_ending_wakes_the_window() {
     // No Wayland behind it, but a session still runs its machine.
     let mut ctl = surface.inner.lock();
     let actions = ctl.machine.begin();
-    run(&mut ctl, actions);
-    drop(ctl);
+    run(&surface.inner, ctl, Vec::new(), actions);
     assert!(surface.live());
     assert!(changes.try_recv().is_ok(), "a session started");
     let mut ctl = surface.inner.lock();
     let actions = ctl.machine.end();
-    run(&mut ctl, actions);
-    drop(ctl);
+    run(&surface.inner, ctl, Vec::new(), actions);
     assert!(changes.try_recv().is_ok(), "it ended");
     assert!(changes.try_recv().is_err());
 }
@@ -170,6 +168,7 @@ fn a_compositor_that_never_answers_cannot_hold_the_attach() {
     let mut state = State {
         inner: None,
         collect: Collect::default(),
+        clock: None,
         globals: Vec::new(),
     };
     let start = Instant::now();
@@ -181,4 +180,133 @@ fn a_compositor_that_never_answers_cannot_hold_the_attach() {
         "{:?}",
         start.elapsed()
     );
+}
+
+#[test]
+fn a_feedback_event_is_a_frames_fate_in_monotonic_nanoseconds() {
+    use wp_presentation_feedback::Event;
+    let presented = Event::Presented {
+        tv_sec_hi: 1,
+        tv_sec_lo: 2,
+        tv_nsec: 345,
+        refresh: 16_666_667,
+        seq_hi: 0,
+        seq_lo: 9,
+        flags: wayland_client::WEnum::Value(wp_presentation_feedback::Kind::Vsync),
+    };
+    assert_eq!(
+        fate(&presented),
+        Some(Fate::Presented {
+            time_ns: ((1u64 << 32) + 2) * 1_000_000_000 + 345,
+            refresh_ns: 16_666_667,
+        })
+    );
+    assert_eq!(fate(&Event::Discarded), Some(Fate::Discarded));
+    assert_eq!(
+        CLOCK_MONOTONIC,
+        u32::try_from(rustix::time::ClockId::Monotonic as i32).unwrap()
+    );
+}
+
+#[test]
+fn a_feedback_time_that_is_not_one_is_unusable() {
+    use wp_presentation_feedback::Event;
+    let at = |hi, lo, nsec| Event::Presented {
+        tv_sec_hi: hi,
+        tv_sec_lo: lo,
+        tv_nsec: nsec,
+        refresh: 0,
+        seq_hi: 0,
+        seq_lo: 0,
+        flags: wayland_client::WEnum::Value(wp_presentation_feedback::Kind::empty()),
+    };
+    assert_eq!(fate(&at(0, 1, 1_000_000_000)), Some(Fate::Unusable));
+    assert_eq!(fate(&at(u32::MAX, 0, 0)), Some(Fate::Unusable));
+    assert_eq!(
+        fate(&at(0, 1, 999_999_999)),
+        Some(Fate::Presented {
+            time_ns: 1_999_999_999,
+            refresh_ns: 0
+        })
+    );
+}
+
+mod reports {
+    use player::testing::{Reports, Told, release};
+
+    use super::*;
+    use crate::machine::Machine;
+
+    /// A machine showing frame `(slot 0, sequence 1)`, with its reports.
+    fn shown() -> (Machine<FrameRelease>, Reports) {
+        let mut m = Machine::default();
+        let _ = m.begin();
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 360,
+        };
+        let _ = m.place(area, Instant::now(), &|_| true);
+        let (frame, reports) = release(0, 1);
+        let _ = m.frame(0, frame, true);
+        let actions = m.created(0, &|_| true);
+        assert!(
+            matches!(actions.as_slice(), [Action::Show(0)]),
+            "{actions:?}"
+        );
+        (m, reports)
+    }
+
+    #[test]
+    fn the_frame_a_show_commits_hands_its_report_to_that_commit() {
+        let (mut m, reports) = shown();
+        let report = show_report(&mut m, 0, true).expect("the report is taken");
+        assert!(show_report(&mut m, 0, true).is_none(), "once");
+        let feedback = Report(Mutex::new(Some(report)));
+        let presented = Fate::Presented {
+            time_ns: 42,
+            refresh_ns: 6_250_000,
+        };
+        deliver(&feedback, presented);
+        deliver(&feedback, Fate::Discarded);
+        assert_eq!(
+            reports.told(),
+            vec![Told::Presented(frame::Fate::Presented {
+                time_ns: 42,
+                refresh_ns: 6_250_000
+            })],
+            "one fate, the first"
+        );
+        // Released later: only the slot goes back.
+        let _ = m.released(0);
+        assert_eq!(reports.told(), vec![Told::Released]);
+    }
+
+    #[test]
+    fn a_discarded_or_unusable_frame_is_told_so() {
+        let (mut m, reports) = shown();
+        let report = Report(Mutex::new(show_report(&mut m, 0, true)));
+        deliver(&report, Fate::Discarded);
+        assert_eq!(
+            reports.told(),
+            vec![Told::Presented(frame::Fate::Discarded)]
+        );
+        let (mut m, reports) = shown();
+        let report = Report(Mutex::new(show_report(&mut m, 0, true)));
+        deliver(&report, Fate::Unusable);
+        assert_eq!(reports.told(), vec![Told::Presented(frame::Fate::NotShown)]);
+    }
+
+    #[test]
+    fn with_another_clock_no_time_is_told_and_the_frame_counts_as_not_shown() {
+        let (mut m, reports) = shown();
+        assert!(show_report(&mut m, 0, false).is_none());
+        assert_eq!(reports.told(), Vec::new());
+        let _ = m.released(0);
+        assert_eq!(
+            reports.told(),
+            vec![Told::Presented(frame::Fate::NotShown), Told::Released]
+        );
+    }
 }

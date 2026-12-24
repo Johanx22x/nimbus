@@ -389,6 +389,7 @@ fn script(script: &Arc<Script>, clip: &Path, runtime: &Path, ending: Ending) -> 
         format!("{e}: {:?}; events {seen:?}", surface.stats())
     })?;
     redraw(script);
+    av_sync(&surface, &player)?;
     std::thread::sleep(Duration::from_millis(500));
     let first = capture();
     check_size(quadrants(&first)?, expected(script, NARROW), "at first")?;
@@ -464,6 +465,39 @@ fn script(script: &Arc<Script>, clip: &Path, runtime: &Path, ending: Ending) -> 
         if !exit.success() {
             return Err(format!("hostile-fence: {exit}"));
         }
+    }
+    Ok(())
+}
+
+/// The helper hears when each frame was presented, and its A/V sync is
+/// settled: `audio-delay`, read over the helper's IPC, holds still within
+/// 0..=100 ms. It moves only when the compositor is late by more than
+/// the helper's hysteresis (8 ms); this harness's niri presents our
+/// commits within about 2 ms of the helper's target, so here it stays 0.
+fn av_sync(surface: &video::VideoSurface, player: &player::HelperPlayer) -> Result<(), String> {
+    let delay = || {
+        let name = player::ipc::OptionName::new("options/audio-delay");
+        match player.property(player::ipc::Property::Option(name), Duration::from_secs(2)) {
+            Some(player::ipc::PropertyValue::Scalar(player::ipc::Scalar::Float(v))) => Some(v),
+            _ => None,
+        }
+    };
+    // Past the helper's first window: 60 presentations over 2 s.
+    wait_for("60 presentations", || surface.stats().presented >= 60)?;
+    std::thread::sleep(Duration::from_millis(2500));
+    let mut values = Vec::new();
+    for _ in 0..12 {
+        let v = delay().ok_or("audio-delay could not be read")?;
+        if values.last() != Some(&v) {
+            values.push(v);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let presented = surface.stats().presented;
+    eprintln!("audio-delay {values:?}, {presented} presented");
+    let settled = values.len() <= 2 && values.iter().all(|v| (0.0..=0.1).contains(v));
+    if !settled {
+        return Err(format!("audio-delay did not settle: {values:?}"));
     }
     Ok(())
 }

@@ -310,3 +310,23 @@ fn a_new_pool_imports_every_slot_again() {
     assert_eq!(released(&actions), vec![2]);
     assert_eq!(m.frame(0, 4, true), vec![Action::Import(0)]);
 }
+
+#[test]
+fn the_frame_a_show_commits_is_the_one_whose_presentation_is_reported() {
+    // Frame 2 shows in slot 0: its report goes with that commit.
+    let (mut m, _) = showing(2);
+    assert_eq!(m.shown_mut(0), Some(&mut 2));
+    // A frame that is not readable is never committed: nothing in its
+    // slot to report from, so its report is dropped, "not shown".
+    assert_eq!(m.frame(1, 4, true), vec![Action::Import(1)]);
+    assert_eq!(m.shown_mut(1), None, "only waiting");
+    assert_eq!(m.created(1, &|f: &u32| *f != 4), vec![Action::Release(4)]);
+    assert_eq!(m.shown_mut(1), None);
+    // The next one shows, and it is the one in the slot.
+    assert_eq!(m.frame(1, 6, true), vec![Action::Show(1)]);
+    assert_eq!(m.shown_mut(1), Some(&mut 6));
+    // Released: gone, so a late feedback has nothing of it to touch.
+    assert_eq!(m.released(1), vec![Action::Release(6)]);
+    assert_eq!(m.shown_mut(1), None);
+    assert_eq!(m.shown_mut(super::POOL), None);
+}

@@ -26,7 +26,7 @@ player = { path = "../player" }
 # The window's raw handles. Already in the tree (GPUI).
 raw-window-handle = "0.6"
 # The readiness poll and the device numbers. Already in the tree.
-rustix = { version = "1", default-features = false, features = ["event", "fs", "std"] }
+rustix = { version = "1", default-features = false, features = ["event", "fs", "std", "time"] }
 thiserror = "2.0.21"
 tracing = "0.1"
 # Our connection on GPUI's display (spike S2): the same crates and
@@ -41,6 +41,8 @@ wayland-protocols = { version = "0.32.13", features = ["client"] }
 # that src/ffi.rs (and only it) can allow it. The rest repeats the
 # workspace lints, since Cargo cannot inherit them and change one.
 [dev-dependencies]
+# Frame releases whose reports the tests read.
+player = { path = "../player", features = ["test-support"] }
 # Fake sysfs trees and format tables.
 tempfile = "3.27"
 
