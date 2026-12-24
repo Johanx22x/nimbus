@@ -17,8 +17,15 @@
 //! is using; it refuses to start without `--may-crash-compositor`.
 //!
 //! Usage: probe --may-crash-compositor [--nv /dev/dri/renderD128]
-//!              [--intel /dev/dri/renderD129]
+//!              [--intel /dev/dri/renderD129] [--case ID] [--mode M]
+//!        probe --list
 //! Output: a Markdown table on stdout, details on stderr.
+//!
+//! `--case ID` runs one case, `--mode create|immed` one of its two
+//! requests, so that `headless-matrix.sh` can give
+//! every request a fresh compositor. Intel buffers (a12, a13) are only
+//! allocated with an explicit `--intel`: cross-device imports onto the
+//! iGPU are what preceded the incident, and they are not run again.
 
 mod alloc;
 
@@ -355,20 +362,30 @@ fn fourcc_str(f: u32) -> String {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let (mut nv, mut intel) = (
-        "/dev/dri/renderD128".to_string(),
-        "/dev/dri/renderD129".to_string(),
-    );
+    let mut nv = "/dev/dri/renderD128".to_string();
+    let mut intel: Option<String> = None;
     let mut armed = false;
+    let mut only_case: Option<String> = None;
+    let mut only_mode: Option<Mode> = None;
+    let mut list = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--may-crash-compositor" => armed = true,
             "--nv" => nv = args.next().expect("--nv PATH"),
-            "--intel" => intel = args.next().expect("--intel PATH"),
+            "--intel" => intel = Some(args.next().expect("--intel PATH")),
+            "--case" => only_case = Some(args.next().expect("--case ID")),
+            "--mode" => {
+                only_mode = Some(match args.next().as_deref() {
+                    Some("create") => Mode::Create,
+                    Some("immed") => Mode::Immed,
+                    m => panic!("--mode create|immed, not {m:?}"),
+                })
+            }
+            "--list" => list = true,
             _ => panic!("unknown argument {a}"),
         }
     }
-    if !armed {
+    if !armed && !list {
         eprintln!("refusing to run: this probe can take the compositor down; see the module docs");
         std::process::exit(2);
     }
@@ -400,7 +417,7 @@ fn main() {
     // --- buffers
     const NV_BL: u64 = 0x0300_0000_00e0_8014;
     let g_nv = Gbm::open(&nv).expect("nv gbm");
-    let g_in = Gbm::open(&intel).ok();
+    let g_in = intel.as_deref().and_then(|p| Gbm::open(p).ok());
     let mut bufs: Vec<Option<Buf>> = Vec::new();
     let mut push = |r: Result<Buf, String>| match r {
         Ok(b) => bufs.push(Some(b)),
@@ -442,8 +459,8 @@ fn main() {
             ));
         }
         None => {
-            push(Err("no intel node".into()));
-            push(Err("no intel node".into()));
+            push(Err("no --intel node".into()));
+            push(Err("no --intel node".into()));
         }
     }
     // 6..=8
@@ -919,14 +936,37 @@ fn main() {
     unk.flags = 0xff00;
     cases.push(unk);
 
+    if list {
+        for case in &cases {
+            println!("{}\t{}", case.id, case.what);
+        }
+        return;
+    }
+    if let Some(id) = &only_case {
+        cases.retain(|c| c.id == id);
+        if cases.is_empty() {
+            eprintln!("no case {id} (with the buffers that could be allocated)");
+            std::process::exit(3);
+        }
+    }
+
     let niri = niri_pid();
     eprintln!("compositor pid {niri:?}");
     println!("| id | case | validator | create | create_immed |");
     println!("|---|---|---|---|---|");
+    let skip = || "not run".to_string();
     for case in &cases {
         let v = verdict(case, &bufs, &fb);
-        let a = run(case, Mode::Create, &bufs);
-        let b = run(case, Mode::Immed, &bufs);
+        let a = if only_mode != Some(Mode::Immed) {
+            run(case, Mode::Create, &bufs)
+        } else {
+            skip()
+        };
+        let b = if only_mode != Some(Mode::Create) {
+            run(case, Mode::Immed, &bufs)
+        } else {
+            skip()
+        };
         println!("| {} | {} | {} | {} | {} |", case.id, case.what, v, a, b);
         if let Some(pid) = niri
             && !std::path::Path::new(&format!("/proc/{pid}")).exists()
