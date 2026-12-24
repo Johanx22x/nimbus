@@ -80,10 +80,10 @@ keeping the session on Linux. Four of its findings change ADR-0002:
 
 ## 2026-12-24: the client ids are compiled in
 
-The "Client id" row is now built: `NIMBUS_ANILIST_CLIENT_ID` and
-`NIMBUS_ANILIST_PIN_CLIENT_ID`, set when building, are read with
-`option_env!` and become the build's defaults
-(`crates/tracker/src/anilist/mod.rs`). A malformed value (not 1 to 32
+The "Client id" row is now built: the two client id variables
+(`ENV_CLIENT_ID` and `ENV_PIN_CLIENT_ID` in the adapter, under
+`crates/tracker/src/`), set when building, are read with `option_env!`
+and become the build's defaults. A malformed value (not 1 to 32
 digits) fails the build. At run time the same variables, or their
 deprecated former names (ADR 0036), override the defaults when they hold
 a valid id, so development setups and forks keep working. A build
