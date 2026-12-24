@@ -172,6 +172,10 @@ struct Shared {
     /// Moves copy, as between two file systems, for the tests.
     #[cfg(test)]
     force_copy: AtomicBool,
+    /// Starts every paused torrent at the end of the next tick, after
+    /// its reads: for the test that a snapshot tells what the tick saw.
+    #[cfg(test)]
+    unpause_after_tick: AtomicBool,
     /// Moves wait here before they copy, for the tests.
     #[cfg(any(test, feature = "test-support"))]
     move_gate: Mutex<Option<Arc<crate::fake::Gate>>>,
@@ -281,6 +285,8 @@ impl Session {
             panic_ticks: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             force_copy: AtomicBool::new(false),
+            #[cfg(test)]
+            unpause_after_tick: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             move_gate: Mutex::new(None),
         });
@@ -883,8 +889,8 @@ impl Engine for Session {
             if inner.stopped {
                 return Ok(Vec::new());
             }
-            tick(&shared, &mut inner).await;
-            Ok(snapshot(&inner))
+            let seen = tick(&shared, &mut inner).await;
+            Ok(snapshot(&inner, &seen))
         })
         .unwrap_or_default()
     }
@@ -899,8 +905,8 @@ impl Engine for Session {
             let stats = if inner.stopped {
                 Vec::new()
             } else {
-                tick(&shared, &mut inner).await;
-                snapshot(&inner)
+                let seen = tick(&shared, &mut inner).await;
+                snapshot(&inner, &seen)
             };
             let mut subscribers = shared
                 .subscribers
@@ -1548,15 +1554,38 @@ fn engine_error(e: impl std::fmt::Display) -> EngineError {
     EngineError::Engine(engine_message(&format!("{e:#}")))
 }
 
-fn snapshot(inner: &Inner) -> Vec<Stats> {
+/// Every torrent's stats, live ones from what the tick that came just
+/// before saw (`seen`), not from a read of their own.
+///
+/// A second read could find librqbit in another state than the tick
+/// did, as a check that ends in between and starts the torrent: the
+/// snapshot would then say seeding while the tick, seeing it still
+/// checking, did not start counting seeding time, and a clock that moves
+/// on would not be counted until the next tick. A snapshot taken from the
+/// tick's reads says nothing the counts do not stand for.
+fn snapshot(inner: &Inner, seen: &Seen) -> Vec<Stats> {
     inner
         .torrents
         .iter()
-        .map(|(hash, entry)| entry_stats(*hash, entry, inner.network.seeding))
+        .map(|(hash, entry)| stats_from(*hash, entry, inner.network.seeding, seen.get(hash)))
         .collect()
 }
 
+/// librqbit's stats of the live torrents a tick read, by torrent.
+type Seen = BTreeMap<InfoHash, TorrentStats>;
+
 fn entry_stats(info_hash: InfoHash, entry: &Entry, default: SeedLimits) -> Stats {
+    stats_from(info_hash, entry, default, None)
+}
+
+/// A torrent's stats, a live one's from `raw` when given (read under
+/// the same lock, of its current handle), else read now.
+fn stats_from(
+    info_hash: InfoHash,
+    entry: &Entry,
+    default: SeedLimits,
+    raw: Option<&TorrentStats>,
+) -> Stats {
     let saved = entry.saved.as_ref();
     let selected = saved.map_or(0, |s| selected_bytes(&s.metainfo, &s.selected));
     let mut stats = Stats {
@@ -1590,8 +1619,14 @@ fn entry_stats(info_hash: InfoHash, entry: &Entry, default: SeedLimits) -> Stats
     let (Some(handle), Some(saved)) = (&entry.handle, saved) else {
         return stats;
     };
-    let raw: TorrentStats = handle.stats();
-    (stats.state, stats.have_bytes) = read_live(&raw, saved);
+    let read;
+    let raw = if let Some(raw) = raw {
+        raw
+    } else {
+        read = handle.stats();
+        &read
+    };
+    (stats.state, stats.have_bytes) = read_live(raw, saved);
     if let Some(live) = &raw.live {
         stats.download_rate = mib_per_s_to_bytes(live.download_speed.mbps);
         stats.upload_rate = mib_per_s_to_bytes(live.upload_speed.mbps);
@@ -1637,10 +1672,12 @@ fn read_live(raw: &TorrentStats, saved: &Saved) -> (TorrentState, u64) {
 
 /// A policy tick: brings every live torrent's upload and seeding counts
 /// up to date, saves them when due, and finishes the torrents done
-/// seeding.
-async fn tick(shared: &Shared, inner: &mut Inner) {
+/// seeding. Returns what it read of the live ones, for a snapshot of
+/// the same state ([`snapshot`]).
+async fn tick(shared: &Shared, inner: &mut Inner) -> Seen {
     let now = shared.clock.now();
     let default = inner.network.seeding;
+    let mut seen = Seen::new();
     let mut done = Vec::new();
     let mut to_record = Vec::new();
     for (hash, entry) in &mut inner.torrents {
@@ -1705,9 +1742,10 @@ async fn tick(shared: &Shared, inner: &mut Inner) {
             // A failed save keeps the counts in memory, for the next one.
             let _ = entry.root.save(saved);
         }
+        seen.insert(*hash, raw);
     }
     let Some(session) = inner.session.clone() else {
-        return;
+        return seen;
     };
     record_verified(&session, &shared.records, to_record);
     for (hash, end) in done {
@@ -1715,6 +1753,18 @@ async fn tick(shared: &Shared, inner: &mut Inner) {
             let _ = finish(shared, &session, entry, end).await;
         }
     }
+    #[cfg(test)]
+    if shared
+        .unpause_after_tick
+        .swap(false, std::sync::atomic::Ordering::SeqCst)
+    {
+        for handle in inner.torrents.values().filter_map(|e| e.handle.as_ref()) {
+            if handle.is_paused() {
+                let _ = session.unpause(handle).await;
+            }
+        }
+    }
+    seen
 }
 
 /// Records the pieces each of `torrents` holds as verified, off the
@@ -1831,7 +1881,7 @@ async fn tick_loop(shared: Arc<Shared>, every: Duration) {
                     .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 panic!("a tick panicked, as the test asked");
             }
-            tick(&shared, &mut inner).await;
+            let seen = tick(&shared, &mut inner).await;
             // Published under the engine's lock, as `subscribe` publishes
             // its first snapshot: readers get snapshots in the order they
             // were taken, never an older one last.
@@ -1840,7 +1890,7 @@ async fn tick_loop(shared: Arc<Shared>, every: Duration) {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if !subscribers.is_empty() {
-                subscribers.publish(&snapshot(&inner));
+                subscribers.publish(&snapshot(&inner, &seen));
             }
         }
     }
@@ -2249,6 +2299,83 @@ mod tests {
             assert!(Instant::now() < deadline, "{all:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// A snapshot tells the state the tick that took it counted by: one
+    /// that says seeding has the seeding time running from then on, even
+    /// when librqbit starts the torrent between the tick's reads and the
+    /// snapshot (as when a check ends and starts it).
+    #[test]
+    fn a_snapshot_that_says_seeding_counts_seeding_time() {
+        let temp = tempfile::tempdir().expect("temp");
+        let clock = Arc::new(crate::seeding::ManualClock::new());
+        let start = || {
+            Session::start(SessionConfig {
+                stats_interval: Duration::from_hours(1),
+                network: NetworkSettings {
+                    seeding: SeedLimits::UNLIMITED,
+                    ..offline()
+                },
+                clock: clock.clone(),
+                ..SessionConfig::new(temp.path().join("engine"))
+            })
+            .expect("start")
+        };
+        let data = b"Fictional episode bytes, not a real video.".repeat(9);
+        let engine = start();
+        let hash = engine
+            .add(AddRequest {
+                metainfo: one_file(&data),
+                selected: vec![0],
+                paused: true,
+                peers: Vec::new(),
+                seeding: None,
+                root: RootKind::Manga,
+            })
+            .expect("add");
+        let folder = engine
+            .root(RootKind::Manga)
+            .expect("manga")
+            .join(hash.to_string());
+        std::fs::write(folder.join("Example Anime 01.mkv"), &data).expect("write");
+        engine.shutdown();
+        let engine = start();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let all = engine.stats();
+            if all
+                .iter()
+                .any(|s| s.info_hash == hash && s.state == TorrentState::Paused && s.is_finished())
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{all:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // librqbit starts it right after the next tick has read it.
+        engine
+            .shared
+            .unpause_after_tick
+            .store(true, Ordering::SeqCst);
+        loop {
+            let all = engine.stats();
+            if all
+                .iter()
+                .any(|s| s.info_hash == hash && s.state == TorrentState::Seeding)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{all:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        clock.advance(Duration::from_mins(10));
+        let seeded = engine
+            .stats()
+            .into_iter()
+            .find(|s| s.info_hash == hash)
+            .map(|s| s.seeding_time);
+        assert_eq!(seeded, Some(Duration::from_mins(10)));
+        engine.shutdown();
     }
 
     /// Between two file systems a move copies, reads the copy back, and
