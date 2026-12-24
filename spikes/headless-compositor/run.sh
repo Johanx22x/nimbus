@@ -33,6 +33,12 @@
 #                   can tell it from its own pixels (default: niri's own)
 #   --poison-guard  test only: record the instance's own labwc socket as
 #                   one of the owner's, so the socket guard must refuse
+#   --labwc-mode M  set labwc's output to M (WxH@HZ, e.g. 1280x720@165)
+#                   before niri starts, with hc-mode (wlr-output-management);
+#                   HC_MODE_BIN overrides target/release/hc-mode
+#   --quiet         no debug logs from labwc, and niri at warn unless
+#                   HC_RUST_LOG says otherwise: for timing runs (the debug
+#                   logs can stall the stack on disk writeback, s5b.md)
 #
 # Exit status: the test's own status if the compositor survived;
 #   70 the target compositor died or stopped answering (DIR/result says
@@ -60,6 +66,8 @@ udmabuf=0
 poison=0
 scale=""
 backdrop=""
+labwc_mode=""
+quiet=0
 while (($#)); do
     case "$1" in
     --out) out="$2"; shift 2 ;;
@@ -71,12 +79,20 @@ while (($#)); do
     --scale) scale="$2"; shift 2 ;;
     --backdrop) backdrop="$2"; shift 2 ;;
     --poison-guard) poison=1; shift ;;
+    --labwc-mode) labwc_mode="$2"; shift 2 ;;
+    --quiet) quiet=1; shift ;;
     --) shift; break ;;
     -*) die "unknown option $1" ;;
     *) break ;;
     esac
 done
 (($#)) || die "usage: run.sh [options] [--] <test-binary> [args...]"
+mode_bin=""
+if [[ -n $labwc_mode ]]; then
+    [[ $labwc_mode =~ ^[0-9]+x[0-9]+@[0-9.]+$ ]] || die "--labwc-mode must be WxH@HZ"
+    mode_bin="$(realpath -e "${HC_MODE_BIN:-$here/target/release/hc-mode}")" ||
+        die "hc-mode not found; build it (cargo build --release) or set HC_MODE_BIN"
+fi
 case "$target" in niri | labwc) ;; *) die "--target must be niri or labwc" ;; esac
 [[ -z $scale || $scale =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--scale must be a number, like 1.25"
 [[ -z $backdrop || $backdrop =~ ^[0-9a-fA-F]{6}$ ]] || die "--backdrop must be six hex digits, like ff00ff"
@@ -179,7 +195,10 @@ bwrap \
     --setenv HC_POISON "$poison" \
     --setenv NO_COLOR 1 \
     --setenv HC_NIRI_CONFIG "$niri_config" \
-    --setenv RUST_LOG "${HC_RUST_LOG:-niri=debug,smithay=debug}" \
+    --setenv RUST_LOG "${HC_RUST_LOG:-$( ((quiet)) && echo warn || echo niri=debug,smithay=debug)}" \
+    --setenv HC_LABWC_DEBUG "$( ((quiet)) || echo 1)" \
+    --setenv HC_LABWC_MODE "$labwc_mode" \
+    --setenv HC_MODE_BIN "$mode_bin" \
     -- bash "$here/inner.sh" "$test_bin" "$@"
 status=$?
 set -e
