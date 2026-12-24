@@ -172,6 +172,10 @@ struct Shared {
     /// Moves copy, as between two file systems, for the tests.
     #[cfg(test)]
     force_copy: AtomicBool,
+    /// Starts every paused torrent at the end of the next tick, after
+    /// its reads: for the test that a snapshot tells what the tick saw.
+    #[cfg(test)]
+    unpause_after_tick: AtomicBool,
     /// Moves wait here before they copy, for the tests.
     #[cfg(any(test, feature = "test-support"))]
     move_gate: Mutex<Option<Arc<crate::fake::Gate>>>,
@@ -281,6 +285,8 @@ impl Session {
             panic_ticks: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             force_copy: AtomicBool::new(false),
+            #[cfg(test)]
+            unpause_after_tick: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             move_gate: Mutex::new(None),
         });
@@ -594,17 +600,24 @@ impl Engine for Session {
             if entry.is_finished() {
                 return Ok(());
             }
-            if let Some(handle) = &entry.handle
-                && matches!(
-                    handle.stats().state,
-                    TorrentStatsState::Live | TorrentStatsState::Initializing { .. }
-                )
-            {
-                session.pause(handle).await.map_err(engine_error)?;
+            let mut deferred = None;
+            if let Some(handle) = &entry.handle {
+                match handle.stats().state {
+                    TorrentStatsState::Live => {
+                        session.pause(handle).await.map_err(engine_error)?;
+                    }
+                    // Never told while it checks: see `reconcile_after_check`.
+                    TorrentStatsState::Initializing { .. } => deferred = Some(handle.clone()),
+                    _ => {}
+                }
             }
             if let Some(saved) = entry.saved.as_mut() {
                 saved.paused = true;
                 entry.root.save(saved)?;
+            }
+            drop(inner);
+            if let Some(handle) = deferred {
+                tokio::spawn(reconcile_after_check(shared.clone(), torrent, handle));
             }
             Ok(())
         })
@@ -634,13 +647,9 @@ impl Engine for Session {
                     "a failed download cannot be resumed".to_owned(),
                 ));
             }
+            // Never told while it checks: see `reconcile_after_check`.
             let deferred = is_initializing(handle).then(|| handle.clone());
-            if deferred.is_some() {
-                // A pause during the check stops the check itself; only a
-                // start runs it again. While a check still runs, librqbit
-                // ignores the start, and the reconcile below applies it.
-                let _ = session.unpause(handle).await;
-            } else if is_stopped(handle) {
+            if deferred.is_none() && is_stopped(handle) {
                 session.unpause(handle).await.map_err(engine_error)?;
             }
             if let Some(saved) = entry.saved.as_mut() {
@@ -880,8 +889,8 @@ impl Engine for Session {
             if inner.stopped {
                 return Ok(Vec::new());
             }
-            tick(&shared, &mut inner).await;
-            Ok(snapshot(&inner))
+            let seen = tick(&shared, &mut inner).await;
+            Ok(snapshot(&inner, &seen))
         })
         .unwrap_or_default()
     }
@@ -896,8 +905,8 @@ impl Engine for Session {
             let stats = if inner.stopped {
                 Vec::new()
             } else {
-                tick(&shared, &mut inner).await;
-                snapshot(&inner)
+                let seen = tick(&shared, &mut inner).await;
+                snapshot(&inner, &seen)
             };
             let mut subscribers = shared
                 .subscribers
@@ -1096,25 +1105,35 @@ async fn restore_all(session: &Arc<librqbit::Session>, inner: &mut Inner) {
 }
 
 /// Paused in fact. librqbit's own paused flag follows the last start or
-/// pause asked for, which a start during the file check sets without
-/// effect, so the state is what counts.
+/// pause asked for, even one without effect, so the state is what counts.
 fn is_stopped(handle: &ManagedTorrent) -> bool {
     matches!(handle.stats().state, TorrentStatsState::Paused)
 }
 
-/// How long a deferred start or selection waits for the file check.
+/// How long a deferred start, pause or selection waits for the file check.
 const RECONCILE_WAIT: Duration = Duration::from_hours(1);
 
 fn is_initializing(handle: &ManagedTorrent) -> bool {
     matches!(handle.stats().state, TorrentStatsState::Initializing { .. })
 }
 
-/// librqbit ignores a start or a new selection while it checks the files
-/// on disk: once the check is over, bring the torrent in line with what
-/// was saved meanwhile.
+/// A torrent is never started, paused or given a new selection while
+/// librqbit checks its files on disk: once the check is over, this brings
+/// it in line with what was saved meanwhile.
+///
+/// librqbit 9.1.0 ignores a new selection then, and a start too while the
+/// check runs, but a start that comes after the check has marked itself
+/// done and before the torrent leaves `Initializing` runs a second check,
+/// over files the first one has already handed on to the torrent. That
+/// check reads nothing and, when it ends first, its empty result is what
+/// the torrent keeps: complete on disk, it sits downloading for good. A
+/// pause during the check stops the check for good, so a start would be
+/// needed after it, with the same race; so pauses wait too, the check
+/// goes on to its end, and the torrent is paused right after (librqbit
+/// itself checks a torrent added paused).
 async fn reconcile_after_check(shared: Arc<Shared>, hash: InfoHash, handle: Arc<ManagedTorrent>) {
-    // A check paused again never ends: give up rather than wait forever;
-    // the next resume starts a new reconcile.
+    // A check that never ends (a disk that stopped answering): give up
+    // rather than wait forever.
     let waited = tokio::time::timeout(RECONCILE_WAIT, handle.wait_until_initialized()).await;
     if !matches!(waited, Ok(Ok(()))) {
         return;
@@ -1135,8 +1154,14 @@ async fn reconcile_after_check(shared: Arc<Shared>, hash: InfoHash, handle: Arc<
         let set: HashSet<usize> = saved.selected.iter().copied().collect();
         let _ = session.update_only_files(&handle, &set).await;
     }
-    if !saved.paused && is_stopped(&handle) {
-        let _ = session.unpause(&handle).await;
+    match (saved.paused, handle.stats().state) {
+        (false, TorrentStatsState::Paused) => {
+            let _ = session.unpause(&handle).await;
+        }
+        (true, TorrentStatsState::Live) => {
+            let _ = session.pause(&handle).await;
+        }
+        _ => {}
     }
 }
 
@@ -1529,15 +1554,38 @@ fn engine_error(e: impl std::fmt::Display) -> EngineError {
     EngineError::Engine(engine_message(&format!("{e:#}")))
 }
 
-fn snapshot(inner: &Inner) -> Vec<Stats> {
+/// Every torrent's stats, live ones from what the tick that came just
+/// before saw (`seen`), not from a read of their own.
+///
+/// A second read could find librqbit in another state than the tick
+/// did, as a check that ends in between and starts the torrent: the
+/// snapshot would then say seeding while the tick, seeing it still
+/// checking, did not start counting seeding time, and a clock that moves
+/// on would not be counted until the next tick. A snapshot taken from the
+/// tick's reads says nothing the counts do not stand for.
+fn snapshot(inner: &Inner, seen: &Seen) -> Vec<Stats> {
     inner
         .torrents
         .iter()
-        .map(|(hash, entry)| entry_stats(*hash, entry, inner.network.seeding))
+        .map(|(hash, entry)| stats_from(*hash, entry, inner.network.seeding, seen.get(hash)))
         .collect()
 }
 
+/// librqbit's stats of the live torrents a tick read, by torrent.
+type Seen = BTreeMap<InfoHash, TorrentStats>;
+
 fn entry_stats(info_hash: InfoHash, entry: &Entry, default: SeedLimits) -> Stats {
+    stats_from(info_hash, entry, default, None)
+}
+
+/// A torrent's stats, a live one's from `raw` when given (read under
+/// the same lock, of its current handle), else read now.
+fn stats_from(
+    info_hash: InfoHash,
+    entry: &Entry,
+    default: SeedLimits,
+    raw: Option<&TorrentStats>,
+) -> Stats {
     let saved = entry.saved.as_ref();
     let selected = saved.map_or(0, |s| selected_bytes(&s.metainfo, &s.selected));
     let mut stats = Stats {
@@ -1571,8 +1619,14 @@ fn entry_stats(info_hash: InfoHash, entry: &Entry, default: SeedLimits) -> Stats
     let (Some(handle), Some(saved)) = (&entry.handle, saved) else {
         return stats;
     };
-    let raw: TorrentStats = handle.stats();
-    (stats.state, stats.have_bytes) = read_live(&raw, saved);
+    let read;
+    let raw = if let Some(raw) = raw {
+        raw
+    } else {
+        read = handle.stats();
+        &read
+    };
+    (stats.state, stats.have_bytes) = read_live(raw, saved);
     if let Some(live) = &raw.live {
         stats.download_rate = mib_per_s_to_bytes(live.download_speed.mbps);
         stats.upload_rate = mib_per_s_to_bytes(live.upload_speed.mbps);
@@ -1618,10 +1672,12 @@ fn read_live(raw: &TorrentStats, saved: &Saved) -> (TorrentState, u64) {
 
 /// A policy tick: brings every live torrent's upload and seeding counts
 /// up to date, saves them when due, and finishes the torrents done
-/// seeding.
-async fn tick(shared: &Shared, inner: &mut Inner) {
+/// seeding. Returns what it read of the live ones, for a snapshot of
+/// the same state ([`snapshot`]).
+async fn tick(shared: &Shared, inner: &mut Inner) -> Seen {
     let now = shared.clock.now();
     let default = inner.network.seeding;
+    let mut seen = Seen::new();
     let mut done = Vec::new();
     let mut to_record = Vec::new();
     for (hash, entry) in &mut inner.torrents {
@@ -1686,9 +1742,10 @@ async fn tick(shared: &Shared, inner: &mut Inner) {
             // A failed save keeps the counts in memory, for the next one.
             let _ = entry.root.save(saved);
         }
+        seen.insert(*hash, raw);
     }
     let Some(session) = inner.session.clone() else {
-        return;
+        return seen;
     };
     record_verified(&session, &shared.records, to_record);
     for (hash, end) in done {
@@ -1696,6 +1753,18 @@ async fn tick(shared: &Shared, inner: &mut Inner) {
             let _ = finish(shared, &session, entry, end).await;
         }
     }
+    #[cfg(test)]
+    if shared
+        .unpause_after_tick
+        .swap(false, std::sync::atomic::Ordering::SeqCst)
+    {
+        for handle in inner.torrents.values().filter_map(|e| e.handle.as_ref()) {
+            if handle.is_paused() {
+                let _ = session.unpause(handle).await;
+            }
+        }
+    }
+    seen
 }
 
 /// Records the pieces each of `torrents` holds as verified, off the
@@ -1812,7 +1881,7 @@ async fn tick_loop(shared: Arc<Shared>, every: Duration) {
                     .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 panic!("a tick panicked, as the test asked");
             }
-            tick(&shared, &mut inner).await;
+            let seen = tick(&shared, &mut inner).await;
             // Published under the engine's lock, as `subscribe` publishes
             // its first snapshot: readers get snapshots in the order they
             // were taken, never an older one last.
@@ -1821,7 +1890,7 @@ async fn tick_loop(shared: Arc<Shared>, every: Duration) {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if !subscribers.is_empty() {
-                subscribers.publish(&snapshot(&inner));
+                subscribers.publish(&snapshot(&inner, &seen));
             }
         }
     }
@@ -2232,6 +2301,83 @@ mod tests {
         }
     }
 
+    /// A snapshot tells the state the tick that took it counted by: one
+    /// that says seeding has the seeding time running from then on, even
+    /// when librqbit starts the torrent between the tick's reads and the
+    /// snapshot (as when a check ends and starts it).
+    #[test]
+    fn a_snapshot_that_says_seeding_counts_seeding_time() {
+        let temp = tempfile::tempdir().expect("temp");
+        let clock = Arc::new(crate::seeding::ManualClock::new());
+        let start = || {
+            Session::start(SessionConfig {
+                stats_interval: Duration::from_hours(1),
+                network: NetworkSettings {
+                    seeding: SeedLimits::UNLIMITED,
+                    ..offline()
+                },
+                clock: clock.clone(),
+                ..SessionConfig::new(temp.path().join("engine"))
+            })
+            .expect("start")
+        };
+        let data = b"Fictional episode bytes, not a real video.".repeat(9);
+        let engine = start();
+        let hash = engine
+            .add(AddRequest {
+                metainfo: one_file(&data),
+                selected: vec![0],
+                paused: true,
+                peers: Vec::new(),
+                seeding: None,
+                root: RootKind::Manga,
+            })
+            .expect("add");
+        let folder = engine
+            .root(RootKind::Manga)
+            .expect("manga")
+            .join(hash.to_string());
+        std::fs::write(folder.join("Example Anime 01.mkv"), &data).expect("write");
+        engine.shutdown();
+        let engine = start();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let all = engine.stats();
+            if all
+                .iter()
+                .any(|s| s.info_hash == hash && s.state == TorrentState::Paused && s.is_finished())
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{all:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // librqbit starts it right after the next tick has read it.
+        engine
+            .shared
+            .unpause_after_tick
+            .store(true, Ordering::SeqCst);
+        loop {
+            let all = engine.stats();
+            if all
+                .iter()
+                .any(|s| s.info_hash == hash && s.state == TorrentState::Seeding)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{all:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        clock.advance(Duration::from_mins(10));
+        let seeded = engine
+            .stats()
+            .into_iter()
+            .find(|s| s.info_hash == hash)
+            .map(|s| s.seeding_time);
+        assert_eq!(seeded, Some(Duration::from_mins(10)));
+        engine.shutdown();
+    }
+
     /// Between two file systems a move copies, reads the copy back, and
     /// only then deletes the original; librqbit takes the torrent back
     /// from the copy and seeds it without fetching anything.
@@ -2288,6 +2434,101 @@ mod tests {
             engine.move_to(hash, RootKind::Manga),
             Err(EngineError::NoRoot(RootKind::Manga))
         );
+        engine.shutdown();
+    }
+
+    /// A one-file torrent of `pieces` pieces whose hashes match nothing,
+    /// so that checking its file, of that length, reads all of it.
+    fn wrong_hashes(pieces: usize) -> Metainfo {
+        let mut bytes = format!(
+            "d4:infod6:lengthi{}e4:name20:Example Anime 01.mkv12:piece lengthi16384e6:pieces{}:",
+            pieces * 16384,
+            pieces * 20
+        )
+        .into_bytes();
+        bytes.extend(std::iter::repeat_n(0u8, pieces * 20));
+        bytes.extend_from_slice(b"ee");
+        Metainfo::from_torrent(&bytes).expect("valid")
+    }
+
+    /// A torrent that is checking its files on a new start, of a file
+    /// long enough for the check to take a while, saved paused or not.
+    fn checking_on_start(temp: &Path, paused: bool) -> (Session, InfoHash) {
+        // 256 MiB, sparse: about 150 ms of checking on a fast machine.
+        const PIECES: usize = 16384;
+        let start = || {
+            Session::start(SessionConfig {
+                stats_interval: Duration::from_millis(50),
+                network: offline(),
+                ..SessionConfig::new(temp.join("engine"))
+            })
+            .expect("start")
+        };
+        let engine = start();
+        let hash = engine
+            .add(AddRequest {
+                metainfo: wrong_hashes(PIECES),
+                selected: vec![0],
+                paused,
+                peers: Vec::new(),
+                seeding: None,
+                root: RootKind::Manga,
+            })
+            .expect("add");
+        let file = engine
+            .root(RootKind::Manga)
+            .expect("manga")
+            .join(hash.to_string())
+            .join("Example Anime 01.mkv");
+        engine.shutdown();
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .and_then(|f| f.set_len((PIECES * 16384) as u64))
+            .expect("length");
+        let engine = start();
+        assert!(
+            is_initializing(&handle_of(&engine, hash)),
+            "the check is over before the test could start"
+        );
+        (engine, hash)
+    }
+
+    fn handle_of(engine: &Session, hash: InfoHash) -> Arc<ManagedTorrent> {
+        engine.shared.inner.blocking_lock().torrents[&hash]
+            .handle
+            .clone()
+            .expect("a handle")
+    }
+
+    /// A resume while librqbit checks the files leaves librqbit alone
+    /// (see `reconcile_after_check`), and starts the torrent once the
+    /// check is over.
+    #[test]
+    fn a_resume_while_checking_waits_for_the_check() {
+        let temp = tempfile::tempdir().expect("temp");
+        let (engine, hash) = checking_on_start(temp.path(), true);
+        let handle = handle_of(&engine, hash);
+        engine.resume(hash).expect("resume");
+        // In this order: librqbit leaves `Initializing` only once.
+        let paused = handle.is_paused();
+        if is_initializing(&handle) {
+            assert!(paused, "librqbit was told to start during the check");
+        }
+        wait_state(&engine, hash, RootKind::Manga, &TorrentState::Downloading);
+        engine.shutdown();
+    }
+
+    /// A pause while librqbit checks the files lets the check end, and
+    /// pauses the torrent then; a resume starts it again.
+    #[test]
+    fn a_pause_while_checking_pauses_once_checked() {
+        let temp = tempfile::tempdir().expect("temp");
+        let (engine, hash) = checking_on_start(temp.path(), false);
+        engine.pause(hash).expect("pause");
+        wait_state(&engine, hash, RootKind::Manga, &TorrentState::Paused);
+        engine.resume(hash).expect("resume");
+        wait_state(&engine, hash, RootKind::Manga, &TorrentState::Downloading);
         engine.shutdown();
     }
 
