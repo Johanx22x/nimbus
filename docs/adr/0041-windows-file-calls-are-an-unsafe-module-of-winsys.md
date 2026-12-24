@@ -3,19 +3,21 @@ SPDX-FileCopyrightText: 2026 The Nimbus contributors
 SPDX-License-Identifier: GPL-3.0-or-later
 -->
 
-# ADR-0039: Win32 calls are unsafe code in one crate
+# ADR-0041: Windows file calls are an unsafe module of `winsys`
 
-- **Status:** Accepted: the owner's beta decision 8 (a single
-  `crates/winsys` crate with audited `unsafe` modules), 2026-12-24. The
-  owner reviews it with the pull request.
+- **Status:** Accepted: the owner's beta decision 8 (Win32 `unsafe` code
+  only in `crates/winsys`), 2026-12-24. The owner reviews it with the
+  pull request.
 - **Date:** 2026-12-24
 - **Type:** Two-way door. Callers reach the calls through the `platform`
-  crate, so a safe crate can replace a module without touching them.
+  crate, so a safe crate can replace a call without touching them.
 
 ## Context
 
-Nimbus's library, downloads and reader on Windows (v0.1.0-beta.2) need
-a few file-system calls that std does not make there and no safe crate
+ADR 0039 (the player's Windows port, PR #93) makes `crates/winsys`, the
+one crate where Win32 `unsafe` code may live, with its calls in
+`src/ffi.rs`. The library, downloads and reader on Windows need a few
+more file-system calls that std does not make there and no safe crate
 in the tree wraps:
 
 - the free space on a volume (`statvfs` on Unix);
@@ -29,13 +31,12 @@ in the tree wraps:
   uid and mode on Unix;
 - a folder made private to the user (`mkdir` with mode `0700`).
 
-Each is a Win32 call, and every Win32 call is `unsafe`. The workspace
-forbids `unsafe` code except in `render/src/ffi/` (ADR 0033) and
-`video/src/ffi.rs` (ADR 0035). What std does offer is used as it is:
-`FileExt::seek_read`, `OpenOptionsExt::custom_flags` with
-`FILE_FLAG_OPEN_REPARSE_POINT` and `FILE_FLAG_BACKUP_SEMANTICS`,
-`share_mode`, `MetadataExt::file_attributes`, and std's own reparse-tag
-reading behind `FileType::is_symlink`.
+Each is a Win32 call, and every Win32 call is `unsafe`. What std does
+offer is used as it is: `FileExt::seek_read`,
+`OpenOptionsExt::custom_flags` with `FILE_FLAG_OPEN_REPARSE_POINT` and
+`FILE_FLAG_BACKUP_SEMANTICS`, `share_mode`,
+`MetadataExt::file_attributes`, and std's own reparse-tag reading behind
+`FileType::is_symlink`.
 
 ## Criteria
 
@@ -62,15 +63,18 @@ These were set before the options were compared.
 - **A module in `platform`.** `platform` is used by most crates; lifting
   its lint would put `unsafe` within reach of every change to it. Fails
   criterion 1.
-- **A crate, `winsys`, with `unsafe` only in its listed modules**
-  (chosen). Its bindings are `windows-sys` 0.61.2, already locked
-  (tokio, mio and others).
+- **The same calls in `winsys/src/ffi.rs`** (ADR 0039's module). One
+  module for everything, but the two branches were written at the same
+  time, and the file calls share nothing with the job and the pipe.
+- **A second module, `winsys/src/fs.rs`** (chosen), listed by name in
+  `scripts/unsafe-policy.sh`. When both branches are in, its owner and
+  SID code and ADR 0039's `file_security` and `current_user_sid` cover
+  the same ground and should be folded into one.
 
 ## Decision
 
-- **The crate.** `crates/winsys` is empty off Windows
-  (`#![cfg(windows)]`). Its modules are each one area; `src/fs.rs` holds
-  the file-system calls:
+- **The module.** `crates/winsys/src/fs.rs`, Windows only, holds the
+  file-system calls, through `windows-sys` 0.61.2 (already locked):
   - `free_bytes`: `GetDiskFreeSpaceExW`, the bytes free to the caller.
   - `move_noreplace`: `MoveFileExW` with no flag. A taken name (a file,
     a folder, a link) fails with `AlreadyExists`, another volume with
@@ -98,12 +102,10 @@ These were set before the options were compared.
     inside.
   - Paths of plain names on a drive or a share get the `\\?\` prefix, so
     they are neither cut at `MAX_PATH` nor rewritten.
-- **Lints.** As in `render` and `video`: `unsafe_code = "deny"`, only
-  the listed modules allow it, `clippy::undocumented_unsafe_blocks` on,
-  `unsafe_op_in_unsafe_fn` denied. The policy script lists
-  `crates/winsys/src/fs.rs` and `crates/winsys/Cargo.toml`. A new area
-  (the player's job object, for instance) is a new module, added to the
-  script by name with its own review.
+- **Lints.** As ADR 0039 sets for the crate: `unsafe_code = "deny"`,
+  only the listed modules allow it, `clippy::undocumented_unsafe_blocks`
+  on, `unsafe_op_in_unsafe_fn` denied. The policy script lists
+  `crates/winsys/src/fs.rs` by name.
 - **The safety model.** Every call takes a `&Path` or a `&File` that
   std owns, so no handle is used after it is closed. Buffers the system
   allocates (`LocalAlloc`: descriptors, SID strings) are freed by one
@@ -138,8 +140,8 @@ Recorded where each one lives, and here:
 
 ## Consequences
 
-- `docs/process.md` names `winsys` as the third crate allowed to lift
-  the unsafe-code rule.
+- `docs/process.md` names `winsys` and this module (ADR 0039 names the
+  crate's other one).
 - `docs/third-party.md` lists `windows-sys`.
 - The `windows-check` CI job runs the tests of `winsys`, `platform`,
   `torrent` and `reader` on Windows (not required, as the job is).

@@ -147,7 +147,7 @@ jobs:
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest
-      # The file-system port (ADR 0039), tested where it runs. The tests
+      # The file-system port (ADR 0041), tested where it runs. The tests
       # that make symbolic links need an administrator, which the runner
       # is.
       - name: The file-system tests

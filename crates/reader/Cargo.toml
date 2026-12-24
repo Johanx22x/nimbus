@@ -42,7 +42,7 @@ libc = "0.2.191"
 rustix = { version = "1", features = ["fs"] }
 
 # The folder held and its pages opened without following a link, on
-# Windows (`platform::fs`, ADR 0039).
+# Windows (`platform::fs`, ADR 0041).
 [target.'cfg(windows)'.dependencies]
 platform = { path = "../platform" }
 

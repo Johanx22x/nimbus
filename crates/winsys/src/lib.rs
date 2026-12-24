@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The Win32 calls that std and the safe crates in the tree do not wrap
-//! (ADR 0039).
+//! (ADR 0041).
 //!
 //! Each area is one module, and each module is the only place its
 //! `unsafe` code may be (`scripts/unsafe-policy.sh`):

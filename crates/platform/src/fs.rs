@@ -14,7 +14,7 @@
 //! as nobody loosened that ACL. Where it matters (the download engine's
 //! folders), [`create_private_dir`] makes a folder with an ACL of its
 //! own and [`access`] reads the owner and the ACL back, through the
-//! `winsys` crate (ADR 0039). The mode extensions below do nothing.
+//! `winsys` crate (ADR 0041). The mode extensions below do nothing.
 
 use std::fs::{File, Metadata};
 use std::io;

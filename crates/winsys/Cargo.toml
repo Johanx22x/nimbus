@@ -3,7 +3,7 @@
 
 [package]
 name = "winsys"
-description = "The Win32 calls std does not wrap, with the unsafe code in one module per area (ADR 0039). Empty elsewhere."
+description = "The Win32 calls std does not wrap, with the unsafe code in one module per area (ADR 0041). Empty elsewhere."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

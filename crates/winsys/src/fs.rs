@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The file-system calls std does not make: the crate's only `unsafe`
-//! code for files (ADR 0039).
+//! code for files (ADR 0041).
 //!
 //! - [`free_bytes`], through `GetDiskFreeSpaceExW`.
 //! - [`move_noreplace`], through `MoveFileExW` without
@@ -23,7 +23,7 @@
 
 #![allow(
     unsafe_code,
-    reason = "the module ADR 0039 allows; each block says why it is sound"
+    reason = "the module ADR 0041 allows; each block says why it is sound"
 )]
 
 use std::ffi::c_void;
