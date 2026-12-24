@@ -253,11 +253,19 @@ pub fn card(
 /// The overlays laid out this frame that the video in the box must not
 /// cover, in window pixels.
 #[derive(Default)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "read only by the video in the box, Linux only")
+)]
 struct Overlays(Vec<Bounds<Pixels>>, AskedAgain);
 
 /// A frame was asked for because of [`Covered::ModalBefore`], and none
 /// since without it.
 #[derive(Default)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "read only by the video in the box, Linux only")
+)]
 struct AskedAgain(bool);
 
 impl gpui::Global for Overlays {}

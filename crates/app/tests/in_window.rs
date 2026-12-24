@@ -69,6 +69,9 @@
 //! checked for a seam around the video. That needs the harness's
 //! `--scale` and `--backdrop ff00ff` options (on `m4/harness-scale`).
 
+// A Wayland subsurface: Linux only (ADR 0035).
+#![cfg(target_os = "linux")]
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;

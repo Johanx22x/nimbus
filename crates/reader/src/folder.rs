@@ -3,7 +3,9 @@
 
 //! A folder of page images.
 
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,13 +23,17 @@ use crate::{BookLimits, Page, PageSource, ReaderError};
 /// The folder path itself may be a link: it is the user's choice. The
 /// folder is held open, and pages are opened relative to it, so moving
 /// or swapping the folder after it was opened cannot redirect a read.
+/// On Windows, which has no opens relative to a folder, pages are opened
+/// by path instead, and the folder is held without delete sharing, so
+/// it cannot be moved, deleted or swapped while it is held.
 pub struct FolderSource {
     /// The folder, held open.
     dir: File,
     /// Page file names, in page order.
     names: Vec<String>,
+    /// The folder's path, which the held folder pins (see above).
     #[cfg(not(unix))]
-    files: Vec<PathBuf>,
+    path: PathBuf,
     pages: Vec<Page>,
     skipped: usize,
     limits: BookLimits,
@@ -62,7 +68,7 @@ impl FolderSource {
         } else {
             fs::symlink_metadata(path)?
         };
-        if !now.is_dir() || !same_inode(&source.dir.metadata()?, &now) {
+        if !now.is_dir() || !same_folder(&source.dir, &now, path, follow)? {
             return Err(io::Error::other("the folder changed while it was read").into());
         }
         source.limits = limits;
@@ -116,14 +122,12 @@ impl FolderSource {
                 size: Some(*size),
             })
             .collect();
-        #[cfg(not(unix))]
-        let files = found.iter().map(|(_, path, _)| path.clone()).collect();
         let names = found.into_iter().map(|(name, _, _)| name).collect();
         Ok(Self {
             dir,
             names,
             #[cfg(not(unix))]
-            files,
+            path: path.to_owned(),
             pages,
             skipped,
             limits,
@@ -193,7 +197,7 @@ impl FolderSource {
 
     #[cfg(not(unix))]
     fn open_page_at(&self, index: usize) -> io::Result<File> {
-        open_page(&self.files[index])
+        open_page(&self.path.join(&self.names[index]))
     }
 }
 
@@ -208,23 +212,31 @@ fn open_dir(path: &Path, follow: bool) -> io::Result<File> {
         .open(path)
 }
 
+/// Opens a folder, following a link at `path` only when `follow` is set,
+/// and holds it so that it cannot be moved or deleted
+/// ([`platform::fs::open_dir`]). `File::open` cannot open a folder on
+/// Windows at all.
 #[cfg(not(unix))]
 fn open_dir(path: &Path, follow: bool) -> io::Result<File> {
-    if !follow && fs::symlink_metadata(path)?.file_type().is_symlink() {
-        return Err(io::Error::other("symbolic link"));
-    }
-    File::open(path)
+    platform::fs::open_dir(path, follow)
 }
 
+/// Whether the folder at `path` now, which `now` describes, is the one
+/// held in `dir`.
 #[cfg(unix)]
-fn same_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+fn same_folder(dir: &File, now: &fs::Metadata, _: &Path, _: bool) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
+    let held = dir.metadata()?;
+    Ok((held.dev(), held.ino()) == (now.dev(), now.ino()))
 }
 
+/// Whether the folder at `path` now is the one held in `dir`: the same
+/// volume and file index.
 #[cfg(not(unix))]
-fn same_inode(_: &fs::Metadata, b: &fs::Metadata) -> bool {
-    b.is_dir()
+fn same_folder(dir: &File, _: &fs::Metadata, path: &Path, follow: bool) -> io::Result<bool> {
+    let now = open_dir(path, follow)?;
+    let (held, now) = (platform::fs::identity(dir)?, platform::fs::identity(&now)?);
+    Ok((held.volume, held.index) == (now.volume, now.index))
 }
 
 /// Opens a page without following a link and without blocking on a FIFO
@@ -238,13 +250,11 @@ pub(crate) fn open_page(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Elsewhere, a check just before opening is the best std offers.
+/// Opens a page without following a link at its name
+/// ([`platform::fs::open_no_follow`]).
 #[cfg(not(unix))]
 pub(crate) fn open_page(path: &Path) -> io::Result<File> {
-    if fs::symlink_metadata(path)?.file_type().is_symlink() {
-        return Err(io::Error::other("symbolic link"));
-    }
-    OpenOptions::new().read(true).open(path)
+    platform::fs::open_no_follow(path)
 }
 
 /// Whether opening failed because the path is a link.
@@ -255,6 +265,6 @@ fn is_loop(error: &io::Error) -> bool {
     }
     #[cfg(not(unix))]
     {
-        error.kind() == io::ErrorKind::Other
+        platform::fs::is_link_refused(error)
     }
 }

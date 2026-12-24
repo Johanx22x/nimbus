@@ -14,6 +14,9 @@
 //! (see its docs). All the media are generated here, with fictional
 //! names; no network is used beyond loopback.
 
+// A Wayland subsurface: Linux only (ADR 0035).
+#![cfg(target_os = "linux")]
+
 #[path = "in_window_qa/support.rs"]
 mod support;
 

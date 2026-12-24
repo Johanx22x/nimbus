@@ -21,9 +21,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui::{Bounds, Hsla, Pixels, Styled as _, Window, fill, point, px, size};
+use gpui::{Bounds, Hsla, Pixels, Window, fill, point, px, size};
 #[cfg(target_os = "linux")]
-use gpui::{IntoElement, canvas};
+use gpui::{IntoElement, Styled as _, canvas};
 
 /// Where the video's hole is this frame, in window pixels: set while the
 /// area is laid out, read when the root paints its background.
@@ -42,6 +42,7 @@ impl Hole {
         self.0.get()
     }
 
+    #[cfg(target_os = "linux")]
     fn set(&self, hole: Option<Bounds<Pixels>>) {
         self.0.set(hole);
     }

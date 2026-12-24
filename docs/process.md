@@ -50,9 +50,10 @@ Issue → branch → pull request → CI → review → merge by the maintainer.
     `src/ffi/` (ADR 0033);
   - `video`, the importer, with the unsafe code only in its
     `src/ffi.rs` (ADR 0035);
-  - `winsys`, the Win32 calls (job object, private pipe, owners and
-    access lists), with the unsafe code only in its `src/ffi.rs`
-    (ADR 0039).
+  - `winsys`, the Win32 calls std does not make, with the unsafe code
+    only in its listed modules: `src/ffi.rs` for the player (job object,
+    private pipe, owners and access lists; ADR 0039) and `src/fs.rs` for
+    files (ADR 0041).
 
   Any other crate needs an ADR, with every unsafe block reviewed
 

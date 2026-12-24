@@ -293,6 +293,7 @@ impl Tool {
 
 /// Why bubblewrap is not used, from the first candidate's error
 /// (`None`: none is installed).
+#[cfg(unix)]
 pub(super) fn sandbox_reason(error: Option<ToolError>) -> &'static str {
     match error {
         None | Some(ToolError::Missing) => "bubblewrap is not installed",

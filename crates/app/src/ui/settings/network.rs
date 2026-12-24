@@ -607,7 +607,10 @@ fn writable(path: &Path) -> bool {
     if getrandom::fill(&mut bytes).is_err() {
         return false;
     }
-    let name: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let mut name = String::new();
+    for b in bytes {
+        let _ = std::fmt::Write::write_fmt(&mut name, format_args!("{b:02x}"));
+    }
     let probe = path.join(format!(".nimbus-probe-{name}"));
     match std::fs::OpenOptions::new()
         .write(true)

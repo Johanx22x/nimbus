@@ -2420,6 +2420,7 @@ fn the_engines_own_words_never_reach_the_user() {
 
 /// A complete download with its first file recorded as placed in
 /// `<root>/<folder>/v01.cbz`, as placement leaves it.
+#[cfg(unix)]
 fn placed_in(fx: &Fixture, seed: u8, root: &Path, folder: &str) -> DownloadId {
     let id = complete_download(fx, seed);
     fx.store.download_set_library_root(id, root).unwrap();

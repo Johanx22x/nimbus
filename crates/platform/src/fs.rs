@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Modes, owners and folder syncs.
+//! Modes, owners, folder syncs, no-follow opens, free space and renames
+//! that never replace.
 //!
 //! # Windows
 //!
@@ -10,10 +11,12 @@
 //! lives under `%APPDATA%` or `%LOCALAPPDATA%`, whose default ACL grants
 //! only the user, `SYSTEM` and the Administrators. So a file made there
 //! is as private as a `0600` file under a `0700` folder on Unix, as long
-//! as nobody loosened that ACL. Checking or tightening the ACL itself
-//! needs the Win32 security API, which is left for later.
+//! as nobody loosened that ACL. Where it matters (the download engine's
+//! folders), [`create_private_dir`] makes a folder with an ACL of its
+//! own and [`access`] reads the owner and the ACL back, through the
+//! `winsys` crate (ADR 0041). The mode extensions below do nothing.
 
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
 use std::io;
 use std::path::Path;
 
@@ -90,24 +93,76 @@ pub fn mode(meta: &Metadata) -> Option<u32> {
     }
 }
 
-/// Whether the file `meta` describes belongs to the user this process
-/// runs as (its uid is this process's real uid).
+/// Who a file or folder is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Access {
+    /// It belongs to the user this process runs as.
+    ///
+    /// Unix: its uid is this process's real uid. Windows: its owner SID
+    /// is this process's user, or the default owner of what this process
+    /// makes (the Administrators group, when it runs elevated).
+    pub owned_by_me: bool,
+    /// Others may use it.
+    ///
+    /// Unix: any group or other bit is set (`mode & 0o077`). Windows:
+    /// its ACL grants anything at all to anyone but this user, `SYSTEM`,
+    /// the Administrators group and the owner, counting the entries a
+    /// folder only passes on to what is made in it, or it has no ACL
+    /// (which grants everyone everything). Deny entries are not counted.
+    pub open_to_others: bool,
+}
+
+/// The [`Access`] of the file or folder at `path`, which `meta`
+/// describes (from [`std::fs::symlink_metadata`]). A link is never
+/// followed.
 ///
-/// Always `true` on Windows, for now: the owner there is a SID in the
-/// file's security descriptor, which only the Win32 security API reads.
-/// Until that check exists, a folder another user made under this
-/// user's profile is not caught.
-#[must_use]
-pub fn owned_by_me(meta: &Metadata) -> bool {
+/// On Unix this is read from `meta` alone. On Windows `path` is opened
+/// (without following a link) and its security descriptor read.
+///
+/// # Errors
+/// Never on Unix; on Windows, as the open or the read.
+pub fn access(path: &Path, meta: &Metadata) -> io::Result<Access> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        meta.uid() == rustix::process::getuid().as_raw()
+        let _ = path;
+        Ok(Access {
+            owned_by_me: meta.uid() == rustix::process::getuid().as_raw(),
+            open_to_others: meta.mode() & 0o077 != 0,
+        })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        use std::os::windows::fs::OpenOptionsExt as _;
         let _ = meta;
-        true
+        let file = std::fs::OpenOptions::new()
+            .access_mode(win::READ_CONTROL | win::FILE_READ_ATTRIBUTES)
+            .custom_flags(win::FILE_FLAG_BACKUP_SEMANTICS | win::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let access = winsys::fs::access(&file)?;
+        Ok(Access {
+            owned_by_me: access.owned_by_me,
+            open_to_others: access.open_to_others,
+        })
+    }
+}
+
+/// Makes the folder `path`, closed to everyone but this user: mode
+/// `0700` on Unix; on Windows an ACL of its own, not inherited, that
+/// grants this user, `SYSTEM` and the Administrators group only, passed
+/// on to what is made inside (`winsys::fs::create_private_dir`).
+///
+/// # Errors
+/// [`io::ErrorKind::AlreadyExists`] when something has the name, or
+/// what making it failed with.
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(windows)]
+    {
+        winsys::fs::create_private_dir(path)
     }
 }
 
@@ -140,11 +195,217 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
+/// Bytes free for this user on the file system of the folder `dir`:
+/// `statvfs`'s `f_bavail` times `f_frsize` on Unix,
+/// `GetDiskFreeSpaceExW`'s bytes free to the caller on Windows (quotas
+/// included on both).
+///
+/// # Errors
+/// What reading it failed with.
+pub fn free_bytes(dir: &Path) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        let stat = rustix::fs::statvfs(dir)?;
+        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+    }
+    #[cfg(windows)]
+    {
+        winsys::fs::free_bytes(dir)
+    }
+}
+
+/// Opens the file at `path` for reading, refusing a link in its place
+/// (see [`is_link_refused`]). Links in the folders above are followed,
+/// as `O_NOFOLLOW` does.
+///
+/// Unix: `O_NOFOLLOW`. Windows: opened as the reparse point itself
+/// (`FILE_FLAG_OPEN_REPARSE_POINT`), and refused when that is a link (a
+/// symbolic link or a junction, as std's `is_symlink` tells them). A
+/// reparse point that is not a link (a cloud placeholder, a
+/// deduplicated file) is opened again through its filter, and refused
+/// unless that is still the same file. A folder cannot be opened this
+/// way on Windows.
+///
+/// # Errors
+/// What opening failed with.
+pub fn open_no_follow(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(File::from(fd))
+    }
+    #[cfg(windows)]
+    {
+        win::open_read_no_follow(path, false)
+    }
+}
+
+/// Whether `error` is the refusal of a link where a file was asked for,
+/// by [`open_no_follow`] or [`crate::at`]: `ELOOP` on Unix, our own
+/// error on Windows.
+#[must_use]
+pub fn is_link_refused(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+    }
+    #[cfg(windows)]
+    {
+        error
+            .get_ref()
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<win::LinkRefused>)
+    }
+}
+
+/// Renames `from` to `to`, never replacing anything at `to`, not even
+/// an empty folder (`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`).
+/// Across volumes it fails with [`io::ErrorKind::CrossesDevices`].
+///
+/// Windows only: on Unix, callers use `renameat2` with
+/// `RENAME_NOREPLACE` and their own fallback.
+///
+/// # Errors
+/// [`io::ErrorKind::AlreadyExists`], [`io::ErrorKind::CrossesDevices`],
+/// or what the rename failed with.
+#[cfg(windows)]
+pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    winsys::fs::move_noreplace(from, to)
+}
+
+#[cfg(windows)]
+pub use winsys::fs::Identity;
+
+/// What the open file `file` is: its volume, index, size and times.
+/// Windows only: on Unix, `MetadataExt` has all of it.
+///
+/// # Errors
+/// What reading it failed with.
+#[cfg(windows)]
+pub fn identity(file: &File) -> io::Result<Identity> {
+    winsys::fs::identity(file)
+}
+
+/// Opens the folder at `path`, following a link there only when
+/// `follow` is set, and holds it: while the handle lives, the folder
+/// cannot be renamed or deleted (it is opened without
+/// `FILE_SHARE_DELETE`), so its path keeps naming it. Refused with a
+/// link error ([`is_link_refused`]) when `follow` is off and the path
+/// is a link, and with [`io::ErrorKind::NotADirectory`] when it is not
+/// a folder. Windows only.
+///
+/// # Errors
+/// What opening failed with, or the two refusals above.
+#[cfg(windows)]
+pub fn open_dir(path: &Path, follow: bool) -> io::Result<File> {
+    win::open_dir(path, follow)
+}
+
+/// The Win32 constants and the opens built on them.
+#[cfg(windows)]
+pub(crate) mod win {
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::path::Path;
+
+    pub(crate) const READ_CONTROL: u32 = 0x0002_0000;
+    pub(crate) const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    pub(crate) const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    pub(crate) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    pub(crate) const FILE_SHARE_READ: u32 = 0x1;
+    pub(crate) const FILE_SHARE_WRITE: u32 = 0x2;
+
+    /// A link was found where a file or a folder was asked for.
+    #[derive(Debug)]
+    pub(crate) struct LinkRefused;
+
+    impl std::fmt::Display for LinkRefused {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a link where a file or folder was expected")
+        }
+    }
+
+    impl std::error::Error for LinkRefused {}
+
+    pub(crate) fn link_refused() -> io::Error {
+        io::Error::other(LinkRefused)
+    }
+
+    /// Whether two open files are one file: same volume, same index.
+    pub(crate) fn same(a: &File, b: &File) -> io::Result<bool> {
+        let (a, b) = (winsys::fs::identity(a)?, winsys::fs::identity(b)?);
+        Ok((a.volume, a.index) == (b.volume, b.index))
+    }
+
+    /// [`super::open_no_follow`]; with `folders`, a folder opens too
+    /// (`FILE_FLAG_BACKUP_SEMANTICS`), for callers that check what they
+    /// got.
+    pub(crate) fn open_read_no_follow(path: &Path, folders: bool) -> io::Result<File> {
+        let backup = if folders {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | backup)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink() {
+            return Err(link_refused());
+        }
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            return Ok(file);
+        }
+        // Not a link, but a reparse point whose filter makes its data:
+        // opened through it, and kept only if it is the same file.
+        let through = OpenOptions::new()
+            .read(true)
+            .custom_flags(backup)
+            .open(path)?;
+        if !same(&file, &through)? {
+            return Err(link_refused());
+        }
+        Ok(through)
+    }
+
+    /// [`super::open_dir`].
+    pub(crate) fn open_dir(path: &Path, follow: bool) -> io::Result<File> {
+        let no_follow = if follow {
+            0
+        } else {
+            FILE_FLAG_OPEN_REPARSE_POINT
+        };
+        let dir = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | no_follow)
+            .open(path)?;
+        let meta = dir.metadata()?;
+        if meta.file_type().is_symlink() {
+            return Err(link_refused());
+        }
+        if !meta.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        Ok(dir)
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs::{self, DirBuilder, OpenOptions};
 
-    use super::{DirBuilderExt as _, OpenOptionsExt as _, mode, owned_by_me, set_mode, sync_dir};
+    use super::{
+        DirBuilderExt as _, OpenOptionsExt as _, access, create_private_dir, free_bytes,
+        is_link_refused, mode, open_no_follow, set_mode, sync_dir,
+    };
 
     #[test]
     fn modes_are_set_and_read_back() {
@@ -176,8 +437,126 @@ mod tests {
     #[test]
     fn our_files_are_ours_and_root_s_are_not() {
         let temp = tempfile::tempdir().unwrap();
-        assert!(owned_by_me(&fs::metadata(temp.path()).unwrap()));
-        // `/` belongs to root; the tests never run as root.
-        assert!(!owned_by_me(&fs::metadata("/").unwrap()));
+        let private = temp.path().join("private");
+        create_private_dir(&private).unwrap();
+        let ours = access(&private, &fs::symlink_metadata(&private).unwrap()).unwrap();
+        assert!(ours.owned_by_me && !ours.open_to_others, "{ours:?}");
+        set_mode(&private, 0o750).unwrap();
+        let open = access(&private, &fs::symlink_metadata(&private).unwrap()).unwrap();
+        assert!(open.owned_by_me && open.open_to_others, "{open:?}");
+        // `/` belongs to root and others may read it; the tests never run
+        // as root.
+        let root = access("/".as_ref(), &fs::symlink_metadata("/").unwrap()).unwrap();
+        assert!(!root.owned_by_me && root.open_to_others, "{root:?}");
+    }
+
+    #[test]
+    fn a_private_folder_is_closed_and_never_replaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("private");
+        create_private_dir(&dir).unwrap();
+        assert_eq!(mode(&fs::metadata(&dir).unwrap()).unwrap() & 0o777, 0o700);
+        assert_eq!(
+            create_private_dir(&dir).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[test]
+    fn a_link_is_refused_where_a_file_is_opened() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        fs::write(&file, b"x").unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        open_no_follow(&file).unwrap();
+        assert!(is_link_refused(&open_no_follow(&link).unwrap_err()));
+        assert!(!is_link_refused(
+            &open_no_follow(&temp.path().join("missing")).unwrap_err()
+        ));
+    }
+
+    #[test]
+    fn free_space_is_read() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(free_bytes(temp.path()).unwrap() > 0);
+        assert!(free_bytes(&temp.path().join("missing")).is_err());
+    }
+}
+
+// What Windows does differently: links, holds, owners and access lists.
+// Making symbolic links there needs an administrator or Developer Mode,
+// which the CI runner has.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::fs;
+    use std::io;
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    use super::{
+        access, create_private_dir, free_bytes, is_link_refused, open_dir, open_no_follow,
+        rename_noreplace,
+    };
+
+    #[test]
+    fn a_link_is_refused_where_a_file_is_opened() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        fs::write(&file, b"x").unwrap();
+        let link = temp.path().join("link");
+        symlink_file(&file, &link).unwrap();
+        open_no_follow(&file).unwrap();
+        assert!(is_link_refused(&open_no_follow(&link).unwrap_err()));
+        assert!(!is_link_refused(
+            &open_no_follow(&temp.path().join("missing")).unwrap_err()
+        ));
+    }
+
+    #[test]
+    fn a_held_folder_cannot_be_renamed_and_a_link_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("dir");
+        fs::create_dir(&dir).unwrap();
+        let link = temp.path().join("link");
+        symlink_dir(&dir, &link).unwrap();
+        assert!(is_link_refused(&open_dir(&link, false).unwrap_err()));
+        open_dir(&link, true).unwrap();
+        let file = temp.path().join("file");
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            open_dir(&file, false).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
+        let held = open_dir(&dir, false).unwrap();
+        let moved = temp.path().join("moved");
+        assert!(fs::rename(&dir, &moved).is_err());
+        drop(held);
+        fs::rename(&dir, &moved).unwrap();
+    }
+
+    #[test]
+    fn a_private_folder_is_closed_and_the_system_folder_is_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let private = temp.path().join("private");
+        create_private_dir(&private).unwrap();
+        let ours = access(&private, &fs::symlink_metadata(&private).unwrap()).unwrap();
+        assert!(ours.owned_by_me && !ours.open_to_others, "{ours:?}");
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let theirs = access(&system, &fs::symlink_metadata(&system).unwrap()).unwrap();
+        assert!(!theirs.owned_by_me && theirs.open_to_others, "{theirs:?}");
+    }
+
+    #[test]
+    fn a_rename_never_replaces_and_space_is_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let (from, taken) = (temp.path().join("from"), temp.path().join("taken"));
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&taken).unwrap();
+        assert_eq!(
+            rename_noreplace(&from, &taken).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        rename_noreplace(&from, &temp.path().join("free")).unwrap();
+        assert!(free_bytes(temp.path()).unwrap() > 0);
     }
 }
