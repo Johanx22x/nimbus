@@ -7,6 +7,9 @@
 //! network beyond this machine. Tests that move data between sessions
 //! are named `slow_` and must finish within 30 s (60 s for `_cap_`).
 
+// The engine's roots, streams and files are Unix only for now.
+#![cfg(unix)]
+
 mod common;
 
 use std::fs;

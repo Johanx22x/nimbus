@@ -14,7 +14,8 @@ publish.workspace = true
 # A binary only. Nimbus starts it (`player::process::HelperProcess`); it is
 # the one program that links `render`, and so libmpv, libEGL and libgbm.
 
-[dependencies]
+# Linux only: elsewhere the binary only says so.
+[target.'cfg(target_os = "linux")'.dependencies]
 # The frame protocol's messages and channel (ADR 0032).
 frame = { path = "../frame" }
 render = { path = "../render" }

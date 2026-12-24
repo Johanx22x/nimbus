@@ -14,11 +14,11 @@
 use std::{
     fs::{self, DirBuilder, OpenOptions},
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use platform::fs::{DirBuilderExt, OpenOptionsExt};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -459,7 +459,7 @@ fn plan_entry(
 
 #[cfg(test)]
 mod tests {
-    use std::{os::unix::fs::PermissionsExt, sync::Mutex};
+    use std::sync::Mutex;
 
     use serde_json::json;
 
@@ -635,12 +635,13 @@ mod tests {
 
     #[test]
     fn export_writes_a_private_file_without_the_token() {
+        let mode = |path: &Path| platform::fs::mode(&fs::metadata(path).unwrap());
         let dir = TempDir::new("export");
         let path = export(&Fixed::default(), &token(), UserId(7), &dir.0).unwrap();
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        let dmode = fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777;
-        assert_eq!(dmode, 0o700);
+        if cfg!(unix) {
+            assert_eq!(mode(&path).unwrap() & 0o777, 0o600);
+            assert_eq!(mode(&dir.0).unwrap() & 0o777, 0o700);
+        }
         let text = fs::read_to_string(&path).unwrap();
         assert!(
             !text.contains("FICTIONAL-token"),

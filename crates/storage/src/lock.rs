@@ -15,8 +15,9 @@
 //! program the app starts never inherits it.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+
+use platform::fs::OpenOptionsExt;
 
 use crate::error::{Error, Result};
 use crate::store::Store;

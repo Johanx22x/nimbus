@@ -628,7 +628,6 @@ impl DiskBytes {
 
 impl Bytes for DiskBytes {
     fn read_at(&self, at: u64, buf: &mut [u8]) -> io::Result<()> {
-        use std::os::unix::fs::FileExt as _;
         let folder = locked(&self.folder).clone();
         let mut at = at;
         let mut buf = buf;
@@ -646,7 +645,7 @@ impl Bytes for DiskBytes {
             if span.pad {
                 head.fill(0);
             } else {
-                open_no_follow(&folder.join(&span.path))?.read_exact_at(head, within)?;
+                read_exact_at(&open_no_follow(&folder.join(&span.path))?, head, within)?;
             }
             buf = rest;
             at += n as u64;
@@ -659,7 +658,21 @@ impl Bytes for DiskBytes {
     }
 }
 
+/// Fills `buf` from `file` at byte `at`.
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    file.read_exact_at(buf, at)
+}
+
+/// Not yet on Windows (`FileExt::seek_read`): nothing streams there.
+#[cfg(not(unix))]
+fn read_exact_at(_file: &std::fs::File, _buf: &mut [u8], _at: u64) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Opens a file for reading, refusing a symbolic link in its place.
+#[cfg(unix)]
 fn open_no_follow(path: &Path) -> io::Result<std::fs::File> {
     use rustix::fs::{Mode, OFlags};
     let fd = rustix::fs::open(
@@ -668,6 +681,13 @@ fn open_no_follow(path: &Path) -> io::Result<std::fs::File> {
         Mode::empty(),
     )?;
     Ok(std::fs::File::from(fd))
+}
+
+/// Not yet on Windows, where std cannot refuse a link in the file's
+/// place: nothing streams there.
+#[cfg(not(unix))]
+fn open_no_follow(_path: &Path) -> io::Result<std::fs::File> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// A wait for the engine to hold a piece.
@@ -1146,6 +1166,7 @@ mod tests {
         assert_eq!(n("no extension"), "stream");
     }
 
+    #[cfg(unix)]
     #[test]
     fn disk_bytes_span_files_and_padding() {
         let temp = tempfile::tempdir().unwrap();

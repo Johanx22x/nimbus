@@ -5,6 +5,9 @@
 //! dmabufs: no GPU and no compositor involved. `live_dmabuf` (ignored)
 //! takes real dmabufs from `tests/live_dmabuf.py`.
 
+// The channel is a Unix socketpair.
+#![cfg(unix)]
+
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::time::Duration;
 

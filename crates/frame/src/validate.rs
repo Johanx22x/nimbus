@@ -220,6 +220,8 @@ pub struct FdFacts {
 }
 
 impl FdFacts {
+    // Only the channel gathers facts, and it is Unix only.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn new(
         fs_magic: u64,
         size: Option<u64>,
@@ -235,6 +237,7 @@ impl FdFacts {
     }
 
     /// The facts of an fd that is not a dmabuf.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn not_dmabuf() -> FdFacts {
         FdFacts::new(0, None, None, None)
     }
@@ -288,6 +291,8 @@ pub struct ReceivedFd<F> {
 }
 
 impl<F> ReceivedFd<F> {
+    // Only the channel receives fds, and it is Unix only.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn new(fd: F, facts: FdFacts) -> ReceivedFd<F> {
         ReceivedFd { fd, facts }
     }

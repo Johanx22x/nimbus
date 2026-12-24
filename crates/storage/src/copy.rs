@@ -11,8 +11,9 @@
 //! `VACUUM INTO` would do the same; the backup was chosen because it
 //! copies pages as they are, without rebuilding the file.
 
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+
+use platform::fs::OpenOptionsExt;
 
 use rusqlite::{Connection, OpenFlags, backup::NO_PROGRESS};
 
@@ -127,6 +128,7 @@ mod tests {
         drop(writer);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_copy_is_private_to_the_user() {
         use std::os::unix::fs::PermissionsExt;

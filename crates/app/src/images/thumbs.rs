@@ -36,7 +36,6 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, Write as _},
-    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::{
         Mutex, PoisonError,
@@ -45,6 +44,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use platform::fs::OpenOptionsExt as _;
 use sha2::{Digest as _, Sha256};
 
 /// The first bytes of every thumbnail file written now.
@@ -139,7 +139,7 @@ impl ThumbStore {
     /// If the folder cannot be created or listed.
     pub fn open(dir: &Path, budget: u64) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        platform::fs::set_mode(dir, 0o700)?;
         let mut index = Index::default();
         for item in fs::read_dir(dir)? {
             let item = item?;
@@ -632,8 +632,10 @@ mod tests {
         assert_eq!(tone(big.as_raw(), false), [40, 50, 60]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn files_are_private_and_clear_empties_the_folder() {
+        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let store = ThumbStore::open(&dir.path().join("t"), DEFAULT_BUDGET).unwrap();
         store.put("a", "v1", &opaque(8, 8)).unwrap();

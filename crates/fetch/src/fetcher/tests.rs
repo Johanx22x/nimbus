@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 The Nimbus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
     fs,
-    os::unix::fs::{MetadataExt, PermissionsExt},
     sync::Barrier,
     thread,
     time::{Duration, Instant},
@@ -338,6 +339,7 @@ fn files_are_named_by_a_hash_and_the_url_is_not_on_disk() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn files_are_0600_and_folders_0700() {
     let rig = Rig::new([ok(png(100))]);
@@ -349,6 +351,7 @@ fn files_are_0600_and_folders_0700() {
     assert_eq!(mode(rig.cache_dir().parent().unwrap()), 0o700);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_loose_existing_folder_is_tightened() {
     let rig = Rig::new([]);
@@ -915,6 +918,7 @@ fn a_second_fetcher_on_the_folder_is_refused() {
     let _again = rig.fetcher();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_commit_appends_to_the_index_instead_of_rewriting_it() {
     let rig = Rig::new((0..3).map(|_| ok(png(100))));
@@ -985,6 +989,7 @@ fn stored_validators_are_checked_when_read_back() {
 
 // --- Disk errors ---------------------------------------------------------
 
+#[cfg(unix)]
 #[test]
 fn a_disk_error_during_revalidation_serves_the_copy() {
     let bytes = png(100);

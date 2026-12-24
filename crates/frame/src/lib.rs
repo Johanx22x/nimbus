@@ -59,6 +59,7 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
 pub mod channel;
 pub mod session;
 pub mod validate;

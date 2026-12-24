@@ -11,10 +11,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-[dependencies]
-# Only the `channel` module uses it: SOCK_SEQPACKET, SCM_RIGHTS, fstatfs
-# and lseek, all through its safe API. Already in the tree (app, player,
-# reader, torrent).
+[target.'cfg(unix)'.dependencies]
+# Only the `channel` module uses it, and only on Unix: SOCK_SEQPACKET,
+# SCM_RIGHTS, fstatfs and lseek, all through its safe API. Already in
+# the tree (app, player, reader, torrent).
 rustix = { version = "1", default-features = false, features = ["fs", "net", "std"] }
 
 [features]

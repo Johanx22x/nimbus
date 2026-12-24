@@ -2763,6 +2763,7 @@ mod tests {
 
     /// A file written after the shutdown: the record is dropped, every
     /// piece checked, and the changed one is not held.
+    #[cfg(unix)]
     #[test]
     fn a_file_changed_after_shutdown_is_checked_again() {
         use std::os::unix::fs::FileExt as _;
