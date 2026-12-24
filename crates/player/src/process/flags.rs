@@ -122,7 +122,7 @@ pub(crate) fn security_flags(plan: &Plan<'_>) -> Vec<Flag> {
         off(OptionName::new("options/load-auto-profiles")),
         off(OptionName::new("options/use-filedir-conf")),
         // The console runs any command typed into it (the plan's
-        // `--load-osd-console` is a deprecated alias of this in 0.42).
+        // `--load-osd-console` is a deprecated alias of this since 0.40).
         off(OptionName::new("options/load-console")),
         // The built-in menu script reads `audio-device-list`, which
         // connects to the sound server (`PipeWire`, then `PulseAudio`)

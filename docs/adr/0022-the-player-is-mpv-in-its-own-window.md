@@ -151,8 +151,10 @@ starting the process and choosing the channel are not built yet.
   the binary and its folder must be owned by root or this user, no
   folder above may be another user's or writable by others without the
   sticky bit, and set-user-ID or set-group-ID binaries are refused. The
-  oldest mpv started is 0.42.0 (`MIN_VERSION`), the release the flag set
-  was checked against.
+  oldest mpv started is 0.41.0 (`MIN_VERSION`). It was 0.42.0, the
+  release the flag set was first checked against, until the flag set
+  was checked against 0.41.0's option list and its built-in scripts
+  before the first beta; 0.40.0 lacks `--load-context-menu`.
 - The core file limit of mpv is set to 0 right after the spawn, so a
   crash dump cannot keep a stream URL and its token.
 - Accepted risk, revisited at the M3 and M4 audits: descriptors that
