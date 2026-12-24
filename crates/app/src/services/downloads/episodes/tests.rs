@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use domain::download::{DownloadPurpose, PlacedFile};
 use domain::episode::{EpisodeNumber, PlaybackPosition, Watched};
-use std::os::unix::fs::DirBuilderExt as _;
+use platform::fs::DirBuilderExt as _;
 use std::sync::Arc;
 
 use domain::library::{

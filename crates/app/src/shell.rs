@@ -386,7 +386,7 @@ fn quit_with_the_window(cx: &mut App) {
 fn attach_video(window: &gpui::Window, services: &gpui::Entity<Services>, cx: &mut App) {
     let in_window = crate::in_window::InWindow::attach(window);
     if let Some(in_window) = &in_window {
-        crate::in_window::keep_in_step(&in_window.surface, cx);
+        crate::in_window::keep_in_step(in_window.surface(), cx);
     }
     cx.set_global(crate::in_window::InWindowGlobal(in_window));
     if let Some(setup) = player_setup(cx) {
@@ -404,7 +404,7 @@ fn shut_video(cx: &mut App) {
     if let Some(global) = cx.try_global::<crate::in_window::InWindowGlobal>()
         && let Some(in_window) = &global.0
     {
-        in_window.surface.shutdown();
+        in_window.surface().shutdown();
     }
 }
 
@@ -412,7 +412,7 @@ fn shut_video(cx: &mut App) {
 /// folder (`$XDG_RUNTIME_DIR`) mpv's control socket has nowhere private
 /// to live, so nothing plays.
 fn player_setup(cx: &App) -> Option<crate::services::PlayerSetup> {
-    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
+    let runtime_dir = runtime_dir()?;
     let player = &Prefs::settings(cx).player;
     let screenshot_dir = player
         .screenshot_folder()
@@ -428,6 +428,16 @@ fn player_setup(cx: &App) -> Option<crate::services::PlayerSetup> {
             .try_global::<crate::in_window::InWindowGlobal>()
             .and_then(|g| g.0.clone()),
     })
+}
+
+/// The folder mpv's run folders go under: `$XDG_RUNTIME_DIR` on Unix,
+/// the local application data (`%LOCALAPPDATA%`) on Windows, which only
+/// this user can open.
+fn runtime_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    return std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    #[cfg(windows)]
+    return directories::BaseDirs::new().map(|d| d.data_local_dir().to_owned());
 }
 
 /// Hands playback what Settings → Player decides, now and after each
@@ -505,6 +515,7 @@ const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 /// Moves the data of the former name (ADR 0036). Only the primary
 /// instance runs it. `false` when the app must not start: the message is
 /// on the terminal and in the log.
+#[cfg(unix)]
 fn migrated() -> bool {
     match crate::migrate::at_start() {
         crate::migrate::Start::Continue => true,
@@ -514,6 +525,12 @@ fn migrated() -> bool {
             false
         }
     }
+}
+
+/// Nothing to move on Windows: there was never a Teno there.
+#[cfg(not(unix))]
+fn migrated() -> bool {
+    true
 }
 
 /// Takes the library's writer lock: one writer at a time. The instance

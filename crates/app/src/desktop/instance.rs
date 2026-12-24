@@ -13,9 +13,16 @@
 //! Without a session bus, the lock file and Unix socket in
 //! [`super::socket`] do the same job. The running instance serves both, so
 //! a launch that cannot reach the bus still finds it.
+//!
+//! On Windows a named pipe of this user's does both jobs instead
+//! (`super::pipe`).
 
-use std::{collections::HashMap, fmt, path::PathBuf, sync::Arc, time::Duration};
+use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
 
+#[cfg(unix)]
+use std::collections::HashMap;
+
+#[cfg(unix)]
 use zbus::{
     blocking::{Connection, connection},
     fdo::{RequestNameFlags, RequestNameReply},
@@ -23,10 +30,9 @@ use zbus::{
     zvariant::{OwnedValue, Value},
 };
 
-use super::{
-    socket::{self, SocketPaths, SocketServer},
-    uri::{AppUri, UriError},
-};
+#[cfg(unix)]
+use super::socket::{self, SocketPaths, SocketServer};
+use super::uri::{AppUri, UriError};
 
 /// The most links one `Open` call may carry. A launch passes the few the
 /// desktop gives it; more is a caller flooding the running instance. The
@@ -34,6 +40,7 @@ use super::{
 pub const MAX_LINKS: usize = 64;
 
 /// D-Bus calls give up after this, so a hung instance cannot hang a launch.
+#[cfg(unix)]
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What one launch asks of the running instance.
@@ -101,7 +108,7 @@ pub fn deliver(request: Request, sink: &EventSink) {
     });
 }
 
-/// Which session bus to use.
+/// Which session bus to use. Windows has none: it is not used there.
 #[derive(Clone, Debug)]
 pub enum Bus {
     /// The user's session bus.
@@ -120,6 +127,7 @@ pub struct InstanceConfig {
     /// The bus to own the name on.
     pub bus: Bus,
     /// `$XDG_RUNTIME_DIR`, for the socket fallback. `None` disables it.
+    /// Not used on Windows.
     pub runtime_dir: Option<PathBuf>,
 }
 
@@ -131,25 +139,37 @@ pub enum Startup {
     HandedOff,
 }
 
-/// Holds the bus name and the socket. Dropping it releases both.
+/// Holds the bus name and the socket (the pipe on Windows). Dropping it
+/// releases both.
 pub struct PrimaryInstance {
     // Fields drop in order: the socket lock goes before the bus name, so a
     // launch that wins the name finds the lock free.
+    #[cfg(unix)]
     socket: Option<SocketServer>,
+    #[cfg(unix)]
     bus: Option<Connection>,
+    #[cfg(windows)]
+    pub(super) pipe: Option<super::pipe::PipeServer>,
 }
 
 impl PrimaryInstance {
-    /// Whether the bus name is held (false when only the socket works).
+    /// Whether the bus name is held (false when only the socket works,
+    /// and always on Windows).
     #[must_use]
     pub fn owns_bus_name(&self) -> bool {
-        self.bus.is_some()
+        #[cfg(unix)]
+        return self.bus.is_some();
+        #[cfg(windows)]
+        return false;
     }
 
-    /// Whether the socket fallback is served.
+    /// Whether the socket fallback (the pipe on Windows) is served.
     #[must_use]
     pub fn serves_socket(&self) -> bool {
-        self.socket.is_some()
+        #[cfg(unix)]
+        return self.socket.is_some();
+        #[cfg(windows)]
+        return self.pipe.is_some();
     }
 }
 
@@ -172,6 +192,7 @@ impl std::error::Error for InstanceError {}
 
 /// The object path for an application id, as `org.freedesktop.Application`
 /// specifies: dots become slashes, dashes become underscores.
+#[cfg(unix)]
 #[must_use]
 pub fn object_path(app_id: &str) -> String {
     format!("/{}", app_id.replace('.', "/").replace('-', "_"))
@@ -208,6 +229,10 @@ const HANDOFF_ATTEMPTS: u32 = 3;
 /// The pause between those tries.
 const HANDOFF_RETRY_DELAY: Duration = Duration::from_millis(100);
 
+#[cfg(windows)]
+use super::pipe::start_once;
+
+#[cfg(unix)]
 fn start_once(
     config: &InstanceConfig,
     request: Request,
@@ -279,6 +304,7 @@ fn start_once(
     }
 }
 
+#[cfg(unix)]
 fn hand_over_socket(
     paths: Option<&SocketPaths>,
     request: &Request,
@@ -289,6 +315,7 @@ fn hand_over_socket(
         .map_err(|err| InstanceError::Handoff(err.to_string()))
 }
 
+#[cfg(unix)]
 fn connect(bus: &Bus) -> zbus::Result<Option<Connection>> {
     let builder = match bus {
         Bus::Session => connection::Builder::session()?,
@@ -298,6 +325,7 @@ fn connect(bus: &Bus) -> zbus::Result<Option<Connection>> {
     builder.method_timeout(CALL_TIMEOUT).build().map(Some)
 }
 
+#[cfg(unix)]
 /// Serves the interface, then asks for the name. Serving first means a call
 /// that arrives as soon as the name is ours is answered.
 fn own_name(conn: &Connection, app_id: &str, sink: &EventSink) -> zbus::Result<bool> {
@@ -318,6 +346,7 @@ fn own_name(conn: &Connection, app_id: &str, sink: &EventSink) -> zbus::Result<b
     }
 }
 
+#[cfg(unix)]
 fn call_owner(conn: &Connection, app_id: &str, request: &Request) -> zbus::Result<()> {
     let mut platform_data: HashMap<&str, Value<'_>> = HashMap::new();
     if let Some(token) = &request.activation_token {
@@ -344,19 +373,23 @@ fn call_owner(conn: &Connection, app_id: &str, request: &Request) -> zbus::Resul
     Ok(())
 }
 
+#[cfg(unix)]
 const INTERFACE: &str = "org.freedesktop.Application";
 
+#[cfg(unix)]
 /// The exported `org.freedesktop.Application` object.
 struct Application {
     sink: EventSink,
 }
 
+#[cfg(unix)]
 fn activation_token(platform_data: &HashMap<String, OwnedValue>) -> Option<String> {
     ["activation-token", "desktop-startup-id"]
         .iter()
         .find_map(|key| String::try_from(platform_data.get(*key)?.try_clone().ok()?).ok())
 }
 
+#[cfg(unix)]
 #[zbus::interface(name = "org.freedesktop.Application")]
 impl Application {
     // zbus hands arguments over by value.
@@ -405,5 +438,6 @@ impl Application {
     }
 }
 
-#[cfg(test)]
+// Two instances on a private session bus.
+#[cfg(all(test, unix))]
 mod tests;

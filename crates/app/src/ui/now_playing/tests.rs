@@ -2016,6 +2016,8 @@ fn change_follows_the_entry_recorded_for_the_video(cx: &mut TestAppContext) {
     assert_eq!(open.title, "Example Anime Second Season");
 }
 
+// Video in the window: Linux only (`crate::in_window`).
+#[cfg(target_os = "linux")]
 #[path = "tests/video.rs"]
 mod video;
 

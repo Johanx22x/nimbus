@@ -462,6 +462,7 @@ mod tests {
         assert_eq!(check_new(&odd, &[]), Ok(odd.canonicalize().unwrap()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn listed_folders_are_compared_resolved_and_may_not_nest() {
         let dir = tempfile::tempdir().unwrap();

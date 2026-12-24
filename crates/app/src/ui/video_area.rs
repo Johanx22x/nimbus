@@ -21,7 +21,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui::{Bounds, Hsla, IntoElement, Pixels, Styled as _, Window, canvas, fill, point, px, size};
+use gpui::{Bounds, Hsla, Pixels, Styled as _, Window, fill, point, px, size};
+#[cfg(target_os = "linux")]
+use gpui::{IntoElement, canvas};
 
 /// Where the video's hole is this frame, in window pixels: set while the
 /// area is laid out, read when the root paints its background.
@@ -46,6 +48,7 @@ impl Hole {
 }
 
 /// The area, filling its parent.
+#[cfg(target_os = "linux")]
 #[must_use]
 pub fn video_area(surface: video::VideoSurface, hole: Hole) -> impl IntoElement {
     canvas(
@@ -63,6 +66,13 @@ pub fn video_area(surface: video::VideoSurface, hole: Hole) -> impl IntoElement 
         },
     )
     .size_full()
+}
+
+/// No video in the window here (`crate::in_window`).
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub fn video_area(surface: crate::in_window::Surface, _hole: Hole) -> gpui::Div {
+    match surface {}
 }
 
 /// The hole for the video at `fitted`, at `scale`. At a fractional
@@ -87,10 +97,17 @@ pub fn overlap(fitted: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
 
 /// A session is on but no area is drawn this frame: the subsurface is
 /// unmapped, so no video shows over a screen that is not the player's.
+#[cfg(target_os = "linux")]
 pub fn not_drawn(surface: &video::VideoSurface, scale: f32) {
     if surface.live() {
         surface.place(video::Rect::default(), scale);
     }
+}
+
+/// No video in the window here (`crate::in_window`).
+#[cfg(not(target_os = "linux"))]
+pub fn not_drawn(surface: &crate::in_window::Surface, _scale: f32) {
+    match *surface {}
 }
 
 /// Paints `bounds` in `colour`, all but `hole`.
@@ -135,6 +152,7 @@ pub fn around(bounds: Bounds<Pixels>, hole: Option<Bounds<Pixels>>) -> Vec<Bound
 }
 
 /// The whole logical pixels inside `bounds`.
+#[cfg(target_os = "linux")]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "window coordinates, far inside i32"
@@ -152,6 +170,7 @@ pub(crate) fn whole_pixels(bounds: Bounds<Pixels>) -> video::Rect {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[expect(clippy::cast_precision_loss, reason = "window coordinates")]
 fn to_bounds(rect: video::Rect) -> Bounds<Pixels> {
     Bounds::new(
@@ -164,7 +183,9 @@ fn to_bounds(rect: video::Rect) -> Bounds<Pixels> {
 mod tests {
     use gpui::{Bounds, point, px, size};
 
-    use super::{around, not_drawn, overlap, whole_pixels};
+    use super::{around, overlap};
+    #[cfg(target_os = "linux")]
+    use super::{not_drawn, whole_pixels};
 
     #[test]
     fn the_hole_overlaps_the_video_only_at_a_fractional_scale() {
@@ -176,6 +197,7 @@ mod tests {
         assert_eq!(overlap(tiny, 1.5), tiny);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_live_session_not_drawn_is_hidden() {
         let surface = video::VideoSurface::without_wayland();
@@ -227,6 +249,7 @@ mod tests {
         assert_eq!(around(all, Some(b(0.0, 0.0, 100.0, 40.0))).len(), 1);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_area_is_taken_in_whole_pixels_inside_it() {
         let r = whole_pixels(b(10.4, 20.0, 100.2, 50.9));

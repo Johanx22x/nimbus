@@ -38,7 +38,8 @@
 //! Every call blocks on a child process: run it off the UI thread.
 
 mod tar;
-#[cfg(test)]
+// Shell-script stand-ins for `bsdtar`, and Unix modes: Unix only.
+#[cfg(all(test, unix))]
 pub(crate) mod tests;
 mod tool;
 
@@ -412,7 +413,7 @@ impl Repacker {
             let _ = child.wait();
             return Err(RepackError::ToolFailed);
         };
-        let watch = Watchdog::start(&child, self.limits.timeout);
+        let watch = Watchdog::start(&mut child, self.limits.timeout);
         let mut stream = tar::Stream::new(stdout, &self.limits);
         let mut result = read(&mut stream);
         if result.is_ok() && !stream.drain(TRAILER_BYTES) {
@@ -476,9 +477,51 @@ struct WatchState {
     fired: Option<RepackError>,
 }
 
+/// Kills one child from another thread: by its process id on Unix,
+/// through a job object holding it on Windows (which also ends it if the
+/// app dies).
+#[cfg(unix)]
+struct Killer(rustix::process::Pid);
+
+#[cfg(unix)]
+impl Killer {
+    #[expect(clippy::unnecessary_wraps, reason = "Windows's can fail")]
+    fn of(child: &std::process::Child) -> io::Result<Self> {
+        Ok(Self(rustix::process::Pid::from_child(child)))
+    }
+
+    fn kill(&self) {
+        let _ = rustix::process::kill_process(self.0, rustix::process::Signal::KILL);
+    }
+}
+
+#[cfg(windows)]
+struct Killer(winsys::Job);
+
+#[cfg(windows)]
+impl Killer {
+    fn of(child: &std::process::Child) -> io::Result<Self> {
+        let job = winsys::Job::new()?;
+        job.assign(child)?;
+        Ok(Self(job))
+    }
+
+    fn kill(&self) {
+        let _ = self.0.terminate(1);
+    }
+}
+
 impl Watchdog {
-    fn start(child: &std::process::Child, timeout: Duration) -> Self {
-        let pid = rustix::process::Pid::from_child(child);
+    fn start(child: &mut std::process::Child, timeout: Duration) -> Self {
+        let killer = match Killer::of(child) {
+            Ok(killer) => killer,
+            Err(e) => {
+                // No watchdog, no run: the child goes now.
+                tracing::warn!("cannot watch the archive tool: {e}");
+                let _ = child.kill();
+                return Self::failed();
+            }
+        };
         let state = Arc::new((Mutex::new(WatchState::default()), Condvar::new()));
         let shared = Arc::clone(&state);
         let deadline = Instant::now() + timeout;
@@ -502,7 +545,7 @@ impl Watchdog {
                     if let Some(reason) = reason {
                         // The child is not waited for until this thread
                         // is joined, so the id is still the child's.
-                        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                        killer.kill();
                         st.fired = Some(reason);
                         return;
                     }
@@ -519,16 +562,23 @@ impl Watchdog {
                 thread: Some(thread),
             },
             Err(e) => {
-                // No watchdog, no run: the child goes now.
+                // No watchdog, no run: the child goes now. (The thread's
+                // closure, the killer in it, is gone, so by the child.)
                 tracing::warn!("cannot watch the archive tool: {e}");
-                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
-                state.0.lock().unwrap_or_else(PoisonError::into_inner).fired =
-                    Some(RepackError::ToolFailed);
-                Self {
-                    state,
-                    thread: None,
-                }
+                let _ = child.kill();
+                Self::failed()
             }
+        }
+    }
+
+    /// A watchdog that could not start: the child was killed.
+    fn failed() -> Self {
+        let state = Arc::new((Mutex::new(WatchState::default()), Condvar::new()));
+        state.0.lock().unwrap_or_else(PoisonError::into_inner).fired =
+            Some(RepackError::ToolFailed);
+        Self {
+            state,
+            thread: None,
         }
     }
 
@@ -760,8 +810,12 @@ fn tool_args(archive: &Path) -> Vec<OsString> {
 
 /// How a command is started: a test can see it without running it.
 fn prepare(command: &mut Command) {
-    command
-        .env_clear()
-        .env("LC_ALL", "C.UTF-8")
-        .current_dir("/");
+    command.env_clear().env("LC_ALL", "C.UTF-8");
+    #[cfg(unix)]
+    command.current_dir("/");
+    // Windows programs need the system folder's name to start.
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", &root).current_dir(root);
+    }
 }

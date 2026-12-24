@@ -11,6 +11,7 @@ path = [
     ".github/**",
     "crates/tracker/src/anilist/fixtures/*.json",
     "assets/app-icon/hicolor/*/apps/*.png",
+    "assets/windows/nimbus.ico",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 The Nimbus contributors"

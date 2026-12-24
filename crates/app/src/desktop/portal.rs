@@ -16,20 +16,30 @@
 //!    or `gtk-3.0/settings.ini`, for desktops without either key.
 //!
 //! None of them answering means no preference: animation stays on.
+//!
+//! On Windows there is no portal yet: no preference.
 
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use zbus::{
     blocking::{Connection, connection},
     zvariant::OwnedValue,
 };
 
+#[cfg(unix)]
 const DESTINATION: &str = "org.freedesktop.portal.Desktop";
+#[cfg(unix)]
 const PATH: &str = "/org/freedesktop/portal/desktop";
+#[cfg(unix)]
 const INTERFACE: &str = "org.freedesktop.portal.Settings";
+#[cfg(unix)]
 const APPEARANCE: (&str, &str) = ("org.freedesktop.appearance", "reduced-motion");
+#[cfg(unix)]
 const GNOME: (&str, &str) = ("org.gnome.desktop.interface", "enable-animations");
 /// The portal starts on demand; do not let a slow start hold anything up.
+#[cfg(unix)]
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The system's motion preference.
@@ -56,6 +66,7 @@ impl MotionPreference {
 
 /// Reads the preference. Blocks for at most a few seconds; call it off the
 /// UI thread.
+#[cfg(unix)]
 #[must_use]
 pub fn read_motion_preference() -> MotionPreference {
     let mut answers = Vec::new();
@@ -78,7 +89,15 @@ pub fn read_motion_preference() -> MotionPreference {
     preference
 }
 
+/// No portal on Windows yet: no preference, so animation stays on.
+#[cfg(not(unix))]
+#[must_use]
+pub fn read_motion_preference() -> MotionPreference {
+    MotionPreference::NoPreference
+}
+
 /// Reduced if any source asks for it.
+#[cfg(unix)]
 fn combine(answers: &[MotionPreference]) -> MotionPreference {
     if answers.contains(&MotionPreference::Reduced) {
         MotionPreference::Reduced
@@ -87,6 +106,7 @@ fn combine(answers: &[MotionPreference]) -> MotionPreference {
     }
 }
 
+#[cfg(unix)]
 fn from_enable_animations(enabled: bool) -> MotionPreference {
     if enabled {
         MotionPreference::NoPreference
@@ -95,6 +115,7 @@ fn from_enable_animations(enabled: bool) -> MotionPreference {
     }
 }
 
+#[cfg(unix)]
 fn read(conn: &Connection, (namespace, key): (&str, &str)) -> zbus::Result<OwnedValue> {
     // ReadOne is version 2; Read (deprecated) wraps the value once more.
     let value: OwnedValue = if let Ok(reply) = conn.call_method(
@@ -118,6 +139,7 @@ fn read(conn: &Connection, (namespace, key): (&str, &str)) -> zbus::Result<Owned
     unwrap_variant(value)
 }
 
+#[cfg(unix)]
 fn gtk_settings_ini() -> Option<MotionPreference> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
@@ -128,6 +150,7 @@ fn gtk_settings_ini() -> Option<MotionPreference> {
     })
 }
 
+#[cfg(unix)]
 /// `gtk-enable-animations` from a GTK `settings.ini`, if set.
 fn parse_gtk_ini(text: &str) -> Option<bool> {
     text.lines().find_map(|line| {
@@ -143,6 +166,7 @@ fn parse_gtk_ini(text: &str) -> Option<bool> {
     })
 }
 
+#[cfg(unix)]
 /// Peels nested variants off a value.
 fn unwrap_variant(value: OwnedValue) -> zbus::Result<OwnedValue> {
     let mut value = value;
@@ -155,7 +179,7 @@ fn unwrap_variant(value: OwnedValue) -> zbus::Result<OwnedValue> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

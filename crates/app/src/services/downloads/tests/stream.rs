@@ -4,7 +4,7 @@
 //! A cached episode streamed to the scripted player through the
 //! download service, on the in-memory engine. Fictional names only.
 
-use std::os::unix::fs::DirBuilderExt as _;
+use platform::fs::DirBuilderExt as _;
 
 use domain::download::{AnimeFile, FileRole};
 use domain::episode::PlaybackPosition;

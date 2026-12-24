@@ -631,7 +631,7 @@ fn a_start_cut_short_before_the_engine_got_it_finishes() {
     let fx = Fixture::new();
     // A start creates the engine root before it records the download.
     fs::create_dir(fx.manga()).unwrap();
-    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+    platform::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
         .create(fx.root())
         .unwrap();
     let m = metainfo(12);
@@ -1949,7 +1949,7 @@ fn a_start_cut_short_inside_the_engine_finishes() {
     let hash = m.info_hashes.primary();
     fs::create_dir(fx.manga()).unwrap();
     let mut builder = fs::DirBuilder::new();
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    platform::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(fx.root()).unwrap();
     builder.create(fx.root().join(hash.to_string())).unwrap();
     let added = fx
@@ -2441,6 +2441,7 @@ fn placed_in(fx: &Fixture, seed: u8, root: &Path, folder: &str) -> DownloadId {
 
 /// Open folder opens a folder of ours: under the recorded library root,
 /// as the disk has it now, never where a link put in its place points.
+#[cfg(unix)]
 #[test]
 fn the_library_folder_stays_inside_the_recorded_root() {
     let fx = Fixture::new();

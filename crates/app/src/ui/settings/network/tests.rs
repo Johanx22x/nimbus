@@ -837,6 +837,7 @@ fn without_a_picker_a_path_can_be_typed(cx: &mut TestAppContext) {
     assert!(s.drawn("network-folder-typed").is_none());
 }
 
+#[cfg(unix)]
 #[test]
 fn folders_are_checked_before_use() {
     let dir = tempfile::tempdir().unwrap();
@@ -940,6 +941,7 @@ fn folders_the_system_empties_are_refused() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_folder_that_cannot_be_written_to_is_refused() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -977,6 +979,7 @@ fn one_apply_runs_at_a_time_and_the_last_change_wins(cx: &mut TestAppContext) {
 
 /// Links are followed before any check: a link is judged by the folder
 /// it leads to.
+#[cfg(unix)]
 #[test]
 fn a_link_is_checked_as_the_folder_it_leads_to() {
     use std::os::unix::fs::symlink;

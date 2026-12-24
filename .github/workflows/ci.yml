@@ -147,13 +147,19 @@ jobs:
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest
-      # The Win32 wrappers and the Windows process layer (job object,
-      # private pipe, binary and run-folder checks) run only here.
-      - name: The player's tests
-        run: cargo nextest run --locked -p winsys -p player
+      # The Win32 wrappers, the Windows process layer (job object,
+      # private pipes, binary and run-folder checks), the Credential
+      # Manager store and the app folders run only here.
+      - name: The ported crates' tests
+        run: cargo nextest run --locked -p winsys -p player -p tracker -p platform
+      # Until library placement is ported (another pull request), the app
+      # does not build on Windows: these two may fail.
       - name: The whole workspace
         continue-on-error: true
         run: cargo check --workspace --all-targets --locked
+      - name: The app's tests
+        continue-on-error: true
+        run: cargo nextest run --locked -p app
 
   content-policy:
     runs-on: ubuntu-24.04

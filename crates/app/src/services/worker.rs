@@ -1266,6 +1266,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_folder_stored_through_a_link_keeps_its_records_by_its_real_path() {
         let f = crate::services::sync::tests::fixture();
