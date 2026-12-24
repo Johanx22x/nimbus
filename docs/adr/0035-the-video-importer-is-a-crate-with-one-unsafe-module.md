@@ -163,6 +163,12 @@ These were set before the options were compared.
     the subsurface at an empty rectangle, which unmaps it.
   - The window is transparent only while a frame shows in the area. The
     root paints its background around the hole, not under it.
+  - At a fractional scale, the hole is one logical pixel smaller on each
+    side than the video, so GPUI's black overlaps the video's edges. At
+    1.25, without that, the edge pixels that the compositor and GPUI each
+    covered only in part showed the backdrop as a line around the video.
+    Rejected: snapping to whole physical pixels, because the viewport's
+    destination is in logical pixels, so that works only at some sizes.
   - GPUI draws again each time a frame starts or stops showing, and each
     time a session starts or ends, through a channel from the crate.
     So after a kill the hole closes at once, and no animation frames
@@ -178,8 +184,15 @@ These were set before the options were compared.
   method, so existing sinks are unchanged.
 - Video in the window needs a Wayland window. On X11 the attach fails,
   and Settings → Player offers only the separate window.
-- The end-to-end test runs the real crate in the headless compositor
+- The end-to-end tests run the real crate in the headless compositor
   (`spikes/headless-compositor/run.sh`), on renderD128 only.
+  - One kills the helper as asked.
+  - One has the watchdog kill it while GPUI is idle, over a buffer that
+    `spikes/hostile-fence` stalls with a write fence.
+  - One panics on GPUI's thread.
+  - The first two also run with niri at scale 1.25 and check for a seam.
+  - `hostile-fence` is a spike of its own, outside the workspace, so its
+    Vulkan and ioctl `unsafe` code stays out of the workspace's crates.
 
 ## What would reopen it
 

@@ -160,3 +160,25 @@ fn a_session_starting_and_ending_wakes_the_window() {
     assert!(changes.try_recv().is_ok(), "it ended");
     assert!(changes.try_recv().is_err());
 }
+
+#[test]
+fn a_compositor_that_never_answers_cannot_hold_the_attach() {
+    // A socket whose far end reads nothing and says nothing.
+    let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let conn = Connection::from_socket(ours).unwrap();
+    let mut queue = conn.new_event_queue::<State>();
+    let mut state = State {
+        inner: None,
+        collect: Collect::default(),
+        globals: Vec::new(),
+    };
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(200);
+    let result = bounded_roundtrip(&conn, &mut queue, &mut state, deadline);
+    assert!(matches!(result, Err(AttachError::Timeout)), "{result:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+}

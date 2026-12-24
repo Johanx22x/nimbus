@@ -54,7 +54,7 @@ pub fn video_area(surface: video::VideoSurface, hole: Hole) -> impl IntoElement 
             surface.painted();
             surface.place(fitted, window.scale_factor());
             let showing = surface.showing();
-            let fitted = to_bounds(fitted);
+            let fitted = overlap(to_bounds(fitted), window.scale_factor());
             hole.set((showing && fitted.size.width > px(0.0)).then_some(fitted));
             showing.then_some(fitted)
         },
@@ -63,6 +63,26 @@ pub fn video_area(surface: video::VideoSurface, hole: Hole) -> impl IntoElement 
         },
     )
     .size_full()
+}
+
+/// The hole for the video at `fitted`, at `scale`. At a fractional
+/// scale, the video's edges fall inside physical pixels that the
+/// compositor and GPUI each cover only in part, so the window's
+/// backdrop showed through as a line around the video. There GPUI's
+/// black overlaps the video by one logical pixel on each side.
+///
+/// Rejected: snapping the video to whole physical pixels. The viewport's
+/// destination is in logical pixels, so that is possible only at some
+/// positions and sizes, and a resize would jump.
+#[must_use]
+pub fn overlap(fitted: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
+    if scale.fract() == 0.0 || fitted.size.width <= px(2.0) || fitted.size.height <= px(2.0) {
+        return fitted;
+    }
+    Bounds::new(
+        point(fitted.origin.x + px(1.0), fitted.origin.y + px(1.0)),
+        size(fitted.size.width - px(2.0), fitted.size.height - px(2.0)),
+    )
 }
 
 /// A session is on but no area is drawn this frame: the subsurface is
@@ -144,7 +164,17 @@ fn to_bounds(rect: video::Rect) -> Bounds<Pixels> {
 mod tests {
     use gpui::{Bounds, point, px, size};
 
-    use super::{around, not_drawn, whole_pixels};
+    use super::{around, not_drawn, overlap, whole_pixels};
+
+    #[test]
+    fn the_hole_overlaps_the_video_only_at_a_fractional_scale() {
+        let fitted = b(10.0, 20.0, 640.0, 360.0);
+        assert_eq!(overlap(fitted, 1.0), fitted);
+        assert_eq!(overlap(fitted, 2.0), fitted);
+        assert_eq!(overlap(fitted, 1.25), b(11.0, 21.0, 638.0, 358.0));
+        let tiny = b(0.0, 0.0, 2.0, 2.0);
+        assert_eq!(overlap(tiny, 1.5), tiny);
+    }
 
     #[test]
     fn a_live_session_not_drawn_is_hidden() {
