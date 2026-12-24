@@ -99,6 +99,8 @@ jobs:
       contents: read
     env:
       VERSION: ${{ needs.verify.outputs.version }}
+      # `nimbus --version` names the commit it was built from.
+      NIMBUS_BUILD_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -136,7 +138,7 @@ jobs:
       - name: Install, run and remove it in a temporary HOME
         run: |
           args=()
-          if grep -q '"--version"' crates/app/src/shell.rs; then
+          if grep -qs '"--version"' crates/app/src/cli.rs; then
             args=(--expect-version "$VERSION")
           else
             echo "::notice::this build has no --version; the run check is skipped"
