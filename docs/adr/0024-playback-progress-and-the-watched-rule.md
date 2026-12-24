@@ -69,6 +69,8 @@ rewatch and conflicts.
   after a 5 s countdown with Cancel; otherwise the bar offers "Find
   episode N". Auto-next is a setting, on by default. Nothing is ever
   fetched that the user did not pick.
+  Superseded by [ADR 0038](0038-the-next-episode-card.md): a card in
+  the credits, a 10 s countdown, and one-click Play's pick.
 
 ## Consequences
 

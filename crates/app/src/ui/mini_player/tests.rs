@@ -183,7 +183,6 @@ fn report(shell: &Shell, loaded: bool, cx: &mut VisualTestContext) {
     let now = Event::NowPlaying(Arc::new(NowPlaying {
         episode: loaded.then(|| Episode::Chapter(domain::ids::ChapterId::from_raw(4))),
         next: None,
-        next_number: None,
         resumed: false,
         cached: false,
         auto_next: true,

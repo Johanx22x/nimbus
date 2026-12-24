@@ -42,6 +42,8 @@ actions!(
         LeaveFullscreen,
         /// Hide the pointer until it moves ([`hide_pointer`]).
         HidePointer,
+        /// Play the next episode now, when there is one.
+        NextEpisode,
     ]
 );
 
@@ -80,6 +82,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("m", ToggleMute, at),
         KeyBinding::new("f", ToggleFullscreen, at),
         KeyBinding::new("escape", LeaveFullscreen, at),
+        KeyBinding::new("shift-n", NextEpisode, at),
         KeyBinding::new(HIDE_KEY, HidePointer, at),
     ]
 }
@@ -313,6 +316,8 @@ mod tests {
         assert_eq!(action("m"), Some("video::ToggleMute"));
         assert_eq!(action("f"), Some("video::ToggleFullscreen"));
         assert_eq!(action("escape"), Some("video::LeaveFullscreen"));
+        assert_eq!(action("shift-n"), Some("video::NextEpisode"));
+        assert_eq!(action("n"), None, "only with Shift");
         assert_eq!(action("ctrl-k"), None, "search keeps its key");
         assert!(is_hide_key(&Keystroke::parse("f35").unwrap()));
         assert!(!is_hide_key(&Keystroke::parse("f").unwrap()));

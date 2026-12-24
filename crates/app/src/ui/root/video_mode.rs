@@ -33,8 +33,8 @@ use gpui::{
 
 use super::AppRoot;
 use crate::ui::video_controls::{
-    self, FADE, HidePointer, LeaveFullscreen, SEEK_STEP, SeekBack, SeekForward, ToggleFullscreen,
-    ToggleMute, TogglePlay, VolumeDown, VolumeUp,
+    self, FADE, HidePointer, LeaveFullscreen, NextEpisode, SEEK_STEP, SeekBack, SeekForward,
+    ToggleFullscreen, ToggleMute, TogglePlay, VolumeDown, VolumeUp,
 };
 
 /// How far the wheel scrolls for one volume step.
@@ -98,6 +98,10 @@ impl AppRoot {
         .on_action(cx.listener(|this, _: &ToggleMute, _, cx| {
             this.now_playing
                 .update(cx, crate::ui::now_playing::NowPlayingBar::toggle_mute);
+        }))
+        .on_action(cx.listener(|this, _: &NextEpisode, _, cx| {
+            this.now_playing
+                .update(cx, crate::ui::now_playing::NowPlayingBar::play_next);
         }))
         .on_action(cx.listener(|this, _: &ToggleFullscreen, window, cx| {
             this.toggle_video_fullscreen(window, cx);

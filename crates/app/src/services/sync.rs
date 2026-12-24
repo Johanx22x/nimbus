@@ -2078,38 +2078,13 @@ fn stream_update_for(
     file: u32,
     context: WatchContext<'_>,
 ) -> storage::Result<Option<Queue>> {
-    use domain::download::FileRole;
-    let Some(d) = store.download(download)? else {
+    let Some(streamed) = super::model::streamed_episode(store, download, file)? else {
         return Ok(None);
     };
-    let Some(target) = d.target.as_ref().filter(|t| t.tracker == *key) else {
-        return Ok(None);
-    };
-    let Some(video) = store
-        .download_files(download)?
-        .into_iter()
-        .find(|f| f.index == file)
-    else {
-        return Ok(None);
-    };
-    let Some(range) = video
-        .anime
-        .filter(|a| a.role == FileRole::Video)
-        .and_then(|a| a.episodes)
-        .filter(|r| r.is_single())
-    else {
-        return Ok(None);
-    };
-    let number = range.start().number();
-    if library::Number::whole(number.floor()) != Some(number) || number.floor() == 0 {
+    if streamed.tracker != *key {
         return Ok(None);
     }
-    let this = number.floor();
-    let entry = store
-        .download_entries(download)?
-        .into_iter()
-        .find(|(index, _)| *index == file)
-        .map_or_else(|| target.remote_id.clone(), |(_, e)| e);
+    let (entry, this) = (streamed.entry, streamed.number);
     let Some(remote) = convert::to_remote_id(&entry) else {
         return Ok(None);
     };

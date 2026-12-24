@@ -669,7 +669,10 @@ fn followed_the_bar_hears_what_plays_until_the_player_closes() {
         .find(|n| n.episode.is_some())
         .expect("the episode reported");
     assert_eq!(playing.episode, Some(Episode::Chapter(one)));
-    assert_eq!(playing.next, Some(fx.episodes()[1]));
+    assert_eq!(
+        playing.next.map(|n| n.source),
+        Some(NextSource::Chapter(fx.episodes()[1]))
+    );
     playback.stop();
     let ended = std::iter::from_fn(|| rx.recv_timeout(wait).ok())
         .find(|n| n.episode.is_none())
@@ -710,13 +713,14 @@ fn what_plays_names_the_next_number() {
     };
     fx.play(one);
     let now = fx.playback.current();
-    assert_eq!(now.next, Some(two));
-    assert_eq!(now.next_number.map(|n| n.to_string()), Some("2".into()));
+    let next = now.next.clone().expect("a next episode");
+    assert_eq!(next.source, NextSource::Chapter(two));
+    assert_eq!(next.number.map(|n| n.to_string()), Some("2".into()));
     assert!(!now.resumed);
     assert!(!now.cached, "a library file");
     fx.play(two);
     let now = fx.playback.current();
-    assert_eq!((now.next, now.next_number), (None, None));
+    assert_eq!(now.next, None, "the last one, of a work on no tracker");
 }
 
 fn lang(tag: &str) -> Lang {
@@ -908,4 +912,136 @@ fn a_cancel_is_no_failure() {
     );
     assert!(!PlaybackError::Stream(DownloadError::NotFound).is_cancel());
     assert!(!PlaybackError::NotPlayable.is_cancel());
+}
+
+/// A cached download picked for entry `entry` on `key`, holding episode
+/// `n` as its file 0.
+fn cached_episode(
+    store: &Store,
+    key: &domain::tracker::TrackerKey,
+    entry: u64,
+    n: u32,
+) -> DownloadId {
+    use domain::download::{
+        AnimeFile, DownloadPurpose, DownloadSource, DownloadTarget, FileRole, InfoHash,
+        NewDownload, NewFile,
+    };
+    use domain::episode::{EpisodeNumber, EpisodeRange};
+    let new = NewDownload {
+        info_hash: InfoHash::from_bytes(&[u8::try_from(n).unwrap(); 20]).unwrap(),
+        kind: domain::library::MediaKind::Anime,
+        name: format!("Example Anime - {n:02}"),
+        source: DownloadSource::Magnet("magnet:?xt=urn:btih:example".into()),
+        feed: None,
+        release_title: format!("Example Anime - {n:02}"),
+        target: Some(DownloadTarget {
+            tracker: key.clone(),
+            remote_id: crate::services::convert::to_domain_remote(tracker::RemoteId(entry)),
+        }),
+        work: None,
+        work_title: Some("Example Anime".into()),
+        added_at: Timestamp::from_millis(1_800_000_000_000),
+        purpose: DownloadPurpose::Cache,
+    };
+    let video = NewFile {
+        index: 0,
+        rel_path: format!("Example Anime - {n:02}.mkv").into(),
+        size: 100,
+        selected: true,
+        volumes: None,
+        anime: Some(AnimeFile {
+            role: FileRole::Video,
+            companion_of: None,
+            season: None,
+            episodes: Some(EpisodeRange::single(EpisodeNumber::whole(n).unwrap())),
+        }),
+    };
+    store.download_add(&new, vec![video]).unwrap().id
+}
+
+fn link(fx: &Fixture, key: &domain::tracker::TrackerKey, entry: u64) {
+    let work = fx.store.works(None).unwrap()[0].id;
+    fx.store
+        .set_link(domain::tracker::TrackerLink {
+            work,
+            tracker: key.clone(),
+            remote_id: crate::services::convert::to_domain_remote(tracker::RemoteId(entry)),
+            status: None,
+            score: None,
+            remote_progress: None,
+            synced_at: None,
+        })
+        .unwrap();
+}
+
+/// After the last file of a work on the tracker: a cached stream of the
+/// next number, else one-click Play's pick; with no entry, nothing.
+#[test]
+fn after_the_last_file_the_next_is_cached_or_found() {
+    let fx = Fixture::new();
+    let [one, two] = fx.episodes()[..] else {
+        panic!("two episodes");
+    };
+    let key = domain::tracker::TrackerKey::new("example-tracker").unwrap();
+    assert_eq!(fx.playback.next_after(Episode::Chapter(two)).unwrap(), None);
+    link(&fx, &key, 1);
+    let next = fx
+        .playback
+        .next_after(Episode::Chapter(two))
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.source, NextSource::Find);
+    assert_eq!(next.number.map(|n| n.to_string()), Some("3".into()));
+    let three = cached_episode(&fx.store, &key, 1, 3);
+    let next = fx
+        .playback
+        .next_after(Episode::Chapter(two))
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&next.source, NextSource::Cached { download, file: 0, title, .. }
+            if *download == three && title == "Example Anime – 3"),
+        "{next:?}"
+    );
+    // The library's own next file comes first.
+    let next = fx
+        .playback
+        .next_after(Episode::Chapter(one))
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.source, NextSource::Chapter(two));
+}
+
+/// After a stream: a file of the work linked to its entry, else the
+/// next cached stream, else one-click Play's pick; Next plays the first
+/// two and leaves the last to the screens.
+#[test]
+fn after_a_stream_the_next_is_a_file_a_cached_stream_or_found() {
+    let fx = Fixture::new();
+    let [_, two] = fx.episodes()[..] else {
+        panic!("two episodes");
+    };
+    let key = domain::tracker::TrackerKey::new("example-tracker").unwrap();
+    let one = cached_episode(&fx.store, &key, 1, 1);
+    let streamed = |download| Episode::Streamed { download, file: 0 };
+    let next = fx.playback.next_after(streamed(one)).unwrap().unwrap();
+    assert_eq!(next.source, NextSource::Find, "no file, no cache");
+    link(&fx, &key, 1);
+    let next = fx.playback.next_after(streamed(one)).unwrap().unwrap();
+    assert_eq!(
+        next.source,
+        NextSource::Chapter(two),
+        "the linked work's file"
+    );
+    let five = cached_episode(&fx.store, &key, 1, 5);
+    let four = cached_episode(&fx.store, &key, 1, 4);
+    let next = fx.playback.next_after(streamed(four)).unwrap().unwrap();
+    assert!(matches!(next.source, NextSource::Cached { download, .. } if download == five));
+    let next = fx.playback.next_after(streamed(five)).unwrap().unwrap();
+    assert_eq!(next.source, NextSource::Find);
+    assert_eq!(next.number.map(|n| n.to_string()), Some("6".into()));
+    // Another entry's cache is not this one's.
+    let other = cached_episode(&fx.store, &key, 2, 6);
+    let next = fx.playback.next_after(streamed(five)).unwrap().unwrap();
+    assert!(!matches!(next.source, NextSource::Cached { download, .. } if download == other));
 }

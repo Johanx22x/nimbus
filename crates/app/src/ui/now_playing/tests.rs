@@ -27,7 +27,7 @@ use crate::{
     prefs::Prefs,
     services::{
         PlayerState,
-        playback::{NowPlaying, Playback, StoreSink},
+        playback::{Episode, NextEpisode, NowPlaying, Playback, StoreSink},
         worker::Event,
     },
     settings::SettingsStore,
@@ -130,8 +130,11 @@ fn playing(next: bool) -> Event {
     };
     Event::NowPlaying(Arc::new(NowPlaying {
         episode: Some(Episode::Chapter(domain::ids::ChapterId::from_raw(4))),
-        next: next.then(|| domain::ids::ChapterId::from_raw(5)),
-        next_number: None,
+        next: next.then(|| NextEpisode {
+            number: None,
+            title: None,
+            source: NextSource::Chapter(domain::ids::ChapterId::from_raw(5)),
+        }),
         resumed: false,
         cached: false,
         auto_next: true,
@@ -173,7 +176,6 @@ fn the_bar_shows_while_a_file_plays(cx: &mut TestAppContext) {
     let ended = Event::NowPlaying(Arc::new(NowPlaying {
         episode: None,
         next: None,
-        next_number: None,
         resumed: false,
         cached: false,
         auto_next: true,
@@ -336,7 +338,6 @@ fn a_loading_stream_shows_its_wait(cx: &mut TestAppContext) {
     let loading = Event::NowPlaying(Arc::new(NowPlaying {
         episode: None,
         next: None,
-        next_number: None,
         resumed: false,
         cached: false,
         auto_next: true,
@@ -513,8 +514,8 @@ fn keep_shows_for_a_cached_episode(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("now-playing-keep").is_some());
 }
 
-/// At the end of an episode with one after it, a 5 s countdown names
-/// it, then plays it.
+/// At the end of an episode with one after it, a 10 s countdown names
+/// it, then plays it; the bar stays under the card.
 #[gpui::test]
 fn the_next_episode_follows_a_countdown(cx: &mut TestAppContext) {
     let (services, player, dir, cx) = shell(1440.0, cx);
@@ -527,18 +528,22 @@ fn the_next_episode_follows_a_countdown(cx: &mut TestAppContext) {
     player.advance(Duration::from_secs(61));
     let now = playback.current();
     assert!(now.snapshot.eof, "at the end");
-    assert_eq!(now.next, Some(two));
+    assert_eq!(
+        now.next.as_ref().map(|n| n.source.clone()),
+        Some(NextSource::Chapter(two))
+    );
     report(&services, Event::NowPlaying(Arc::new(now)), cx);
     assert_eq!(now_number(&services, cx), Some("2".to_owned()));
+    assert!(cx.debug_bounds("now-playing-next-card").is_some());
     assert!(cx.debug_bounds("now-playing-next-title").is_some());
-    assert_eq!(next_in(&services, cx), Some(5));
-    assert!(cx.debug_bounds("now-playing-play").is_none());
+    assert_eq!(next_in(&services, cx), Some(10));
+    assert!(cx.debug_bounds("now-playing-play").is_some(), "the bar too");
     cx.executor().advance_clock(Duration::from_secs(2));
     cx.run_until_parked();
-    assert_eq!(next_in(&services, cx), Some(3));
+    assert_eq!(next_in(&services, cx), Some(8));
     assert_eq!(opens(&player), 1, "not yet");
     player.script(FakeMedia::lasting(60.0));
-    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.executor().advance_clock(Duration::from_secs(9));
     cx.run_until_parked();
     assert_eq!(opens(&player), 2, "the next one opened");
     assert_eq!(playback.playing(), Some(Episode::Chapter(two)));
@@ -557,6 +562,7 @@ fn the_countdown_can_be_cancelled(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("now-playing-next-left").is_some());
     click(cx, "now-playing-next-cancel");
     assert!(cx.debug_bounds("now-playing-next-left").is_none());
+    assert!(cx.debug_bounds("now-playing-next-card").is_none());
     assert!(cx.debug_bounds("now-playing-play").is_some());
     cx.executor().advance_clock(Duration::from_secs(10));
     report(&services, at_end, cx);
@@ -589,7 +595,7 @@ fn play_now_and_seeking_back(cx: &mut TestAppContext) {
     report(&services, at_end(true), cx);
     assert_eq!(
         next_in(&services, cx),
-        Some(5),
+        Some(10),
         "a later end starts it again"
     );
     player.script(FakeMedia::lasting(60.0));
@@ -601,7 +607,7 @@ fn play_now_and_seeking_back(cx: &mut TestAppContext) {
 fn now_number(services: &Entity<Services>, cx: &mut VisualTestContext) -> Option<String> {
     services.read_with(cx, |s, _| {
         s.now_playing()
-            .and_then(|n| n.next_number)
+            .and_then(|n| n.next.as_ref().and_then(|n| n.number))
             .map(|n| n.to_string())
     })
 }
@@ -610,11 +616,17 @@ fn now_number(services: &Entity<Services>, cx: &mut VisualTestContext) -> Option
 fn the_next_episode_is_named(cx: &mut TestAppContext) {
     init(cx);
     cx.update(|cx| {
-        assert_eq!(next_label(None, cx).as_ref(), "Next episode");
-        let n = domain::library::Number::whole(5).unwrap();
+        let next = |number: Option<u32>, title: Option<&str>| NextEpisode {
+            number: number.and_then(domain::library::Number::whole),
+            title: title.map(str::to_owned),
+            source: NextSource::Find,
+        };
+        let shown = |n: &NextEpisode| next::label(n, cx).replace(['\u{2068}', '\u{2069}'], "");
+        assert_eq!(shown(&next(None, None)), "Next episode");
+        assert_eq!(shown(&next(Some(5), None)), "Episode 5");
         assert_eq!(
-            next_label(Some(n), cx).replace(['\u{2068}', '\u{2069}'], ""),
-            "Next: Episode 5"
+            shown(&next(Some(5), Some("The Kite Returns"))),
+            "Episode 5 · The Kite Returns"
         );
     });
 }
@@ -1766,7 +1778,19 @@ fn example_anime_on_disk(
 /// cached stream of its episode 4, as one started from an episode row,
 /// the Downloads screen or before a restart.
 fn library_shell(width: f32, cx: &mut TestAppContext) -> (Library, &mut VisualTestContext) {
+    library_shell_with(width, None, cx)
+}
+
+/// [`library_shell`] with `feeds` for one-click Play.
+fn library_shell_with<'a>(
+    width: f32,
+    feeds: Option<&crate::feeds::find::tests::Feeds>,
+    cx: &'a mut TestAppContext,
+) -> (Library, &'a mut VisualTestContext) {
     init(cx);
+    if let Some(feeds) = feeds {
+        cx.update(|cx| cx.set_global(feeds.service.clone()));
+    }
     let dir = tempfile::tempdir().unwrap();
     let store = storage::Store::open(dir.path().join("library.sqlite3")).unwrap();
     let at = domain::time::Timestamp::from_millis(1_800_000_000_000);
@@ -1994,3 +2018,6 @@ fn change_follows_the_entry_recorded_for_the_video(cx: &mut TestAppContext) {
 
 #[path = "tests/video.rs"]
 mod video;
+
+#[path = "tests/next.rs"]
+mod next_tests;

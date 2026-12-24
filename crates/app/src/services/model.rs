@@ -267,6 +267,68 @@ pub fn load_cached(store: &Store, remote: tracker::RemoteId) -> Vec<CachedEpisod
     out
 }
 
+/// What a streamed video is, as its download's records say: the
+/// tracker entry it is an episode of and that episode's number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamedEpisode {
+    /// The tracker the download was picked on.
+    pub tracker: domain::tracker::TrackerKey,
+    /// The entry: the one the file selection recorded for the video,
+    /// else the one the download was picked for.
+    pub entry: domain::tracker::RemoteId,
+    /// The single whole episode the video's name gives, never 0.
+    pub number: u32,
+    /// The local work the download is for, if any.
+    pub work: Option<domain::ids::WorkId>,
+}
+
+/// Video `file` of `download` as a [`StreamedEpisode`]; `None` for a
+/// download picked for no entry, or a file that is not a selected video
+/// naming one whole episode.
+///
+/// # Errors
+///
+/// Database errors.
+pub fn streamed_episode(
+    store: &Store,
+    download: domain::ids::DownloadId,
+    file: u32,
+) -> storage::Result<Option<StreamedEpisode>> {
+    use domain::download::FileRole;
+    let Some(d) = store.download(download)? else {
+        return Ok(None);
+    };
+    let Some(target) = d.target else {
+        return Ok(None);
+    };
+    let Some(range) = store
+        .download_files(download)?
+        .into_iter()
+        .find(|f| f.index == file && f.selected)
+        .and_then(|f| f.anime)
+        .filter(|a| a.role == FileRole::Video)
+        .and_then(|a| a.episodes)
+        .filter(|r| r.is_single())
+    else {
+        return Ok(None);
+    };
+    let n = range.start().number();
+    if domain::library::Number::whole(n.floor()) != Some(n) || n.floor() == 0 {
+        return Ok(None);
+    }
+    let entry = store
+        .download_entries(download)?
+        .into_iter()
+        .find(|(index, _)| *index == file)
+        .map_or(target.remote_id, |(_, e)| e);
+    Ok(Some(StreamedEpisode {
+        tracker: target.tracker,
+        entry,
+        number: n.floor(),
+        work: d.work,
+    }))
+}
+
 /// A work's chapters on disk, in reading order.
 ///
 /// # Errors
