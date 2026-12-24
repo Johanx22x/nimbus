@@ -355,7 +355,9 @@ pub enum Covers {
 impl Covers {
     /// Whether it holds episode `episode` of entry `entry`: placed on
     /// that entry, as regular episodes or numbered extras, or raw numbers
-    /// that hold it.
+    /// that hold it. A release with no numbers at all (disc volumes, an
+    /// unnumbered name) may hold any episode, so it does: only numbers
+    /// that leave the episode out exclude it.
     #[must_use]
     pub fn holds(&self, entry: RemoteId, episode: EpisodeNumber) -> bool {
         match self {
@@ -365,7 +367,7 @@ impl Covers {
             Self::Placed(Coverage::Extra(e)) => {
                 e.entry == entry && e.episodes.is_some_and(|r| r.contains(episode))
             }
-            Self::Raw { episodes, .. } => episodes.is_some_and(|r| r.contains(episode)),
+            Self::Raw { episodes, .. } => episodes.is_none_or(|r| r.contains(episode)),
         }
     }
 }
@@ -465,10 +467,15 @@ impl AnimeResults {
                 self.feeds = Some(rows);
                 self.total = total;
             }
-            Update::Answer { index, result } => {
+            Update::Answer {
+                index,
+                result,
+                left_out,
+            } => {
                 let Some(row) = self.feeds.as_mut().and_then(|f| f.get_mut(index)) else {
                     return;
                 };
+                row.left_out = left_out;
                 row.state = match result {
                     Ok(found) => {
                         let n = found.len();

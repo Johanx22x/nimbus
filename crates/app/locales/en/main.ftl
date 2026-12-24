@@ -1079,6 +1079,21 @@ find-feed-found = { $count ->
     [one] 1 item
    *[other] { $count } items
 }
+find-feed-left-out = { $count } filtered
+find-feed-left-out-capped = { $count }+ filtered
+find-feed-left-query = { $count ->
+    [one] 1 without every query word
+   *[other] { $count } without every query word
+}
+find-feed-left-links = { $count ->
+    [one] 1 dropped by the link rules
+   *[other] { $count } dropped by the link rules
+}
+find-feed-left-unreadable = { $count ->
+    [one] 1 with no title or link
+   *[other] { $count } with no title or link
+}
+find-feed-left-capped = Item cap reached: the rest was not read
 find-key-locked = The keyring is locked, so this feed's key could not be read.
 find-show-weak = { $count ->
     [one] Show 1 weak match

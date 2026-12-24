@@ -79,7 +79,7 @@ use super::{
 use crate::{
     feeds::{
         find::{
-            FeedRow, FeedState, Picked,
+            FeedRow, FeedState, LeftOut, Picked,
             anime::{
                 self as find, AnimeFound, AnimeResults, AnimeWork, CoverageTag, Covers,
                 EpisodeGroup, Tag,
@@ -1820,8 +1820,21 @@ fn feed_chips(feeds: Option<&[FeedRow]>, cx: &App) -> Vec<AnyElement> {
                     let mut a = FluentArgs::new();
                     a.set("count", *n);
                     let none = *n == 0;
+                    let left = row.left_out;
+                    let mut label = format!("{name}: {}", cx.t_args("find-feed-found", &a));
+                    let badge = left.any().then(|| {
+                        let (short, why) = left_out_text(left, cx);
+                        label = format!("{label}, {short} ({why})");
+                        div()
+                            .id(("find-ep-feed-left", i))
+                            .debug_selector(move || format!("find-feed-left-out-{i}"))
+                            .flex_none()
+                            .text_color(c.text_muted)
+                            .tooltip(tooltip(why))
+                            .child(format!("· {short}"))
+                    });
                     chip.role(gpui::Role::Label)
-                        .aria_label(format!("{name}: {}", cx.t_args("find-feed-found", &a)))
+                        .aria_label(label)
                         .child(name_el(if none { c.text_muted } else { c.text }))
                         .child(
                             div()
@@ -1833,6 +1846,7 @@ fn feed_chips(feeds: Option<&[FeedRow]>, cx: &App) -> Vec<AnyElement> {
                                 .text_color(if none { c.text_muted } else { c.text_sub })
                                 .child(n.to_string()),
                         )
+                        .children(badge)
                         .into_any_element()
                 }
                 FeedState::Failed(why) => chip
@@ -1846,6 +1860,39 @@ fn feed_chips(feeds: Option<&[FeedRow]>, cx: &App) -> Vec<AnyElement> {
             }
         })
         .collect()
+}
+
+/// What a feed's answer left out, in words: the badge ("12 filtered",
+/// "12+ filtered" when the item cap was reached) and its tooltip, each
+/// reason with its count, the ones with none left out.
+#[must_use]
+pub fn left_out_text(left: LeftOut, cx: &App) -> (SharedString, SharedString) {
+    let count = |key: &str, n: usize| {
+        let mut a = FluentArgs::new();
+        a.set("count", n);
+        cx.t_args(key, &a).to_string()
+    };
+    let short = count(
+        if left.capped {
+            "find-feed-left-out-capped"
+        } else {
+            "find-feed-left-out"
+        },
+        left.total(),
+    );
+    let mut why: Vec<String> = [
+        ("find-feed-left-query", left.query),
+        ("find-feed-left-links", left.links),
+        ("find-feed-left-unreadable", left.unreadable),
+    ]
+    .into_iter()
+    .filter(|&(_, n)| n > 0)
+    .map(|(key, n)| count(key, n))
+    .collect();
+    if left.capped {
+        why.push(cx.t("find-feed-left-capped").to_string());
+    }
+    (short.into(), why.join(" · ").into())
 }
 
 /// A tag's chip text: "1080p", "HEVC", "10-bit", "BD", "Audio JP",

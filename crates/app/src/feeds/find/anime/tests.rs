@@ -545,6 +545,7 @@ fn a_search_runs_until_every_feed_answered() {
             id: FeedId::parse("feed").unwrap(),
             name: "Anime Feed".into(),
             state: FeedState::Searching,
+            left_out: crate::feeds::find::LeftOut::default(),
         }],
         total: 1,
     });
@@ -552,6 +553,7 @@ fn a_search_runs_until_every_feed_answered() {
     r.apply(Update::Answer {
         index: 0,
         result: Ok(vec![found("Example Anime - 03", SEASON_1)]),
+        left_out: crate::feeds::find::LeftOut::default(),
     });
     assert!(!r.running());
     assert_eq!(r.found.len(), 1);
@@ -560,6 +562,7 @@ fn a_search_runs_until_every_feed_answered() {
     r.apply(Update::Answer {
         index: 4,
         result: Ok(vec![found("Example Anime - 04", SEASON_1)]),
+        left_out: crate::feeds::find::LeftOut::default(),
     });
     assert_eq!(r.found.len(), 1);
 }
@@ -698,7 +701,10 @@ fn a_group_holds_an_episode_of_its_entry_only() {
         "raw numbers hold for any entry"
     );
     assert!(!raw(Some(range(26, 28))).holds(SEASON_1, e(29)));
-    assert!(!raw(None).holds(SEASON_1, e(1)));
+    assert!(
+        raw(None).holds(SEASON_1, e(1)),
+        "no numbers may hold any episode"
+    );
 }
 
 /// A single-season show of 26 episodes, finished, entry 1.
@@ -791,4 +797,28 @@ fn disc_volumes_are_a_weak_batch_with_no_numbers() {
         }
     );
     assert!(groups[0].batch);
+}
+
+#[test]
+fn a_narrowed_list_keeps_weak_releases_with_no_numbers() {
+    let results = single_season_results(&[
+        (
+            "[Example Subs] Example Show - Volume 4-6 (BD 720p)",
+            5,
+            None,
+        ),
+        ("[Example Subs] Example Show [Sub EN]", 5, None),
+        ("[Example Subs] Example Show S2 - 07 [1080p]", 5, None),
+        ("[Example Subs] Example Show - 03 [1080p]", 5, None),
+    ]);
+    let on = single_season();
+    assert_eq!(results.weak(), 3);
+    // Episode 3: the two with no numbers may hold it; season 2's
+    // episode 7 cannot.
+    assert_eq!(results.weak_for(&on, Some(ep(3))), 2);
+    let have = AnimeHoldings::default();
+    let groups = results.groups_for(true, &have, &on, Some(ep(3)));
+    let mut items: Vec<usize> = groups.iter().flat_map(|g| g.items.clone()).collect();
+    items.sort_unstable();
+    assert_eq!(items, [0, 1, 3]);
 }
