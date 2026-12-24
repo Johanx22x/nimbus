@@ -71,8 +71,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::fs::{self, File};
-use std::os::unix::fs::MetadataExt as _;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -101,8 +100,10 @@ struct Stamp {
 
 impl Stamp {
     /// The file at `path`, if it is a regular file, not a link.
+    #[cfg(unix)]
     fn of(path: &Path) -> Option<Self> {
-        let meta = fs::symlink_metadata(path).ok()?;
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(path).ok()?;
         meta.file_type().is_file().then(|| Self {
             len: meta.size(),
             dev: meta.dev(),
@@ -110,6 +111,14 @@ impl Stamp {
             mtime: (meta.mtime(), meta.mtime_nsec()),
             ctime: (meta.ctime(), meta.ctime_nsec()),
         })
+    }
+
+    /// No stamp on Windows yet (the volume and file index would do):
+    /// with none, no record matches, and every piece is checked again
+    /// at each start, as before records existed.
+    #[cfg(not(unix))]
+    fn of(_path: &Path) -> Option<Self> {
+        None
     }
 }
 
@@ -336,9 +345,11 @@ impl librqbit::VerifiedBitfields for Records {
     }
 }
 
-#[cfg(test)]
+// The tests rewrite files in place and compare stamps: Unix only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::FileExt as _;
 
     const PIECE: usize = 16 * 1024;

@@ -16,6 +16,10 @@
 //! The only `unsafe` code is in `ffi` (ADR 0035): our connection on
 //! GPUI's display.
 
+// A Wayland subsurface: Linux only. Elsewhere the crate is empty, and
+// Nimbus plays in mpv's own window.
+#![cfg(target_os = "linux")]
+
 mod ffi;
 pub mod machine;
 mod panic;

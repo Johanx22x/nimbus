@@ -27,8 +27,7 @@ const FILE_MODE: u32 = 0o600;
 
 /// Sets `path` to `mode`, if it exists.
 fn tighten(path: &Path, mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    match std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+    match platform::fs::set_mode(path, mode) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         r => r.map_err(|source| Error::Io {
             path: path.to_owned(),
@@ -42,7 +41,7 @@ fn tighten(path: &Path, mode: u32) -> Result<()> {
 /// The file is made before SQLite opens it, so it is never readable by
 /// others even for a moment.
 fn keep_private(path: &Path) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use platform::fs::{DirBuilderExt, OpenOptionsExt};
     let io = |path: &Path| {
         let path = path.to_owned();
         move |source| Error::Io { path, source }

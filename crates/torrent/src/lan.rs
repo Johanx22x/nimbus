@@ -15,7 +15,6 @@
 
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 /// IPv4 ranges, first and last address.
@@ -126,7 +125,9 @@ pub(crate) fn blocklist() -> String {
 
 /// A `file://` URL for `path`, every byte outside the unreserved set and
 /// `/` percent-encoded, as librqbit's URL parser reads it back.
+#[cfg(unix)]
 pub(crate) fn file_url(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt as _;
     let mut out = String::from("file://");
     for &b in path.as_os_str().as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~') {
@@ -136,6 +137,14 @@ pub(crate) fn file_url(path: &Path) -> String {
         }
     }
     out
+}
+
+/// Not yet on Windows: a drive path needs `file:///C:/...`, and whether
+/// librqbit reads that back is unchecked. Until then the engine cannot
+/// start there with its LAN blocklist, and it never starts without it.
+#[cfg(not(unix))]
+pub(crate) fn file_url(_path: &Path) -> String {
+    unimplemented!("file URLs for the LAN blocklist on Windows")
 }
 
 #[cfg(test)]

@@ -43,11 +43,11 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use domain::download::InfoHash;
+use platform::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use sha2::{Digest as _, Sha256};
 
 use crate::engine::{CACHE_IN_LIBRARY, EngineError, FREE_SPACE_MARGIN, RootKind, Roots};
@@ -210,7 +210,9 @@ impl Root {
                 "a download's folder is not a folder",
             ));
         }
-        if meta.uid() != rustix::process::getuid().as_raw() || meta.mode() & 0o077 != 0 {
+        if !platform::fs::owned_by_me(&meta)
+            || platform::fs::mode(&meta).is_some_and(|mode| mode & 0o077 != 0)
+        {
             return Err(EngineError::UnsafeRoot(
                 "a download's folder is not ours or open to others",
             ));
@@ -245,10 +247,22 @@ impl Root {
     }
 
     /// Bytes free for us on the root's file system.
+    #[cfg(unix)]
     pub fn free_bytes(&self) -> Result<u64, EngineError> {
         let stat = rustix::fs::statvfs(&self.path)
             .map_err(|e| EngineError::Io("read the free space", io::Error::from(e).kind()))?;
         Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+    }
+
+    /// Bytes free for us on the root's file system. Not yet on Windows
+    /// (`GetDiskFreeSpaceExW`), so every download there fails its space
+    /// check.
+    #[cfg(not(unix))]
+    pub fn free_bytes(&self) -> Result<u64, EngineError> {
+        Err(EngineError::Io(
+            "read the free space",
+            io::ErrorKind::Unsupported,
+        ))
     }
 
     /// Refuses to go on unless `needed` bytes plus
@@ -424,7 +438,6 @@ impl Root {
     /// The kind and the folder of the root a journalled move of `hash`
     /// goes to; `None` when there is no journal, or it does not read back.
     fn read_move(&self, hash: InfoHash) -> Option<(RootKind, PathBuf)> {
-        use std::os::unix::ffi::OsStringExt as _;
         let bytes = read_capped(&self.move_journal(hash), MAX_MOVE_BYTES)?;
         let text = std::str::from_utf8(&bytes).ok()?;
         let mut lines = text.lines();
@@ -440,7 +453,7 @@ impl Root {
             .chunks(2)
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
             .collect::<Option<Vec<u8>>>()?;
-        Some((to, PathBuf::from(std::ffi::OsString::from_vec(path))))
+        Some((to, path_from_bytes(path)?))
     }
 
     /// Drops the journal of a move of `hash` out of this root.
@@ -874,8 +887,7 @@ fn relocate_until(
         error,
         committed: true,
     };
-    File::open(to.path())
-        .and_then(|d| d.sync_all())
+    platform::fs::sync_dir(to.path())
         .map_err(|e| after(EngineError::Io("move the download's folder", e.kind())))?;
     if steps <= 3 {
         return Ok(());
@@ -896,6 +908,7 @@ fn relocate_until(
 /// empty folder a plain rename would replace (`RENAME_NOREPLACE`). On a
 /// file system without the flag, a plain rename: a folder there is then
 /// replaced only when empty.
+#[cfg(unix)]
 fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags};
     use rustix::io::Errno;
@@ -904,6 +917,14 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
         Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => fs::rename(from, to),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Not yet on Windows, where `std::fs::rename` replaces what is there:
+/// moving a download to another root fails until a rename that never
+/// replaces exists.
+#[cfg(not(unix))]
+fn rename_noreplace(_from: &Path, _to: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Settles a move [`relocate`] committed but did not finish, as the next
@@ -969,12 +990,13 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), EngineError> {
                 ));
             }
         }
-        File::open(&target).and_then(|d| d.sync_all()).map_err(io)?;
+        platform::fs::sync_dir(&target).map_err(io)?;
     }
     Ok(())
 }
 
 /// Copies one file, synced, and returns the SHA-256 of what was read.
+#[cfg(unix)]
 fn copy_file(from: &Path, to: &Path) -> io::Result<[u8; 32]> {
     let mut source = fs::OpenOptions::new()
         .read(true)
@@ -997,6 +1019,32 @@ fn copy_file(from: &Path, to: &Path) -> io::Result<[u8; 32]> {
     }
     target.sync_all()?;
     Ok(hasher.finalize().into())
+}
+
+/// Not yet on Windows: the source must be opened without following a
+/// link in its place, which std cannot say there.
+#[cfg(not(unix))]
+fn copy_file(_from: &Path, _to: &Path) -> io::Result<[u8; 32]> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// A path from the bytes [`std::ffi::OsStr::as_encoded_bytes`] gave.
+#[cfg(unix)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as on Windows, where it can fail"
+)]
+fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+/// A path from the bytes [`std::ffi::OsStr::as_encoded_bytes`] gave.
+/// On Windows only UTF-8 ones read back: rebuilding any other needs
+/// `unsafe`, and a journal that does not read back is ignored.
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    String::from_utf8(bytes).ok().map(PathBuf::from)
 }
 
 /// The SHA-256 of a file, read back from the disk.
@@ -1152,10 +1200,10 @@ fn check_private_dir(path: &Path) -> Result<(), EngineError> {
     if !meta.file_type().is_dir() {
         return Err(EngineError::UnsafeRoot("not a folder, or a symbolic link"));
     }
-    if meta.uid() != rustix::process::getuid().as_raw() {
+    if !platform::fs::owned_by_me(&meta) {
         return Err(EngineError::UnsafeRoot("owned by another user"));
     }
-    if meta.mode() & 0o077 != 0 {
+    if platform::fs::mode(&meta).is_some_and(|mode| mode & 0o077 != 0) {
         return Err(EngineError::UnsafeRoot("open to other users"));
     }
     Ok(())
@@ -1187,14 +1235,15 @@ fn write_atomic(dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), EngineErr
     file.sync_all().map_err(io)?;
     drop(file);
     fs::rename(&temp, target).map_err(io)?;
-    File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
+    platform::fs::sync_dir(dir).map_err(io)?;
     Ok(())
 }
 
-#[cfg(test)]
+// The tests check modes, owners and links: Unix only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     #[test]
     fn an_open_root_is_refused() {

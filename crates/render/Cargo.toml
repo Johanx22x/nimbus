@@ -20,7 +20,8 @@ publish.workspace = true
 # helper's end-to-end test. Never enabled by a normal dependency.
 readback = []
 
-[dependencies]
+# Linux only: elsewhere the crate is empty (src/lib.rs).
+[target.'cfg(target_os = "linux")'.dependencies]
 # Safe system calls: the render node, the eventfd the update callback
 # writes to, poll on fences, lseek on dmabufs. Already in the tree.
 rustix = { version = "1", default-features = false, features = ["event", "fs", "std"] }

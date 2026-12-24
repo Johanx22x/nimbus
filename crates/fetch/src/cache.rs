@@ -26,11 +26,11 @@ use std::{
     fmt::Write as _,
     fs::{self, DirBuilder, File, OpenOptions, TryLockError},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use platform::fs::{DirBuilderExt, OpenOptionsExt};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -118,8 +118,8 @@ impl Cache {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         // The folder may predate us with looser permissions.
         let meta = fs::metadata(dir)?;
-        if meta.permissions().mode() & 0o777 != 0o700 {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        if platform::fs::mode(&meta).is_some_and(|mode| mode & 0o777 != 0o700) {
+            platform::fs::set_mode(dir, 0o700)?;
         }
         let lock = OpenOptions::new()
             .read(true)

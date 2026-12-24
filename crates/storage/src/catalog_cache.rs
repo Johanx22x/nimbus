@@ -40,7 +40,6 @@
 
 use std::{
     fs::{self, OpenOptions},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Mutex, PoisonError,
@@ -50,6 +49,7 @@ use std::{
 
 use directories::ProjectDirs;
 use domain::product;
+use platform::fs::OpenOptionsExt;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
 use crate::{
@@ -157,7 +157,7 @@ impl CatalogCache {
             move |source| Error::Io { path, source }
         };
         fs::create_dir_all(dir).map_err(io(dir))?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io(dir))?;
+        platform::fs::set_mode(dir, 0o700).map_err(io(dir))?;
         let path = dir.join(FILE_NAME);
         let lock = WriterLock::acquire(&path)?;
         let cache = Self {
@@ -568,8 +568,10 @@ mod tests {
         assert_eq!(cache.size_of("k").unwrap(), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_folder_and_the_file_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("catalog");
         let cache = open(&folder);

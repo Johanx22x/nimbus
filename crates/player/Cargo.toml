@@ -21,10 +21,6 @@ async-channel = "2.5"
 # The run folder's random name, from the OS random source. Already in
 # the tree.
 getrandom = "0.3"
-# The player's sandbox (ADR 0031): Landlock rules mpv's process is
-# started under, from a thread of its own, so no `unsafe` code is needed
-# here. Its own dependency enumflags2 is already in the tree (zbus).
-landlock = "0.4.8"
 # This user's uid, for the ownership checks on the mpv binary and the
 # run folder. Already in the tree.
 # The helper's frame socket, a `SOCK_SEQPACKET` pair, and its session
@@ -33,6 +29,13 @@ rustix = { version = "1", default-features = false, features = ["event", "net", 
 serde_json = "1"
 thiserror = "2.0.21"
 tracing = "0.1"
+
+# The player's sandbox (ADR 0031): Landlock rules mpv's process is
+# started under, from a thread of its own, so no `unsafe` code is needed
+# here. Its own dependency enumflags2 is already in the tree (zbus).
+# Landlock is Linux's: elsewhere there is no sandbox yet.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
 
 [features]
 # For other crates' tests: a frame release whose reports can be read

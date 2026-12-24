@@ -22,7 +22,9 @@ use std::fmt;
 
 use zeroize::Zeroizing;
 
-use crate::{error::clean, token::AccessToken};
+#[cfg(target_os = "linux")]
+use crate::error::clean;
+use crate::token::AccessToken;
 
 /// Where the token lives right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -507,10 +509,12 @@ pub fn delete_with_former(backend: &dyn Backend, key: &ItemKey) -> Result<(), Un
 }
 
 /// The Secret Service (or the portal) through oo7.
+#[cfg(target_os = "linux")]
 struct Oo7 {
     keyring: oo7::Keyring,
 }
 
+#[cfg(target_os = "linux")]
 impl Oo7 {
     fn connect() -> Result<Box<dyn Backend>, Unavailable> {
         futures_lite::future::block_on(async {
@@ -520,6 +524,7 @@ impl Oo7 {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Backend for Oo7 {
     fn save(&self, key: &ItemKey, secret: &str) -> Result<(), Unavailable> {
         futures_lite::future::block_on(async {
@@ -634,6 +639,7 @@ impl Backend for Oo7 {
 /// Maps oo7's errors to what the UI can act on. D-Bus errors carry no
 /// secret bytes, so their text is safe to show (docs/spikes/s4.md,
 /// finding 12).
+#[cfg(target_os = "linux")]
 fn classify(e: oo7::Error) -> Unavailable {
     match e {
         oo7::Error::DBus(
@@ -651,6 +657,23 @@ fn classify(e: oo7::Error) -> Unavailable {
                 Unavailable::Failed(clean(&text))
             }
         }
+    }
+}
+
+/// No secret store outside Linux yet (the Credential Manager on Windows
+/// comes later): the token stays in memory for the session, and the
+/// status says so, as when no Secret Service answers.
+#[cfg(not(target_os = "linux"))]
+struct Oo7;
+
+#[cfg(not(target_os = "linux"))]
+impl Oo7 {
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the same signature as the Secret Service's"
+    )]
+    fn connect() -> Result<Box<dyn Backend>, Unavailable> {
+        Err(Unavailable::NoService)
     }
 }
 

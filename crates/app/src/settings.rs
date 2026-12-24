@@ -12,12 +12,12 @@
 use std::{
     fs,
     io::{self, Write as _},
-    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use domain::product;
+use platform::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use serde::{Deserialize, Serialize};
 
 pub mod player;
@@ -1147,7 +1147,7 @@ impl SettingsStore {
         file.sync_all()?;
         fs::rename(&tmp, &self.path)?;
         // The rename itself lasts only once the folder is on disk.
-        fs::File::open(dir)?.sync_all()
+        platform::fs::sync_dir(dir)
     }
 }
 

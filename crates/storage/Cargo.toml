@@ -14,6 +14,8 @@ publish.workspace = true
 [dependencies]
 directories = "6.0.0"
 domain = { path = "../domain" }
+# Modes on Unix; nothing on Windows, where the folder's ACL holds.
+platform = { path = "../platform" }
 rusqlite = { version = "0.43.0", features = ["backup", "bundled"] }
 rusqlite_migration = "2.9.0"
 

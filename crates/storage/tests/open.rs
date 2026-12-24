@@ -233,6 +233,7 @@ fn the_default_path_is_in_the_app_data_directory() {
     assert!(path.is_absolute());
 }
 
+#[cfg(unix)]
 fn mode(path: &std::path::Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -243,6 +244,7 @@ fn mode(path: &std::path::Path) -> u32 {
 /// code), so it covers both a fresh folder under whatever umask runs it
 /// and files an older run left at 0644 in a 0755 folder, as umask 022
 /// makes them.
+#[cfg(unix)]
 #[test]
 fn the_database_and_its_folder_are_private() {
     use std::os::unix::fs::PermissionsExt;

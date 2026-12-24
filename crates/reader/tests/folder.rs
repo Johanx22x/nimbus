@@ -33,6 +33,7 @@ fn folder_pages_come_in_natural_order() {
     assert_eq!(source.read_page(0).unwrap(), png(1, 1));
 }
 
+#[cfg(unix)]
 #[test]
 fn symlinks_in_a_folder_are_skipped_and_counted() {
     let dir = tempfile::tempdir().unwrap();
@@ -49,6 +50,7 @@ fn symlinks_in_a_folder_are_skipped_and_counted() {
     assert_eq!(source.skipped(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_page_swapped_for_a_link_after_listing_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -62,6 +64,7 @@ fn a_page_swapped_for_a_link_after_listing_is_refused() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn non_utf8_names_are_skipped_and_counted() {
     use std::ffi::OsStr;

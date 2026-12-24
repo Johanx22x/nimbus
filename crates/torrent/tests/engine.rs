@@ -6,6 +6,9 @@
 //! off, nothing listens, and the only peers named are closed ports on
 //! 127.0.0.1.
 
+// The engine's roots, streams and files are Unix only for now.
+#![cfg(unix)]
+
 mod common;
 
 use std::fs;

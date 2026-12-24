@@ -24,6 +24,9 @@ parser = { path = "../parser" }
 # The mpv player behind the `Player` trait (M3).
 player = { path = "../player" }
 pixels = { path = "../pixels" }
+# Modes, owners and folder syncs on Unix; nothing on Windows (the
+# folder's ACL holds, and folders are not synced there).
+platform = { path = "../platform" }
 reader = { path = "../reader" }
 sources = { path = "../sources" }
 storage = { path = "../storage" }
@@ -70,10 +73,6 @@ zeroize = "1"
 
 [dev-dependencies]
 video = { path = "../video", features = ["test-support"] }
-# A click through the harness compositor's virtual pointer, in the
-# mini player's end-to-end test; both already in the tree through GPUI.
-wayland-client = "0.31.15"
-wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 # The helper's audio-delay, read in the in-window test.
 player = { path = "../player", features = ["test-support"] }
 gpui = { version = "=0.3.0", features = ["test-support"] }
@@ -94,6 +93,13 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 # Real piece hashes for the torrents the stream tests serve; already in
 # the tree through the torrent crate.
 sha1 = "0.11"
+
+# A click through the harness compositor's virtual pointer, in the
+# mini player's end-to-end test; both already in the tree through GPUI.
+# The harness is a Wayland compositor: Linux only.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wayland-client = "0.31.15"
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 
 [lints]
 workspace = true

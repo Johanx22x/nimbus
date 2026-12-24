@@ -804,9 +804,9 @@ fn parse(text: &str) -> Parsed {
 /// Sets an existing file to [`FILE_MODE`]; a failure is only logged, as
 /// the next save writes a private file anyway.
 fn tighten(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let open = fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o777 != FILE_MODE);
-    if open && let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(FILE_MODE)) {
+    let open = fs::metadata(path)
+        .is_ok_and(|m| platform::fs::mode(&m).is_some_and(|mode| mode & 0o777 != FILE_MODE));
+    if open && let Err(e) = platform::fs::set_mode(path, FILE_MODE) {
         tracing::warn!("cannot make {} private: {e}", path.display());
     }
 }
@@ -855,7 +855,7 @@ fn replace_file(
     bytes: &[u8],
     expected: Option<&Stamp>,
 ) -> Result<Stamp, SaveError> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use platform::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -868,12 +868,15 @@ fn replace_file(
     }
     // O_EXCL: fails on anything already there, a link included, so the
     // write can never land in a file someone else chose.
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
-        .mode(FILE_MODE)
-        .open(tmp)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // On Windows, `create_new` alone fails on a link already there.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        rustix::fs::OFlags::NOFOLLOW.bits().cast_signed(),
+    );
+    let mut file = options.mode(FILE_MODE).open(tmp)?;
     let written = (|| -> Result<Stamp, SaveError> {
         file.write_all(bytes)?;
         file.sync_all()?;
@@ -884,7 +887,7 @@ fn replace_file(
         }
         fs::rename(tmp, path)?;
         // The rename itself must survive a crash too.
-        fs::File::open(dir)?.sync_all()?;
+        platform::fs::sync_dir(dir)?;
         let meta = fs::metadata(path)?;
         Ok(Stamp {
             len: meta.len(),

@@ -14,6 +14,8 @@ publish.workspace = true
 [dependencies]
 # The product name for the User-Agent (ADR 0003).
 domain = { path = "../domain" }
+# Modes on Unix; nothing on Windows, where the folder's ACL holds.
+platform = { path = "../platform" }
 # The same HTTPS stack as `tracker`: blocking ureq over rustls, the
 # platform verifier for certificates and the aws-lc-rs provider. No gzip,
 # no cookies, no bundled roots (docs/spikes/s4.md, finding 9).
