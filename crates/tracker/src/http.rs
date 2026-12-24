@@ -315,7 +315,11 @@ pub(crate) mod tests {
             req.header("authorization").as_deref(),
             Some("Bearer FICTIONAL-token-for-tests-only")
         );
-        assert!(req.header("user-agent").unwrap().starts_with("teno/"));
+        assert!(
+            req.header("user-agent")
+                .unwrap()
+                .starts_with(&format!("{}/", domain::product::BINARY))
+        );
         assert_eq!(
             serde_json::from_str::<Value>(&req.body).unwrap(),
             json!({"query": "q"})

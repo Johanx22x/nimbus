@@ -19,7 +19,7 @@
 //!   pieces of a complete torrent are recorded with what their files
 //!   looked like, and the next start hands them to librqbit when the
 //!   files are unchanged, through our patch of it (`src/verified.rs`,
-//!   `vendor/librqbit/TENO-PATCH.md`);
+//!   `vendor/librqbit/LOCAL-PATCH.md`);
 //! - local service discovery off; `UPnP` only with a listener and the
 //!   setting on; no listener unless [`Listen::On`];
 //! - private torrents (BEP 27) as librqbit reads them: no DHT, local

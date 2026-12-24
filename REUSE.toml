@@ -83,7 +83,7 @@ SPDX-FileCopyrightText = [
 SPDX-License-Identifier = "ISC AND MIT"
 
 # librqbit-tracker-comms 9.1.0, vendored from crates.io and patched by
-# us (vendor/librqbit-tracker-comms/TENO-PATCH.md, docs/third-party.md).
+# us (vendor/librqbit-tracker-comms/LOCAL-PATCH.md, docs/third-party.md).
 # The crate ships no licence file and no headers; its manifest says
 # Apache-2.0, and our changes to it are under the same licence.
 [[annotations]]
@@ -96,7 +96,7 @@ SPDX-FileCopyrightText = [
 SPDX-License-Identifier = "Apache-2.0"
 
 # librqbit 9.1.0, vendored from crates.io and patched by us
-# (vendor/librqbit/TENO-PATCH.md, docs/third-party.md), like its tracker
+# (vendor/librqbit/LOCAL-PATCH.md, docs/third-party.md), like its tracker
 # crate above: no licence file and no headers; its manifest says
 # Apache-2.0, and our changes to it are under the same licence.
 [[annotations]]
@@ -109,7 +109,7 @@ SPDX-FileCopyrightText = [
 SPDX-License-Identifier = "Apache-2.0"
 
 # hayro-syntax 0.10.0, vendored from crates.io and patched by us
-# (vendor/hayro-syntax/TENO-PATCH.md, docs/third-party.md). Upstream
+# (vendor/hayro-syntax/LOCAL-PATCH.md, docs/third-party.md). Upstream
 # ships LICENSE-MIT and LICENSE-APACHE, kept in the folder, and a header
 # in one file only (src/transform.rs, from kurbo); our changes are under
 # the same licences.

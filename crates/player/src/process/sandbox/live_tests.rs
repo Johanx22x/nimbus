@@ -374,13 +374,13 @@ impl World {
                 false,
             ),
         ];
-        denied.extend(self.teno_threads());
+        denied.extend(self.app_threads());
         denied
     }
 
     /// Teno through each of its threads (`/proc/<pid>/task/<tid>/`): a
     /// thread of Teno's in mpv's domain would let these through.
-    pub(super) fn teno_threads(&self) -> [(&'static str, &'static str, String, bool); 4] {
+    pub(super) fn app_threads(&self) -> [(&'static str, &'static str, String, bool); 4] {
         let pid = std::process::id();
         let memfd = self.memfd.as_raw_fd();
         let pipe = self.pipe.0.as_raw_fd();

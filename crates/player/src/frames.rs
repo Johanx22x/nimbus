@@ -26,11 +26,11 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::time::Instant;
 
-use frame::channel::{Channel, ChannelError, TenoEnd};
+use frame::channel::{AppEnd, Channel, ChannelError};
 use frame::session::SessionError;
 use frame::wire::VERSION;
 use frame::{
-    ErrorCode, Fate, Feedback, FormatList, FrameReady, ReceivedFd, Session, Size, ToHelper, ToTeno,
+    ErrorCode, Fate, Feedback, FormatList, FrameReady, ReceivedFd, Session, Size, ToApp, ToHelper,
     ValidatedFrame,
 };
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
@@ -216,18 +216,18 @@ impl Driver {
     )]
     pub(crate) fn receive<F>(
         &mut self,
-        message: ToTeno,
+        message: ToApp,
         fds: Vec<ReceivedFd<F>>,
         now: Instant,
     ) -> Vec<Step<F>> {
         if self.ended {
             return Vec::new();
         }
-        if let ToTeno::Error { code, .. } = message {
+        if let ToApp::Error { code, .. } = message {
             return self.end(SessionEnd::Helper(code));
         }
         let Some(session) = self.session.as_mut() else {
-            let ToTeno::Hello {
+            let ToApp::Hello {
                 version,
                 pool_slots,
             } = message
@@ -250,8 +250,8 @@ impl Driver {
             return steps;
         };
         match message {
-            ToTeno::Hello { .. } => self.end(SessionEnd::Protocol),
-            ToTeno::PoolReset { serial } => match session.pool_reset(serial) {
+            ToApp::Hello { .. } => self.end(SessionEnd::Protocol),
+            ToApp::PoolReset { serial } => match session.pool_reset(serial) {
                 Ok(next) => {
                     let mut steps = vec![Step::Reset];
                     steps.extend(next.map(Step::Send));
@@ -259,8 +259,8 @@ impl Driver {
                 }
                 Err(e) => self.end(SessionEnd::Session(e)),
             },
-            ToTeno::FrameReady(frame) => self.frame(&frame, fds, now),
-            ToTeno::Error { .. } => unreachable!("handled above"),
+            ToApp::FrameReady(frame) => self.frame(&frame, fds, now),
+            ToApp::Error { .. } => unreachable!("handled above"),
         }
     }
 
@@ -535,15 +535,15 @@ impl Drop for FrameRelease {
 /// Teno's end of a helper's frame socket once the helper has answered
 /// the hello.
 pub struct Greeted {
-    end: TenoEnd,
-    hello: ToTeno,
+    end: AppEnd,
+    hello: ToApp,
     stop: Stopper,
 }
 
 impl Greeted {
     /// The helper's hello.
     #[must_use]
-    pub fn hello(&self) -> &ToTeno {
+    pub fn hello(&self) -> &ToApp {
         &self.hello
     }
 
@@ -571,14 +571,14 @@ impl std::fmt::Debug for Greeted {
 /// [`SessionEnd`]: no answer in time ([`SessionEnd::NoAnswer`]), an
 /// error from the helper, or anything but a hello.
 pub fn greet(socket: OwnedFd, timeout: std::time::Duration) -> Result<Greeted, SessionEnd> {
-    let end = TenoEnd::new(Channel::from_fd(socket)).map_err(|_| SessionEnd::Channel)?;
+    let end = AppEnd::new(Channel::from_fd(socket)).map_err(|_| SessionEnd::Channel)?;
     let stop = Stopper::new()?;
     end.send(&Driver::start()).map_err(|e| channel_end(&e))?;
     let deadline = Instant::now() + timeout;
     loop {
         match end.recv().map_err(|e| channel_end(&e))? {
-            Some((hello @ ToTeno::Hello { .. }, _)) => return Ok(Greeted { end, hello, stop }),
-            Some((ToTeno::Error { code, .. }, _)) => return Err(SessionEnd::Helper(code)),
+            Some((hello @ ToApp::Hello { .. }, _)) => return Ok(Greeted { end, hello, stop }),
+            Some((ToApp::Error { code, .. }, _)) => return Err(SessionEnd::Helper(code)),
             Some(_) => return Err(SessionEnd::Protocol),
             None => {}
         }

@@ -35,7 +35,7 @@ impl Rig {
     }
 
     fn cache_dir(&self) -> PathBuf {
-        self.dir.path().join("teno").join("images")
+        self.dir.path().join(domain::product::BINARY).join("images")
     }
 
     fn fetcher(&self) -> Fetcher {

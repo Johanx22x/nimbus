@@ -287,6 +287,7 @@ mod tests {
     fn a_cached_trailer_is_checked_again_when_read() {
         let good = r#"{"url":"https://video.example.test/watch?v=a-1_B","thumbnail":null}"#;
         assert!(serde_json::from_str::<Trailer>(good).is_ok());
+        let app_uri = format!("{}://auth#access_token=x", domain::product::URI_SCHEME);
         for bad in [
             "file:///etc/passwd",
             "http://video.example.test/x",
@@ -296,7 +297,7 @@ mod tests {
             "https://VIDEO.example.test/x",
             "https://.example.test/x",
             "https:///x",
-            "teno://auth#access_token=x",
+            &app_uri,
             "javascript:alert(1)",
             "https://a..b.example.test/x",
             "https://video.example.test./x",

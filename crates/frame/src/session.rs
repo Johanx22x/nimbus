@@ -13,7 +13,7 @@
 //! - have more imports in flight than its pool has slots;
 //! - acknowledge a size Teno did not ask for, or an older one: Teno
 //!   sends one [`ToHelper::SetSize`] at a time and keeps only the
-//!   latest size wanted until the helper's [`ToTeno::PoolReset`]
+//!   latest size wanted until the helper's [`ToApp::PoolReset`]
 //!   answers it, so the only serial accepted is the last one sent;
 //! - swap the buffer behind a slot: the first frame of a slot after a
 //!   pool reset pins the slot to its dmabuf's identity, and another
@@ -30,7 +30,7 @@
 //!
 //! Pure: the caller passes the time in.
 //!
-//! [`ToTeno::PoolReset`]: crate::ToTeno::PoolReset
+//! [`ToApp::PoolReset`]: crate::ToApp::PoolReset
 
 use std::time::{Duration, Instant};
 

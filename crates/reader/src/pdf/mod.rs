@@ -158,7 +158,7 @@ impl PdfSource {
         guard::check_streams(&data, &pdf_limits)?;
         // The library builds the whole page list while it opens the file;
         // our patched copy stops the walk at the page limit and at its own
-        // node and kid limits (vendor/hayro-syntax/TENO-PATCH.md).
+        // node and kid limits (vendor/hayro-syntax/LOCAL-PATCH.md).
         let page_limits = PageLimits {
             max_pages: pdf_limits.max_pages,
             ..PageLimits::default()

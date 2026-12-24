@@ -19,7 +19,7 @@ engine send requests into the user's LAN or hang an announce forever.
 
 ## Changes
 
-1. **New file `src/teno_hooks.rs`**: the `TrackerHooks` trait
+1. **New file `src/app_hooks.rs`**: the `TrackerHooks` trait
    (`announce(peer_id, url)`, `udp_target_allowed(peer_id, addr)`), a
    process-wide `OnceLock` holding the installed hooks,
    `install_tracker_hooks`, and the crate-private `hooks()`, which fails

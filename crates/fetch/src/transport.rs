@@ -254,8 +254,11 @@ mod tests {
             .find_map(|l| l.strip_prefix("user-agent: "))
             .unwrap()
             .trim();
-        assert_eq!(ua, format!("teno/{}", env!("CARGO_PKG_VERSION")));
-        assert_eq!(user_agent(), format!("Teno/{}", env!("CARGO_PKG_VERSION")));
+        // The test server's head is lower-cased.
+        let name = domain::product::NAME;
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(ua, format!("{}/{version}", name.to_lowercase()));
+        assert_eq!(user_agent(), format!("{name}/{version}"));
         assert!(!head.contains("accept-encoding"), "{head}");
     }
 

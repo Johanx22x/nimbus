@@ -511,7 +511,7 @@ fn apply(
 mod tests {
     use super::*;
     use crate::pacing::{MIN_SAMPLES, WINDOW};
-    use frame::channel::{TenoEnd, pair};
+    use frame::channel::{AppEnd, pair};
     use frame::{Fate, ToHelper};
     use render::{Mpv, MpvOption, OptionSet};
     use std::time::{Duration, Instant};
@@ -585,20 +585,20 @@ mod tests {
         );
     }
 
-    fn incoming(teno: &TenoEnd, messages: &[ToHelper]) {
+    fn incoming(app: &AppEnd, messages: &[ToHelper]) {
         for m in messages {
-            teno.send(m).unwrap();
+            app.send(m).unwrap();
         }
     }
 
     #[test]
     fn every_waiting_message_is_read_in_one_go() {
         let (a, b) = pair().unwrap();
-        let teno = TenoEnd::new(a).unwrap();
+        let app = AppEnd::new(a).unwrap();
         let helper = HelperEnd::new(b);
         let mut session = Session::new((frame::wire::VERSION, frame::wire::VERSION), 4);
         incoming(
-            &teno,
+            &app,
             &[ToHelper::Hello {
                 min_version: frame::wire::VERSION,
                 max_version: frame::wire::VERSION,
@@ -619,7 +619,7 @@ mod tests {
             },
         };
         incoming(
-            &teno,
+            &app,
             &[
                 size,
                 ToHelper::Formats(frame::FormatList::new(1, vec![]).unwrap()),
@@ -628,13 +628,13 @@ mod tests {
         let actions = receive(&helper, &mut session).unwrap();
         assert!(matches!(actions.as_slice(), [Action::BuildPool { .. }]));
         let _ = session.pool_built(Ok(()));
-        incoming(&teno, &[report(1), report(2), report(3)]);
+        incoming(&app, &[report(1), report(2), report(3)]);
         let actions = receive(&helper, &mut session).unwrap();
         assert_eq!(actions.len(), 3, "{actions:?}");
         // Then the socket is empty: the next read would block.
         assert!(!readable_now(&helper));
         // Shutdown stops the reading there.
-        incoming(&teno, &[ToHelper::Shutdown, report(4)]);
+        incoming(&app, &[ToHelper::Shutdown, report(4)]);
         assert_eq!(receive(&helper, &mut session).unwrap(), [Action::Exit]);
     }
 }

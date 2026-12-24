@@ -2,7 +2,7 @@
 
 // Modified for Teno: the page-tree walk and the brute-force page search
 // are bounded by `PageLimits` and fail instead of building an unbounded
-// page list. See TENO-PATCH.md.
+// page list. See LOCAL-PATCH.md.
 
 use crate::LoadPdfError;
 use crate::content::{TypedIter, UntypedIter};

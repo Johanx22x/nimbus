@@ -153,7 +153,7 @@ impl HelperWorld {
             v.push((name.to_owned(), kind, arg, false));
         }
         v.extend(
-            b.teno_threads()
+            b.app_threads()
                 .into_iter()
                 .map(|(name, kind, arg, ok)| (name.to_owned(), kind, arg, ok)),
         );

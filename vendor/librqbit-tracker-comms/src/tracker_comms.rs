@@ -1,5 +1,5 @@
 // Modified by the Teno contributors: HTTP announces and UDP tracker
-// addresses go through the host's hooks (TENO-PATCH.md).
+// addresses go through the host's hooks (LOCAL-PATCH.md).
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::net::SocketAddrV4;
@@ -112,7 +112,7 @@ async fn udp_tracker_to_socket_addrs(
     peer_id: Id20,
 ) -> anyhow::Result<UdpTrackerResolveResult> {
     // Teno patch: only addresses the hooks allow.
-    let hooks = crate::teno_hooks::hooks()?;
+    let hooks = crate::app_hooks::hooks()?;
     let allowed = |addr: SocketAddr| hooks.udp_target_allowed(peer_id, addr);
     let res = match host {
         url::Host::Domain(name) => {
@@ -305,7 +305,7 @@ impl TrackerComms {
         url.set_query(Some(&queries));
 
         // Teno patch: the hooks make the request, under the host's rules.
-        let bytes = crate::teno_hooks::hooks()?
+        let bytes = crate::app_hooks::hooks()?
             .announce(self.peer_id, url)
             .await?;
         if let Ok((error, _)) =

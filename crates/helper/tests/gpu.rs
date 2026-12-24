@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use domain::media::Container;
 use frame::validate::AB24;
-use frame::{Feedback, FormatPair, Size, ToTeno, Tranche, ValidatedFrame};
+use frame::{Feedback, FormatPair, Size, ToApp, Tranche, ValidatedFrame};
 use player::process::{Access, Gpu, HelperGrants, HelperLaunch, HelperMpv, HelperOptions, Sandbox};
 use player::{
     FrameRelease, FrameSink, HelperPlayer, Location, Media, Player, PlayerEvent, VideoOutput,
@@ -361,7 +361,7 @@ fn gpu_the_helper_exits_when_its_frame_socket_closes() {
     // It answered the hello: its GPU and its core are up.
     assert_eq!(
         greeted.hello(),
-        &ToTeno::Hello {
+        &ToApp::Hello {
             version: frame::wire::VERSION,
             pool_slots: 4
         }

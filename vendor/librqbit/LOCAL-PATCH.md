@@ -27,7 +27,7 @@ trait is private.
 
 ## Changes
 
-1. **New file `src/teno_bitfields.rs`**: the public `VerifiedBitfields`
+1. **New file `src/verified_bitfields.rs`**: the public `VerifiedBitfields`
    trait (`take(info_hash) -> Option<Vec<u8>>`, the bitfield as bytes,
    most significant bit first) and a crate-private `BitVFactory` over it.
    Its `load` asks the trait for the torrent's info hash; `clear` does

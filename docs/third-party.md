@@ -106,20 +106,20 @@ headers; its manifest says Apache-2.0. `REUSE.toml` annotates the folder
 (`The rqbit authors` and ours for the changes, under the same licence),
 and the text is in `LICENSES/Apache-2.0.txt`. Every change, what was left
 out of the copy, and how to redo it on an upgrade are in
-`vendor/librqbit-tracker-comms/TENO-PATCH.md`; each changed file says at
+`vendor/librqbit-tracker-comms/LOCAL-PATCH.md`; each changed file says at
 its top that it was modified.
 
 librqbit itself is the same: the crates.io package with no licence file
 or headers, annotated in `REUSE.toml` the same way. Its change, what was
 left out of the copy (the web UI and upstream's binary test torrents)
-and the upgrade procedure are in `vendor/librqbit/TENO-PATCH.md`.
+and the upgrade procedure are in `vendor/librqbit/LOCAL-PATCH.md`.
 
 hayro-syntax ships `LICENSE-APACHE` and `LICENSE-MIT`, kept in its
 folder, and a header in one file only; `REUSE.toml` annotates the folder
 (`The Hayro Authors`, the kurbo authors for `src/transform.rs`, and ours
 for the changes, under the same licences), and the texts are also in
 `LICENSES/`. Its changes, the upgrade procedure and what was left out
-are in `vendor/hayro-syntax/TENO-PATCH.md`.
+are in `vendor/hayro-syntax/LOCAL-PATCH.md`.
 
 ## Icons
 

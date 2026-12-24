@@ -50,7 +50,7 @@ use rustix::net::{
 };
 
 use crate::validate::{FdFacts, FileId, ReceivedFd, exporter_for_driver};
-use crate::wire::{MAX_MESSAGE_LEN, MAX_PLANES, ParseError, ToHelper, ToTeno};
+use crate::wire::{MAX_MESSAGE_LEN, MAX_PLANES, ParseError, ToApp, ToHelper};
 
 /// Why a send or a receive failed. Every variant means the session is
 /// over.
@@ -127,7 +127,7 @@ pub struct Received {
 }
 
 /// One end of the socketpair, with no notion of direction: raw bytes
-/// and fds. [`TenoEnd`] and [`HelperEnd`] add the messages.
+/// and fds. [`AppEnd`] and [`HelperEnd`] add the messages.
 #[derive(Debug)]
 pub struct Channel {
     fd: OwnedFd,
@@ -344,22 +344,22 @@ fn main_exporter_in(sysfs: &Path, main_device: u64) -> Option<String> {
 }
 
 /// A message from the helper and the fds that came with it.
-pub type Incoming = (ToTeno, Vec<ReceivedFd<OwnedFd>>);
+pub type Incoming = (ToApp, Vec<ReceivedFd<OwnedFd>>);
 
-/// Teno's end: sends [`ToHelper`], receives [`ToTeno`]. Non-blocking, so
+/// Teno's end: sends [`ToHelper`], receives [`ToApp`]. Non-blocking, so
 /// that a helper that stops reading or writing can never stall Teno.
 #[derive(Debug)]
-pub struct TenoEnd(Channel);
+pub struct AppEnd(Channel);
 
-impl TenoEnd {
+impl AppEnd {
     /// Teno's end of a [`pair`], made non-blocking.
     ///
     /// # Errors
     ///
     /// The `ioctl(FIONBIO)` error.
-    pub fn new(channel: Channel) -> Result<TenoEnd, ChannelError> {
+    pub fn new(channel: Channel) -> Result<AppEnd, ChannelError> {
         ioctl_fionbio(&channel.fd, true)?;
-        Ok(TenoEnd(channel))
+        Ok(AppEnd(channel))
     }
 
     /// Sends one message (none of them carries fds).
@@ -387,7 +387,7 @@ impl TenoEnd {
             Err(ChannelError::Io(Errno::AGAIN)) => return Ok(None),
             other => other?,
         };
-        let msg = ToTeno::parse(&bytes)?;
+        let msg = ToApp::parse(&bytes)?;
         let expected = msg.fd_count();
         if fds.len() != expected {
             return Err(ChannelError::UnexpectedFds {
@@ -406,13 +406,13 @@ impl TenoEnd {
     }
 }
 
-impl AsFd for TenoEnd {
+impl AsFd for AppEnd {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }
 }
 
-/// The helper's end: sends [`ToTeno`], receives [`ToHelper`].
+/// The helper's end: sends [`ToApp`], receives [`ToHelper`].
 #[derive(Debug)]
 pub struct HelperEnd(Channel);
 
@@ -430,7 +430,7 @@ impl HelperEnd {
     ///
     /// [`ChannelError::UnexpectedFds`] for the wrong number of fds, else
     /// see [`Channel::send_raw`].
-    pub fn send(&self, msg: &ToTeno, fds: &[BorrowedFd<'_>]) -> Result<(), ChannelError> {
+    pub fn send(&self, msg: &ToApp, fds: &[BorrowedFd<'_>]) -> Result<(), ChannelError> {
         let expected = msg.fd_count();
         if fds.len() != expected {
             return Err(ChannelError::UnexpectedFds {

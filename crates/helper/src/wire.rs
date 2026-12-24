@@ -5,7 +5,7 @@
 //! one module that changes when the protocol does (`session.rs` does not
 //! know the wire).
 
-use frame::{ErrorCode, Fate, FrameReady, Plane, Size, ToHelper, ToTeno};
+use frame::{ErrorCode, Fate, FrameReady, Plane, Size, ToApp, ToHelper};
 use render::BufferLayout;
 
 use crate::session::{Failure, Incoming, Outgoing};
@@ -57,17 +57,17 @@ pub fn incoming(message: ToHelper) -> Incoming {
 
 /// A session message as it goes on the wire.
 #[must_use]
-pub fn outgoing(message: &Outgoing) -> ToTeno {
+pub fn outgoing(message: &Outgoing) -> ToApp {
     match *message {
         Outgoing::Hello {
             version,
             pool_slots,
-        } => ToTeno::Hello {
+        } => ToApp::Hello {
             version,
             pool_slots,
         },
-        Outgoing::PoolReset { serial } => ToTeno::PoolReset { serial },
-        Outgoing::Error { failure, detail } => ToTeno::Error {
+        Outgoing::PoolReset { serial } => ToApp::PoolReset { serial },
+        Outgoing::Error { failure, detail } => ToApp::Error {
             code: match failure {
                 Failure::Allocation => ErrorCode::Allocation,
                 Failure::Render => ErrorCode::Render,
@@ -91,7 +91,7 @@ pub fn frame_ready(
     sequence: u64,
     pts_ns: u64,
     layout: &BufferLayout,
-) -> Result<ToTeno, &'static str> {
+) -> Result<ToApp, &'static str> {
     let n_planes = layout.planes.len();
     if !(1..=frame::wire::MAX_PLANES).contains(&n_planes) {
         return Err("a buffer of one to four planes");
@@ -106,7 +106,7 @@ pub fn frame_ready(
             stride: plane.stride,
         };
     }
-    Ok(ToTeno::FrameReady(FrameReady {
+    Ok(ToApp::FrameReady(FrameReady {
         slot: u32::from(slot),
         size: Size {
             width: layout.width,
@@ -251,14 +251,14 @@ mod tests {
         ];
         for (message, code) in cases.iter().zip(codes) {
             let wire = outgoing(message);
-            assert_eq!(ToTeno::parse(&wire.encode()).unwrap(), wire);
+            assert_eq!(ToApp::parse(&wire.encode()).unwrap(), wire);
             match (wire, message) {
-                (ToTeno::Error { code: got, detail }, Outgoing::Error { detail: d, .. }) => {
+                (ToApp::Error { code: got, detail }, Outgoing::Error { detail: d, .. }) => {
                     assert_eq!(Some(got), code);
                     assert_eq!(detail, *d);
                 }
                 (
-                    ToTeno::Hello {
+                    ToApp::Hello {
                         version,
                         pool_slots,
                     },
@@ -267,7 +267,7 @@ mod tests {
                         pool_slots: p,
                     },
                 ) => assert_eq!((version, pool_slots), (*v, *p)),
-                (ToTeno::PoolReset { serial }, Outgoing::PoolReset { serial: s }) => {
+                (ToApp::PoolReset { serial }, Outgoing::PoolReset { serial: s }) => {
                     assert_eq!(serial, *s);
                 }
                 other => panic!("{other:?}"),
@@ -287,7 +287,7 @@ mod tests {
                 stride: 7680,
             }],
         };
-        let ToTeno::FrameReady(f) = frame_ready(2, 11, 0x0102_0304, &layout).unwrap() else {
+        let ToApp::FrameReady(f) = frame_ready(2, 11, 0x0102_0304, &layout).unwrap() else {
             panic!("not a frame");
         };
         assert_eq!(f.slot, 2);
@@ -299,8 +299,8 @@ mod tests {
         assert_eq!((f.pts_ns, f.duration_ns), (0x0102_0304, 0));
         assert_eq!((f.planes[0].offset, f.planes[0].stride), (16, 7680));
         assert_eq!((f.planes[1].offset, f.planes[1].stride), (0, 0));
-        let wire = ToTeno::FrameReady(f);
-        assert_eq!(ToTeno::parse(&wire.encode()).unwrap(), wire);
+        let wire = ToApp::FrameReady(f);
+        assert_eq!(ToApp::parse(&wire.encode()).unwrap(), wire);
         let mut none = layout.clone();
         none.planes.clear();
         assert!(frame_ready(0, 1, 0, &none).is_err());

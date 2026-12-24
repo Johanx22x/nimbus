@@ -209,13 +209,16 @@ mod tests {
     #[test]
     fn the_helper_is_looked_for_beside_the_executable() {
         let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("teno");
+        let exe = dir.path().join(domain::product::BINARY);
         assert_eq!(helper_beside(&exe), None);
         std::fs::write(dir.path().join(super::HELPER), b"").unwrap();
         assert_eq!(helper_beside(&exe), Some(dir.path().join(super::HELPER)));
         // A folder by that name is not a helper.
         let other = tempfile::tempdir().unwrap();
         std::fs::create_dir(other.path().join(super::HELPER)).unwrap();
-        assert_eq!(helper_beside(&other.path().join("teno")), None);
+        assert_eq!(
+            helper_beside(&other.path().join(domain::product::BINARY)),
+            None
+        );
     }
 }

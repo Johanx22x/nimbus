@@ -388,8 +388,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    /// The product's scheme: the tests follow a rename (ADR 0003).
+    const S: &str = domain::product::URI_SCHEME;
     const T: RedirectTarget = RedirectTarget {
-        scheme: "teno",
+        scheme: S,
         host: "auth",
     };
     const TOK: &str = "eyJ0eXAiOi.FICTIONAL_payload.signature";
@@ -404,90 +406,88 @@ mod tests {
     #[test]
     fn the_app_target_follows_the_product() {
         assert_eq!(RedirectTarget::app(), T);
-        assert_eq!(RedirectTarget::app().url(), "teno://auth");
+        assert_eq!(RedirectTarget::app().url(), format!("{S}://auth"));
     }
 
     #[test]
     fn accepts_the_expected_shape() {
         let r = ok(&format!(
-            "teno://auth#access_token={TOK}&token_type=Bearer&expires_in=31536000&state=abc"
+            "{S}://auth#access_token={TOK}&token_type=Bearer&expires_in=31536000&state=abc"
         ));
         assert_eq!(r.access_token.expose(), TOK);
         assert_eq!(r.state.as_deref(), Some("abc"));
         assert_eq!(r.expires_in, Some(31_536_000));
         // Trailing slash and upper-case scheme are the same URI.
-        ok(&format!("TENO://auth/#access_token={TOK}"));
+        ok(&format!("{}://auth/#access_token={TOK}", S.to_uppercase()));
         // Unknown extension parameters are ignored.
-        ok(&format!("teno://auth#access_token={TOK}&x_ext=1"));
+        ok(&format!("{S}://auth#access_token={TOK}&x_ext=1"));
     }
 
     #[test]
     fn refuses_everything_else() {
         let cases: &[(&str, LoginError)] = &[
             ("http://auth#access_token={T}", LoginError::WrongScheme),
-            ("tenox://auth#access_token={T}", LoginError::WrongScheme),
-            ("teno:auth#access_token={T}", LoginError::WrongScheme),
-            ("teno://evil#access_token={T}", LoginError::WrongHost),
-            ("teno://auth.evil#access_token={T}", LoginError::WrongHost),
+            ("{S}x://auth#access_token={T}", LoginError::WrongScheme),
+            ("{S}:auth#access_token={T}", LoginError::WrongScheme),
+            ("{S}://evil#access_token={T}", LoginError::WrongHost),
+            ("{S}://auth.evil#access_token={T}", LoginError::WrongHost),
+            ("{S}://x@auth#access_token={T}", LoginError::UnexpectedParts),
             (
-                "teno://x@auth#access_token={T}",
+                "{S}://auth:80#access_token={T}",
+                LoginError::UnexpectedParts,
+            ),
+            ("{S}://auth?access_token={T}", LoginError::UnexpectedParts),
+            (
+                "{S}://auth/?a=1#access_token={T}",
                 LoginError::UnexpectedParts,
             ),
             (
-                "teno://auth:80#access_token={T}",
+                "{S}://auth/other#access_token={T}",
                 LoginError::UnexpectedParts,
             ),
-            ("teno://auth?access_token={T}", LoginError::UnexpectedParts),
+            ("{S}://auth", LoginError::NoFragment),
+            ("{S}://auth#", LoginError::NoFragment),
+            ("{S}://auth#state=x", LoginError::MissingToken),
             (
-                "teno://auth/?a=1#access_token={T}",
-                LoginError::UnexpectedParts,
-            ),
-            (
-                "teno://auth/other#access_token={T}",
-                LoginError::UnexpectedParts,
-            ),
-            ("teno://auth", LoginError::NoFragment),
-            ("teno://auth#", LoginError::NoFragment),
-            ("teno://auth#state=x", LoginError::MissingToken),
-            (
-                "teno://auth#access_token={T}&access_token={T}",
+                "{S}://auth#access_token={T}&access_token={T}",
                 LoginError::DuplicateKey("access_token"),
             ),
             (
-                "teno://auth#access_token={T}&state=a&state=b",
+                "{S}://auth#access_token={T}&state=a&state=b",
                 LoginError::DuplicateKey("state"),
             ),
             (
-                "teno://auth#access_token={T}&token_type=mac",
+                "{S}://auth#access_token={T}&token_type=mac",
                 LoginError::WrongTokenType,
             ),
             (
-                "teno://auth#access_token={T}&expires_in=soon",
+                "{S}://auth#access_token={T}&expires_in=soon",
                 LoginError::BadExpiresIn,
             ),
             (
-                "teno://auth#access_token=has%20a%20space%20in%20the%20middle",
+                "{S}://auth#access_token=has%20a%20space%20in%20the%20middle",
                 LoginError::BadToken(TokenError::Charset),
             ),
             (
-                "teno://auth#error=access_denied%3Cscript%3E&error_description=x",
+                "{S}://auth#error=access_denied%3Cscript%3E&error_description=x",
                 LoginError::Denied("access_deniedscript".into()),
             ),
         ];
         for (uri, want) in cases {
-            assert_eq!(&err(&uri.replace("{T}", TOK)), want, "{uri}");
+            let uri = uri.replace("{T}", TOK).replace("{S}", S);
+            assert_eq!(&err(&uri), want, "{uri}");
         }
         assert_eq!(err(&"x".repeat(MAX_URI_LEN + 1)), LoginError::TooLong);
     }
 
     #[test]
     fn errors_never_show_the_token() {
-        let e = err(&format!("teno://auth#access_token={TOK}&access_token=x"));
+        let e = err(&format!("{S}://auth#access_token={TOK}&access_token=x"));
         assert!(!format!("{e} {e:?}").contains("FICTIONAL"));
         let mut p = PendingLogin::with_state("s", Instant::now());
         let e = p
             .finish(
-                &format!("teno://auth#access_token={TOK}&state=other"),
+                &format!("{S}://auth#access_token={TOK}&state=other"),
                 T,
                 Instant::now(),
             )
@@ -498,7 +498,7 @@ mod tests {
     #[test]
     fn state_is_checked_once_and_in_time() {
         let now = Instant::now();
-        let good = format!("teno://auth#access_token={TOK}&state=good");
+        let good = format!("{S}://auth#access_token={TOK}&state=good");
         let mut p = PendingLogin::with_state("bad", now);
         assert_eq!(
             p.finish(&good, T, now).unwrap_err(),
@@ -527,10 +527,10 @@ mod tests {
         let now = Instant::now();
         let mut p = PendingLogin::with_state("good", now);
         for forged in [
-            "teno://auth#error=access_denied",
-            "teno://auth#error=access_denied&state=bad",
+            format!("{S}://auth#error=access_denied"),
+            format!("{S}://auth#error=access_denied&state=bad"),
         ] {
-            let e = p.finish(forged, T, now).unwrap_err();
+            let e = p.finish(&forged, T, now).unwrap_err();
             assert!(
                 matches!(e, LoginError::MissingState | LoginError::StateMismatch),
                 "{e:?}"
@@ -539,8 +539,12 @@ mod tests {
         }
         // The real denial, with our state, ends it.
         assert_eq!(
-            p.finish("teno://auth#error=access_denied&state=good", T, now)
-                .unwrap_err(),
+            p.finish(
+                &format!("{S}://auth#error=access_denied&state=good"),
+                T,
+                now
+            )
+            .unwrap_err(),
             LoginError::Denied("access_denied".into())
         );
         assert!(!p.is_open(now));
@@ -550,13 +554,13 @@ mod tests {
     fn a_missing_state_is_refused() {
         let now = Instant::now();
         let mut p = PendingLogin::with_state("s", now);
-        let uri = format!("teno://auth#access_token={TOK}");
+        let uri = format!("{S}://auth#access_token={TOK}");
         assert_eq!(
             p.finish(&uri, T, now).unwrap_err(),
             LoginError::MissingState
         );
         // A prefix of the state is not the state.
-        let uri = format!("teno://auth#access_token={TOK}&state=");
+        let uri = format!("{S}://auth#access_token={TOK}&state=");
         assert_eq!(
             p.finish(&uri, T, now).unwrap_err(),
             LoginError::StateMismatch
@@ -580,7 +584,7 @@ mod tests {
 
         let mut p = PendingLogin::with_state("s", now);
         assert_eq!(
-            p.finish_paste(&format!("teno://auth#access_token={TOK}&state=x"), T, now)
+            p.finish_paste(&format!("{S}://auth#access_token={TOK}&state=x"), T, now)
                 .unwrap_err(),
             LoginError::StateMismatch
         );
@@ -588,7 +592,7 @@ mod tests {
             p.finish_paste("not a token", T, now).unwrap_err(),
             LoginError::BadToken(TokenError::Length(11))
         );
-        let pasted = format!(" teno://auth#access_token={TOK}&state=s ");
+        let pasted = format!(" {S}://auth#access_token={TOK}&state=s ");
         assert_eq!(p.finish_paste(&pasted, T, now).unwrap().expose(), TOK);
 
         let mut p = PendingLogin::with_state("s", now);
