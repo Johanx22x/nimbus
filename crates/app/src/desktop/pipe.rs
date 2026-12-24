@@ -34,13 +34,18 @@ use super::instance::{
 /// The running instance's side: serves the pipe until dropped.
 pub struct PipeServer {
     pipe: Arc<InstancePipe>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for PipeServer {
     fn drop(&mut self) {
         // The thread ends at its next accept; one serving a client is
-        // done within `IO_TIMEOUT`.
+        // done within `IO_TIMEOUT`. Waited for, so that once this is
+        // gone the pipe is too and the next launch can make it.
         self.pipe.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -107,10 +112,13 @@ pub(super) fn start_once(
 fn serve(pipe: InstancePipe, sink: EventSink) -> io::Result<PipeServer> {
     let pipe = Arc::new(pipe);
     let serving = Arc::clone(&pipe);
-    thread::Builder::new()
+    let thread = thread::Builder::new()
         .name("instance-pipe".into())
         .spawn(move || accept_loop(&serving, &sink))?;
-    Ok(PipeServer { pipe })
+    Ok(PipeServer {
+        pipe,
+        thread: Some(thread),
+    })
 }
 
 fn accept_loop(pipe: &InstancePipe, sink: &EventSink) {
