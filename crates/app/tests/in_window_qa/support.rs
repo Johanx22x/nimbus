@@ -215,6 +215,8 @@ pub fn run_window_with(
             let in_window = InWindow::attach_with(window, helper.clone())
                 .expect("the video subsurface attaches");
             let surface = in_window.surface.clone();
+            // As the shell's attach_video: redraws and the watchdog's timer.
+            app::in_window::keep_in_step(&surface, cx);
             *window_shared.surface.lock().unwrap() = Some(in_window);
             // As the app's shell: the subsurface goes before the window,
             // and the app quits with its last window.
