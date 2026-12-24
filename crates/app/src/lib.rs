@@ -18,6 +18,7 @@
 //!   [`theme::Theme`].
 
 pub mod account;
+pub mod cli;
 pub mod desktop;
 pub mod feeds;
 pub mod i18n;
@@ -25,6 +26,7 @@ pub mod images;
 pub mod in_window;
 pub mod licences;
 pub mod links;
+pub mod logfile;
 pub mod migrate;
 pub mod nav;
 pub mod prefs;

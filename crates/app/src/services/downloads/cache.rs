@@ -126,19 +126,43 @@ impl DownloadService {
     /// way in (metadata, queued, verifying); what the engine or the
     /// database failed with.
     pub fn play_more(&self, id: DownloadId, files: &[usize]) -> Result<(), DownloadError> {
+        let files: Vec<(u32, Option<domain::download::AnimeFile>)> = files
+            .iter()
+            .map(|&i| u32::try_from(i).map(|i| (i, None)))
+            .collect::<Result<_, _>>()
+            .map_err(|_| DownloadError::InvalidSelection)?;
+        self.play_more_of(id, &files, &[])
+    }
+
+    /// [`DownloadService::play_more`] with what each file is in the
+    /// torrent (`files`: its index and record, as a start from the file
+    /// selection gives them), then the tracker entry each video of
+    /// `entries` is an episode of: the next episode of a batch
+    /// (ADR 0038). Entries that cannot be recorded are logged.
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::play_more`].
+    pub fn play_more_of(
+        &self,
+        id: DownloadId,
+        files: &[(u32, Option<domain::download::AnimeFile>)],
+        entries: &[(u32, domain::tracker::RemoteId)],
+    ) -> Result<(), DownloadError> {
         self.act(|this, inner, after| {
             let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
             if tracked.row.download.purpose != DownloadPurpose::Cache {
                 return Err(DownloadError::InvalidSelection);
             }
-            let files: Vec<(u32, Option<domain::download::AnimeFile>)> = files
-                .iter()
-                .map(|&i| u32::try_from(i).map(|i| (i, None)))
-                .collect::<Result<_, _>>()
-                .map_err(|_| DownloadError::InvalidSelection)?;
             // A file the torrent does not have: the engine refuses it.
-            this.add_files_locked(inner, after, id, &files)
-        })
+            this.add_files_locked(inner, after, id, files)
+        })?;
+        if !entries.is_empty()
+            && let Err(e) = self.store.download_set_entries(id, entries)
+        {
+            tracing::warn!("cannot record the entries of the videos of {id}: {e}");
+        }
+        Ok(())
     }
 
     /// On start, a cached episode left unfinished waits to be played
