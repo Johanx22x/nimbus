@@ -549,6 +549,51 @@ fn the_next_episode_follows_a_countdown(cx: &mut TestAppContext) {
     assert_eq!(playback.playing(), Some(Episode::Chapter(two)));
 }
 
+/// At the end of a stream of a batch that holds the next episode, the
+/// card names Episode 7 and counts down to it, with Play now: no
+/// release to pick, so never "No sure release" and Find episodes.
+#[gpui::test]
+fn the_end_of_a_batch_counts_down_to_its_next_file(cx: &mut TestAppContext) {
+    let (services, player, dir, cx) = shell(1440.0, cx);
+    let playback = playback(&services, cx);
+    let store = storage::Store::open(dir.path().join("library.sqlite3")).unwrap();
+    let key = domain::tracker::TrackerKey::new("example-tracker").unwrap();
+    let batch = crate::services::playback::tests::cached_batch(
+        &store,
+        &key,
+        1,
+        &["Example Anime - 06.mkv", "Example Anime - 07.mkv"],
+        0,
+        6,
+    );
+    let streamed = Episode::Streamed {
+        download: batch,
+        file: 0,
+    };
+    let next = playback.next_after(streamed).unwrap();
+    let line = next
+        .as_ref()
+        .map(|n| cx.update(|_, cx| next::label(n, cx).replace(['\u{2068}', '\u{2069}'], "")));
+    assert_eq!(line.as_deref(), Some("Episode 7"));
+    let first = load(&services, &player, &dir, cx);
+    report(
+        &services,
+        with(|n| {
+            n.episode = Some(streamed);
+            n.next = next;
+            n.cached = true;
+            n.snapshot.eof = true;
+            n.snapshot.load = Some(first);
+        }),
+        cx,
+    );
+    assert_eq!(now_number(&services, cx), Some("7".to_owned()));
+    assert!(cx.debug_bounds("now-playing-next-card").is_some());
+    assert_eq!(next_in(&services, cx), Some(10), "a countdown");
+    assert!(cx.debug_bounds("now-playing-next-now").is_some());
+    assert!(cx.debug_bounds("now-playing-next-find").is_none());
+}
+
 /// Cancel ends the countdown and the bar comes back; nothing more opens.
 #[gpui::test]
 fn the_countdown_can_be_cancelled(cx: &mut TestAppContext) {
