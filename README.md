@@ -70,6 +70,22 @@ Each release on the project's GitHub Releases page has a Linux archive
 On Arch Linux, the `nimbus-bin` package in the AUR repackages the same
 archive.
 
+### Windows (from beta.2)
+
+From beta.2, releases also have Windows files, for **64-bit Windows 10
+or 11**. Both bundle mpv; nothing else needs installing.
+
+- `nimbus-<version>-windows-x86_64-setup.exe` installs Nimbus for your
+  user only, without administrator rights, with a Start menu shortcut.
+  Remove it from Settings → Apps.
+- `nimbus-<version>-windows-x86_64.zip` is a portable copy: unpack it
+  and run `nimbus.exe`. It signs in with a PIN, since only the installer
+  lets the browser hand the login back.
+
+Release builds are not signed during the beta, so Windows SmartScreen
+says "Windows protected your PC". After verifying the download (below),
+choose **More info**, then **Run anyway**.
+
 ### Verify a download
 
 ```sh
@@ -81,6 +97,10 @@ The first command checks the archive against the published checksums.
 The second, with the GitHub command-line tool, checks that the archive
 was built by this repository's release workflow. Release builds are not
 signed with a code-signing key during the beta.
+
+On Windows, `Get-FileHash <file> -Algorithm SHA256` in PowerShell
+prints the hash to compare with the file's line in `SHA256SUMS`; the
+`gh` command works the same way.
 
 ## First run
 
