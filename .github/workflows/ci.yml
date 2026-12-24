@@ -156,10 +156,7 @@ jobs:
         run: cargo nextest run --locked --no-fail-fast -p winsys -p platform -p torrent -p reader -p player -p tracker
       - name: The whole workspace
         run: cargo check --workspace --all-targets --locked
-      # The app's tests have not all run on Windows yet: reported, not
-      # required, until they pass there.
-      - name: The app's tests
-        continue-on-error: true
+      - name: The app's and storage's tests
         run: cargo nextest run --locked --no-fail-fast -p app -p storage
 
   content-policy:
