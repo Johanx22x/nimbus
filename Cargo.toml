@@ -10,7 +10,7 @@ members = ["crates/*"]
 exclude = ["spikes", "fuzz", "vendor"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0-beta.1"
 edition = "2024"
 rust-version = "1.100.1"
 license = "GPL-3.0-or-later"
@@ -71,3 +71,13 @@ opt-level = 3
 # the 256 MiB object stream in crates/reader/tests/pdf.rs took 11 s.
 [profile.dev.package.hayro-syntax]
 opt-level = 3
+
+# What the release workflow ships. Symbols and debug info are stripped,
+# and thin LTO inlines across crates. Measured on 2026-12-24: the app
+# binary went from 105.2 MB to 80.2 MB and the helper from 768 KB to
+# 546 KB, for about the same build time (7 min with 4 jobs). Only
+# `cargo build --release` uses it: CI's checks and tests build the dev
+# and test profiles.
+[profile.release]
+strip = true
+lto = "thin"

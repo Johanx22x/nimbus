@@ -7,6 +7,11 @@ on:
   pull_request:
   push:
     branches: [master]
+  # The release workflow runs these same gates on the tagged commit.
+  workflow_call:
+    secrets:
+      CONTENT_DENYLIST:
+        required: false
 
 permissions:
   contents: read
@@ -42,6 +47,13 @@ jobs:
         run: scripts/unsafe-policy.sh
       - name: The app never links the render crate (ADR 0034)
         run: scripts/link-policy.sh
+      - name: The packaging scripts pass shellcheck
+        run: >-
+          shellcheck scripts/package-linux.sh scripts/check-glibc.sh
+          scripts/changelog-section.sh packaging/linux/install.sh
+          packaging/linux/test-install.sh packaging/aur/update-pkgbuild.sh
+      - name: install.sh installs, updates and removes a package in a temporary HOME
+        run: packaging/linux/test-install.sh
 
   clippy:
     runs-on: ubuntu-24.04

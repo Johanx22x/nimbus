@@ -1,0 +1,201 @@
+# Builds and publishes a beta release (docs/release.md).
+#
+# A tag such as v0.1.0-beta.1 runs CI on the tagged commit, checks the tag
+# against the workspace version and the changelog, builds and tests the
+# Linux tarball, and then waits for the owner's approval in the `release`
+# environment before attesting the files and creating the pre-release.
+# Run by hand (workflow_dispatch) it is a dry run: everything but the
+# publish job, on the chosen branch.
+#
+# Third-party actions are pinned to a full commit SHA; the tag is in the
+# comment.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*-beta.*"]
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+    secrets:
+      CONTENT_DENYLIST: ${{ secrets.CONTENT_DENYLIST }}
+
+  verify:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the workspace version
+        id: version
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "app") | .version')
+          [[ -n "$version" && "$version" != null ]] || { echo "::error::cannot read the app crate's version"; exit 1; }
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "Version: $version"
+      - name: The tag names the workspace version
+        if: github.event_name == 'push'
+        env:
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [[ "$TAG" != "v$VERSION" ]]; then
+            echo "::error::tag $TAG does not match the workspace version $VERSION (expected v$VERSION)"
+            exit 1
+          fi
+      - name: The changelog has notes for the version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          STRICT: ${{ github.event_name == 'push' }}
+        run: |
+          if ! scripts/changelog-section.sh "$VERSION" >/dev/null; then
+            if [[ "$STRICT" == true ]]; then
+              echo "::error::CHANGELOG.md needs a section for $VERSION"
+              exit 1
+            fi
+            echo "::warning::CHANGELOG.md has no section for $VERSION; a tag would fail here"
+          fi
+      - name: The production tracker client ids are set
+        env:
+          CLIENT_ID: ${{ vars.NIMBUS_ANILIST_CLIENT_ID }}
+          PIN_CLIENT_ID: ${{ vars.NIMBUS_ANILIST_PIN_CLIENT_ID }}
+          STRICT: ${{ github.event_name == 'push' }}
+        run: |
+          missing=()
+          [[ -n "$CLIENT_ID" ]] || missing+=(NIMBUS_ANILIST_CLIENT_ID)
+          [[ -n "$PIN_CLIENT_ID" ]] || missing+=(NIMBUS_ANILIST_PIN_CLIENT_ID)
+          if ((${#missing[@]})); then
+            if [[ "$STRICT" == true ]]; then
+              echo "::error::repository variables not set: ${missing[*]}"
+              exit 1
+            fi
+            echo "::warning::repository variables not set: ${missing[*]}; the dry-run build has no built-in client ids"
+          fi
+
+  build-linux:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      # `nimbus --version` names the commit it was built from.
+      NIMBUS_BUILD_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The same lists as ci.yml's GPUI_APT_PACKAGES and
+      # RENDER_APT_PACKAGES; ubuntu-24.04 gives glibc 2.39 and libmpv.so.2.
+      - name: Install the system libraries the app and the helper link against
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            pkg-config libfontconfig-dev libfreetype-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev dbus \
+            libmpv-dev libegl-dev libgbm-dev
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-about@0.9.3
+      # Repository variables, not secrets: the ids are public in every
+      # authorize URL. Only set ones are exported, so an unset one leaves
+      # the build without a built-in id rather than with an empty one.
+      - name: Built-in tracker client ids
+        env:
+          CLIENT_ID: ${{ vars.NIMBUS_ANILIST_CLIENT_ID }}
+          PIN_CLIENT_ID: ${{ vars.NIMBUS_ANILIST_PIN_CLIENT_ID }}
+        run: |
+          if [[ -n "$CLIENT_ID" ]]; then echo "NIMBUS_ANILIST_CLIENT_ID=$CLIENT_ID" >>"$GITHUB_ENV"; fi
+          if [[ -n "$PIN_CLIENT_ID" ]]; then echo "NIMBUS_ANILIST_PIN_CLIENT_ID=$PIN_CLIENT_ID" >>"$GITHUB_ENV"; fi
+      - name: Build the app and the helper
+        run: cargo build --release --locked -p app --bin nimbus -p helper --bin helper
+      - name: The app links neither libmpv nor libgbm (ADR 0034)
+        run: scripts/link-policy.sh --binary target/release/nimbus
+      - name: The binaries need at most glibc 2.39
+        run: scripts/check-glibc.sh 2.39 target/release/nimbus target/release/helper
+      - name: Package the tarball
+        run: scripts/package-linux.sh --no-build --out dist
+      - name: Install, run and remove it in a temporary HOME
+        run: |
+          args=()
+          if grep -qs '"--version"' crates/app/src/cli.rs; then
+            args=(--expect-version "$VERSION")
+          else
+            echo "::notice::this build has no --version; the run check is skipped"
+          fi
+          packaging/linux/test-install.sh "dist/nimbus-$VERSION-linux-x86_64.tar.gz" "${args[@]}"
+      - name: Write the AUR PKGBUILD for this tarball
+        run: packaging/aur/update-pkgbuild.sh "$VERSION" "dist/nimbus-$VERSION-linux-x86_64.tar.gz" aur
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
+          path: dist/nimbus-${{ env.VERSION }}-linux-x86_64.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aur
+          path: aur/PKGBUILD
+          if-no-files-found: error
+
+  publish:
+    needs: [ci, verify, build-linux]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment: release
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux
+          path: dist
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum -- *.tar.gz >SHA256SUMS
+          cat SHA256SUMS
+      - name: Attest the build provenance of every file
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - name: Release notes from CHANGELOG.md
+        run: scripts/changelog-section.sh "$VERSION" >"$RUNNER_TEMP/notes.md"
+      - name: Create the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$TAG" --verify-tag --prerelease \
+            --title "Nimbus $VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
+            dist/*.tar.gz dist/SHA256SUMS

@@ -49,8 +49,9 @@ pub const AUTHORIZE_URL: &str = "https://anilist.co/api/v2/oauth/authorize";
 pub const PIN_REDIRECT: &str = "https://anilist.co/api/v2/oauth/pin";
 /// The GraphQL endpoint.
 pub const GRAPHQL_URL: &str = "https://graphql.anilist.co";
-/// Environment variables that set the client ids, for development and
-/// forks (ADR 0006). The release build will carry its own default.
+/// Environment variables that set the client ids (ADR 0006). Set when
+/// building, they become the build's defaults; set when running, they
+/// override those, for development and forks.
 pub const ENV_CLIENT_ID: &str = "NIMBUS_ANILIST_CLIENT_ID";
 /// See [`ENV_CLIENT_ID`]; the client whose redirect is [`PIN_REDIRECT`].
 pub const ENV_PIN_CLIENT_ID: &str = "NIMBUS_ANILIST_PIN_CLIENT_ID";
@@ -61,6 +62,46 @@ const FORMER_ENV: [(&str, &str); 2] = [
     (ENV_CLIENT_ID, "TENO_ANILIST_CLIENT_ID"), // deprecated fallback
     (ENV_PIN_CLIENT_ID, "TENO_ANILIST_PIN_CLIENT_ID"), // deprecated fallback
 ];
+/// The client ids compiled in: [`ENV_CLIENT_ID`] and
+/// [`ENV_PIN_CLIENT_ID`] as the build saw them. The release workflow sets
+/// them; a build without them has no default.
+const BUILT_IN: [Option<&str>; 2] = [
+    option_env!("NIMBUS_ANILIST_CLIENT_ID"),
+    option_env!("NIMBUS_ANILIST_PIN_CLIENT_ID"),
+];
+
+// A build with a malformed id fails here instead of shipping without a
+// login. An empty value counts as unset, as `ClientId::parse` reads it.
+const _: () = {
+    let mut i = 0;
+    while i < BUILT_IN.len() {
+        if let Some(id) = BUILT_IN[i] {
+            assert!(
+                id.is_empty() || is_client_id(id),
+                "NIMBUS_ANILIST_CLIENT_ID and NIMBUS_ANILIST_PIN_CLIENT_ID must be 1 to 32 digits"
+            );
+        }
+        i += 1;
+    }
+};
+
+/// Whether `id` is 1 to 32 ASCII digits, the form [`ClientId::parse`]
+/// takes once trimmed.
+const fn is_client_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// The limiter starts at the degraded limit; the server's header raises it.
 const INITIAL_LIMIT_PER_MIN: u32 = 30;
 /// Results of one search.
@@ -96,25 +137,30 @@ pub struct ClientIds {
 impl ClientIds {
     /// Reads [`ENV_CLIENT_ID`] and [`ENV_PIN_CLIENT_ID`]; invalid values
     /// are ignored. While a variable is unset, its name under the former
-    /// product name is read instead, with a warning on stderr.
+    /// product name is read instead, with a warning on stderr. Without a
+    /// valid value at run time, the id compiled in is used.
     #[must_use]
     pub fn from_env() -> Self {
-        Self::from_vars(&|name| std::env::var(name).ok())
+        Self::from_vars(&|name| std::env::var(name).ok(), BUILT_IN)
     }
 
-    fn from_vars(get: &dyn Fn(&str) -> Option<String>) -> Self {
-        let read = |name: &str| {
+    fn from_vars(get: &dyn Fn(&str) -> Option<String>, built_in: [Option<&str>; 2]) -> Self {
+        let read = |name: &str, built_in: Option<&str>| {
             let value = get(name).or_else(|| {
                 let (_, former) = FORMER_ENV.iter().find(|(new, _)| *new == name)?;
                 let value = get(former)?;
                 eprintln!("{former} is deprecated: set {name} instead");
                 Some(value)
             });
-            value.as_deref().and_then(ClientId::parse)
+            value
+                .as_deref()
+                .and_then(ClientId::parse)
+                .or_else(|| built_in.and_then(ClientId::parse))
         };
+        let [redirect, pin] = built_in;
         Self {
-            redirect: read(ENV_CLIENT_ID),
-            pin: read(ENV_PIN_CLIENT_ID),
+            redirect: read(ENV_CLIENT_ID, redirect),
+            pin: read(ENV_PIN_CLIENT_ID, pin),
         }
     }
 }

@@ -28,6 +28,11 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_sink(|store| Arc::new(StoreSink(store.clone())))
+    }
+
+    /// [`Fixture::new`] writing through the sink `sink` makes.
+    fn with_sink(sink: impl FnOnce(&Store) -> Arc<dyn ProgressSink>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("Anime");
         let work = root.join("Example Anime");
@@ -47,10 +52,11 @@ impl Fixture {
             )
             .unwrap();
         let player = Arc::new(FakePlayer::new());
+        let sink = sink(&store);
         let playback = Playback::new(
             player.clone(),
             store.clone(),
-            Arc::new(StoreSink(store.clone())),
+            sink,
             Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
         );
         Self {
@@ -330,12 +336,60 @@ fn the_sync_sink_writes_and_tells_the_worker() {
         watched: None,
         updated_at: Timestamp::from_millis(1_900_000_000_000),
     };
-    sink.record(Episode::Chapter(one), progress);
+    sink.record(Episode::Chapter(one), progress, true);
     assert_eq!(secs(&fx.saved(one).unwrap()), 60);
     assert!(matches!(
         rx.try_recv(),
         Ok(Command::ProgressSaved { queued: false })
     ));
+}
+
+/// A watched episode queues its tracker update once per play: the
+/// saves after it, which keep the position, queue nothing, even once the
+/// first update was sent and before the lists show it.
+#[test]
+fn a_watched_episode_queues_its_update_once() {
+    let key = domain::tracker::TrackerKey::new("example-tracker").unwrap();
+    let fx = Fixture::with_sink(|store| {
+        Arc::new(SyncSink {
+            store: store.clone(),
+            key: Some(key.clone()),
+            signed: SignedInAccount::default(),
+            image_hosts: &[],
+            sync: None,
+        })
+    });
+    // On the list as being watched, none of it confirmed.
+    fx.store
+        .set_link(domain::tracker::TrackerLink {
+            work: fx.store.works(None).unwrap()[0].id,
+            tracker: key.clone(),
+            remote_id: crate::services::convert::to_domain_remote(tracker::RemoteId(1)),
+            status: Some(domain::tracker::ListStatus::Current),
+            score: None,
+            remote_progress: Some(0),
+            synced_at: None,
+        })
+        .unwrap();
+    let one = fx.episodes()[0];
+    fx.play(one);
+    fx.pump(Duration::from_secs(1300));
+    assert!(fx.saved(one).unwrap().watched.is_some());
+    let sent = fx.store.outbox_dequeue(&key, 10).unwrap();
+    assert_eq!(sent.len(), 1, "queued as it counts as watched: {sent:?}");
+    // The sync worker sends it; the link still says what it said before.
+    assert!(fx.store.outbox_ack(sent[0].id).unwrap());
+    fx.pump(Duration::from_secs(60));
+    fx.player.control(player::Control::Pause).unwrap();
+    fx.pump(Duration::ZERO);
+    fx.player.stop().unwrap();
+    fx.pump(Duration::ZERO);
+    assert!(secs(&fx.saved(one).unwrap()) >= 1350, "the saves went on");
+    assert_eq!(
+        fx.store.outbox_dequeue(&key, 10).unwrap(),
+        [],
+        "queued again"
+    );
 }
 
 /// Japanese and English audio, English and Spanish subtitles; the first
@@ -681,6 +735,64 @@ fn followed_the_bar_hears_what_plays_until_the_player_closes() {
     assert!(fx.saved(one).is_some());
     playback.quit();
     thread.join().unwrap();
+}
+
+/// A sink that takes its time with every write, as a busy disk does.
+struct SlowSink(StoreSink, Duration);
+
+impl ProgressSink for SlowSink {
+    fn record(&self, episode: Episode, progress: EpisodeProgress, queue_update: bool) {
+        std::thread::sleep(self.1);
+        self.0.record(episode, progress, queue_update);
+    }
+}
+
+/// Quitting as Nimbus exits, the quit's work waits until the player's
+/// end is handled and the last position saved, however slow the write.
+#[test]
+fn a_quit_waits_for_the_last_position() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    let playback = Arc::new(Playback::new(
+        fx.player.clone(),
+        fx.store.clone(),
+        Arc::new(SlowSink(
+            StoreSink(fx.store.clone()),
+            Duration::from_millis(300),
+        )),
+        Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+    ));
+    let (tx, rx) = mpsc::channel();
+    let thread = playback.follow(move |now| drop(tx.send(now))).unwrap();
+    fx.player.script(FakeMedia::lasting(1440.0));
+    playback.play_chapter(one, "Example Anime - 1").unwrap();
+    fx.player.advance(Duration::from_secs(25));
+    let wait = Duration::from_secs(10);
+    std::iter::from_fn(|| rx.recv_timeout(wait).ok())
+        .find(|n| n.snapshot.position.is_some_and(|p| p.as_secs() >= 25.0))
+        .expect("25 s in");
+    let work = super::super::quit::QuitWork::default();
+    playback.quit_saving(work.begin("the player"));
+    assert_eq!(work.wait(wait), Vec::<&str>::new());
+    assert!(secs(&fx.saved(one).unwrap()) >= 25, "the last position");
+    thread.join().unwrap();
+}
+
+/// With nothing playing, a quit has nothing to save and its work ends at
+/// once.
+#[test]
+fn a_quit_with_nothing_playing_waits_for_nothing() {
+    let fx = Fixture::new();
+    let playback = Arc::new(Playback::new(
+        fx.player.clone(),
+        fx.store.clone(),
+        Arc::new(StoreSink(fx.store.clone())),
+        Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+    ));
+    let _thread = playback.follow(|_| {}).unwrap();
+    let work = super::super::quit::QuitWork::default();
+    playback.quit_saving(work.begin("the player"));
+    assert_eq!(work.wait(Duration::ZERO), Vec::<&str>::new());
 }
 
 /// Next plays the following episode, titled with its work and number,
@@ -1044,4 +1156,264 @@ fn after_a_stream_the_next_is_a_file_a_cached_stream_or_found() {
     let other = cached_episode(&fx.store, &key, 2, 6);
     let next = fx.playback.next_after(streamed(five)).unwrap().unwrap();
     assert!(!matches!(next.source, NextSource::Cached { download, .. } if download == other));
+}
+
+/// A cached batch picked for entry `entry` on `key`, of the fictional
+/// files `names` (each 100 bytes), fetching only `playing`, recorded as
+/// episode `n`: the rest of the torrent is skipped and never read.
+pub(crate) fn cached_batch(
+    store: &Store,
+    key: &domain::tracker::TrackerKey,
+    entry: u64,
+    names: &[&str],
+    playing: u32,
+    n: u32,
+) -> DownloadId {
+    use domain::download::{
+        AnimeFile, DownloadPurpose, DownloadSource, DownloadTarget, FileRole, InfoHash,
+        NewDownload, NewFile,
+    };
+    use domain::episode::{EpisodeNumber, EpisodeRange};
+    let files: Vec<(&str, usize)> = names.iter().map(|&name| (name, 100)).collect();
+    let bytes = crate::services::downloads::tests::torrent_bytes("Example Anime", &files, 9);
+    let new = NewDownload {
+        info_hash: InfoHash::from_bytes(&[0xb7; 20]).unwrap(),
+        kind: domain::library::MediaKind::Anime,
+        name: "Example Anime".into(),
+        source: DownloadSource::Torrent(bytes),
+        feed: None,
+        release_title: "Example Anime (Batch)".into(),
+        target: Some(DownloadTarget {
+            tracker: key.clone(),
+            remote_id: crate::services::convert::to_domain_remote(tracker::RemoteId(entry)),
+        }),
+        work: None,
+        work_title: Some("Example Anime".into()),
+        added_at: Timestamp::from_millis(1_800_000_000_000),
+        purpose: DownloadPurpose::Cache,
+    };
+    let files = names
+        .iter()
+        .zip(0u32..)
+        .map(|(name, index)| NewFile {
+            index,
+            rel_path: (*name).into(),
+            size: 100,
+            selected: index == playing,
+            volumes: None,
+            anime: (index == playing).then(|| AnimeFile {
+                role: FileRole::Video,
+                companion_of: None,
+                season: Some(domain::episode::Season::new(1)),
+                episodes: Some(EpisodeRange::single(EpisodeNumber::whole(n).unwrap())),
+            }),
+        })
+        .collect();
+    let id = store.download_add(&new, files).unwrap().id;
+    store
+        .download_set_state(
+            id,
+            domain::download::DownloadState::Seeding,
+            None,
+            Timestamp::from_millis(1_800_000_000_000),
+        )
+        .unwrap();
+    id
+}
+
+/// After a stream of a batch, the next episode is the batch's own file
+/// of the next number, with its subtitles, before a linked work's file
+/// or another cached stream; what Next is to fetch for it is the video
+/// and its subtitles, read as the file selection reads them.
+#[test]
+fn after_a_stream_of_a_batch_the_next_is_the_same_torrents_file() {
+    use domain::download::{AnimeFile, FileRole};
+    use domain::episode::{EpisodeNumber, EpisodeRange};
+    let fx = Fixture::new();
+    let key = domain::tracker::TrackerKey::new("example-tracker").unwrap();
+    let batch = cached_batch(
+        &fx.store,
+        &key,
+        1,
+        &[
+            "Example Anime - 05.mkv",
+            "Example Anime - 06.mkv",
+            "Example Anime - 07.mkv",
+            "Example Anime - 07.en.ass",
+        ],
+        1,
+        6,
+    );
+    // Both would come next without the batch.
+    link(&fx, &key, 1);
+    let other = cached_episode(&fx.store, &key, 1, 7);
+    let next = fx
+        .playback
+        .next_after(Episode::Streamed {
+            download: batch,
+            file: 1,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.number.map(|n| n.to_string()), Some("7".into()));
+    let NextSource::Torrent {
+        download,
+        file,
+        companions,
+        title,
+        add,
+        entries,
+    } = next.source
+    else {
+        panic!("{next:?} (another download is {other})")
+    };
+    assert_eq!((download, file), (batch, 2));
+    assert_eq!(title, "Example Anime – 7");
+    assert_eq!(
+        companions,
+        [StreamedCompanion {
+            file: 3,
+            role: CompanionRole::Subtitle,
+            language: Some("en".into()),
+            label: None,
+        }]
+    );
+    assert_eq!(
+        add,
+        [
+            (
+                2,
+                Some(AnimeFile {
+                    role: FileRole::Video,
+                    companion_of: None,
+                    season: None,
+                    episodes: Some(EpisodeRange::single(EpisodeNumber::whole(7).unwrap())),
+                })
+            ),
+            (
+                3,
+                Some(AnimeFile {
+                    role: FileRole::Subtitle,
+                    companion_of: Some(2),
+                    season: None,
+                    episodes: None,
+                })
+            ),
+        ]
+    );
+    assert!(
+        entries.is_empty(),
+        "the download records no entry per video"
+    );
+    // One that records the playing video's entry records the next's.
+    let entry = crate::services::convert::to_domain_remote(tracker::RemoteId(1));
+    fx.store
+        .download_set_entries(batch, &[(1, entry.clone())])
+        .unwrap();
+    let next = fx
+        .playback
+        .next_after(Episode::Streamed {
+            download: batch,
+            file: 1,
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&next.source, NextSource::Torrent { entries, .. } if *entries == [(2, entry)]),
+        "{next:?}"
+    );
+}
+
+/// Only a cached batch the engine still holds is added to: one kept in
+/// the library, or one still on its way in, is passed over.
+#[test]
+fn only_a_cached_batch_in_the_engine_is_added_to() {
+    use domain::download::DownloadState;
+    let key = domain::tracker::TrackerKey::new("example-tracker").unwrap();
+    let names = ["Example Anime - 06.mkv", "Example Anime - 07.mkv"];
+    let next = |fx: &Fixture, batch| {
+        fx.playback
+            .next_after(Episode::Streamed {
+                download: batch,
+                file: 0,
+            })
+            .unwrap()
+            .unwrap()
+            .source
+    };
+    let fx = Fixture::new();
+    let batch = cached_batch(&fx.store, &key, 1, &names, 0, 6);
+    assert!(matches!(next(&fx, batch), NextSource::Torrent { .. }));
+    fx.store
+        .download_set_state(
+            batch,
+            DownloadState::Queued,
+            None,
+            Timestamp::from_millis(1_800_000_000_000),
+        )
+        .unwrap();
+    assert_eq!(next(&fx, batch), NextSource::Find, "queued");
+    let fx = Fixture::new();
+    let batch = cached_batch(&fx.store, &key, 1, &names, 0, 6);
+    assert!(fx.store.download_promote(batch).unwrap());
+    assert_eq!(next(&fx, batch), NextSource::Find, "kept");
+}
+
+/// A batch without the next number, or whose file of it is not surely
+/// that one episode, is passed over: the next steps decide.
+#[test]
+fn a_batch_without_a_sure_next_file_falls_through() {
+    let key = domain::tracker::TrackerKey::new("example-tracker").unwrap();
+    for (names, why) in [
+        (
+            &["Example Anime - 05.mkv", "Example Anime - 06.mkv"][..],
+            "no episode 7",
+        ),
+        (
+            &["Example Anime - 06.mkv", "Example Anime - 07-08.mkv"][..],
+            "a file of two episodes",
+        ),
+        (
+            &["Example Anime - 06.mkv", "Example Anime S2 - 07.mkv"][..],
+            "another season's",
+        ),
+        (
+            &["Example Anime - 06.mkv", "Example Anime NCOP 07.mkv"][..],
+            "not an episode",
+        ),
+        (
+            &["Example Anime - 06.mkv", "Example Anime 2 07.mkv"][..],
+            "a number guessed among two",
+        ),
+        (
+            &["Example Anime - 30.mkv", "Example Anime - 07.mkv"][..],
+            "numbered otherwise than the download recorded",
+        ),
+    ] {
+        let fx = Fixture::new();
+        let batch = cached_batch(&fx.store, &key, 1, names, 0, 6);
+        let next = fx
+            .playback
+            .next_after(Episode::Streamed {
+                download: batch,
+                file: 0,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.source, NextSource::Find, "{why}: {next:?}");
+        // The next step still finds a cached stream of the number.
+        let seven = cached_episode(&fx.store, &key, 1, 7);
+        let next = fx
+            .playback
+            .next_after(Episode::Streamed {
+                download: batch,
+                file: 0,
+            })
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(next.source, NextSource::Cached { download, .. } if download == seven),
+            "{why}: {next:?}"
+        );
+    }
 }

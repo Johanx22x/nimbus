@@ -1,0 +1,37 @@
+{{!--
+SPDX-FileCopyrightText: 2026 The Nimbus contributors
+SPDX-License-Identifier: GPL-3.0-or-later
+
+cargo-about's template for THIRD-PARTY-CRATES.txt (about.toml).
+Triple braces keep the licence texts as they are: this is plain text,
+not HTML.
+--}}
+Rust crates built into Nimbus
+=============================
+
+Nimbus is GPL-3.0-or-later (LICENSE). These are the Rust crates compiled
+into its binaries, with the licence each one is used under, followed by
+the full text of every licence and its copyright notices. Libraries and
+programs that are not Rust crates are listed in third-party.md.
+
+Crates
+------
+
+{{#each crates}}
+{{{package.name}}} {{{package.version}}}: {{{license}}}
+{{/each}}
+
+Licence texts
+-------------
+{{#each licenses}}
+
+================================================================================
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}
+{{/each}}
+
+{{{text}}}
+{{/each}}
