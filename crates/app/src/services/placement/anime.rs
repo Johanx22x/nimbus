@@ -30,7 +30,6 @@
 
 use std::fs::File;
 use std::io::{self, Read as _};
-use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 
 use domain::download::{AnimeFile, DownloadFile, FileStatus};
@@ -39,7 +38,7 @@ use domain::library::{CompanionRole, Number};
 use domain::media;
 use parser::anime;
 use parser::manga::Confidence;
-use rustix::io::Errno;
+use platform::at::{Dir, Errno};
 
 use super::names::{self, EpisodeNumbers};
 use super::{
@@ -234,7 +233,7 @@ impl Placement {
         // Made at the first font that passes, so no folder is made for
         // fonts that are all refused.
         let rel = Path::new(job.work_name).join(names::FONTS);
-        let mut folder: Option<Option<OwnedFd>> = None;
+        let mut folder: Option<Option<Dir>> = None;
         for f in files.iter().filter(|f| f.status == FileStatus::Pending) {
             if sort(f) != Sort::Font {
                 continue;
@@ -293,7 +292,7 @@ impl Placement {
     /// The folder `base` in the work folder (`Season 02`, `Specials`),
     /// created if missing; ` (2)` and on when something else has the
     /// name.
-    fn sub_dir(&self, job: &Job<'_>, base: &str) -> Result<(OwnedFd, PathBuf), PlaceError> {
+    fn sub_dir(&self, job: &Job<'_>, base: &str) -> Result<(Dir, PathBuf), PlaceError> {
         for n in 1..=names::MAX_SUFFIX {
             let name = names::attempt(base, n, "");
             let rel = Path::new(job.work_name).join(&name);
