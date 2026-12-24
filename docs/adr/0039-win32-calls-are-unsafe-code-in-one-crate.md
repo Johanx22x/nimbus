@@ -86,6 +86,9 @@ These were set before the options were compared.
       the anonymous impersonation level, and checks that the serving
       process (`GetNamedPipeServerProcessId`) runs as this user. `Pipe`
       gains a read timeout.
+    - `animations_on()`: `SystemParametersInfoW` with
+      `SPI_GETCLIENTAREAANIMATION`, one `BOOL` written to the stack, for
+      the app's reduced-motion preference.
     - `file_security(path)`: the owner and access list
       (`GetNamedSecurityInfoW`), as string SIDs; `current_user_sid()`.
   - `src/acl.rs`, on every platform: the rules. An object is trusted

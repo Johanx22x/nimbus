@@ -317,3 +317,9 @@ fn instance_names_are_checked() {
         assert!(connect_instance(bad, Duration::ZERO).is_err(), "{bad:?}");
     }
 }
+
+#[test]
+fn the_animation_setting_reads() {
+    // Either value is right: the call is made and its answer read.
+    super::animations_on().unwrap();
+}

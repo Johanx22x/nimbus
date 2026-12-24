@@ -72,6 +72,9 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentProcessId, INFINITE, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION, SetEvent, WaitForMultipleObjects,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+};
 use windows_sys::core::BOOL;
 
 use crate::acl::{Ace, AceKind, OBJECT_ENTRY, Security};
@@ -167,6 +170,29 @@ pub fn current_user_sid() -> io::Result<String> {
     // SAFETY: no arguments: the pseudo-handle of this process, which
     // needs no closing.
     token_user_sid(unsafe { GetCurrentProcess() })
+}
+
+/// Whether Windows animates controls and elements inside windows: off
+/// when the user turned off "Animation effects" (Settings, Accessibility,
+/// Visual effects), the system's ask for less motion.
+///
+/// # Errors
+///
+/// When the setting cannot be read.
+pub fn animations_on() -> io::Result<bool> {
+    let mut on: BOOL = 1;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL through the
+    // pointer, which is valid and aligned for the call; no other argument
+    // is read.
+    check(unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&raw mut on).cast::<c_void>(),
+            0,
+        )
+    })?;
+    Ok(on != 0)
 }
 
 /// The SID of the user the process with id `pid` runs as.

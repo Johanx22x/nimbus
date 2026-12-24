@@ -15,7 +15,8 @@
 //!   `connect_instance`, the pipe a running Nimbus listens on, so a later
 //!   launch hands it its links and exits; `file_security` and
 //!   `current_user_sid`, who owns a file and who may change it, judged by
-//!   [`acl`].
+//!   [`acl`]. Also `animations_on`, the system's motion setting, for the
+//!   app.
 //! - `fs` (ADR 0041): free space, a rename that never replaces, a file's
 //!   identity and times, its owner and access list, and a folder made
 //!   private to this user. Callers go through the `platform` crate, which
@@ -31,7 +32,9 @@ mod ffi;
 pub mod fs;
 
 #[cfg(windows)]
-pub use ffi::{InstancePipe, Job, Pipe, connect_instance, current_user_sid, file_security};
+pub use ffi::{
+    InstancePipe, Job, Pipe, animations_on, connect_instance, current_user_sid, file_security,
+};
 
 #[cfg(all(test, windows))]
 mod tests;

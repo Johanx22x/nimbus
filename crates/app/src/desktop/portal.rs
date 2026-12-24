@@ -90,7 +90,22 @@ pub fn read_motion_preference() -> MotionPreference {
 }
 
 /// No portal on Windows yet: no preference, so animation stays on.
-#[cfg(not(unix))]
+/// Reads the preference: "Animation effects" off in Windows's settings
+/// asks for less motion.
+#[cfg(windows)]
+#[must_use]
+pub fn read_motion_preference() -> MotionPreference {
+    match winsys::animations_on() {
+        Ok(on) => from_enable_animations(on),
+        Err(err) => {
+            tracing::info!("cannot read the animation setting: {err}");
+            MotionPreference::NoPreference
+        }
+    }
+}
+
+/// Elsewhere there is no source: no preference.
+#[cfg(not(any(unix, windows)))]
 #[must_use]
 pub fn read_motion_preference() -> MotionPreference {
     MotionPreference::NoPreference
@@ -106,7 +121,7 @@ fn combine(answers: &[MotionPreference]) -> MotionPreference {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn from_enable_animations(enabled: bool) -> MotionPreference {
     if enabled {
         MotionPreference::NoPreference
